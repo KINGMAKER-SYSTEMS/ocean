@@ -1,13 +1,15 @@
 # Multiplayer Ocean
 
 **Status:** operator direction from Johnny (`Risingtides-dev`), revised 2026-12-01.
-**Authorizes:** this shape, including the phase 1 slice below. Code still lands only through a phase manifest that names the files. This revision replaces the earlier draft that kept the factory as a private client and postponed Tailscale.
+**Authorizes:** this shape, including the phase 1 slice below. The operator authorized Phase 1 implementation on `multiplayer-phase1`. This revision replaces the earlier draft that kept the factory as a private client and postponed Tailscale.
+
+**Implementation status:** Phase 1 is incomplete. The branch introduces fail-closed room identity admission, factory queue and dispatch primitives, an unconnected CI gate, ordered transcript storage and inbound endpoints, and a read-only Surface board. Replica provisioning and sync primitives are not activated; roster synchronization and revocation freshness remain unresolved. The general daemon refuses non-loopback binds; an opt-in authenticated room-only listener accepts ordered submissions but refuses remote room reads pending transactional authorization. A credential-clean public GitHub checkout primitive is available but not hosted; factory execution, board updates from factory jobs, and a green-CI canary merge are not yet integrated or accepted. Existing Bedrock rooms are not migrated. See `PHASE1_REPORT.md` in the working checkout for current validation and limitations; that report is an uncommitted local handoff, not a repository dependency.
 
 Coworkers send work into Ocean rooms. Their agents work in the same room. The factory is Ocean. The tailnet is the network.
 
 Shipped behavior stays in [`ARCHITECTURE.md`](ARCHITECTURE.md) until a phase changes it. The 2026-08-16 distributed-workspace concept and Gate 0 remain the threat model this design tightens, not a second plan: [`specs/2026-08-16-ocean-rooms-distributed-workspace-architecture.md`](specs/2026-08-16-ocean-rooms-distributed-workspace-architecture.md), [`specs/2026-08-17-ocean-rooms-gate0-decisions-and-threat-model.md`](specs/2026-08-17-ocean-rooms-gate0-decisions-and-threat-model.md).
 
-## 1. What is true today
+## 1. Baseline before this branch
 
 Verified against this tree and against `Risingtides-dev/factory` `main` on 2026-12-01.
 

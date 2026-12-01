@@ -45,12 +45,11 @@ This child contract governs current architecture, operations, cross-repository r
   cross-repository Rooms finish-line contract. It records member-visible,
   executable acceptance criteria and remaining ownership across Ocean OS,
   Surface, and Bedrock; it authorizes no implementation by itself.
-- `MULTIPLAYER_OCEAN.md` is Johnny's 2026-12-01 direction: coworker
-  rooms on a tailnet, Bedrock demoted off room transport, and the factory
-  folded into `ocean-factory` inside the daemon. Phase 1 is two coworkers,
-  tailnet room-route auth, and one job dispatched to a tailnet node. Code
-  still waits on a phase manifest. The root fleet-scheduler sentence gains
-  an `ocean-factory` exception only when that phase is implemented.
+- `MULTIPLAYER_OCEAN.md` is Johnny's 2026-12-01 direction for tailnet rooms
+  and the in-daemon factory. The operator authorized Phase 1 implementation;
+  its implementation-status note distinguishes completed primitives from the
+  missing host, transport, execution, and live acceptance evidence. Do not
+  treat the design or partial code as proof of a working two-node room.
 
 ## Proposed A3b amendment boundary
 

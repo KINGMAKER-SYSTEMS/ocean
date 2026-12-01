@@ -1018,6 +1018,14 @@ pub(super) async fn room_create(
     State(state): State<AppState>,
     Json(req): Json<RoomCreateRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    room_create_as(State(state), Json(req), None).await
+}
+
+pub(super) async fn room_create_as(
+    State(state): State<AppState>,
+    Json(req): Json<RoomCreateRequest>,
+    creator: Option<RoomParticipant>,
+) -> (StatusCode, Json<serde_json::Value>) {
     if let Some(refusal) = req
         .trigger_policy
         .as_ref()
@@ -1030,14 +1038,22 @@ pub(super) async fn room_create(
         Ok(root) => root,
         Err(()) => return invalid_workspace_root_response(),
     };
-    let result = with_rooms(&state, |reg| {
-        reg.create_in_workspace(
+    let result = with_rooms(&state, |reg| match creator {
+        Some(creator) => reg.create_with_human(
+            key,
+            &req.name,
+            workspace_root,
+            req.trigger_policy,
+            creator,
+            Utc::now(),
+        ),
+        None => reg.create_in_workspace(
             key,
             &req.name,
             workspace_root,
             req.trigger_policy,
             Utc::now(),
-        )
+        ),
     });
     match result {
         Ok(rec) => (
@@ -2706,6 +2722,15 @@ pub(super) async fn room_post_message(
     Path(key): Path<String>,
     Json(req): Json<RoomMessageRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    room_post_message_as(State(state), Path(key), Json(req), None).await
+}
+
+pub(super) async fn room_post_message_as(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(req): Json<RoomMessageRequest>,
+    caller: Option<&str>,
+) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let (owner_member_id, default_owner_name) = owner_seed(&state);
     // Classification and the Local append share one store guard. Credential
@@ -2716,6 +2741,9 @@ pub(super) async fn room_post_message(
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()).into());
         }
         if reg.room_credential(&key)?.is_some() {
+            if caller.is_some() {
+                return Err(LocalPostError::Rejected(PostRejection::AuthorNotInRoster));
+            }
             return Ok(None);
         }
         if reg.room_access(&key)?.state != RoomAccessState::Local {
@@ -2737,9 +2765,13 @@ pub(super) async fn room_post_message(
         // by a client-claimed id. The owner must still be on the roster.
         let owner_id;
         let claimed_author_id = if matches!(req.author_kind, RoomParticipantKind::Human) {
-            owner_id = reg
-                .owner_identity_as(owner_member_id.as_deref(), &default_owner_name)?
-                .participant_id;
+            owner_id = match caller {
+                Some(member) => member.to_owned(),
+                None => {
+                    reg.owner_identity_as(owner_member_id.as_deref(), &default_owner_name)?
+                        .participant_id
+                }
+            };
             owner_id.as_str()
         } else {
             req.author_id.as_str()
@@ -2754,19 +2786,32 @@ pub(super) async fn room_post_message(
             Some(parent_seq) => thread_root_author(reg, &key, parent_seq)?,
             None => None,
         };
-        let msg = match reg.append_message_threaded(
-            &key,
-            canonical_author_id,
-            req.author_kind,
-            RoomMessageKind::Message,
-            &req.body,
-            Utc::now(),
-            req.thread_parent_seq,
-            // G3: session attribution is daemon-derived, never client-supplied.
-            // An HTTP post has no owning daemon session.
-            None,
-        ) {
-            Ok(msg) => msg,
+        let result = if caller.is_some() {
+            reg.append_authenticated_human_message(
+                &key,
+                canonical_author_id,
+                &req.body,
+                Utc::now(),
+                req.thread_parent_seq,
+            )
+        } else {
+            reg.append_message_threaded(
+                &key,
+                canonical_author_id,
+                req.author_kind,
+                RoomMessageKind::Message,
+                &req.body,
+                Utc::now(),
+                req.thread_parent_seq,
+                // G3: session attribution is daemon-derived, never client-supplied.
+                // An HTTP post has no owning daemon session.
+                None,
+            )
+            .map(Some)
+        };
+        let msg = match result {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Err(LocalPostError::Rejected(PostRejection::AuthorNotInRoster)),
             // A bad parent is a client mistake, not a server fault: keep it a
             // typed 400 instead of collapsing onto `RoomStoreError::Encode`.
             Err(ThreadAppendError::InvalidThreadParent { .. }) => {
@@ -7248,7 +7293,7 @@ mod tests {
         })
         .unwrap();
 
-        let app = super::super::room_routes().with_state(state.clone());
+        let app = super::super::legacy_room_routes().with_state(state.clone());
         let request = axum::http::Request::builder()
             .uri(format!("/v1/rooms/persistent/{key}/events"))
             .body(axum::body::Body::empty())
@@ -14675,7 +14720,7 @@ env = { FIXTURE = "1" }
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let file = tmp.path().join("file");
         std::fs::write(&file, b"fixture").unwrap();
-        let app = super::super::room_routes().with_state(state.clone());
+        let app = super::super::legacy_room_routes().with_state(state.clone());
         for (index, root) in [
             "relative".to_string(),
             tmp.path().join("missing").to_str().unwrap().to_string(),
@@ -14749,6 +14794,9 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),
+            include_str!("../../ocean-store/src/room_creation.rs"),
+            include_str!("../../ocean-store/src/room_replication.rs"),
+            include_str!("../../ocean-store/src/factory_jobs.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

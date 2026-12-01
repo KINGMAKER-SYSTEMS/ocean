@@ -37,7 +37,7 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   ordinary sessions/providers retain their contracts. The admission stage does
   not lift production Rooms migration holds or activate deferred mutation/UI work.
 - Persistent room transcript rows and their per-room `seq` are the only durable room-event log. Store participant-mutation adapters return their committed join/leave marker for post-commit daemon wake publication; do not add a parallel room-events table or treat the bounded wake channel as authority.
-- Subagent definitions and orchestration are extension-owned. Core crates may provide generic permission-gated execution/capability seams, but must not own named subagent roles, spawn/join policy, worker budgets, or orchestration schedulers.
+- Subagent definitions and orchestration are extension-owned. Core crates may provide generic permission-gated execution/capability seams, but must not own named subagent roles or spawn/join policy. `ocean-factory` is the sole authorized scheduling exception; its daemon hosting is not yet wired.
 - Feature credentials remain isolated from agent routing: xAI speech uses `xai`,
   OpenAI Realtime voice uses `openai-realtime`, and future embedding providers
   require dedicated blocks plus a live typed consumer before picker exposure.
@@ -54,7 +54,7 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
 
 ## Workspace Package Index
 
-The workspace currently contains 30 Rust packages.
+The workspace currently contains 31 Rust packages.
 
 | Package | Owns | Does not own | Primary entry | Local contract | Narrow validation |
 |---|---|---|---|---|---|
@@ -69,6 +69,7 @@ The workspace currently contains 30 Rust packages.
 | `ocean-context` | Evidence-bearing handoff claims, extraction, replay, reverification | Agent sessions; hashline edits; general AST summaries | `ocean-context/src/lib.rs`, `extract.rs` | — | `cargo test -p ocean-context` |
 | `ocean-core` | Low-level daemon request/response/event/session protocol types | Product-facing agent SDK behavior | `ocean-core/src/lib.rs` | `ocean-core/AGENTS.md` | `cargo test -p ocean-core` |
 | `ocean-daemon` | HTTP/SSE service, execution authority, sole descriptor/reparse-safe four-file extension registry with strict publication-marker reads, internal A3a local quarantine/mutations/journaled publication/recovery/retention/grant confirmation and common exact service-authority derivation, authoritative metadata-only extension lifecycle publication with mismatch-safe project identity and pre-admission terminal guards, checked project snapshot/epoch/reap reconciliation, cancellation-aware concurrent replay/ACK draining with bounded ACK state, boot-local replay/live delivery, strict native stdio supervision, heartbeat/restart/backoff/circuit policy with scope-stable history, bounded redacted stderr, descriptor/file-id-bound executable and assigned roots, minimal environment/secret bindings, generation-safe Unix cleanup with immediate bounded retry and retained process/temp-root authority, unsupported-platform status plus actual-source Windows portability harness, bounded public GitHub projection, room/federation adapters, observatory auth | Provider implementation; client-owned state; extension mutation routes/CLI, live registry/startup composition, Git acquisition or durable lifecycle replay; GitHub authentication/writes/aggregation; room durability (owned by ocean-store); Observatory auth logic | `ocean-daemon/src/main.rs`, `extension_registry.rs`, `extension_registry/transaction.rs`, `extension_service.rs`, `extension_lifecycle.rs`, `tests/windows-portability/`, `github.rs`, `room_federation.rs`, `persistent_rooms.rs` | `ocean-daemon/AGENTS.md` | `cargo test -p ocean-daemon` |
+| `ocean-factory` | Typed capacity placement, durable dispatch coordination and read-only canary CI gate | Room authority, peer authentication and runtime hosting | `ocean-factory/src/lib.rs`, `dispatch.rs`, `github_merge.rs` | `ocean-factory/AGENTS.md` | `cargo test -p ocean-factory` |
 | `ocean-extension` | Schema-v1 extension package parsing, filesystem-independent metadata validation, SemVer compatibility, and confined resource validation | Install/trust/enable state; routes; execution | `ocean-extension/src/lib.rs` | `ocean-extension/AGENTS.md` | `cargo test -p ocean-extension` |
 | `ocean-hashline` | File-hash-anchored surgical edits and stale recovery | General AST summarization or session persistence | `ocean-hashline/src/lib.rs`, `patcher.rs` | — | `cargo test -p ocean-hashline` |
 | `ocean-heartbeat` | Scheduled/routine CLI that preflights explicit wake models against the daemon catalog; wake ACK deadline defaults to 300 seconds and accepts a positive OCEAN_HEARTBEAT_TIMEOUT_SECS override | In-daemon scheduling authority | `ocean-heartbeat/src/main.rs` | — | `cargo test -p ocean-heartbeat` |
@@ -135,6 +136,7 @@ The workspace currently contains 30 Rust packages.
 - `ocean-core/` — shared protocol types → `ocean-core/AGENTS.md`
 - `ocean-daemon/` — long-running HTTP daemon and API surface → `ocean-daemon/AGENTS.md`
 - `ocean-extension/` — non-executing extension package schema validation → `ocean-extension/AGENTS.md`
+- `ocean-factory/` — typed placement, dispatch and CI gate → `ocean-factory/AGENTS.md`
 - `ocean-lsp/` — code intelligence over workspace language servers → `ocean-lsp/AGENTS.md`
 - `ocean-mcp/` — MCP clients and daemon-backed stdio server → `ocean-mcp/AGENTS.md`
 - `ocean-memory/` — scoped operator/Room memory, migration and offline rollback → `ocean-memory/AGENTS.md`

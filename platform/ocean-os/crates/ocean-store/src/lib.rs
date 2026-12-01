@@ -97,10 +97,15 @@ use ocean_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+pub mod room_creation;
+
+mod factory_jobs;
 mod room_connection;
 mod room_profile;
+mod room_replication;
 mod room_resources;
 mod room_retirement;
+pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
@@ -2355,6 +2360,8 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
+        self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
+        self.migrate_room_replication()?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
         self.conn
             .execute_batch(room_retirement::ROOM_RETIREMENT_DDL)?;

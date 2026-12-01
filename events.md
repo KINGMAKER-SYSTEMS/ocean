@@ -2993,3 +2993,13 @@ area: [frontend]
 
 Added a read-only room board to Surface's existing details drawer. Factory jobs are not connected to the board.
 validation: cargo build -p ocean-surface-ui, cargo test -p ocean-surface-ui, and trunk build passed; no rendered live acceptance.
+
+_________________________________________________________________________________
+time: [16:14] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
+
+Added partial multiplayer foundations: fail-closed tailnet room authentication, a restricted room-only listener, durable ordering and factory queue primitives, fake-transport dispatch, isolated public checkout, and a CI evaluator. Replica sync, factory execution, a real canary merge, and two-node acceptance remain incomplete. Legacy room routes have documented restrictions.
+validation: cargo build -p ocean-daemon -p ocean-store -p ocean-factory passed; cargo test for those crates passed (1090 daemon, 317 store, 10 factory); cargo xtask docs-check and git diff --check passed. No installed binaries or live services changed.

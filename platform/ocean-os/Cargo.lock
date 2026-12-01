@@ -3566,6 +3566,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocean-factory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "libc",
+ "ocean-core",
+ "ocean-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ocean-hashline"
 version = "0.1.0"
 dependencies = [

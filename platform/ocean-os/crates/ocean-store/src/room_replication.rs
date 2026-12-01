@@ -1,0 +1,611 @@
+//! Transactional transcript primitives for an explicitly configured ordering node.
+//! Network authentication and roster replication belong to the daemon.
+use super::*;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+
+pub(crate) const ROOM_REPLICATION_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS room_replication (
+  room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+  ordering_node TEXT NOT NULL,
+  local_role TEXT NOT NULL CHECK(local_role IN ('ordering','replica'))
+);
+-- This row exists only inside an IMMEDIATE import transaction. SQLite rolls it
+-- back after a crash and serializes other writers until it is removed.
+CREATE TABLE IF NOT EXISTS room_replication_import_guard (
+  room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS room_replication_no_replica_append
+BEFORE INSERT ON messages
+WHEN EXISTS (SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='replica')
+ AND NOT EXISTS (SELECT 1 FROM room_replication_import_guard WHERE room_id=NEW.room_id)
+BEGIN SELECT RAISE(ABORT, 'replica transcript is ordering-node controlled'); END;
+CREATE TABLE IF NOT EXISTS room_replication_outbox (
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ event_id TEXT NOT NULL, source_node TEXT NOT NULL, author_id TEXT NOT NULL,
+ body TEXT NOT NULL, position INTEGER PRIMARY KEY AUTOINCREMENT,
+ UNIQUE(room_id,event_id)
+);
+CREATE TABLE IF NOT EXISTS room_replication_submissions (
+  room_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  source_node TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  PRIMARY KEY(room_id,event_id),
+  FOREIGN KEY(room_id,seq) REFERENCES messages(room_id,seq) ON DELETE CASCADE
+);
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationPending {
+    pub event_id: String,
+    pub source_node: String,
+    pub author_id: String,
+    pub body: String,
+}
+
+impl SqliteRoomStore {
+    pub(crate) fn migrate_room_replication(&self) -> Result<()> {
+        self.conn.execute_batch(ROOM_REPLICATION_DDL)?;
+        Ok(())
+    }
+
+    /// Establish a fixed ordering node. This requires trusted local configuration;
+    /// it is not a remotely callable enrollment or an ownership-transfer protocol.
+    pub fn configure_room_replication(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        ordering: bool,
+    ) -> Result<()> {
+        if ordering_node.trim().is_empty() || ordering_node.len() > 512 {
+            return Err(RoomStoreError::Encode("invalid ordering node".into()));
+        }
+        let role = if ordering { "ordering" } else { "replica" };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT ordering_node,local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((node, previous)) if node == ordering_node && previous == role => {}
+            Some(_) => {
+                return Err(RoomStoreError::Encode(
+                    "room ordering configuration cannot be replaced".into(),
+                ))
+            }
+            None => {
+                tx.execute("INSERT INTO room_replication(room_id,ordering_node,local_role) VALUES(?1,?2,?3)", params![room.as_str(), ordering_node, role])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read the locally configured ordering identity and role.
+    pub fn room_replication_config(&self, room: &RoomKey) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT ordering_node,local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(node, role)| (node, role == "ordering")))
+    }
+
+    /// Provision a new empty replica from trusted local configuration. The
+    /// roster is a bootstrap snapshot; transcript rows still arrive in order.
+    /// No existing room or local authority can be overwritten.
+    pub fn provision_room_replica(
+        &mut self,
+        room: &RoomKey,
+        name: &str,
+        ordering_node: &str,
+        roster: &[RoomParticipant],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if room.as_str().trim().is_empty()
+            || room.as_str().trim() != room.as_str()
+            || name.trim().is_empty()
+            || ordering_node.trim().is_empty()
+            || roster.is_empty()
+            || roster.len() > 128
+        {
+            return Err(RoomStoreError::Encode("invalid replica bootstrap".into()));
+        }
+        let mut ids = std::collections::HashSet::new();
+        if roster.iter().any(|p| {
+            p.kind != RoomParticipantKind::Human
+                || p.id.trim().is_empty()
+                || p.id.trim() != p.id
+                || p.display_name.trim().is_empty()
+                || !ids.insert(p.id.as_str())
+        }) {
+            return Err(RoomStoreError::Encode("invalid replica roster".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: Option<i64> = tx
+            .query_row("SELECT 1 FROM rooms WHERE id=?1", [room.as_str()], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if exists.is_some() {
+            let existing: Option<(String,String,String)> = tx.query_row(
+                "SELECT r.name,p.ordering_node,p.local_role FROM rooms r JOIN room_replication p ON p.room_id=r.id WHERE r.id=?1 AND r.closed_at IS NULL",
+                [room.as_str()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).optional()?;
+            let mut stmt = tx.prepare(
+                "SELECT id,kind,display_name FROM participants WHERE room_id=?1 ORDER BY position",
+            )?;
+            let stored = stmt
+                .query_map([room.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let expected: Vec<_> = roster
+                .iter()
+                .map(|p| (p.id.clone(), "human".to_string(), p.display_name.clone()))
+                .collect();
+            if existing
+                == Some((
+                    name.to_owned(),
+                    ordering_node.to_owned(),
+                    "replica".to_owned(),
+                ))
+                && stored == expected
+            {
+                return Ok(());
+            }
+            return Err(RoomStoreError::AlreadyExists(room.clone()));
+        }
+        tx.execute(
+            "INSERT INTO rooms(id,name,created_at,updated_at) VALUES(?1,?2,?3,?3)",
+            params![room.as_str(), name, fmt_ts(now)],
+        )?;
+        for (position, p) in roster.iter().enumerate() {
+            tx.execute("INSERT INTO participants(room_id,id,kind,display_name,position) VALUES(?1,?2,'human',?3,?4)",params![room.as_str(),p.id,p.display_name,position as i64])?;
+        }
+        tx.execute("INSERT INTO room_replication(room_id,ordering_node,local_role) VALUES(?1,?2,'replica')",params![room.as_str(),ordering_node])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ordering-node append. Caller must authenticate the source node and its
+    /// member binding; roster membership and exact retries are checked here in
+    /// the same transaction as transcript sequence allocation.
+    pub fn submit_replicated_human_message(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        member: &str,
+        event_id: &str,
+        body: &str,
+        now: DateTime<Utc>,
+    ) -> Result<RoomMessage> {
+        if [source_node, member, event_id]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 512)
+            || body.is_empty()
+            || body.len() > 65536
+        {
+            return Err(RoomStoreError::Encode(
+                "invalid replicated submission".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let role: Option<String> = tx
+            .query_row(
+                "SELECT local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if role.as_deref() != Some("ordering") {
+            return Err(RoomStoreError::Encode("not room ordering node".into()));
+        }
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM participants WHERE room_id=?1 AND id=?2",
+                params![room.as_str(), member],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some("human") {
+            return Err(RoomStoreError::Encode(
+                "submission requires current human member".into(),
+            ));
+        }
+        let prior: Option<(String,String,String,i64)> = tx.query_row("SELECT source_node,author_id,body,seq FROM room_replication_submissions WHERE room_id=?1 AND event_id=?2", params![room.as_str(),event_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some((node, author, old_body, seq)) = prior {
+            if node != source_node || author != member || old_body != body {
+                return Err(RoomStoreError::Encode(
+                    "conflicting replicated submission replay".into(),
+                ));
+            }
+            let msg = tx
+                .query_row(
+                    &format!(
+                        "SELECT {MESSAGE_ROW_COLUMNS} FROM messages WHERE room_id=?1 AND seq=?2"
+                    ),
+                    params![room.as_str(), seq],
+                    RawMessageRow::read,
+                )?
+                .decode()?;
+            if msg.author_id != member
+                || msg.author_kind != RoomParticipantKind::Human
+                || msg.kind != RoomMessageKind::Message
+                || msg.body != body
+            {
+                return Err(RoomStoreError::Encode(
+                    "replicated submission differs from transcript".into(),
+                ));
+            }
+            return Ok(msg);
+        }
+        let message = Self::insert_message_on(
+            &tx,
+            room,
+            MessageDraft {
+                author_id: member,
+                author_kind: RoomParticipantKind::Human,
+                kind: RoomMessageKind::Message,
+                body,
+                thread_parent_seq: None,
+                session_id: None,
+                attachment_id: None,
+            },
+            now,
+        )?;
+        tx.execute("INSERT INTO room_replication_submissions(room_id,event_id,source_node,author_id,body,seq) VALUES(?1,?2,?3,?4,?5,?6)",params![room.as_str(),event_id,source_node,member,body,i64::try_from(message.seq).map_err(|_| RoomStoreError::Encode("sequence overflow".into()))?])?;
+        Self::touch_on(&tx, room, now)?;
+        tx.commit()?;
+        Ok(message)
+    }
+
+    /// Persist a local replica submission before attempting transport. The
+    /// caller must prove that source_node is this daemon's authenticated node.
+    pub fn enqueue_replica_message(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        author: &str,
+        event_id: &str,
+        body: &str,
+    ) -> Result<()> {
+        if [source_node, author, event_id]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 512)
+            || body.is_empty()
+            || body.len() > 65536
+        {
+            return Err(RoomStoreError::Encode(
+                "invalid replication outbox request".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let role: Option<String> = tx
+            .query_row(
+                "SELECT local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM participants WHERE room_id=?1 AND id=?2",
+                params![room.as_str(), author],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if role.as_deref() != Some("replica") || kind.as_deref() != Some("human") {
+            return Err(RoomStoreError::Encode(
+                "replica or member unavailable".into(),
+            ));
+        }
+        let prior: Option<(String,String,String)> = tx.query_row("SELECT source_node,author_id,body FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        match prior {
+            Some((node, id, text)) if node == source_node && id == author && text == body => {
+                return Ok(())
+            }
+            Some(_) => {
+                return Err(RoomStoreError::Encode(
+                    "conflicting replica outbox replay".into(),
+                ))
+            }
+            None => {}
+        }
+        tx.execute("INSERT INTO room_replication_outbox(room_id,event_id,source_node,author_id,body) VALUES(?1,?2,?3,?4,?5)",params![room.as_str(),event_id,source_node,author,body])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_replica_messages(&self, room: &RoomKey) -> Result<Vec<ReplicationPending>> {
+        let mut stmt = self.conn.prepare("SELECT o.event_id,o.source_node,o.author_id,o.body FROM room_replication_outbox o JOIN participants p ON p.room_id=o.room_id AND p.id=o.author_id AND p.kind='human' JOIN rooms r ON r.id=o.room_id AND r.closed_at IS NULL WHERE o.room_id=?1 ORDER BY o.position LIMIT 128")?;
+        let rows = stmt
+            .query_map([room.as_str()], |r| {
+                Ok(ReplicationPending {
+                    event_id: r.get(0)?,
+                    source_node: r.get(1)?,
+                    author_id: r.get(2)?,
+                    body: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Remove an outbox entry only after the exact acknowledged transcript row
+    /// has been durably imported on the replica.
+    pub fn confirm_replica_message(
+        &mut self,
+        room: &RoomKey,
+        pending: &ReplicationPending,
+        seq: u64,
+    ) -> Result<bool> {
+        let seq = i64::try_from(seq)
+            .map_err(|_| RoomStoreError::Encode("replica sequence overflow".into()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let matched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE room_id=?1 AND seq=?2 AND author_id=?3 AND author_kind='human' AND kind='message' AND body=?4)",params![room.as_str(),seq,pending.author_id,pending.body],|r|r.get(0))?;
+        if !matched {
+            return Err(RoomStoreError::Encode(
+                "confirmed message absent from replica".into(),
+            ));
+        }
+        let removed = tx.execute("DELETE FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5",params![room.as_str(),pending.event_id,pending.source_node,pending.author_id,pending.body])?;
+        tx.commit()?;
+        Ok(removed == 1)
+    }
+
+    /// Apply an ordering node's transcript row. Exact replay is harmless;
+    /// gaps and mismatched history fail without writing. Caller must authenticate
+    /// `ordering_node` against the actual connection, not a request field.
+    pub fn ingest_replicated_room_message(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        message: &RoomMessage,
+    ) -> Result<bool> {
+        let seq = i64::try_from(message.seq)
+            .map_err(|_| RoomStoreError::Encode("replicated sequence overflow".into()))?;
+        let parent = message
+            .thread_parent_seq
+            .map(encode_thread_parent_seq)
+            .transpose()?;
+        let fed = message
+            .federated
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let configured: Option<(String, String)> = tx
+            .query_row(
+                "SELECT ordering_node,local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if configured.as_ref().map(|(n, r)| (n.as_str(), r.as_str()))
+            != Some((ordering_node, "replica"))
+        {
+            return Err(RoomStoreError::Encode(
+                "unexpected room ordering node".into(),
+            ));
+        }
+        let existing = tx
+            .query_row(
+                &format!("SELECT {MESSAGE_ROW_COLUMNS} FROM messages WHERE room_id=?1 AND seq=?2"),
+                params![room.as_str(), seq],
+                RawMessageRow::read,
+            )
+            .optional()?;
+        if let Some(raw) = existing {
+            return if raw.decode()? == *message {
+                Ok(false)
+            } else {
+                Err(RoomStoreError::Encode(
+                    "conflicting replicated transcript".into(),
+                ))
+            };
+        }
+        let next: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq)+1,0) FROM messages WHERE room_id=?1",
+            [room.as_str()],
+            |r| r.get(0),
+        )?;
+        if seq != next {
+            return Err(RoomStoreError::Encode("replicated transcript gap".into()));
+        }
+        tx.execute(
+            "INSERT INTO room_replication_import_guard(room_id) VALUES(?1)",
+            [room.as_str()],
+        )?;
+        tx.execute("INSERT INTO messages(room_id,seq,author_id,author_kind,kind,body,created_at,federated,thread_parent_seq,session_id,attachment_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![room.as_str(),seq,message.author_id,encode_participant_kind(message.author_kind),encode_message_kind(message.kind),message.body,fmt_ts(message.created_at),fed,parent,message.session_id,message.attachment_id])?;
+        tx.execute(
+            "DELETE FROM room_replication_import_guard WHERE room_id=?1",
+            [room.as_str()],
+        )?;
+        Self::touch_on(&tx, room, message.created_at)?;
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submissions_are_roster_checked_idempotent_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rooms.db");
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store.create(room.clone(), "Shared", None, now).unwrap();
+        store
+            .add_participant(
+                &room,
+                RoomParticipant {
+                    id: "alice".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Alice".into(),
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .configure_room_replication(&room, "node-owner", true)
+            .unwrap();
+        assert!(store
+            .submit_replicated_human_message(&room, "node-b", "mallory", "e1", "hello", now)
+            .is_err());
+        let first = store
+            .submit_replicated_human_message(&room, "node-b", "alice", "e1", "hello", now)
+            .unwrap();
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        let replay = store
+            .submit_replicated_human_message(&room, "node-b", "alice", "e1", "hello", Utc::now())
+            .unwrap();
+        assert_eq!(first, replay);
+        assert!(store
+            .submit_replicated_human_message(&room, "node-b", "alice", "e1", "different", now)
+            .is_err());
+        assert!(store
+            .submit_replicated_human_message(&room, "node-other", "alice", "e1", "hello", now)
+            .is_err());
+        let next = store
+            .submit_replicated_human_message(&room, "node-b", "alice", "e2", "second", now)
+            .unwrap();
+        assert_eq!(next.seq, first.seq + 1);
+        assert!(store
+            .configure_room_replication(&room, "another-node", true)
+            .is_err());
+    }
+
+    #[test]
+    fn replica_rejects_gaps_conflicts_and_wrong_orderer() {
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let mut owner = SqliteRoomStore::open_in_memory().unwrap();
+        let mut replica = SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        let roster = [RoomParticipant {
+            id: "alice".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Alice".into(),
+        }];
+        replica
+            .provision_room_replica(&room, "Shared", "node-owner", &roster, now)
+            .unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "node-owner", &roster, now)
+            .unwrap();
+        assert!(replica
+            .provision_room_replica(&room, "Other", "node-owner", &roster, now)
+            .is_err());
+        owner
+            .add_participant(
+                &room,
+                RoomParticipant {
+                    id: "alice".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Alice".into(),
+                },
+                now,
+            )
+            .unwrap();
+        owner
+            .configure_room_replication(&room, "node-owner", true)
+            .unwrap();
+        replica
+            .configure_room_replication(&room, "node-owner", false)
+            .unwrap();
+        assert!(replica
+            .append_message(
+                &room,
+                "alice",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "must not fork",
+                now
+            )
+            .is_err());
+        assert!(replica
+            .add_participant(
+                &room,
+                RoomParticipant {
+                    id: "bob".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Bob".into()
+                },
+                now
+            )
+            .is_err());
+        assert_eq!(replica.room_participants(&room).unwrap(), roster);
+
+        let row = owner
+            .submit_replicated_human_message(&room, "node-a", "alice", "e1", "hello", now)
+            .unwrap();
+        let marker = owner.transcript(&room, None).unwrap().remove(0);
+        assert!(replica
+            .ingest_replicated_room_message(&room, "node-owner", &row)
+            .is_err());
+        assert!(replica
+            .ingest_replicated_room_message(&room, "wrong", &marker)
+            .is_err());
+        assert!(replica
+            .ingest_replicated_room_message(&room, "node-owner", &marker)
+            .unwrap());
+        assert!(!replica
+            .ingest_replicated_room_message(&room, "node-owner", &marker)
+            .unwrap());
+        assert!(replica
+            .ingest_replicated_room_message(&room, "node-owner", &row)
+            .unwrap());
+        let mut conflict = row.clone();
+        conflict.body = "other".into();
+        assert!(replica
+            .ingest_replicated_room_message(&room, "node-owner", &conflict)
+            .is_err());
+        assert_eq!(
+            replica.transcript(&room, None).unwrap(),
+            owner.transcript(&room, None).unwrap()
+        );
+    }
+}

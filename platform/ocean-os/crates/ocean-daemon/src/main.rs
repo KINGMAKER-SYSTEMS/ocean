@@ -178,6 +178,7 @@ mod room_federation;
 mod room_maintenance;
 mod room_operator;
 mod room_profile;
+mod room_replication;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
 mod room_retirement;
@@ -186,6 +187,7 @@ mod room_summary;
 mod room_tools;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+mod tailnet;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -732,6 +734,181 @@ fn parse_agent_replay_anchor(headers: &HeaderMap) -> (Option<String>, Option<Res
     (raw, parsed)
 }
 
+/// The tailnet listener exposes only room routes. It never trusts a local
+/// source: those requests belong on the explicitly opted-in local listener.
+#[derive(Clone)]
+struct RoomListenerSources(Vec<std::net::IpAddr>);
+
+async fn refuse_local_room_listener_source(
+    axum::Extension(local): axum::Extension<RoomListenerSources>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>();
+    if remote.is_none_or(|remote| remote.0.ip().is_loopback() || local.0.contains(&remote.0.ip())) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "room_access_denied"})),
+        )
+            .into_response();
+    }
+    // The identity middleware handles /v1/me directly. Until that response
+    // passes the per-request self-key check, refuse it on the remote listener.
+    if request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/v1/me")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "room_route_unavailable"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// The public Room surface includes host-local paths and legacy operator
+/// controls. Expose only the collaboration wire on a remote listener.
+fn remote_room_route_allowed(method: &axum::http::Method, path: &str) -> bool {
+    // Legacy transcript/board handlers do not bind roster authorization to
+    // their read transaction, so they can race a revocation. The replication
+    // writer does recheck the caller inside its immediate transaction.
+    matches!(
+        (method.as_str(), path),
+        ("POST", "/v1/rooms/persistent/{key}/replication/submit")
+    )
+}
+
+async fn restrict_remote_room_routes(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let matched = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str())
+        .unwrap_or_default();
+    if !remote_room_route_allowed(request.method(), matched) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "room_route_unavailable"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// Recheck local node identity per request so a key/IP rotation cannot make
+/// a local proxy appear to be a remote tailnet peer.
+async fn refuse_self_room_listener_identity(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use crate::tailnet::PeerProvider as _;
+    let Some(peer) = request.extensions().get::<tailnet::PeerIdentity>() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "room_access_denied"})),
+        )
+            .into_response();
+    };
+    let local = tailnet::TailscaleLocalApi::from_config()
+        .identify(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await;
+    if local
+        .as_ref()
+        .map_or(true, |local| local.node_key == peer.node_key)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "room_access_denied"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn room_only_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> {
+    room_routes()
+        .route_layer(axum::middleware::from_fn(restrict_remote_room_routes))
+        .route_layer(axum::middleware::from_fn(
+            refuse_self_room_listener_identity,
+        ))
+        .route_layer(axum::middleware::from_fn(tailnet::authorize))
+        .route_layer(axum::middleware::from_fn(refuse_local_room_listener_source))
+        .layer(axum::middleware::from_fn_with_state(
+            origins.clone(),
+            cross_site_write::refuse_cross_site_writes,
+        ))
+        .layer(cors_layer(origins))
+        .layer(axum::middleware::from_fn_with_state(
+            hosts,
+            host_guard::refuse_foreign_hosts,
+        ))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Validate against the local API, not a caller-provided IP inventory.
+fn validate_room_bind_status(
+    addr: SocketAddr,
+    status: &Value,
+) -> anyhow::Result<RoomListenerSources> {
+    anyhow::ensure!(
+        !addr.ip().is_loopback() && !addr.ip().is_unspecified() && addr.port() != 0,
+        "OCEAN_ROOM_BIND must name a specific Tailscale IP and port"
+    );
+    anyhow::ensure!(
+        status["BackendState"].as_str() == Some("Running"),
+        "Tailscale is not running"
+    );
+    let addresses = status["Self"]["TailscaleIPs"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Tailscale status has no local IPs"))?;
+    let ips = addresses
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .ok_or_else(|| anyhow::anyhow!("invalid Tailscale IP"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        ips.contains(&addr.ip()),
+        "OCEAN_ROOM_BIND is not an assigned local Tailscale IP"
+    );
+    Ok(RoomListenerSources(ips))
+}
+
+async fn room_listener_sources(addr: SocketAddr) -> anyhow::Result<RoomListenerSources> {
+    #[cfg(unix)]
+    {
+        let socket = std::env::var_os("OCEAN_TAILSCALE_SOCKET")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/var/run/tailscale/tailscaled.sock"));
+        let client = reqwest::Client::builder()
+            .unix_socket(socket)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()?;
+        let status = client
+            .get("http://local-tailscaled.sock/localapi/v0/status?peers=false")
+            .header("Sec-Tailscale", "localapi")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        validate_room_bind_status(addr, &status)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = addr;
+        anyhow::bail!("Tailscale LocalAPI socket unsupported on this platform")
+    }
+}
+
 /// Assemble the complete daemon router before binding [`AppState`].
 ///
 /// Route registration, grouped merges, Axum's default fallback, and middleware
@@ -810,7 +987,7 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
         .route("/v1/requests/{id}/cancel", post(cancel_request))
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
-        .merge(room_routes())
+        .merge(room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize)))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
@@ -1318,13 +1495,26 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(origins = ?extra_origins, "OCEAN_ALLOWED_ORIGINS: extra CORS origins");
     }
     let addr: SocketAddr = bind.parse().context("invalid OCEAN_BIND")?;
+    validate_daemon_bind(addr)?;
     // Startup already rejected malformed entries; retain every configured host.
-    let extra_hosts = host_guard::allowed_host_entries(
+    let extra_hosts: Vec<String> = host_guard::allowed_host_entries(
         &env::var(host_guard::ALLOWED_HOSTS_ENV).unwrap_or_default(),
     )
     .into_iter()
     .map(|(entry, _)| entry)
     .collect();
+    let room_bind = env::var("OCEAN_ROOM_BIND")
+        .ok()
+        .map(|raw| raw.parse::<SocketAddr>().context("invalid OCEAN_ROOM_BIND"))
+        .transpose()?;
+    let room_config = match room_bind {
+        Some(room_addr) => Some((room_addr, room_listener_sources(room_addr).await?)),
+        None => None,
+    };
+    let room_hosts = room_config
+        .as_ref()
+        .map(|(room_addr, _)| AllowedHosts::new(*room_addr, &extra_origins, extra_hosts.clone()));
+    let room_origins = BrowserOrigins::new(extra_origins.clone());
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
     let github_service = github::GitHubService::new()?;
@@ -1344,8 +1534,24 @@ async fn main() -> anyhow::Result<()> {
     // `with_graceful_shutdown` actually complete instead of hanging forever.
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
+    let room_auth = tailnet::RoomAuth::from_config(state.runtime.config_dir(), state.rooms.clone());
+    let room_service = match (room_config, room_hosts) {
+        (Some((room_addr, sources)), Some(hosts)) => {
+            let listener = tokio::net::TcpListener::bind(room_addr)
+                .await
+                .with_context(|| format!("binding OCEAN_ROOM_BIND {room_addr}"))?;
+            let router = room_only_router(room_origins, hosts)
+                .with_state(state.clone())
+                .layer(axum::Extension(room_auth.clone()))
+                .layer(axum::Extension(sources));
+            tracing::info!(%room_addr, "room-only listener ready");
+            Some((listener, router))
+        }
+        _ => None,
+    };
     let app = app
         .with_state(state)
+        .layer(axum::Extension(room_auth))
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
         .layer(axum::Extension(github_service));
@@ -1388,23 +1594,47 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    match listener_v6 {
-        Some(l6) => {
-            let (r4, r6) = tokio::join!(
-                axum::serve(listener, app.clone())
+    let main_server = async {
+        match listener_v6 {
+            Some(l6) => {
+                let (r4, r6) = tokio::join!(
+                    axum::serve(
+                        listener,
+                        app.clone()
+                            .into_make_service_with_connect_info::<SocketAddr>()
+                    )
                     .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-                axum::serve(l6, app)
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-            );
-            r4?;
-            r6?;
-        }
-        None => {
-            axum::serve(listener, app)
+                    axum::serve(l6, app.into_make_service_with_connect_info::<SocketAddr>())
+                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
+                );
+                r4?;
+                r6?;
+            }
+            None => {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
                 .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
                 .await?;
+            }
         }
-    }
+        Ok::<(), std::io::Error>(())
+    };
+    let room_server = async {
+        if let Some((listener, router)) = room_service {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+            .await?;
+        } else {
+            shutdown_token.cancelled().await;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::try_join!(main_server, room_server)?;
 
     // daemon_stopping is the last accepted lifecycle fact. Publish it
     // immediately before native-service drain; crash/SIGKILL naturally skips it.
@@ -1621,6 +1851,16 @@ async fn wait_for_signal() {
 ///
 /// Extracted from `root()` so tests can assert no-duplicates without
 /// starting the server (OCEAN-333). Keep this in sync with both the
+/// The general daemon exposes local-only capabilities beyond rooms. Do not
+/// expose them to a tailnet until a separate room-only listener exists.
+fn validate_daemon_bind(addr: SocketAddr) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "OCEAN_BIND must be loopback; use OCEAN_ROOM_BIND for the room-only listener"
+    );
+    Ok(())
+}
+
 /// `Router::route()` calls in `main()` and the operator guide
 /// (`docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md`) whenever a route is added or
 /// removed.
@@ -1705,6 +1945,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/rooms/persistent/invites/redeem",
         "POST /v1/rooms/persistent/{key}/members/agents",
         "GET /v1/rooms/persistent/{key}/transcript",
+        "GET /v1/rooms/persistent/{key}/replication/transcript",
+        "POST /v1/rooms/persistent/{key}/replication/submit",
         "GET /v1/rooms/persistent/{key}/board",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "GET /v1/rooms/persistent/{key}/artifacts",
@@ -3072,7 +3314,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent",
-            get(rooms_list_persistent).post(room_create),
+            get(rooms_list_persistent).post(tailnet::create_room),
         )
         .route(
             "/v1/rooms/persistent/{key}",
@@ -3127,7 +3369,10 @@ fn room_routes() -> Router<AppState> {
             "/v1/rooms/maintenance/run",
             post(room_maintenance::room_maintenance_run),
         )
-        .route("/v1/rooms/persistent/{key}/participants", post(room_join))
+        .route(
+            "/v1/rooms/persistent/{key}/participants",
+            post(tailnet::admit_participant),
+        )
         .route(
             "/v1/rooms/persistent/{key}/participants/{participant_id}",
             axum::routing::delete(room_leave),
@@ -3192,7 +3437,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/messages",
-            post(room_post_message),
+            post(tailnet::post_message),
         )
         .route(
             "/v1/rooms/persistent/{key}/invites",
@@ -3213,6 +3458,14 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/persistent/{key}/transcript",
             get(room_transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/transcript",
+            get(room_replication::transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/submit",
+            post(room_replication::submit),
         )
         .route(
             "/v1/rooms/persistent/{key}/artifacts",
@@ -13568,7 +13821,7 @@ mod tests {
             })
         })
         .unwrap();
-        let app = room_routes().with_state(state);
+        let app = legacy_room_routes().with_state(state);
 
         let (status, content_type, raw) = persistent_room_http_request(
             app.clone(),
@@ -13792,7 +14045,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
         let tmp = tempfile::tempdir().unwrap();
-        let app = room_routes().with_state(fake_convene_state(&tmp));
+        let app = legacy_room_routes().with_state(fake_convene_state(&tmp));
 
         let create = |key: &str| json!({ "key": key, "name": "Error Room" }).to_string();
         let (status, content_type, raw) = persistent_room_http_request(
@@ -17108,8 +17361,8 @@ mod tests {
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
-        let app =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state.clone());
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
         let bucket = tmp.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&bucket).unwrap();
 
@@ -17197,8 +17450,8 @@ mod tests {
         let mut control = status(request_id, RequestState::Running);
         control.status.session_id = Some(core_sid(id));
         state.requests.write().await.insert(request_id, control);
-        let app =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state.clone());
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
 
         for suffix in ["", "?workspace=/fixture/project"] {
             let (status, raw) = session_config_http_request(
@@ -25869,10 +26122,12 @@ mod tests {
 
         let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
         assert_eq!(agent.matches(&apply_call).count(), 1);
-        let agent_cwd = agent.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        let agent_cwd = agent
+            .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
+            .unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
-            .find("            (guided_prompt, None, None, None)\n        }\n    };")
+            .find("None => (guided_prompt, None, None, None),")
             .unwrap();
         let agent_prep = agent.find(&prep_call).unwrap();
         let agent_apply = agent.find(&apply_call).unwrap();
@@ -26861,7 +27116,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = room_routes().with_state(fake_convene_state(&tmp));
+        let app = legacy_room_routes().with_state(fake_convene_state(&tmp));
 
         for path in [
             "/v1/rooms",
@@ -27129,9 +27384,12 @@ mod tests {
         );
         assert_eq!(
             merge_targets,
-            ["longhouse_routes()", "room_routes()"]
-                .into_iter()
-                .collect(),
+            [
+                "longhouse_routes()",
+                "room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize))"
+            ]
+            .into_iter()
+            .collect(),
             "new route groups must be added to the parity parser"
         );
         let sections = [
@@ -27204,7 +27462,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            151,
+            153,
             "route baseline changed; review the manifest"
         );
 
@@ -27347,7 +27605,7 @@ mod tests {
     /// with the operator too but only "when the header is present" (an absent
     /// header selects its roster-asserted member lane), so it does not count.
     fn table_row_claims_operator_only(auth: &str) -> bool {
-        auth.starts_with("`X-Ocean-Operator`") && !auth.contains("when the header is present")
+        auth.contains("legacy-operator-only")
     }
 
     /// Marker the contract puts in the Auth cell of the per-reader room-state
@@ -27377,6 +27635,7 @@ mod tests {
         "POST /v1/rooms/persistent/{key}/invites",
         "POST /v1/rooms/persistent/invites/redeem",
         "POST /v1/rooms/persistent/{key}/members/agents",
+        "POST /v1/rooms/persistent/{key}/replication/submit",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "POST /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",
         "PUT /v1/rooms/persistent/{key}/prefs",
@@ -27472,6 +27731,132 @@ mod tests {
             registered.len(),
             "ARCHITECTURE.md's room-route count must equal the router's own /v1/rooms registrations"
         );
+    }
+
+    #[test]
+    fn room_listener_requires_running_assigned_tailnet_address() {
+        let running = json!({"BackendState":"Running", "Self":{"TailscaleIPs":["100.64.1.2", "fd7a:115c:a1e0::1"]}});
+        assert!(validate_room_bind_status("100.64.1.2:4781".parse().unwrap(), &running).is_ok());
+        assert!(
+            validate_room_bind_status("[fd7a:115c:a1e0::1]:4781".parse().unwrap(), &running)
+                .is_ok()
+        );
+        assert!(validate_room_bind_status("100.64.1.3:4781".parse().unwrap(), &running).is_err());
+        assert!(validate_room_bind_status("0.0.0.0:4781".parse().unwrap(), &running).is_err());
+        assert!(validate_room_bind_status("127.0.0.1:4781".parse().unwrap(), &running).is_err());
+        assert!(validate_room_bind_status(
+            "100.64.1.2:4781".parse().unwrap(),
+            &json!({"BackendState":"Stopped"})
+        )
+        .is_err());
+        assert!(!remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent/{key}/transcript"
+        ));
+        assert!(!remote_room_route_allowed(&Method::GET, "/v1/me"));
+        assert!(remote_room_route_allowed(
+            &Method::POST,
+            "/v1/rooms/persistent/{key}/replication/submit"
+        ));
+        assert!(!remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent/{key}"
+        ));
+        assert!(!remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent"
+        ));
+        assert!(!remote_room_route_allowed(
+            &Method::POST,
+            "/v1/rooms/persistent"
+        ));
+    }
+
+    #[tokio::test]
+    async fn room_only_listener_isolated_over_real_socket_and_drains() {
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        let auth = tailnet::RoomAuth::from_config(state.runtime.config_dir(), state.rooms.clone());
+        let remote_probe = room_only_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone())
+            .layer(axum::Extension(auth.clone()))
+            .layer(axum::Extension(RoomListenerSources(vec![])));
+        let mut remote_request = axum::http::Request::builder()
+            .uri("/v1/me")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        remote_request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "100.64.1.4:1234".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            remote_probe.oneshot(remote_request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let app = room_only_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state)
+            .layer(axum::Extension(auth))
+            .layer(axum::Extension(RoomListenerSources(vec!["127.0.0.1"
+                .parse()
+                .unwrap()])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/health", "/v1/fs/file", "/v1/agent/turns"] {
+            assert_eq!(
+                client
+                    .get(format!("http://{addr}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/v1/me"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/v1/me"))
+                .header("host", "foreign.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn room_auth_rejects_public_and_tailnet_binds() {
+        assert!(validate_daemon_bind("127.0.0.1:4780".parse().unwrap()).is_ok());
+        assert!(validate_daemon_bind("[::1]:4780".parse().unwrap()).is_ok());
+        assert!(validate_daemon_bind("0.0.0.0:4780".parse().unwrap()).is_err());
+        assert!(validate_daemon_bind("100.64.0.1:4780".parse().unwrap()).is_err());
     }
 
     #[test]
@@ -27795,7 +28180,7 @@ mod tests {
             "the probe must run against a configured operator key so a missing header \
              is the 503 refusal rather than operator_identity_unavailable"
         );
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let app = room_routes().with_state(state);
 
         let table = contract_room_route_table_with_auth();
         assert_eq!(
@@ -28005,8 +28390,13 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
-            .with_state(route_contract_state(&tmp).await);
+        let app = legacy_room_routes()
+            .with_state(route_contract_state(&tmp).await)
+            .layer(axum::Extension(tailnet::PeerIdentity {
+                node_key: "nodekey:test".into(),
+                user_id: 1,
+                member_id: "test".into(),
+            }));
 
         let detail = app
             .clone()
@@ -29423,8 +29813,9 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
-            .with_state(state.clone());
+        // Exercise the legacy handler authority directly; production adds the
+        // tailnet gate before these handlers and refuses legacy mutations.
+        let app = legacy_room_routes().with_state(state.clone());
         (state, app, key)
     }
 
@@ -30645,7 +31036,7 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = room_routes().with_state(state.clone());
+        let app = legacy_room_routes().with_state(state.clone());
         let (status, _) = operator_room_http_request(
             app.clone(),
             axum::http::Method::POST,
@@ -31320,7 +31711,7 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = room_routes().with_state(state.clone());
+        let app = legacy_room_routes().with_state(state.clone());
         let path = "/v1/rooms/persistent/bootstrap-route/agents/bootstrap";
         let bootstrap_body = json!({
             "owner_member_id": "human-1",
@@ -31699,4 +32090,226 @@ prunable gitdir file points to non-existent location
                 .is_none()
         );
     }
+}
+
+/// Test-only composition for frozen legacy handler and federation contract fixtures.
+#[cfg(test)]
+fn legacy_room_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/permissions/{id}/decision", post(permission_decision))
+        // Team-platform P2: the daemon owner identity every room author derives from.
+        .route("/v1/me", get(me_get).put(me_put))
+        .route(
+            "/v1/rooms/connection",
+            get(room_connection::get).put(room_connection::put),
+        )
+        .route(
+            "/v1/rooms/persistent",
+            get(rooms_list_persistent).post(room_create),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}",
+            get(room_get).patch(room_update),
+        )
+        .route("/v1/rooms/persistent/{key}/inspect", get(room_inspect))
+        .route(
+            "/v1/rooms/persistent/{key}/close",
+            post(persistent_rooms::room_close),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents",
+            get(room_agent_authority::room_agent_bindings)
+                .post(room_agent_authority::room_agent_authorize),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/bootstrap",
+            post(room_agent_authority::room_agent_bootstrap),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/preview/{package_id}",
+            get(room_agent_authority::room_agent_preview),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}",
+            get(room_agent_authority::room_agent_binding),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize",
+            post(room_agent_authority::room_agent_reauthorize),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/suspend",
+            post(room_agent_authority::room_agent_suspend),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/resume",
+            post(room_agent_authority::room_agent_resume),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke",
+            post(room_agent_authority::room_agent_revoke),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/invoke",
+            post(persistent_rooms::room_agent_invoke),
+        )
+        // Store-wide, so it hangs off `/v1/rooms/` rather than under a `{key}`
+        // that would have to be invented for it. Static second segment, so it
+        // cannot be shadowed by `/v1/rooms/{room_id}/livekit-token`.
+        .route(
+            "/v1/rooms/maintenance/run",
+            post(room_maintenance::room_maintenance_run),
+        )
+        .route("/v1/rooms/persistent/{key}/participants", post(room_join))
+        .route(
+            "/v1/rooms/persistent/{key}/participants/{participant_id}",
+            axum::routing::delete(room_leave),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/participants/{participant_id}/retire",
+            post(room_retirement::room_participant_retire),
+        )
+        // Room attachments: durable file bytes beside the DB. The sized cap
+        // plus slack lets a just-over-cap body reach the handler for the typed
+        // attachment_too_large JSON while huge bodies are refused by the layer.
+        .route(
+            "/v1/rooms/persistent/{key}/attachments",
+            post(room_attachments::room_upload_attachment)
+                .get(room_attachments::room_list_attachments)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    room_attachments::MAX_ATTACHMENT_BYTES + room_attachments::BODY_LIMIT_SLACK,
+                )),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/attachments/{attachment_id}",
+            get(room_attachments::room_download_attachment)
+                .delete(room_attachments::room_delete_attachment),
+        )
+        // Rooms Phase 2 Stage 2c: contributed-folder grants and confined
+        // operator previews. Enforcement (§5 cwd rule, per-call authority)
+        // already lives in resolve_turn_cwd and DurableRoomResourceAuthority.
+        .route(
+            "/v1/rooms/persistent/{key}/resources",
+            get(room_resources::room_resources_list).post(room_resources::room_resource_grant),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}",
+            get(room_resources::room_resource_get).delete(room_resources::room_resource_revoke),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/suspend",
+            post(room_resources::room_resource_suspend),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/resume",
+            post(room_resources::room_resource_resume),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/list",
+            post(room_resources::room_resource_preview_list),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/read",
+            post(room_resources::room_resource_preview_read),
+        )
+        // Room summarize: one bounded model turn folded into the room's
+        // single well-known summary artifact.
+        .route(
+            "/v1/rooms/persistent/{key}/summarize",
+            post(persistent_rooms::room_summarize),
+        )
+        // Rooms Phase 2 Stage 2b: the room profile and credential-slot status.
+        .route(
+            "/v1/rooms/persistent/{key}/profile",
+            get(room_profile::room_profile_get).put(room_profile::room_profile_put),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/messages",
+            post(room_post_message),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/invites",
+            post(room_create_invite),
+        )
+        .route(
+            "/v1/rooms/persistent/invites/redeem",
+            post(room_redeem_invite),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/members/agents",
+            post(room_register_agents),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/board",
+            get(persistent_rooms::room_board),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/transcript",
+            get(room_transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/transcript",
+            get(room_replication::transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/submit",
+            post(room_replication::submit),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/artifacts",
+            post(persistent_rooms::room_create_artifact).get(persistent_rooms::room_list_artifacts),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/artifacts/{artifact_id}",
+            get(persistent_rooms::room_get_artifact),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",
+            post(persistent_rooms::room_amend_artifact),
+        )
+        .route("/v1/rooms/persistent/{key}/snapshot", get(room_snapshot))
+        // Team-platform P3: the room's agent work cards.
+        .route(
+            "/v1/rooms/persistent/{key}/runs",
+            get(persistent_rooms::room_agent_runs_list),
+        )
+        // Team-platform P4: owner approve/deny from the room card, and
+        // per-room agent overrides (local only).
+        .route(
+            "/v1/rooms/persistent/{key}/runs/{run_id}/permission",
+            post(persistent_rooms::room_agent_run_permission),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_id}/settings",
+            get(persistent_rooms::room_agent_settings_get)
+                .put(persistent_rooms::room_agent_settings_put),
+        )
+        // Team-platform P6 (owner-local): message search, the cross-room
+        // mentions/replies inbox, and per-room mute prefs. The inbox lives
+        // outside `/v1/rooms/persistent/{key}` so it never shadows a room
+        // keyed `inbox`.
+        .route(
+            "/v1/rooms/persistent/{key}/search",
+            get(persistent_rooms::room_search),
+        )
+        .route("/v1/rooms/inbox", get(persistent_rooms::room_inbox))
+        .route(
+            "/v1/rooms/persistent/{key}/prefs",
+            get(persistent_rooms::room_prefs_get).put(persistent_rooms::room_prefs_put),
+        )
+        // Merged SSE: room_message + room_access frames, with durable replay
+        // and access-projection tail (S2-P1).
+        .route("/v1/rooms/persistent/{key}/events", get(room_events))
+        .route(
+            "/v1/rooms/persistent/{key}/read-cursor",
+            get(room_get_read_cursor).patch(room_patch_read_cursor),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/outbox/retry",
+            post(room_retry_outbox),
+        )
+        .route(
+            "/v1/rooms/{room_id}/livekit-token",
+            post(room_livekit_token),
+        )
 }

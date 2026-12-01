@@ -49,7 +49,7 @@ For a different bind address:
 (cd "$HOME" && OCEAN_BIND=127.0.0.1:4781 "$OCEAN_DAEMON_BIN")
 ```
 
-Keep `OCEAN_BIND` loopback-only unless the operator has explicitly approved remote exposure and a security layer. CORS is now restricted to a localhost whitelist by default (see [Trust boundary](#trust-boundary-permissions--cors)); the daemon should still be treated as local-only.
+Keep `OCEAN_BIND` loopback-only; the daemon refuses other addresses. CORS is now restricted to a localhost whitelist by default (see [Trust boundary](#trust-boundary-permissions--cors)); the daemon should still be treated as local-only.
 
 ## Configuration
 
@@ -517,6 +517,8 @@ Full daemon route table, read from `crates/ocean-daemon/src/main.rs` (the
 cargo test -p ocean-daemon router_contract -- --nocapture
 ```
 
+Availability is narrower than registration for Rooms: the general listener only binds loopback. Optional `OCEAN_ROOM_BIND` must be an IP assigned to the local running Tailscale node and exposes only ordered replication submission; remote reads are disabled. It is not a working two-node demo. On the general listener, and `OCEAN_ROOM_LOCAL_CLIENTS=1` permits direct machine-local clients with an enrolled Tailscale identity. Never put a reverse proxy or Tailscale Serve in front of it. Without the opt-in or a valid local identity and `tailnet.toml` enrollment, room requests fail closed. Only room creation, human admission, human messages, replication submission, and scoped non-streaming reads are enabled; list refuses if any open room is outside the caller's roster. Legacy unscoped routes, room SSE, prefs, cursors, `PUT /v1/me` and other room mutations are refused, so current Surface and TUI room flows are not fully compatible. Existing federated room messages are refused. Scoped legacy reads can race a concurrent revocation. The following table records registered paths and underlying handler semantics; the complete effective room authority is in [OCEAN_ECOSYSTEM_CONTRACT.md](OCEAN_ECOSYSTEM_CONTRACT.md).
+
 Grouped by concern:
 
 ```text
@@ -595,8 +597,8 @@ GET    /v1/permissions                    list pending permission requests
 POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request
 
 # Rooms — persistent lifecycle (SQLite-backed; survives restarts)
-GET    /v1/me                             daemon owner identity { participant_id, display_name }; id = member.toml / OCEAN_MEMBER_ID member id, else minted once from OCEAN_OWNER_NAME / USER
-PUT    /v1/me                             rename the owner { display_name } (1-64 chars); requires X-Ocean-Operator; id is stable; renames the owner's Human roster rows
+GET    /v1/me                             authenticated member identity { participant_id, display_name }; display_name currently equals member id
+PUT    /v1/me                             currently refused pending caller-bound identity changes
 GET    /v1/rooms/connection                            operator-owned first team-service selection (configured origin + status; no credentials)
 PUT    /v1/rooms/connection                            set the first team-service origin {origin} once; refuses already-configured/existing federation; requires X-Ocean-Operator; activates at restart
 GET    /v1/rooms/persistent               list persistent rooms (each room carries additive owner-local "muted")
@@ -633,9 +635,11 @@ POST   /v1/rooms/persistent/{key}/resources/{resource_id}/read  operator preview
 POST   /v1/rooms/persistent/{key}/summarize      one bounded model turn folded into the room's summary artifact (amends in place)
 GET    /v1/rooms/persistent/{key}/profile        room profile and credential-slot status (never a value)
 PUT    /v1/rooms/persistent/{key}/profile        replace the room profile (operator decision, replay-safe)
-POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq? }; a human post is always authored by the daemon owner (author_id ignored)
+POST   /v1/rooms/persistent/{key}/messages                post message { author_kind?, author_id?, body, thread_parent_seq? }; a human post is authored by the authenticated tailnet member (author_id ignored)
 GET    /v1/rooms/persistent/{key}/board                   project the room transcript into a card board
 GET    /v1/rooms/persistent/{key}/transcript              read transcript (?after_seq=N&limit=M)
+GET    /v1/rooms/persistent/{key}/replication/transcript  read the ordering node transcript page
+POST   /v1/rooms/persistent/{key}/replication/submit      submit an idempotent authenticated human message
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first
 GET    /v1/rooms/persistent/{key}/artifacts/{artifact_id}  read one artifact; the cheap half of the CAS loop (409 -> re-read -> retry in one round trip); 404 unknown

@@ -21,7 +21,11 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 
 ## Local Contracts
 
+- `room_creation.rs` atomically creates a room with its human creator, admits a human only for a current human actor, and rechecks authenticated human message authors within the message-append transaction.
+
 ### Schema (private; consumers use APIs, never SQL)
+
+- `factory_jobs` ties one job to a committed human message; exact retries are idempotent, conflicting retries fail. An immediate transaction claims a queued job once and records an attempt; only its assigned node can settle it. Unavailable attempts return to the queue; uncertain running claims remain held across restart. The ordering-node `submit_factory_message` atomically writes a roster-checked human transcript row, idempotent submission receipt and job; it requires the daemon to authenticate the source and enforce repo/harness policy. Existing `create_factory_job` is a separate operation; a recovery scan is not implemented.
 
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
@@ -30,6 +34,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
 - `rooms`, `participants`, `messages` — durable rooms, rosters and transcripts.
+- `src/room_replication.rs` supplies opt-in fixed ordering configuration, transactional roster-checked human submission and exact retry, trusted local replica provisioning, durable replica outbox and contiguous replica transcript ingest. Replica transcript inserts are fenced by a SQLite trigger; only an authenticated ordering-node import may temporarily open its transaction-scoped guard. This primitive does not authenticate connections, provision or replicate rosters, synchronize jobs, or fence unmarked metadata writes; it is not an activated transport.
   `messages.attachment_id` is nullable; migration preserves existing rows.
 - `room_agent_owners` records local attribution; `room_local_roles` separately
   records Local owner authority. Attribution is not execution admission.

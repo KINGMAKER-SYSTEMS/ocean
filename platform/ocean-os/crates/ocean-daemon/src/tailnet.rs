@@ -1,0 +1,654 @@
+//! Tailnet connection authentication. Forwarded HTTP headers are never identity.
+use async_trait::async_trait;
+use axum::{
+    extract::{ConnectInfo, FromRequestParts, MatchedPath, Path, Request},
+    http::{Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use ocean_core::{RoomKey, RoomParticipantKind};
+use ocean_store::RoomStore;
+use serde::Deserialize;
+use serde_json::json;
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+#[derive(Clone, Debug)]
+pub(crate) struct PeerIdentity {
+    pub(crate) node_key: String,
+    pub(crate) user_id: u64,
+    pub(crate) member_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ObservedPeer {
+    pub(crate) node_key: String,
+    pub(crate) user_id: u64,
+}
+
+#[async_trait]
+pub(crate) trait PeerProvider: Send + Sync {
+    async fn identify(&self, remote: SocketAddr) -> anyhow::Result<ObservedPeer>;
+}
+
+/// Tailscale's local socket is the trust anchor; the client never chooses it.
+pub(crate) struct TailscaleLocalApi {
+    socket: PathBuf,
+}
+impl TailscaleLocalApi {
+    pub(crate) fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+    pub(crate) fn from_config() -> Self {
+        let socket = std::env::var_os("OCEAN_TAILSCALE_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/run/tailscale/tailscaled.sock"));
+        Self::new(socket)
+    }
+}
+#[async_trait]
+impl PeerProvider for TailscaleLocalApi {
+    async fn identify(&self, remote: SocketAddr) -> anyhow::Result<ObservedPeer> {
+        #[cfg(unix)]
+        {
+            let client = reqwest::Client::builder()
+                .unix_socket(self.socket.clone())
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let local = remote.ip().is_loopback();
+            let mut req = client
+                .get(if local {
+                    "http://local-tailscaled.sock/localapi/v0/status?peers=false"
+                } else {
+                    "http://local-tailscaled.sock/localapi/v0/whois"
+                })
+                .header("Sec-Tailscale", "localapi");
+            if !local {
+                req = req.query(&[("addr", remote.to_string()), ("proto", "tcp".to_string())]);
+            }
+            let value: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+            if local && value["BackendState"].as_str() != Some("Running") {
+                anyhow::bail!("Tailscale is not running");
+            }
+            let (key, user) = if local {
+                (&value["Self"]["PublicKey"], &value["Self"]["UserID"])
+            } else {
+                if value["Node"]["User"].as_u64() != value["UserProfile"]["ID"].as_u64() {
+                    anyhow::bail!("node and user mismatch");
+                }
+                (&value["Node"]["Key"], &value["UserProfile"]["ID"])
+            };
+            let node_key = key
+                .as_str()
+                .filter(|s| s.starts_with("nodekey:") && s.len() > 8)
+                .ok_or_else(|| anyhow::anyhow!("missing node key"))?
+                .to_owned();
+            let user_id = user
+                .as_u64()
+                .filter(|id| *id != 0)
+                .ok_or_else(|| anyhow::anyhow!("missing user identity"))?;
+            Ok(ObservedPeer { node_key, user_id })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.socket, remote);
+            anyhow::bail!("Tailscale LocalAPI socket is unsupported on this platform")
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Enrollment {
+    pub(crate) node_key: String,
+    pub(crate) user_id: u64,
+    pub(crate) member_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnrollmentFile {
+    #[serde(default)]
+    nodes: Vec<Enrollment>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RoomAuth {
+    provider: Arc<dyn PeerProvider>,
+    enrollments: Arc<Vec<Enrollment>>,
+    rooms: crate::persistent_rooms::RoomStoreHandle,
+    allow_local_clients: bool,
+}
+impl RoomAuth {
+    pub(crate) fn new(
+        provider: Arc<dyn PeerProvider>,
+        enrollments: Vec<Enrollment>,
+        rooms: crate::persistent_rooms::RoomStoreHandle,
+    ) -> Self {
+        Self {
+            provider,
+            enrollments: Arc::new(enrollments),
+            rooms,
+            allow_local_clients: true,
+        }
+    }
+    pub(crate) fn from_config(
+        config: &std::path::Path,
+        rooms: crate::persistent_rooms::RoomStoreHandle,
+    ) -> Self {
+        let path = config.join("tailnet.toml");
+        let enrollments = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| toml::from_str::<EnrollmentFile>(&s).ok())
+            .map(|f| f.nodes)
+            .unwrap_or_default();
+        let mut auth = Self::new(
+            Arc::new(TailscaleLocalApi::from_config()),
+            enrollments,
+            rooms,
+        );
+        // This opt-in is only for direct machine-local clients. A reverse proxy
+        // destroys the TCP peer identity and must never forward requests here.
+        auth.allow_local_clients = std::env::var("OCEAN_ROOM_LOCAL_CLIENTS").as_deref() == Ok("1");
+        auth
+    }
+    async fn resolve(&self, remote: SocketAddr) -> Option<PeerIdentity> {
+        let peer = self.provider.identify(remote).await.ok()?;
+        let mut matched = self.enrollments.iter().filter(|e| {
+            e.node_key == peer.node_key
+                && e.user_id == peer.user_id
+                && !e.member_id.trim().is_empty()
+        });
+        let item = matched.next()?;
+        if matched.next().is_some() {
+            return None;
+        }
+        Some(PeerIdentity {
+            node_key: peer.node_key,
+            user_id: peer.user_id,
+            member_id: item.member_id.clone(),
+        })
+    }
+    // A replica's persisted roster is only a bootstrap snapshot until the
+    // ordering node supplies authoritative roster sync and freshness checks.
+    // Never use it to authorize a request, including read/list requests.
+    fn locally_authoritative(store: &ocean_store::SqliteRoomStore, key: &RoomKey) -> bool {
+        matches!(
+            store.room_replication_config(key),
+            Ok(None) | Ok(Some((_, true)))
+        )
+    }
+    fn has_room(&self, member: &str, key: &str) -> bool {
+        let Ok(store) = self.rooms.lock() else {
+            return false;
+        };
+        let key = RoomKey::new(key.trim());
+        if !Self::locally_authoritative(&store, &key) {
+            return false;
+        }
+        store.get(&key).ok().flatten().is_some_and(|r| {
+            r.room
+                .participants
+                .iter()
+                .any(|p| p.id == member && p.kind == RoomParticipantKind::Human)
+        })
+    }
+    fn all_rooms_belong_to(&self, member: &str) -> bool {
+        let Ok(store) = self.rooms.lock() else {
+            return false;
+        };
+        let mut cursor = None;
+        loop {
+            let Ok(page) = store.list_page(cursor.as_deref(), None) else {
+                return false;
+            };
+            if page.rooms.iter().any(|r| {
+                !Self::locally_authoritative(&store, &r.id)
+                    || !r
+                        .participants
+                        .iter()
+                        .any(|p| p.id == member && p.kind == RoomParticipantKind::Human)
+            }) {
+                return false;
+            }
+            if !page.has_more {
+                return true;
+            }
+            if page.next_cursor == cursor || page.next_cursor.is_none() {
+                return false;
+            }
+            cursor = page.next_cursor;
+        }
+    }
+}
+fn denied(status: StatusCode) -> Response {
+    (
+        status,
+        Json(json!({"ok":false,"error":"room_access_denied"})),
+    )
+        .into_response()
+}
+
+/// Applied only to the real room router; a connection address must be supplied by Axum.
+pub(crate) async fn authorize(
+    auth: Option<axum::Extension<RoomAuth>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(axum::Extension(auth)) = auth else {
+        return denied(StatusCode::UNAUTHORIZED);
+    };
+    let Some(ConnectInfo(remote)) = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .copied()
+    else {
+        return denied(StatusCode::UNAUTHORIZED);
+    };
+    if remote.ip().is_loopback() && !auth.allow_local_clients {
+        return denied(StatusCode::UNAUTHORIZED);
+    }
+    let Some(peer) = auth.resolve(remote).await else {
+        return denied(StatusCode::UNAUTHORIZED);
+    };
+    let matched = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_default();
+    let method = request.method().clone();
+    if matched == "/v1/me" {
+        if method == Method::GET {
+            return Json(json!({"participant_id":peer.member_id,"display_name":peer.member_id}))
+                .into_response();
+        }
+        return denied(StatusCode::FORBIDDEN);
+    }
+    let (mut parts, body) = request.into_parts();
+    let params = Path::<HashMap<String, String>>::from_request_parts(&mut parts, &())
+        .await
+        .ok()
+        .map(|Path(p)| p)
+        .unwrap_or_default();
+    request = Request::from_parts(parts, body);
+    if let Some(key) = params.get("key") {
+        if !auth.has_room(&peer.member_id, key) {
+            return denied(StatusCode::FORBIDDEN);
+        }
+        // Legacy mutations derive authority or authors from the daemon owner;
+        // do not expose them until their store transactions bind this caller.
+        if matched.ends_with("/events")
+            || matched.ends_with("/prefs")
+            || matched.ends_with("/read-cursor")
+            || (method != Method::GET
+                && !matched.ends_with("/messages")
+                && !matched.ends_with("/participants")
+                && matched != "/v1/rooms/persistent/{key}/replication/submit")
+        {
+            return denied(StatusCode::FORBIDDEN);
+        }
+    } else if matched == "/v1/rooms/persistent" && method == Method::GET {
+        if !auth.all_rooms_belong_to(&peer.member_id) {
+            return denied(StatusCode::FORBIDDEN);
+        }
+    } else if !(matched == "/v1/rooms/persistent" && method == Method::POST) {
+        // Unscoped legacy routes cannot yet prove room membership.
+        return denied(StatusCode::FORBIDDEN);
+    }
+    request.extensions_mut().insert(peer);
+    next.run(request).await
+}
+
+pub(crate) async fn post_message(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    axum::Extension(peer): axum::Extension<PeerIdentity>,
+    Path(key): Path<String>,
+    Json(req): Json<crate::persistent_rooms::RoomMessageRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if req.author_kind != RoomParticipantKind::Human {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"human_author_required"})),
+        );
+    }
+    crate::persistent_rooms::room_post_message_as(
+        axum::extract::State(state),
+        Path(key),
+        Json(req),
+        Some(&peer.member_id),
+    )
+    .await
+}
+
+pub(crate) async fn create_room(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    axum::Extension(peer): axum::Extension<PeerIdentity>,
+    Json(req): Json<crate::persistent_rooms::RoomCreateRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let creator = ocean_core::RoomParticipant {
+        id: peer.member_id.clone(),
+        kind: RoomParticipantKind::Human,
+        display_name: peer.member_id,
+    };
+    crate::persistent_rooms::room_create_as(axum::extract::State(state), Json(req), Some(creator))
+        .await
+}
+
+pub(crate) async fn admit_participant(
+    axum::extract::State(state): axum::extract::State<crate::AppState>,
+    axum::Extension(auth): axum::Extension<RoomAuth>,
+    axum::Extension(peer): axum::Extension<PeerIdentity>,
+    Path(key): Path<String>,
+    Json(req): Json<crate::persistent_rooms::RoomJoinRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if req.kind != RoomParticipantKind::Human {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"human_admission_required"})),
+        );
+    }
+    if !auth.enrollments.iter().any(|e| e.member_id == req.id) || req.display_name.trim().is_empty()
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"member_not_enrolled"})),
+        );
+    }
+    let participant = ocean_core::RoomParticipant {
+        id: req.id,
+        display_name: req.display_name,
+        kind: RoomParticipantKind::Human,
+    };
+    let key = RoomKey::new(key.trim());
+    match crate::persistent_rooms::with_rooms_handle(&state.rooms, |store| {
+        store.admit_enrolled_human(&key, &peer.member_id, participant, chrono::Utc::now())
+    }) {
+        Ok((room, message)) => {
+            crate::persistent_rooms::publish_room_wake(&state, &key, &message);
+            (StatusCode::OK, Json(json!({"ok":true,"room":room.room})))
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok":false,"error":"room_admission_failed"})),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    struct Fake;
+    #[async_trait]
+    impl PeerProvider for Fake {
+        async fn identify(&self, remote: SocketAddr) -> anyhow::Result<ObservedPeer> {
+            let (node_key, user_id) = match remote.port() {
+                1001 => ("nodekey:one", 1),
+                1002 => ("nodekey:two", 2),
+                _ => anyhow::bail!("unknown peer"),
+            };
+            Ok(ObservedPeer {
+                node_key: node_key.into(),
+                user_id,
+            })
+        }
+    }
+    fn request(method: Method, uri: &str, port: u16, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], port))))
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn app_router_requires_enrolled_peer_and_room_membership() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let enrollment = vec![
+            Enrollment {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+                member_id: "alice".into(),
+            },
+            Enrollment {
+                node_key: "nodekey:two".into(),
+                user_id: 2,
+                member_id: "bob".into(),
+            },
+        ];
+        let auth = RoomAuth::new(Arc::new(Fake), enrollment, state.rooms.clone());
+        let mut no_local = auth.clone();
+        no_local.allow_local_clients = false;
+        let refused = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state.clone())
+        .layer(axum::Extension(no_local))
+        .oneshot(request(Method::GET, "/v1/me", 1001, ""))
+        .await
+        .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let app = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state.clone())
+        .layer(axum::Extension(auth));
+        let res = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/rooms/persistent",
+                1001,
+                r#"{"key":"room 1","name":"Room"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let res = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/v1/rooms/persistent/room%201/transcript",
+                1002,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let res = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/v1/rooms/persistent/room%201/transcript",
+                1003,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let res = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/rooms/persistent/room%201/participants",
+                1001,
+                r#"{"id":"bob","display_name":"Bob"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/v1/rooms/persistent/room%201/messages",
+                1002,
+                r#"{"author_id":"alice","body":"hello"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let rooms = state.rooms.lock().unwrap();
+        let transcript = rooms
+            .get(&RoomKey::new("room 1"))
+            .unwrap()
+            .unwrap()
+            .transcript;
+        assert_eq!(transcript.last().unwrap().author_id, "bob");
+        drop(rooms);
+        let res = app
+            .oneshot(request(
+                Method::POST,
+                "/v1/rooms/persistent/room%201/messages",
+                1002,
+                r#"{"author_kind":"bot","author_id":"bot","body":"forged"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+    struct FixedPeer;
+    #[async_trait]
+    impl PeerProvider for FixedPeer {
+        async fn identify(&self, _remote: SocketAddr) -> anyhow::Result<ObservedPeer> {
+            Ok(ObservedPeer {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_router_gets_real_connection_info() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let auth = RoomAuth::new(
+            Arc::new(FixedPeer),
+            vec![Enrollment {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+                member_id: "alice".into(),
+            }],
+            state.rooms.clone(),
+        );
+        let app = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state)
+        .layer(axum::Extension(auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let response = reqwest::get(format!("http://{addr}/v1/me")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["participant_id"],
+            "alice"
+        );
+        server.abort();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn localapi_whois_uses_observed_tcp_address_and_user() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("tailscaled.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 4096];
+            let size = conn.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8(buffer[..size].to_vec()).unwrap();
+            assert!(request.starts_with("GET /localapi/v0/whois?"));
+            assert!(request.contains("addr=100.64.0.2%3A4321"), "{request}");
+            assert!(request.contains("proto=tcp"), "{request}");
+            let body = r#"{"Node":{"Key":"nodekey:abc","User":42},"UserProfile":{"ID":42}}"#;
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            conn.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let peer = TailscaleLocalApi::new(socket)
+            .identify("100.64.0.2:4321".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(peer.node_key, "nodekey:abc");
+        assert_eq!(peer.user_id, 42);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_replica_is_excluded_from_all_room_routes_and_lists() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("replica");
+        let roster = [ocean_core::RoomParticipant {
+            id: "alice".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Alice".into(),
+        }];
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .provision_room_replica(
+                &room,
+                "Shared",
+                "nodekey:owner",
+                &roster,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let auth = RoomAuth::new(
+            Arc::new(Fake),
+            vec![Enrollment {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+                member_id: "alice".into(),
+            }],
+            state.rooms.clone(),
+        );
+        let app = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .layer(axum::Extension(auth))
+        .with_state(state.clone());
+        for (method, path, body) in [
+            (Method::GET, "/v1/rooms/persistent/replica", ""),
+            (Method::GET, "/v1/rooms/persistent/replica/board", ""),
+            (Method::GET, "/v1/rooms/persistent", ""),
+            (
+                Method::POST,
+                "/v1/rooms/persistent/replica/messages",
+                r#"{"author_id":"alice","body":"work"}"#,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(method, path, 1001, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        assert!(state
+            .rooms
+            .lock()
+            .unwrap()
+            .transcript(&room, None)
+            .unwrap()
+            .is_empty());
+    }
+}

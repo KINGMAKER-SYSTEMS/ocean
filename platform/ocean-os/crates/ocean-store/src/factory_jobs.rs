@@ -1,0 +1,493 @@
+//! Durable factory queue and attempts. The ordering node owns these rows.
+use super::{
+    DateTime, MessageDraft, RawMessageRow, Result, RoomKey, RoomMessage, RoomMessageKind,
+    RoomParticipantKind, RoomStoreError, SqliteRoomStore, Utc, MESSAGE_ROW_COLUMNS,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const FACTORY_JOBS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS factory_jobs (
+ id TEXT PRIMARY KEY, room_id TEXT NOT NULL, message_seq INTEGER NOT NULL,
+ requested_by TEXT NOT NULL, prompt TEXT NOT NULL, repo TEXT NOT NULL,
+ harness TEXT NOT NULL, state TEXT NOT NULL, assigned_node TEXT, result TEXT,
+ UNIQUE(room_id, message_seq),
+ FOREIGN KEY(room_id, message_seq) REFERENCES messages(room_id, seq) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS factory_attempts (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES factory_jobs(id) ON DELETE CASCADE,
+ node TEXT NOT NULL, state TEXT NOT NULL, result TEXT
+);
+CREATE INDEX IF NOT EXISTS factory_jobs_state ON factory_jobs(state);
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewFactoryJob {
+    pub id: String,
+    pub room_id: String,
+    pub message_seq: i64,
+    pub repo: String,
+    pub harness: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryJob {
+    pub id: String,
+    pub room_id: String,
+    pub message_seq: i64,
+    pub requested_by: String,
+    pub prompt: String,
+    pub repo: String,
+    pub harness: String,
+    pub state: String,
+    pub assigned_node: Option<String>,
+    pub result: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryAttempt {
+    pub id: i64,
+    pub job_id: String,
+    pub node: String,
+    pub state: String,
+    pub result: Option<String>,
+}
+fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<FactoryJob> {
+    Ok(FactoryJob {
+        id: r.get(0)?,
+        room_id: r.get(1)?,
+        message_seq: r.get(2)?,
+        requested_by: r.get(3)?,
+        prompt: r.get(4)?,
+        repo: r.get(5)?,
+        harness: r.get(6)?,
+        state: r.get(7)?,
+        assigned_node: r.get(8)?,
+        result: r.get(9)?,
+    })
+}
+const SELECT_JOB: &str = "SELECT id,room_id,message_seq,requested_by,prompt,repo,harness,state,assigned_node,result FROM factory_jobs";
+impl SqliteRoomStore {
+    /// On the configured ordering node, append the human request and its job
+    /// atomically. Caller authenticates the node/member binding and validates
+    /// repository and harness against operator policy before entering the store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_factory_message(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        member: &str,
+        event_id: &str,
+        body: &str,
+        job_id: &str,
+        repo: &str,
+        harness: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(RoomMessage, FactoryJob)> {
+        if [source_node, member, event_id, job_id, repo, harness]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 512)
+            || body.is_empty()
+            || body.len() > 65536
+        {
+            return Err(RoomStoreError::Encode("invalid factory submission".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let role: Option<String> = tx
+            .query_row(
+                "SELECT local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if role.as_deref() != Some("ordering") {
+            return Err(RoomStoreError::Encode("not room ordering node".into()));
+        }
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM participants WHERE room_id=?1 AND id=?2",
+                params![room.as_str(), member],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if kind.as_deref() != Some("human") {
+            return Err(RoomStoreError::Encode(
+                "submission requires current human member".into(),
+            ));
+        }
+        let prior: Option<(String,String,String,i64)> = tx.query_row("SELECT source_node,author_id,body,seq FROM room_replication_submissions WHERE room_id=?1 AND event_id=?2",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some((node, author, old_body, seq)) = prior {
+            if node != source_node || author != member || old_body != body {
+                return Err(RoomStoreError::Encode(
+                    "conflicting factory submission replay".into(),
+                ));
+            }
+            let message = tx
+                .query_row(
+                    &format!(
+                        "SELECT {MESSAGE_ROW_COLUMNS} FROM messages WHERE room_id=?1 AND seq=?2"
+                    ),
+                    params![room.as_str(), seq],
+                    RawMessageRow::read,
+                )?
+                .decode()?;
+            let job = tx
+                .query_row(
+                    &format!("{SELECT_JOB} WHERE room_id=?1 AND message_seq=?2"),
+                    params![room.as_str(), seq],
+                    read_job,
+                )
+                .optional()?
+                .ok_or_else(|| RoomStoreError::Encode("submission has no factory job".into()))?;
+            if message.author_id != member
+                || message.author_kind != RoomParticipantKind::Human
+                || message.kind != RoomMessageKind::Message
+                || message.body != body
+                || job.id != job_id
+                || job.repo != repo
+                || job.harness != harness
+                || job.requested_by != member
+                || job.prompt != body
+            {
+                return Err(RoomStoreError::Encode(
+                    "conflicting factory submission replay".into(),
+                ));
+            }
+            return Ok((message, job));
+        }
+        let message = Self::insert_message_on(
+            &tx,
+            room,
+            MessageDraft {
+                author_id: member,
+                author_kind: RoomParticipantKind::Human,
+                kind: RoomMessageKind::Message,
+                body,
+                thread_parent_seq: None,
+                session_id: None,
+                attachment_id: None,
+            },
+            now,
+        )?;
+        let seq = i64::try_from(message.seq)
+            .map_err(|_| RoomStoreError::Encode("sequence overflow".into()))?;
+        tx.execute("INSERT INTO room_replication_submissions(room_id,event_id,source_node,author_id,body,seq) VALUES(?1,?2,?3,?4,?5,?6)",params![room.as_str(),event_id,source_node,member,body,seq])?;
+        tx.execute("INSERT INTO factory_jobs(id,room_id,message_seq,requested_by,prompt,repo,harness,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued')",params![job_id,room.as_str(),seq,member,body,repo,harness])?;
+        let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [job_id], read_job)?;
+        Self::touch_on(&tx, room, now)?;
+        tx.commit()?;
+        Ok((message, job))
+    }
+
+    /// Bind one job to a committed human message. A retry must match exactly.
+    pub fn create_factory_job(&mut self, input: &NewFactoryJob) -> Result<FactoryJob> {
+        if [&input.id, &input.room_id, &input.repo, &input.harness]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 2048)
+            || input.message_seq < 0
+        {
+            return Err(RoomStoreError::Encode("invalid factory job".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let message: Option<(String,String)> = tx.query_row(
+            "SELECT m.author_id,m.body FROM messages m JOIN rooms r ON r.id=m.room_id WHERE m.room_id=?1 AND m.seq=?2 AND m.author_kind='human' AND m.kind='message' AND r.closed_at IS NULL",
+            params![input.room_id,input.message_seq], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let (author, prompt) = message
+            .ok_or_else(|| RoomStoreError::Encode("factory job requires a human message".into()))?;
+        let existing = tx
+            .query_row(
+                &format!("{SELECT_JOB} WHERE room_id=?1 AND message_seq=?2"),
+                params![input.room_id, input.message_seq],
+                read_job,
+            )
+            .optional()?;
+        if let Some(job) = existing {
+            if job.id != input.id || job.repo != input.repo || job.harness != input.harness {
+                return Err(RoomStoreError::Encode(
+                    "conflicting factory job replay".into(),
+                ));
+            }
+            return Ok(job);
+        }
+        tx.execute("INSERT INTO factory_jobs(id,room_id,message_seq,requested_by,prompt,repo,harness,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued')",params![input.id,input.room_id,input.message_seq,author,prompt,input.repo,input.harness])?;
+        let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [&input.id], read_job)?;
+        tx.commit()?;
+        Ok(job)
+    }
+    pub fn factory_job(&self, id: &str) -> Result<Option<FactoryJob>> {
+        Ok(self
+            .conn
+            .query_row(&format!("{SELECT_JOB} WHERE id=?1"), [id], read_job)
+            .optional()?)
+    }
+    pub fn queued_factory_jobs(&self) -> Result<Vec<FactoryJob>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SELECT_JOB} WHERE state='queued' ORDER BY rowid"))?;
+        let rows = stmt
+            .query_map([], read_job)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+    /// Atomically claim a queued job and record its attempt. Returns false on contention.
+    pub fn claim_factory_job(&mut self, id: &str, node: &str) -> Result<bool> {
+        if node.trim().is_empty() {
+            return Err(RoomStoreError::Encode("empty factory node".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute("UPDATE factory_jobs SET state='running',assigned_node=?2 WHERE id=?1 AND state='queued' AND EXISTS (SELECT 1 FROM rooms WHERE rooms.id=factory_jobs.room_id AND rooms.closed_at IS NULL)",params![id,node])?;
+        if changed == 1 {
+            tx.execute(
+                "INSERT INTO factory_attempts(job_id,node,state) VALUES(?1,?2,'running')",
+                params![id, node],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+    /// Only the assigned node can settle. Unavailable returns the job to the queue.
+    pub fn settle_factory_job(
+        &mut self,
+        id: &str,
+        node: &str,
+        outcome: &str,
+        result: &str,
+    ) -> Result<bool> {
+        if !matches!(outcome, "done" | "failed" | "unavailable") {
+            return Err(RoomStoreError::Encode("invalid factory outcome".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = if outcome == "unavailable" {
+            "queued"
+        } else {
+            outcome
+        };
+        let changed = tx.execute("UPDATE factory_jobs SET state=?3, result=?4, assigned_node=CASE WHEN ?3='queued' THEN NULL ELSE assigned_node END WHERE id=?1 AND assigned_node=?2 AND state='running' AND EXISTS (SELECT 1 FROM rooms WHERE rooms.id=factory_jobs.room_id AND rooms.closed_at IS NULL)",params![id,node,state,result])?;
+        if changed == 1 {
+            tx.execute("UPDATE factory_attempts SET state=?3,result=?4 WHERE id=(SELECT MAX(id) FROM factory_attempts WHERE job_id=?1 AND node=?2 AND state='running')",params![id,node,outcome,result])?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+    pub fn factory_attempts(&self, id: &str) -> Result<Vec<FactoryAttempt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,job_id,node,state,result FROM factory_attempts WHERE job_id=?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([id], |r| {
+                Ok(FactoryAttempt {
+                    id: r.get(0)?,
+                    job_id: r.get(1)?,
+                    node: r.get(2)?,
+                    state: r.get(3)?,
+                    result: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> SqliteRoomStore {
+        let store = SqliteRoomStore::open_in_memory().unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO rooms(id,name,created_at,updated_at) VALUES('r','r','now','now')",
+                [],
+            )
+            .unwrap();
+        store.conn.execute("INSERT INTO messages(room_id,seq,author_id,author_kind,kind,body,created_at) VALUES('r',0,'alice','human','message','do work','now')",[]).unwrap();
+        store
+    }
+    fn input() -> NewFactoryJob {
+        NewFactoryJob {
+            id: "j".into(),
+            room_id: "r".into(),
+            message_seq: 0,
+            repo: "org/repo".into(),
+            harness: "ocean".into(),
+        }
+    }
+    #[test]
+    fn create_is_exactly_once_and_requires_open_human_message() {
+        let mut store = fixture();
+        let job = store.create_factory_job(&input()).unwrap();
+        assert_eq!(job.prompt, "do work");
+        assert_eq!(job.requested_by, "alice");
+        assert_eq!(store.create_factory_job(&input()).unwrap(), job);
+        let mut conflict = input();
+        conflict.repo = "other/repo".into();
+        assert!(store.create_factory_job(&conflict).is_err());
+        store
+            .conn
+            .execute("UPDATE rooms SET closed_at='now' WHERE id='r'", [])
+            .unwrap();
+        assert!(store.create_factory_job(&input()).is_err());
+    }
+    #[test]
+    fn closed_room_rejects_job_transitions() {
+        let mut db = fixture();
+        db.create_factory_job(&input()).unwrap();
+        db.conn
+            .execute("UPDATE rooms SET closed_at='now' WHERE id='r'", [])
+            .unwrap();
+        assert!(!db.claim_factory_job("j", "node").unwrap());
+        db.conn
+            .execute("UPDATE rooms SET closed_at=NULL WHERE id='r'", [])
+            .unwrap();
+        assert!(db.claim_factory_job("j", "node").unwrap());
+        db.conn
+            .execute("UPDATE rooms SET closed_at='now' WHERE id='r'", [])
+            .unwrap();
+        assert!(!db.settle_factory_job("j", "node", "done", "ok").unwrap());
+    }
+    #[test]
+    fn claims_are_exclusive_and_unavailable_does_not_consume_a_run() {
+        let mut store = fixture();
+        store.create_factory_job(&input()).unwrap();
+        assert!(store.claim_factory_job("j", "peer-a").unwrap());
+        assert!(!store.claim_factory_job("j", "peer-b").unwrap());
+        assert!(!store
+            .settle_factory_job("j", "peer-b", "done", "bad")
+            .unwrap());
+        assert!(store
+            .settle_factory_job("j", "peer-a", "unavailable", "offline")
+            .unwrap());
+        assert_eq!(store.factory_job("j").unwrap().unwrap().state, "queued");
+        assert_eq!(store.factory_attempts("j").unwrap()[0].state, "unavailable");
+        assert!(store.claim_factory_job("j", "peer-b").unwrap());
+        assert!(store
+            .settle_factory_job("j", "peer-b", "done", "ok")
+            .unwrap());
+        assert!(!store
+            .settle_factory_job("j", "peer-b", "done", "twice")
+            .unwrap());
+    }
+    fn setup_atomic(store: &mut SqliteRoomStore) {
+        store.conn.execute("INSERT INTO rooms(id,name,created_at,updated_at) VALUES('team','team','now','now')",[]).unwrap();
+        store.conn.execute("INSERT INTO participants(room_id,id,kind,display_name,position) VALUES('team','alice','human','Alice',0),('team','bot','bot','Bot',1)",[]).unwrap();
+        store
+            .configure_room_replication(&RoomKey::new("team"), "orderer", true)
+            .unwrap();
+    }
+    fn submit(
+        store: &mut SqliteRoomStore,
+        actor: &str,
+        event: &str,
+        id: &str,
+    ) -> Result<(RoomMessage, FactoryJob)> {
+        store.submit_factory_message(
+            &RoomKey::new("team"),
+            "node-a",
+            actor,
+            event,
+            "work",
+            id,
+            "org/repo",
+            "ocean",
+            Utc::now(),
+        )
+    }
+    #[test]
+    fn atomic_intake_rejects_non_human_and_rolls_back_failed_job() {
+        let mut db = SqliteRoomStore::open_in_memory().unwrap();
+        setup_atomic(&mut db);
+        assert!(submit(&mut db, "bot", "event-bot", "job-bot").is_err());
+        let (message, job) = submit(&mut db, "alice", "event-1", "job-1").unwrap();
+        assert_eq!(message.seq, 0);
+        assert_eq!(job.message_seq, 0);
+        let repeated = submit(&mut db, "alice", "event-1", "job-1").unwrap();
+        assert_eq!(repeated.0, message);
+        assert_eq!(repeated.1, job);
+        assert!(submit(&mut db, "alice", "event-1", "job-other").is_err());
+        assert!(submit(&mut db, "alice", "event-2", "job-1").is_err());
+        let count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE room_id='team'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+    #[test]
+    fn atomic_intake_race_has_one_message_and_survives_reopen() {
+        use std::sync::{Arc, Barrier};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let mut db = SqliteRoomStore::open(&path).unwrap();
+        setup_atomic(&mut db);
+        drop(db);
+        let barrier = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut db = SqliteRoomStore::open(path).unwrap();
+                    barrier.wait();
+                    submit(&mut db, "alice", "event", "job").unwrap()
+                })
+            })
+            .collect();
+        let mut results = workers.into_iter().map(|w| w.join().unwrap());
+        let a = results.next().unwrap();
+        let b = results.next().unwrap();
+        assert_eq!(a, b);
+        let mut reopened = SqliteRoomStore::open(path).unwrap();
+        assert_eq!(submit(&mut reopened, "alice", "event", "job").unwrap(), a);
+        let count: i64 = reopened
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE room_id='team'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn running_claim_survives_restart_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rooms.db");
+        let mut store = SqliteRoomStore::open(&db).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO rooms(id,name,created_at,updated_at) VALUES('r','r','now','now')",
+                [],
+            )
+            .unwrap();
+        store.conn.execute("INSERT INTO messages(room_id,seq,author_id,author_kind,kind,body,created_at) VALUES('r',0,'alice','human','message','do work','now')",[]).unwrap();
+        store.create_factory_job(&input()).unwrap();
+        store.claim_factory_job("j", "peer-a").unwrap();
+        drop(store);
+        let mut reopened = SqliteRoomStore::open(&db).unwrap();
+        assert!(reopened.queued_factory_jobs().unwrap().is_empty());
+        assert!(!reopened.claim_factory_job("j", "peer-b").unwrap());
+        assert_eq!(
+            reopened
+                .factory_job("j")
+                .unwrap()
+                .unwrap()
+                .assigned_node
+                .as_deref(),
+            Some("peer-a")
+        );
+    }
+}
