@@ -8,15 +8,19 @@
 //! The browser always receives its response before the flow is resolved.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::timeout;
 
 const LAUNCH_PATH: &str = "/launch";
+// Bound the entire connection, including trickled request lines and stalled writes.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outcome of a single callback hit.
 #[derive(Debug)]
@@ -84,18 +88,26 @@ impl CallbackServer {
 
         let accept_shared = shared.clone();
         let accept_task = tokio::spawn(async move {
+            // Dropping this set when the accept task is aborted also aborts all
+            // in-flight handlers, rather than detaching their tasks and sockets.
+            let mut connections = JoinSet::new();
             loop {
-                match listener.accept().await {
-                    Ok((stream, _addr)) => {
-                        let s = accept_shared.clone();
-                        tokio::spawn(async move {
-                            handle_connection(stream, s).await;
-                        });
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "callback accept error; stopping loop");
-                        break;
-                    }
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _addr)) => {
+                            let s = accept_shared.clone();
+                            connections.spawn(async move {
+                                // Expiry drops the handler future and its stream.
+                                let _ = timeout(CONNECTION_TIMEOUT, handle_connection(stream, s)).await;
+                            });
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "callback accept error; stopping loop");
+                            break;
+                        }
+                    },
+                    // Reap completed tasks throughout the login window.
+                    _ = connections.join_next(), if !connections.is_empty() => {}
                 }
             }
         });
@@ -219,7 +231,11 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) {
     }
 }
 
-async fn handle_callback(stream: &mut TcpStream, query: &str, shared: &ServerShared) {
+async fn handle_callback<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    query: &str,
+    shared: &ServerShared,
+) {
     let code = crate::util::query_get(query, "code");
     let state = crate::util::query_get(query, "state").unwrap_or_default();
     let error = crate::util::query_get(query, "error");
@@ -268,7 +284,12 @@ async fn handle_callback(stream: &mut TcpStream, query: &str, shared: &ServerSha
     let _ = sender.send(result);
 }
 
-async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+async fn write_response<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) {
     let reason = reason_phrase(status);
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -326,9 +347,56 @@ fn html_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BindSpec, CallbackResult, CallbackServer};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use super::{
+        handle_callback, success_html, BindSpec, CallbackResult, CallbackServer, ServerShared,
+        CONNECTION_TIMEOUT,
+    };
+    use std::cell::Cell;
+    use std::future::{poll_fn, Future};
+    use std::pin::{pin, Pin};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    /// Explicitly polled by the test: stage 0 blocks writes, stage 1 blocks
+    /// flush, and stage 2 allows the response to finish. No timers or scheduling
+    /// assumptions are needed to observe publication while either is pending.
+    struct ResponseBarrier<'a> {
+        stage: &'a Cell<u8>,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for ResponseBarrier<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.stage.get() == 0 {
+                return Poll::Pending;
+            }
+            self.bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.stage.get() < 2 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
 
     /// A Claude-shaped spec bound to an OS-assigned ephemeral port (preferred
     /// port 0), so parallel tests never collide on 54545.
@@ -379,19 +447,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn success_callback_resolves_and_serves_200_first() {
-        let mut server = CallbackServer::bind(&ephemeral_spec(), "STATE".to_string())
+    async fn idle_connection_times_out_without_consuming_flow() {
+        let mut server = CallbackServer::bind(&ephemeral_spec(), "S".to_string())
             .await
             .expect("bind");
         let port = port_of(&server);
-        // The browser receives its full 200 + success page...
-        let resp = get(port, "/callback?code=THECODE&state=STATE").await;
-        let (status, body) = status_and_body(&resp);
-        assert_eq!(status, 200);
-        assert!(body.contains("login complete"), "body: {body}");
-        // ...BEFORE the flow is resolved (we only await the resolution now),
-        // proving the browser response is not gated on resolution/exchange.
-        match server.next_result().await.expect("result") {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let mut byte = [0];
+        let n = timeout(
+            CONNECTION_TIMEOUT + Duration::from_secs(2),
+            stream.read(&mut byte),
+        )
+        .await
+        .expect("idle connection should close by its deadline")
+        .expect("read");
+        assert_eq!(n, 0, "idle connection should close with EOF");
+
+        assert_eq!(
+            status_and_body(&get(port, "/callback?code=C&state=S").await).0,
+            200
+        );
+        assert!(matches!(
+            server.next_result().await.expect("result"),
+            CallbackResult::Ok { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_server_closes_in_flight_connection() {
+        let server = CallbackServer::bind(&ephemeral_spec(), "S".to_string())
+            .await
+            .expect("bind");
+        let mut stream = TcpStream::connect(("127.0.0.1", port_of(&server)))
+            .await
+            .expect("connect");
+        // Wait until a handler owns the connection, not merely the listen backlog.
+        timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&server.shared) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection accepted");
+        drop(server);
+
+        let mut byte = [0];
+        let n = timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .expect("drop should close handlers before their connection deadline")
+            .expect("read");
+        assert_eq!(n, 0, "dropping server should close accepted sockets");
+    }
+
+    #[tokio::test]
+    async fn success_callback_resolves_and_serves_200_first() {
+        let (tx, rx) = oneshot::channel();
+        let shared = ServerShared {
+            callback_path: "/callback".to_string(),
+            expected_state: "STATE".to_string(),
+            pending: Mutex::new(None),
+            tx: Mutex::new(Some(tx)),
+        };
+        let stage = Cell::new(0);
+        let mut writer = ResponseBarrier {
+            stage: &stage,
+            bytes: Vec::new(),
+        };
+        let mut result = pin!(rx);
+        {
+            let mut callback = pin!(handle_callback(
+                &mut writer,
+                "code=THECODE&state=STATE",
+                &shared,
+            ));
+            for blocked_stage in 0..2 {
+                stage.set(blocked_stage);
+                assert!(poll_fn(|cx| Poll::Ready(callback.as_mut().poll(cx)))
+                    .await
+                    .is_pending());
+                assert!(
+                    poll_fn(|cx| Poll::Ready(result.as_mut().poll(cx)))
+                        .await
+                        .is_pending(),
+                    "callback result published before response completed (stage {blocked_stage})"
+                );
+            }
+            stage.set(2);
+            callback.await;
+        }
+        let body = success_html();
+        let expected = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(writer.bytes, expected.as_bytes());
+        match result.await.expect("winning result") {
             CallbackResult::Ok { code, state, .. } => {
                 assert_eq!(code, "THECODE");
                 assert_eq!(state, "STATE");
@@ -565,7 +717,8 @@ mod tests {
     #[tokio::test]
     async fn browser_response_is_independent_of_resolution() {
         // Never consume next_result: the browser must still receive its full
-        // response, proving exchange/resolution does not gate the browser page.
+        // response without a waiting receiver. The barrier test above separately
+        // proves that publication cannot precede the response write/flush.
         let server = CallbackServer::bind(&ephemeral_spec(), "S".to_string())
             .await
             .expect("bind");

@@ -39,6 +39,10 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
   of a second success page; the winning browser response still completes before
   token exchange starts.
 
+- Callback connections have a five-second whole-handler deadline. The accept
+  task owns and reaps a `JoinSet`; aborting it on server drop also aborts all
+  accepted handlers and releases their sockets.
+
 ## Work Guidance
 
 - `PublicationFence` retains revocation plus publication custody for one attempt.
@@ -58,6 +62,9 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
 
 ## Verification
 
+- `cargo test -p ocean-oauth server::tests --locked` — deterministic write/flush
+  barriers assert the winning result stays pending until the browser response
+  completes; retain the concurrent-winner HTTP 200/409 test.
 - `cargo test -p ocean-oauth`
 - `cargo test -p ocean-oauth store --locked -- --test-threads=1`
 - `cargo test -p ocean-oauth token_exchange_failures --locked`
@@ -66,3 +73,19 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
 ## Child devlog Index
 
 - No child boundaries defined within `ocean-oauth/` at this time.
+
+## Devlog
+
+- 2026-12-01 — ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #242:
+  added an internal async-writer seam and a manually polled response barrier.
+  The ordering test checks pending result publication at both write and flush,
+  then verifies the complete HTTP response and winning result. Moving the send
+  ahead of the response write fails the new assertion; concurrent-winner
+  coverage is unchanged. Validation: `cargo test -p ocean-oauth server::tests --locked`.
+
+- 2026-12-01 — ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #245:
+  bounded callback handlers to five seconds and tracked/reaped them in the
+  accept task's `JoinSet` so server drop cancels in-flight connections. Raw TCP
+  regression tests verify idle EOF, continued callback usability, and drop-time
+  socket cleanup before the deadline. Validation: `cargo test -p ocean-oauth`
+  (57 unit tests and 2 integration tests passed).
