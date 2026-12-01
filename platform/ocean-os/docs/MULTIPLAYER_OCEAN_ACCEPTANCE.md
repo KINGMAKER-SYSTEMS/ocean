@@ -48,3 +48,32 @@ Once the missing paths are implemented:
 
 No command currently proves all these steps. Configuration alone does not grant
 membership or prove freshness, cross-node dispatch, or safe merge authority.
+
+The opt-in configuration currently understood by the daemons is shown below;
+use real node keys, user IDs and Tailscale addresses from the operators' own
+environment. Each daemon's `tailnet.toml` must enroll the connecting nodes:
+
+```toml
+[[nodes]]
+node_key = "nodekey:replace-with-node-key"
+user_id = 12345
+member_id = "alice"
+```
+
+On the ordering node, `room-replicas.toml` contains:
+
+```toml
+ordering_rooms = ["shared"]
+```
+
+On the other node it contains:
+
+```toml
+[[rooms]]
+key = "shared"
+ordering_node = "nodekey:replace-with-ordering-node-key"
+address = "100.100.100.100:4781"
+```
+
+These examples only configure the existing primitives. They do not create the
+ordering room or roster, activate replica client access, or run factory work.

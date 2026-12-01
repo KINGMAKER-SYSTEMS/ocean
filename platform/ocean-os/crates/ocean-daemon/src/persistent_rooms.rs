@@ -4481,6 +4481,17 @@ pub(super) async fn room_transcript(
     }
 }
 
+// Factory card ids are a reserved projection namespace. A normal human card
+// cannot change a factory status even if it copies the bot's participant id.
+fn board_event_authorized(body: &str, author_id: &str, author_kind: RoomParticipantKind) -> bool {
+    match ocean_board::decode(body) {
+        ocean_board::Decoded::Card(card) if card.card_id.starts_with("factory:") => {
+            author_kind == RoomParticipantKind::Bot && author_id == "ocean-factory"
+        }
+        _ => true,
+    }
+}
+
 /// Fold the transcript into the same card projection used by the TUI.
 pub(super) async fn room_board(
     State(state): State<AppState>,
@@ -4496,7 +4507,11 @@ pub(super) async fn room_board(
                     let page = read_transcript_page(store, &key, cursor, None)?;
                     rows.extend(projected_transcript(page.messages).into_iter().filter(
                         |message| {
-                            !matches!(
+                            board_event_authorized(
+                                &message.body,
+                                &message.author_id,
+                                message.author_kind,
+                            ) && !matches!(
                                 ocean_board::decode(&message.body),
                                 ocean_board::Decoded::NotCardEvent
                             )
@@ -5687,6 +5702,126 @@ pub(super) async fn room_retry_outbox(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn room_board_ignores_human_factory_card_spoofing() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("factory-board-fixture");
+        let event = |id: &str, op| ocean_board::CardEnvelope::new(id, op).encode().unwrap();
+        with_rooms(&state, |store| {
+            store.create(room.clone(), "Board", None, Utc::now())?;
+            for (author, kind, body) in [
+                (
+                    "ocean-factory",
+                    RoomParticipantKind::Bot,
+                    event(
+                        "factory:job",
+                        ocean_board::CardOp::Create {
+                            title: "real".into(),
+                            column: "backlog".into(),
+                        },
+                    ),
+                ),
+                (
+                    "ocean-factory",
+                    RoomParticipantKind::Human,
+                    event(
+                        "factory:job",
+                        ocean_board::CardOp::Move {
+                            column: "done".into(),
+                        },
+                    ),
+                ),
+                (
+                    "other",
+                    RoomParticipantKind::Bot,
+                    event("factory:job", ocean_board::CardOp::Close),
+                ),
+                (
+                    "alice",
+                    RoomParticipantKind::Human,
+                    event(
+                        "factory:fake",
+                        ocean_board::CardOp::Create {
+                            title: "fake".into(),
+                            column: "done".into(),
+                        },
+                    ),
+                ),
+                (
+                    "alice",
+                    RoomParticipantKind::Human,
+                    event(
+                        "normal",
+                        ocean_board::CardOp::Create {
+                            title: "normal".into(),
+                            column: "done".into(),
+                        },
+                    ),
+                ),
+            ] {
+                store.append_message(
+                    &room,
+                    author,
+                    kind,
+                    RoomMessageKind::Message,
+                    &body,
+                    Utc::now(),
+                )?;
+            }
+            Ok::<_, ocean_store::RoomStoreError>(())
+        })
+        .unwrap();
+        let (status, Json(value)) =
+            room_board(State(state), Path("factory-board-fixture".into())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["board"]["cards"]["factory:job"]["column"], "backlog");
+        assert_eq!(value["board"]["cards"]["factory:job"]["closed"], false);
+        assert!(value["board"]["cards"].get("factory:fake").is_none());
+        assert_eq!(value["board"]["cards"]["normal"]["title"], "normal");
+    }
+
+    #[test]
+    fn factory_board_namespace_requires_the_factory_bot() {
+        use super::*;
+        let reserved = ocean_board::CardEnvelope::new(
+            "factory:job",
+            ocean_board::CardOp::Move {
+                column: "done".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        let normal = ocean_board::CardEnvelope::new(
+            "card-1",
+            ocean_board::CardOp::Move {
+                column: "done".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        assert!(board_event_authorized(
+            &reserved,
+            "ocean-factory",
+            RoomParticipantKind::Bot
+        ));
+        assert!(!board_event_authorized(
+            &reserved,
+            "ocean-factory",
+            RoomParticipantKind::Human
+        ));
+        assert!(!board_event_authorized(
+            &reserved,
+            "other-bot",
+            RoomParticipantKind::Bot
+        ));
+        assert!(board_event_authorized(
+            &normal,
+            "alice",
+            RoomParticipantKind::Human
+        ));
+    }
     use super::*;
     use crate::tests::{
         authorize_room_agent_fixture, authorize_room_agent_package_fixture,

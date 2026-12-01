@@ -27471,7 +27471,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            153,
+            154,
             "route baseline changed; review the manifest"
         );
 

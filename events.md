@@ -3033,3 +3033,13 @@ area: [backend]
 
 Added policy-bound authenticated factory intake, ordering-node replication snapshots, explicitly configured replica synchronization and live enrollment-file reload. Replica local reads and writes remain denied pending per-request freshness; the dispatcher and production worker transport remain inactive. Added a fake-peer rehearsal and acceptance procedure, plus bounded replication responses.
 validation: cargo build passed; targeted store replication (3), live enrollment (1), bounded response (1), factory intake (2), and offline rehearsal passed. Full crate and Surface tests remain in progress. No installed binaries changed.
+
+_________________________________________________________________________________
+time: [17:01] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend] [frontend]
+
+Reserved factory board cards for the factory Bot in daemon and TUI projections, added descriptor-based Claude/Codex adapter protocols whose production runner remains unavailable, corrected the route inventory baseline, and clarified replica configuration and limitations.
+validation: targeted daemon and TUI board spoof tests, factory harness tests, and the corrected route contract passed. Full integrated validation is running. No provider invocation or installed binary changes.
