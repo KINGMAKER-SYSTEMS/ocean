@@ -26,6 +26,11 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   identifiers; never log callback descriptions or arbitrary error chains.
 
 - Daemon health is `GET /health`, not `/v1/health`.
+- `factory_http.rs` hosts the in-process factory. `POST /v1/rooms/tailnet` is
+  operator-gated enrollment. Work list, submit, and finish require
+  `X-Ocean-Tailnet-Node` once any node is enrolled and stay loopback-open
+  until then. Submit places the job with `ocean-factory` and does not spawn
+  the harness.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

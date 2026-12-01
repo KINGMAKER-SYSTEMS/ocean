@@ -23,6 +23,7 @@ members = [
   "crates/ocean-call",
   "crates/ocean-store",
   "crates/ocean-extension",
+  "crates/ocean-factory",
   "crates/ocean-plugin",
   "crates/ocean-hooks",
   "crates/ocean-context",
@@ -58,6 +59,7 @@ default-members = [
   "crates/ocean-call",
   "crates/ocean-store",
   "crates/ocean-extension",
+  "crates/ocean-factory",
   "crates/ocean-plugin",
   "crates/ocean-hooks",
   "crates/ocean-context",
@@ -123,6 +125,7 @@ ocean-store = { path = "crates/ocean-store" }
 # coupling — matches the daemon's std::sync::Mutex room registry style.
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "uuid"] }
 ocean-extension = { path = "crates/ocean-extension" }
+ocean-factory = { path = "crates/ocean-factory" }
 ocean-plugin = { path = "crates/ocean-plugin" }
 ocean-hooks = { path = "crates/ocean-hooks" }
 regex = "1"

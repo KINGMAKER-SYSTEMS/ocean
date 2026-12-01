@@ -660,6 +660,11 @@ POST   /v1/rooms/persistent/{key}/members/agents          register safe local ag
 
 # Room media — retained independently from the retired projection API
 POST   /v1/rooms/{room_id}/livekit-token                  mint a LiveKit join token for web in-room voice/video
+GET    /v1/rooms/tailnet                                 list enrolled tailnet nodes
+POST   /v1/rooms/tailnet                                 enroll one tailnet node; requires X-Ocean-Operator
+GET    /v1/rooms/persistent/{key}/work                   list factory jobs for the room
+POST   /v1/rooms/persistent/{key}/work                   submit work and place it on a tailnet node with capacity
+POST   /v1/rooms/persistent/{key}/work/{job_id}/finish   record CI and merge only on a green observed head
 
 # Sessions (legacy view)
 GET    /v1/sessions                       list sessions

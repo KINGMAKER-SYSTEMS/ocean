@@ -97,10 +97,12 @@ use ocean_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+mod factory_jobs;
 mod room_connection;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
+pub use factory_jobs::{FactoryJobRow, TailnetNodeRow};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
@@ -2358,6 +2360,7 @@ impl SqliteRoomStore {
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
         self.conn
             .execute_batch(room_retirement::ROOM_RETIREMENT_DDL)?;
+        self.conn.execute_batch(factory_jobs::FACTORY_DDL)?;
         self.migrate_room_agent_generation_to_text()?;
         // Backfill columns on DBs created before they existed.
         // position (S2-P1) — on the `outbox` table. The column *and* its

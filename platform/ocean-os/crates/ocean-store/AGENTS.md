@@ -49,6 +49,9 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   `room_profile_decisions`; no credential values belong in profiles.
 - `src/room_resources.rs` owns `room_resource_grants`, immutable
   `room_resource_decisions` and content-free `room_resource_audit`.
+- `src/factory_jobs.rs` owns `tailnet_nodes` and `factory_jobs`. Enrollment is
+  the tailnet gate: an empty table leaves room routes on loopback trust, and
+  any row requires `X-Ocean-Tailnet-Node` on the other room routes.
 - `src/room_retirement.rs` owns `room_participant_aliases` and immutable
   `room_retirement_decisions`; aliases preserve frozen historical bindings.
 - `room_access` — per-room access projection (`state`, `confirmed_sequence`

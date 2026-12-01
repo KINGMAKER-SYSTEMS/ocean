@@ -156,6 +156,7 @@ mod ocean_buddy;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
+mod factory_http;
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
 mod project_registry;
@@ -1661,6 +1662,11 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/permissions",
         "POST /v1/permissions/{id}/decision",
         "POST /v1/rooms/{room_id}/livekit-token",
+        "GET /v1/rooms/tailnet",
+        "POST /v1/rooms/tailnet",
+        "GET /v1/rooms/persistent/{key}/work",
+        "POST /v1/rooms/persistent/{key}/work",
+        "POST /v1/rooms/persistent/{key}/work/{job_id}/finish",
         "GET /v1/me",
         "PUT /v1/me",
         "GET /v1/rooms/connection",
@@ -3270,6 +3276,18 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/{room_id}/livekit-token",
             post(room_livekit_token),
+        )
+        .route(
+            "/v1/rooms/tailnet",
+            get(factory_http::tailnet_list).post(factory_http::tailnet_enroll),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/work",
+            get(factory_http::work_list).post(factory_http::work_submit),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/work/{job_id}/finish",
+            post(factory_http::work_finish),
         )
 }
 
@@ -27204,7 +27222,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            151,
+            156,
             "route baseline changed; review the manifest"
         );
 
@@ -27383,6 +27401,8 @@ mod tests {
         "PATCH /v1/rooms/persistent/{key}/read-cursor",
         "POST /v1/rooms/persistent/{key}/outbox/retry",
         "POST /v1/rooms/{room_id}/livekit-token",
+        "POST /v1/rooms/persistent/{key}/work",
+        "POST /v1/rooms/persistent/{key}/work/{job_id}/finish",
     ];
 
     /// The per-reader room-state routes: state that belongs to the local
@@ -27783,6 +27803,60 @@ mod tests {
     /// gate fails here until it is added to that list and to the table with
     /// its real auth rule, and the rows the table marks as per-reader room
     /// state are exactly the read-cursor and prefs routes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn factory_work_requires_tailnet_identity_once_a_node_is_enrolled() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        with_rooms(&state, |store| {
+            store
+                .upsert_tailnet_node(&ocean_store::TailnetNodeRow {
+                    node_key: "node-a".into(),
+                    member_id: "ada".into(),
+                    user_login: "ada".into(),
+                    free_gb: 40,
+                    slots: 1,
+                    doctor_ok: true,
+                    harnesses: "ocean,cursor".into(),
+                })
+                .unwrap();
+        });
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let body = r#"{"prompt":"fix the map","harness":"ocean"}"#;
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/rooms/persistent/launch/work")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let admitted = app
+            .oneshot(
+                Request::post("/v1/rooms/persistent/launch/work")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-ocean-tailnet-node", "node-a")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admitted.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(admitted.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["job"]["state"], "assigned");
+        assert_eq!(payload["job"]["node_key"], "node-a");
+        assert_eq!(payload["job"]["author_member_id"], "ada");
+        assert_eq!(payload["job"]["harness"], "ocean");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn router_contract_operator_gates_match_the_room_route_table() {
         use axum::{body::Body, http::Request};

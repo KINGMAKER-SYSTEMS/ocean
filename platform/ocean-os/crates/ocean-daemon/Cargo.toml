@@ -68,6 +68,7 @@ ocean-browser = { workspace = true, optional = true }
 ocean-call.workspace = true
 ocean-core.workspace = true
 ocean-extension.workspace = true
+ocean-factory.workspace = true
 ocean-longhouse.workspace = true
 ocean-observatory.workspace = true
 ocean-protocol.workspace = true

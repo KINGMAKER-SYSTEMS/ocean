@@ -2983,3 +2983,13 @@ area: [docs] [rooms]
 
 Rewrote platform/ocean-os/docs/MULTIPLAYER_OCEAN.md to Johnny's direction. The factory becomes in-process ocean-factory. Tailscale authenticates room routes, syncs coworker daemons, and places jobs from phase 1, and replaces Bedrock as room transport. Phase 1 is two tailnet coworkers and one dispatched job. Indexed blurbs in docs/README.md, docs/AGENTS.md, and ROADMAP.md updated. Docs only.
 validation: cargo xtask docs-check and git diff --check.
+
+_________________________________________________________________________________
+time: [20:51] [01-12-26]
+agent: [Cursor cloud agent] [Grok 4.7]
+worktree: [cursor/multiplayer-ocean-design-2930]
+type: [feature]
+area: [backend] [rooms]
+
+Started the in-process factory. ocean-factory decides tailnet admission, node placement, and CI merge. ocean-store keeps tailnet_nodes and factory_jobs. The daemon enrolls nodes and accepts work on /v1/rooms/persistent/{key}/work; a missing node key is 401 once any node is enrolled. Locked factory, store, and router-contract tests passed.
+validation: cargo test -p ocean-factory; cargo test -p ocean-store --lib factory_jobs; cargo test -p ocean-daemon --bin ocean-daemon factory_work_requires_tailnet router_contract_; cargo xtask docs-check.

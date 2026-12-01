@@ -3530,6 +3530,7 @@ dependencies = [
  "ocean-call",
  "ocean-core",
  "ocean-extension",
+ "ocean-factory",
  "ocean-longhouse",
  "ocean-oauth",
  "ocean-observatory",
@@ -3564,6 +3565,10 @@ dependencies = [
  "serde",
  "toml 0.8.23",
 ]
+
+[[package]]
+name = "ocean-factory"
+version = "0.1.0"
 
 [[package]]
 name = "ocean-hashline"

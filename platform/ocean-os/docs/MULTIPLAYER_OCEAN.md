@@ -1,7 +1,7 @@
 # Multiplayer Ocean
 
-**Status:** operator direction from Johnny (`Risingtides-dev`), revised 2026-12-01.
-**Authorizes:** this shape, including the phase 1 slice below. Code still lands only through a phase manifest that names the files. This revision replaces the earlier draft that kept the factory as a private client and postponed Tailscale.
+**Status:** operator direction from Johnny (`Risingtides-dev`), revised 2026-12-01. Phase 1 has started in this branch.
+**Authorizes:** this shape. Landed so far: `crates/ocean-factory` (admission, placement, CI merge decision, Cursor cwd check), `tailnet_nodes` and `factory_jobs` in `ocean-store`, and daemon routes `GET/POST /v1/rooms/tailnet`, `GET/POST /v1/rooms/persistent/{key}/work`, and `POST .../work/{job_id}/finish`. Once a node is enrolled, those routes require `X-Ocean-Tailnet-Node`. An empty enrollment stays on loopback trust. Still ahead: the same gate on every older room route, tailnet log replication, process spawn for the harnesses, the live `@cursor/sdk` call, and deletion of `Risingtides-dev/factory`.
 
 Coworkers send work into Ocean rooms. Their agents work in the same room. The factory is Ocean. The tailnet is the network.
 
