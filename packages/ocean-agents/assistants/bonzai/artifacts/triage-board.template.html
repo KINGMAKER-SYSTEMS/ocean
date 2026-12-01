@@ -104,6 +104,8 @@ const DATA = __DATA__;
 
 // classify each branch
 function classify(b){
+  b.subjects = b.subjects || [];
+  if(b.error) return {tier:'gold',tag:'GIT ERROR'};
   const s = b.subjects.join(' ');
   if(b.files===0 || /GitButler Workspace Commit/.test(b.subjects[0]) && b.commits===1 && b.files===0) return {tier:'noise',tag:'EMPTY'};
   if(/GitButler Workspace Commit/.test(s) && b.files===0) return {tier:'noise',tag:'EMPTY'};
@@ -190,14 +192,14 @@ document.getElementById('q-gold').onclick=()=>{DATA.forEach(b=>{if(b._c.tier==='
 
 function buildExport(){
   const out={restore:[],cherry:[],delete:[],undecided:[]};
-  DATA.forEach(b=>{const d=decisions[b._id]||'undecided';out[d].push(`${b.repo}  ${b.branch}`)});
+  DATA.forEach(b=>{const d=decisions[b._id]||'undecided';out[d].push({repo:b.repo,path:b.path,branch:b.branch})});
   return out;
 }
 document.getElementById('export').onclick=()=>{
   const o=buildExport();
   let txt='BRANCH TRIAGE DECISIONS\n\n';
   ['restore','cherry','delete','undecided'].forEach(k=>{
-    txt+=`## ${k.toUpperCase()} (${o[k].length})\n`+(o[k].map(x=>'  '+x).join('\n')||'  (none)')+'\n\n';
+    txt+=`## ${k.toUpperCase()} (${o[k].length})\n`+(o[k].map(x=>'  '+JSON.stringify(x)).join('\n')||'  (none)')+'\n\n';
   });
   const ta=document.getElementById('out');ta.value=txt;ta.select();document.execCommand('copy');
   document.getElementById('hint').textContent='✓ Copied to clipboard — paste back to Claude.';
