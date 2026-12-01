@@ -3053,3 +3053,13 @@ area: [testing]
 
 Updated docs-check to skip generated node_modules trees at any depth while continuing to inspect adjacent project documentation, so installing the Cursor SDK does not make documentation validation depend on third-party README links.
 validation: targeted xtask fixture passed; cargo xtask docs-check passed with the installed SDK dependencies present (32 packages, 169 Markdown files, 207 links).
+
+_________________________________________________________________________________
+time: [17:07] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [handoff]
+area: [testing] [writing]
+
+Updated PHASE1_REPORT.md with the current implementation, safety limits, remaining work and acceptance procedure. Phase 1 is not complete; no real two-node job, live canary, or provider execution was performed. The root devlog contract is unchanged because this handoff records status rather than a new durable rule.
+validation: cargo build; daemon 1,096, store 319 and factory 15 tests; Surface 1,111 unit tests and integration suites; docs-check; TUI check and release build; Cursor sidecar tests/typecheck; and offline rehearsal all passed. Installed Ocean binaries were not touched.
