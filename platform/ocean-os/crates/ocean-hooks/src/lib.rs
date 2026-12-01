@@ -209,19 +209,24 @@ async fn run_one_hook(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawn hook `{}`", hook.command))?;
 
-    if let Some(mut child_stdin) = child.stdin.take() {
-        child_stdin
-            .write_all(&stdin)
-            .await
-            .context("write hook stdin")?;
-    }
-
     let timeout = Duration::from_secs(hook.timeout_secs.max(1));
-    let output = match time::timeout(timeout, child.wait_with_output()).await {
-        Ok(out) => out.context("wait for hook")?,
+    // One deadline covers both sending the payload and collecting the output.
+    // On expiry, dropping this future drops the child and kills it.
+    let run = async move {
+        if let Some(mut child_stdin) = child.stdin.take() {
+            child_stdin
+                .write_all(&stdin)
+                .await
+                .context("write hook stdin")?;
+        }
+        child.wait_with_output().await.context("wait for hook")
+    };
+    let output = match time::timeout(timeout, run).await {
+        Ok(out) => out?,
         Err(_) => return Err(anyhow::anyhow!("timed out after {}s", timeout.as_secs())),
     };
 
@@ -432,6 +437,40 @@ esac
                 metadata: BTreeMap::from([("source".to_string(), serde_json::json!("fixture"))]),
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_covers_blocked_stdin_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("unread-stdin.sh");
+        // Replace the shell so timeout cleanup only needs to kill one process.
+        std::fs::write(&fixture, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        make_executable(&fixture);
+        let config = HooksConfig {
+            stop: vec![HookCommand {
+                command: fixture.to_string_lossy().into_owned(),
+                args: vec![],
+                timeout_secs: 1,
+                enabled: true,
+            }],
+        };
+        let mut context = HookContext::new(dir.path().to_string_lossy(), "ses_blocked_stdin");
+        context.metadata.insert(
+            "large".to_string(),
+            serde_json::json!("x".repeat(128 * 1024)),
+        );
+
+        let result = time::timeout(
+            Duration::from_secs(4),
+            run_hooks(&config, HookEvent::Stop, &context, false),
+        )
+        .await
+        .expect("hook timeout must also bound a blocked stdin write");
+
+        assert_eq!(result.outcome, HookOutcome::Continue);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("timed out after 1s"));
     }
 
     #[tokio::test]
