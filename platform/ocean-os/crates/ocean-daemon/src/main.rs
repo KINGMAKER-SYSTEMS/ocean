@@ -14874,7 +14874,9 @@ mod tests {
         let top = body
             .as_object()
             .expect("model list response must be an object");
-        assert_eq!(top.len(), 4, "legacy keys plus additive auth routes");
+        assert_eq!(top.len(), 5, "legacy keys plus auth routes and native status");
+        let native = top["native_cli_status"].as_object().expect("native status metadata");
+        assert!(native.contains_key("grok") && native.contains_key("cursor"));
         assert_eq!(top.get("ok"), Some(&json!(true)));
         assert_eq!(
             top.get("current"),

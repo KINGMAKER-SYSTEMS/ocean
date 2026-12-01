@@ -12,6 +12,8 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 
 ## Local Contracts
 
+- `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
+
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.

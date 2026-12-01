@@ -21,12 +21,31 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     // picker can tell the menu apart from what's actually selectable. Additive:
     // entries keep id/provider/label top-level and gain ready/credential_source.
     // Auth-file reads are blocking I/O, so they ride spawn_blocking.
-    let (mut models, mut routes, auth_file) = tokio::task::spawn_blocking(|| {
+    let (mut models, mut routes, auth_file, native_status) = tokio::task::spawn_blocking(|| {
         let env = ocean_agent::ProviderEnv::from_process();
+        let native_status = [
+            ocean_providers::ProviderId::Grok,
+            ocean_providers::ProviderId::Cursor,
+        ]
+        .into_iter()
+        .map(|provider| {
+            let status = ocean_providers::native_cli_status(&provider);
+            (
+                provider.as_str().to_owned(),
+                match status {
+                    ocean_providers::NativeCliStatus::Ready => "signed in",
+                    ocean_providers::NativeCliStatus::Unauthenticated => "not signed in",
+                    ocean_providers::NativeCliStatus::Unavailable => "CLI unavailable",
+                }
+                .to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
         (
             ocean_agent::known_models_with_readiness(&env),
             ocean_providers::model_routes_with_readiness(&env),
             env.auth_file,
+            native_status,
         )
     })
     .await
@@ -73,6 +92,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         "current": { "provider": provider, "model": model, "route": format!("{provider}/{model}") },
         "models": models,
         "routes": routes,
+        "native_cli_status": native_status,
     }))
 }
 
