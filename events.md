@@ -2983,3 +2983,13 @@ area: [docs] [rooms]
 
 Rewrote platform/ocean-os/docs/MULTIPLAYER_OCEAN.md to Johnny's direction. The factory becomes in-process ocean-factory. Tailscale authenticates room routes, syncs coworker daemons, and places jobs from phase 1, and replaces Bedrock as room transport. Phase 1 is two tailnet coworkers and one dispatched job. Indexed blurbs in docs/README.md, docs/AGENTS.md, and ROADMAP.md updated. Docs only.
 validation: cargo xtask docs-check and git diff --check.
+
+_________________________________________________________________________________
+time: [15:56] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [frontend]
+
+Added a read-only room board to Surface's existing details drawer. Factory jobs are not connected to the board.
+validation: cargo build -p ocean-surface-ui, cargo test -p ocean-surface-ui, and trunk build passed; no rendered live acceptance.

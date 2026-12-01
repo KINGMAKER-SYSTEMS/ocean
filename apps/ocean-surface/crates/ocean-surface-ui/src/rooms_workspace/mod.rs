@@ -23,6 +23,7 @@ mod access;
 mod agents;
 mod attachments;
 mod banners;
+mod board;
 mod composer;
 mod format;
 mod members;
@@ -46,6 +47,7 @@ use access::{access_allows_thread_writes, access_allows_writes, local_store_writ
 use agents::{ConsentSheet, InvokeMenu};
 use attachments::{AttachmentInput, FilesPanel, RoomAttachmentsState};
 use banners::{AccessStateBanner, InviteResult, OutboxPanel, PendingInviteBanner};
+use board::{BoardPanel, BoardState};
 use composer::{
     clear_confirmed_room_draft, message_send_admitted, normalized_message_body,
     outbox_matches_failed_message, retire_pending_room_send, room_draft_identity,
@@ -236,6 +238,8 @@ pub fn RoomsWorkspace(
     // re-render on room state, and an upload's in-flight flag rebuilt
     // mid-request would re-enable the control during its own upload.
     let files_open = RwSignal::new(false);
+    let board_open = RwSignal::new(false);
+    let board = BoardState::new(rooms, board_open);
     let attachments = RoomAttachmentsState::new(rooms);
     let overflow_ref: NodeRef<leptos::html::Button> = NodeRef::new();
     // The close confirmation's state (DoD 4.3) lives here, not in the header
@@ -262,12 +266,14 @@ pub fn RoomsWorkspace(
         members_open.get()
             || search_open.get()
             || files_open.get()
+            || board_open.get()
             || selected_thread_root_seq.get().is_some()
     };
     let close_right = move || {
         members_open.set(false);
         search_open.set(false);
         files_open.set(false);
+        board_open.set(false);
         selected_thread_root_seq.set(None);
         let restored = right_return_focus.with_value(|element| {
             element
@@ -296,6 +302,7 @@ pub fn RoomsWorkspace(
             members_open.set(false);
             search_open.set(false);
             files_open.set(false);
+            board_open.set(false);
             selected_thread_root_seq.set(None);
             right_return_focus.set_value(send_wrapper::SendWrapper::new(None));
             // Files belong to the room they were listed for: retire the list,
@@ -325,6 +332,7 @@ pub fn RoomsWorkspace(
             members_open.set(false);
             search_open.set(false);
             files_open.set(false);
+            board_open.set(false);
             selected_thread_root_seq.set(Some(root));
         }
     });
@@ -961,6 +969,7 @@ pub fn RoomsWorkspace(
                                                     remember_right_focus(ev.current_target());
                                                     search_open.set(false);
                                                     files_open.set(false);
+                                                    board_open.set(false);
                                                     selected_thread_root_seq.set(None);
                                                     show_left_rail.set(false);
                                                     members_open.set(true);
@@ -993,6 +1002,7 @@ pub fn RoomsWorkspace(
                                                     remember_right_focus(ev.current_target());
                                                     members_open.set(false);
                                                     files_open.set(false);
+                                                    board_open.set(false);
                                                     selected_thread_root_seq.set(None);
                                                     show_left_rail.set(false);
                                                     search_open.set(true);
@@ -1013,8 +1023,18 @@ pub fn RoomsWorkspace(
                                                 selected_thread_root_seq.set(None);
                                                 search_open.set(false);
                                                 files_open.set(false);
+                                                board_open.set(false);
                                                 show_left_rail.set(false);
                                                 members_open.set(true);
+                                            })
+                                            on_board=Callback::new(move |()| {
+                                                right_return_focus.set_value(send_wrapper::SendWrapper::new(None));
+                                                selected_thread_root_seq.set(None);
+                                                search_open.set(false);
+                                                members_open.set(false);
+                                                files_open.set(false);
+                                                show_left_rail.set(false);
+                                                board_open.set(true);
                                             })
                                             on_files=Callback::new(move |()| {
                                                 // Same return-focus rule as Members: the
@@ -1024,6 +1044,7 @@ pub fn RoomsWorkspace(
                                                 selected_thread_root_seq.set(None);
                                                 search_open.set(false);
                                                 members_open.set(false);
+                                                board_open.set(false);
                                                 show_left_rail.set(false);
                                                 files_open.set(true);
                                             })
@@ -1213,6 +1234,7 @@ pub fn RoomsWorkspace(
                                                                             members_open.set(false);
                                                                             search_open.set(false);
                                                                             files_open.set(false);
+                                                                            board_open.set(false);
                                                                             selected_thread_root_seq.update(|selected| {
                                                                                 *selected = if *selected == Some(root_seq) {
                                                                                     None
@@ -1331,6 +1353,8 @@ pub fn RoomsWorkspace(
                             "Thread"
                         } else if search_open.get() {
                             "Search"
+                        } else if board_open.get() {
+                            "Board"
                         } else if files_open.get() {
                             "Files"
                         } else {
@@ -1346,6 +1370,8 @@ pub fn RoomsWorkspace(
                                 "Close thread"
                             } else if search_open.get() {
                                 "Close search"
+                            } else if board_open.get() {
+                                "Close board"
                             } else if files_open.get() {
                                 "Close files"
                             } else {
@@ -1384,6 +1410,8 @@ pub fn RoomsWorkspace(
                                     on_pick=Callback::new(move |root: u64| queue_search_thread(rooms, root))
                                 />
                             }.into_any()
+                        } else if board_open.get() {
+                            view! { <BoardPanel state=board /> }.into_any()
                         } else if files_open.get() {
                             // Room context files. The panel takes the
                             // local-store gate like the composer's paperclip:

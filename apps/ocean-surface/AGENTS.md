@@ -277,6 +277,11 @@ token to browser code, bundle it, or cache it in client storage.
   ocean-surface-ui team_connection`, the real WASM bundle and rendered native
   setup. Hosted Windows checks remain separate from local Mac acceptance.
 
+## Room Board
+
+- The Room options menu opens a read-only board in the existing details drawer. `rooms_workspace/board.rs` reads the daemon projection and refreshes on transcript updates; stale room/request responses are discarded. Unsupported events and fetch failures remain visible. Factory jobs do not yet create board events.
+- Verify with `cargo test -p ocean-surface-ui rooms_workspace::board` and a real WASM build.
+
 ## Empty Session Surface
 
 - Empty transcripts show the existing static circular Ocean mark and an
