@@ -117,6 +117,7 @@ The workspace currently contains 30 Rust packages.
 ## Work Guidance
 
 - Prefer small, explicit package boundaries.
+- Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
 - Session/history changes usually cross `ocean-agent`, `ocean-core`, and `ocean-daemon`; coordinate explicitly.
 - ACP editor modes prefer additive `/v1/models.routes` and `current.route`, preserving qualified auth ids as session-local per-turn overrides. Optional mode `_meta.ocean.ready` and `effort_levels` preserve daemon capability metadata for editor controls; never infer entitlement from readiness. Legacy daemons retain bare-id choices. Omit explicitly disconnected alternatives because ACP modes have no disabled field; retain the current route even when disconnected or retired. Validate with `cargo test -p ocean-acp`.
@@ -147,7 +148,3 @@ The workspace currently contains 30 Rust packages.
 - `ocean-store/` — SQLite durable Rooms, federation, authority decisions, attachments, profiles/resources and retirement → `ocean-store/AGENTS.md`
 - `ocean-tui/` — terminal steering cockpit → `ocean-tui/AGENTS.md`
 - `ocean-walker/` — standalone native filesystem traversal and scan caching → `ocean-walker/AGENTS.md`
-
-## PR completion note
-
-- Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line, never line zero. Validate with `cargo test --locked -p ocean-hashline`.

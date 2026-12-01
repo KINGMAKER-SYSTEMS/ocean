@@ -2911,27 +2911,55 @@ area: [backend]
 Completed the fork's DeepSeek Flash route migration. Forward retired aliases
 and qualified session pins to deepseek-flash, and show the current Flash route
 in the picker. Locked ocean-providers tests passed.
-_________________________________________________________________________________
-time: [22:33] [21-11-26]
-agent: [swarm200 ocean/tests glm-5.1]
-worktree: [swarm200/tests/hashline-tokenizer-tests]
-type: [bug report]
-area: [backend]
 
-Hashline overlap validation rejected a patch with a ParseError carrying line
-0, though the error type promises 1-indexed source lines. Validate each op as
-it is flushed so the rejection names the offending hunk line, and add the
-parser's first test module (28 tests) covering section headers, range
-separators, bodyless SWAP degradation, insert positions, blank-row handling,
-out-of-scope verbs, malformed hunks, and CRLF input. Locked ocean-hashline
-tests and rustfmt passed.
+_________________________________________________________________________________
+time: [18:59] [21-11-26]
+agent: [swarm200 ocean/dx gpt-4o]
+worktree: [swarm200/dx/docs-daemon-interaction]
+type: [bug report]
+area: [docs]
+
+Corrected packages/ocean-agents/docs/DAEMON_INTERACTION.md against current
+code: surface-tauri maps to TAURI (no surface-gpui/surface-native to GUI
+mapping in surface_flag), AgentTurnRequest has no room_id, and the courier
+router posts prompt plus client_type and session fields rather than text.
+Checked against system_prompt.rs, ocean-agent-sdk and router.py; docs only.
 
 _________________________________________________________________________________
 time: [15:32] [22-11-26]
 agent: [Ocean finish-ocean-prs]
-worktree: [swarm200/tests/hashline-tokenizer-tests]
+worktree: [swarm200/dx/docs-daemon-interaction]
 type: [bug fix]
 area: [docs]
 
-Completed PR #227 devlog receipt. Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line, never line zero. Validate with `cargo test --locked -p ocean-hashline`.
+Completed PR #229 devlog receipt. Daemon interaction guidance follows `surface_flag`, SDK request types and the courier router: `surface-tauri` maps to `TAURI` (seed fallback without a packaged profile), and couriers send `prompt` with stable session fields.
 validation: Reviewed PR diff against main and existing successful applicable CI; git diff --check passed. Documentation-only follow-up; no runtime code changed.
+
+_________________________________________________________________________________
+time: [15:32] [22-11-26]
+agent: [Ocean finish-ocean-prs]
+worktree: [swarm200/lead/preview-truncate-char-boundary]
+type: [bug fix]
+area: [docs]
+
+Completed PR #224 devlog receipt. Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
+validation: Reviewed PR diff against main and existing successful applicable CI; git diff --check passed. Documentation-only follow-up; no runtime code changed.
+
+_________________________________________________________________________________
+time: [15:32] [22-11-26]
+agent: [Ocean finish-ocean-prs]
+worktree: [swarm200/lead/decision-token-length-fold]
+type: [bug fix]
+area: [docs]
+
+Completed PR #225 devlog receipt. Decision-token comparison folds length inequality without narrowing the length XOR; 256-byte NUL padding must never authenticate. Regression: `decision_token_rejects_zero_padding_that_aliases_the_length_xor`.
+validation: Reviewed PR diff against main and existing successful applicable CI; git diff --check passed. Documentation-only follow-up; no runtime code changed.
+_________________________________________________________________________________
+time: [01:08] [01-12-26]
+agent: [Ocean ocean-glm]
+worktree: [factory/234-cover-edit-rejection-paths-and-r-fdc77e]
+type: [test coverage]
+area: [runtime tools]
+
+Covered EditTool rejection guards in crates/ocean-runtime/tests/tools_smoke.rs with tempfile tests: identical old/new strings (with and without replace_all=true) return the identical-strings diagnostic, a missing old_string returns the not-found diagnostic, and a repeated old_string without replace_all returns the occurs-N-times diagnostic — each leaving file bytes unchanged. replace_all=true replaces every repeated occurrence and reports the correct replacement count.
+validation: cargo test -p ocean-runtime --test tools_smoke edit_ — 5 passed, 0 failed (targeted command from the issue). cargo test -p ocean-runtime — full crate suite passed. rustfmt --check clean for tests/tools_smoke.rs; pre-existing fmt drift in agent_loop.rs left untouched.
