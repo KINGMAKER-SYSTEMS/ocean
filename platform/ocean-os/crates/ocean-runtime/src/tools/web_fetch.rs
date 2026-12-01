@@ -263,38 +263,56 @@ mod tests {
     async fn oversized_body_is_capped_not_buffered_whole() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // Serve a valid HTTP response whose body is far larger than the cap.
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let body_len = 256 * 1024; // 256 KiB body vs a 16 KiB cap below
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {body_len}\r\ncontent-type: text/plain\r\n\r\n"
-            );
-            sock.write_all(head.as_bytes()).await.unwrap();
-            let chunk = vec![b'x'; 8 * 1024];
-            let mut sent = 0;
-            while sent < body_len {
-                if sock.write_all(&chunk).await.is_err() {
-                    break; // client hung up after hitting its cap — expected
-                }
-                sent += chunk.len();
-            }
-        });
-
         let cap = 16 * 1024;
-        let tool = WebFetchTool::with_limits(Duration::from_secs(5), Duration::from_secs(5), cap);
-        let res = tool
-            .execute(
-                "t",
-                json!({ "url": format!("http://{addr}/big"), "max_chars": 100 }),
-            )
-            .await
-            .expect("a capped download must still succeed");
+        let prefix = "0123456789abcdef".repeat(cap / 16);
+        let sentinel = "OVER_CAP_SENTINEL_MUST_NOT_BE_RETAINED";
+        let url = format!("http://{addr}/big");
+        let fetch_timeout = Duration::from_secs(5);
+        let tool = WebFetchTool::with_limits(fetch_timeout, fetch_timeout, cap);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let body = format!("{prefix}{sentinel}");
+            // Leave one advertised byte unsent: even a reader that discards
+            // excess bytes cannot finish by reaching EOF/content-length.
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\n\r\n{body}",
+                body.len() + 1
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+            ready_tx.send(()).unwrap();
+            // Keep the response incomplete until the fetch has returned.
+            let _ = release_rx.await;
+        };
+        let fetch = async {
+            let (result, ready) = tokio::join!(
+                tool.execute("t", json!({ "url": url, "max_chars": cap * 2 })),
+                ready_rx,
+            );
+            ready.expect("server must supply the cap-sized prefix and sentinel");
+            release_tx.send(()).unwrap();
+            result
+        };
+        // Bound the entire fixture, including accept/write/synchronization and
+        // cleanup. Both futures are dropped on timeout, so no server is leaked.
+        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, fetch)
+        })
+        .await
+        .expect("fetch must stop at the cap, before its five-second timeout or EOF");
+        let res = result.expect("a capped download must still succeed");
         let text = res.content[0].as_text().unwrap();
         assert!(
-            text.contains("body capped"),
-            "result must carry the cap note: {text}"
+            !text.contains(sentinel),
+            "over-cap bytes must not be retained"
         );
-        assert!(text.contains("200"), "status still reported: {text}");
+        assert_eq!(
+            text,
+            format!(
+                "GET {url} [200 OK]\n{prefix}\n...(body capped at {cap} bytes; page continues)"
+            )
+        );
     }
 }
