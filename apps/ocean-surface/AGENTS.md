@@ -1636,6 +1636,20 @@ ocean-surface-proxy`, `cargo test -p ocean-surface-ui --target
 wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
 
 
+## Command Menu Accessibility (#288)
+
+- `palette.rs` labels the modal dialog and search combobox; its results expose
+  a listbox with stable command option IDs, reactive selection and active
+  descendant. Filtered keyed groups refresh their options so IDs cannot refer
+  to stale rows. Unavailable palette commands remain hidden.
+- `slash_menu.rs` exposes labeled listbox/options with selected and disabled
+  state. The composer in `app.rs` owns the combobox relationship and active
+  descendant, using the same clamped projection as the visual selection;
+  empty lists omit the relationship. Disabled rows remain non-dispatchable.
+- Verification: `cargo test -p ocean-surface-ui` (including
+  `tests/command_menu_accessibility.rs` and selection/filtering unit coverage),
+  and `cargo check -p ocean-surface-ui --target wasm32-unknown-unknown`.
+
 ## Child devlog Index
 
 - `scripts/` — build, maintenance and verification utility index → `scripts/README.md`.
