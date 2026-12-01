@@ -2954,3 +2954,12 @@ area: [docs]
 
 Completed PR #225 devlog receipt. Decision-token comparison folds length inequality without narrowing the length XOR; 256-byte NUL padding must never authenticate. Regression: `decision_token_rejects_zero_padding_that_aliases_the_length_xor`.
 validation: Reviewed PR diff against main and existing successful applicable CI; git diff --check passed. Documentation-only follow-up; no runtime code changed.
+_________________________________________________________________________________
+time: [01:08] [01-12-26]
+agent: [Ocean ocean-glm]
+worktree: [factory/234-cover-edit-rejection-paths-and-r-fdc77e]
+type: [test coverage]
+area: [runtime tools]
+
+Covered EditTool rejection guards in crates/ocean-runtime/tests/tools_smoke.rs with tempfile tests: identical old/new strings (with and without replace_all=true) return the identical-strings diagnostic, a missing old_string returns the not-found diagnostic, and a repeated old_string without replace_all returns the occurs-N-times diagnostic — each leaving file bytes unchanged. replace_all=true replaces every repeated occurrence and reports the correct replacement count.
+validation: cargo test -p ocean-runtime --test tools_smoke edit_ — 5 passed, 0 failed (targeted command from the issue). cargo test -p ocean-runtime — full crate suite passed. rustfmt --check clean for tests/tools_smoke.rs; pre-existing fmt drift in agent_loop.rs left untouched.
