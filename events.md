@@ -3043,3 +3043,13 @@ area: [backend] [frontend]
 
 Reserved factory board cards for the factory Bot in daemon and TUI projections, added descriptor-based Claude/Codex adapter protocols whose production runner remains unavailable, corrected the route inventory baseline, and clarified replica configuration and limitations.
 validation: targeted daemon and TUI board spoof tests, factory harness tests, and the corrected route contract passed. Full integrated validation is running. No provider invocation or installed binary changes.
+
+_________________________________________________________________________________
+time: [17:07] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [bug report]
+area: [testing]
+
+Updated docs-check to skip generated node_modules trees at any depth while continuing to inspect adjacent project documentation, so installing the Cursor SDK does not make documentation validation depend on third-party README links.
+validation: targeted xtask fixture passed; cargo xtask docs-check passed with the installed SDK dependencies present (32 packages, 169 Markdown files, 207 links).
