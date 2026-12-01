@@ -58,6 +58,9 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
 
 ## Verification
 
+- `cargo test -p ocean-oauth server::tests --locked` — deterministic write/flush
+  barriers assert the winning result stays pending until the browser response
+  completes; retain the concurrent-winner HTTP 200/409 test.
 - `cargo test -p ocean-oauth`
 - `cargo test -p ocean-oauth store --locked -- --test-threads=1`
 - `cargo test -p ocean-oauth token_exchange_failures --locked`
@@ -66,3 +69,12 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
 ## Child devlog Index
 
 - No child boundaries defined within `ocean-oauth/` at this time.
+
+## Devlog
+
+- 2026-12-01 — ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #242:
+  added an internal async-writer seam and a manually polled response barrier.
+  The ordering test checks pending result publication at both write and flush,
+  then verifies the complete HTTP response and winning result. Moving the send
+  ahead of the response write fails the new assertion; concurrent-winner
+  coverage is unchanged. Validation: `cargo test -p ocean-oauth server::tests --locked`.
