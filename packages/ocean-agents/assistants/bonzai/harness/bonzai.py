@@ -17,7 +17,8 @@ Subcommands:
   apply  --decisions FILE     → execute restore/delete/cherry from a decisions file
 
 Classification (per branch, vs its repo's default base):
-  shipped : 0 unique commits — every change already on base. Always safe to drop.
+  shipped : 0 unique commits — committed changes already on base.
+            Delete only when any associated worktree is clean and removable.
   noise   : unique commits but no real content (empty GitButler commits,
             duplicate one-file PRD copies, standup logs, gitignore chores).
   work    : unique commits with real content — KEEP unless told otherwise.
@@ -113,8 +114,10 @@ def scan(repos):
 
 
 def remove_worktree_for(repo, branch):
-    """If a worktree pins `branch`, force-remove it so the branch can be deleted."""
-    out, _ = git(repo, "worktree", "list", "--porcelain")
+    """Remove only clean worktrees pinning the exact branch; fail closed."""
+    out, rc = git(repo, "worktree", "list", "--porcelain")
+    if rc != 0:
+        return False
     cur = {}
     blocks = []
     for line in out.splitlines():
@@ -123,19 +126,26 @@ def remove_worktree_for(repo, branch):
         elif line.startswith("worktree "):
             cur["path"] = line.split(" ", 1)[1]
         elif line.startswith("branch "):
-            cur["branch"] = line.split(" ", 1)[1].rsplit("/", 1)[-1]
+            cur["branch"] = line.split(" ", 1)[1]
     if cur:
         blocks.append(cur)
     for wt in blocks:
-        if wt.get("branch") == branch and wt.get("path"):
-            git(repo, "worktree", "remove", "--force", wt["path"])
-    git(repo, "worktree", "prune")
+        if wt.get("branch") == f"refs/heads/{branch}" and wt.get("path"):
+            status, rc = git(wt["path"], "status", "--porcelain",
+                             "--untracked-files=all", "--ignored")
+            if rc != 0 or status:
+                return False
+            _, rc = git(repo, "worktree", "remove", wt["path"])
+            if rc != 0:
+                return False
+    return True
 
 
 def delete_branch(repo, branch):
     _, rc = git(repo, "branch", "-D", branch)
     if rc != 0:
-        remove_worktree_for(repo, branch)
+        if not remove_worktree_for(repo, branch):
+            return False
         _, rc = git(repo, "branch", "-D", branch)
     return rc == 0
 
@@ -143,7 +153,7 @@ def delete_branch(repo, branch):
 def prune(repos, drop_noise=False, apply=False):
     rows = scan(repos)
     targets = [r for r in rows if r["tier"] == "shipped" or (drop_noise and r["tier"] == "noise")]
-    result = {"would_delete": [], "deleted": [], "kept_work": []}
+    result = {"would_delete": [], "deleted": [], "kept_work": [], "kept": []}
     for r in rows:
         if r["tier"] == "work":
             result["kept_work"].append(f'{r["repo"]}  {r["branch"]}')
@@ -151,7 +161,7 @@ def prune(repos, drop_noise=False, apply=False):
         label = f'{r["repo"]}  {r["branch"]}  ({r["tag"]})'
         if apply:
             ok = delete_branch(Path(r["path"]), r["branch"])
-            (result["deleted"] if ok else result["would_delete"]).append(label)
+            (result["deleted"] if ok else result["kept"]).append(label)
         else:
             result["would_delete"].append(label)
     return result
