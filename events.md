@@ -2963,3 +2963,13 @@ area: [runtime tools]
 
 Covered EditTool rejection guards in crates/ocean-runtime/tests/tools_smoke.rs with tempfile tests: identical old/new strings (with and without replace_all=true) return the identical-strings diagnostic, a missing old_string returns the not-found diagnostic, and a repeated old_string without replace_all returns the occurs-N-times diagnostic — each leaving file bytes unchanged. replace_all=true replaces every repeated occurrence and reports the correct replacement count.
 validation: cargo test -p ocean-runtime --test tools_smoke edit_ — 5 passed, 0 failed (targeted command from the issue). cargo test -p ocean-runtime — full crate suite passed. rustfmt --check clean for tests/tools_smoke.rs; pre-existing fmt drift in agent_loop.rs left untouched.
+
+_________________________________________________________________________________
+time: [20:36] [01-12-26]
+agent: [Cursor cloud agent] [Grok 4.7]
+worktree: [cursor/multiplayer-ocean-design-2930]
+type: [design]
+area: [docs] [rooms]
+
+Proposed multiplayer Ocean in platform/ocean-os/docs/MULTIPLAYER_OCEAN.md: coworker rooms on the existing daemon, Tailscale as later enrollment and placement, the private factory kept as a deterministic client, a leased shared folder on top of Phase 2 grants, and Cursor as a harness client. Indexed from docs/README.md, docs/AGENTS.md, and ROADMAP.md. Authorizes no implementation.
+validation: cargo xtask docs-check and git diff --check, docs only.

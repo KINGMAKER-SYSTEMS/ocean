@@ -11,6 +11,10 @@ approved design or permission to alter public contracts.
 
 - [ ] Keep cross-repository session, voice, component, and room contracts under
       executable drift checks rather than prose-only synchronization.
+- [ ] Multiplayer Ocean — coworker rooms, tailnet placement, the factory as a
+      room client, a leased folder, and Cursor harnesses — is proposed in
+      [`docs/MULTIPLAYER_OCEAN.md`](docs/MULTIPLAYER_OCEAN.md). That proposal
+      authorizes nothing until an operator ruling.
 - [ ] Reach the production-grade finish line in
       [`docs/specs/2026-09-01-ocean-rooms-definition-of-done.md`](docs/specs/2026-09-01-ocean-rooms-definition-of-done.md):
       every line checked with its named executable check across ocean-os,

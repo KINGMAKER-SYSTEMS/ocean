@@ -45,6 +45,11 @@ This child contract governs current architecture, operations, cross-repository r
   cross-repository Rooms finish-line contract. It records member-visible,
   executable acceptance criteria and remaining ownership across Ocean OS,
   Surface, and Bedrock; it authorizes no implementation by itself.
+- `MULTIPLAYER_OCEAN.md` is a proposal for coworker rooms, tailnet
+  placement, the private factory as a room client, a leased shared folder,
+  and Cursor harnesses. It authorizes no implementation, route, or schema,
+  and it does not amend the accepted rooms architecture, Gate 0, or the
+  Crew stage order.
 
 ## Proposed A3b amendment boundary
 
