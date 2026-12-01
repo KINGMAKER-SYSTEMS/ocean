@@ -57,6 +57,12 @@ Capability Matrix). The load-bearing rules:
 - Main must build standalone: verify the pushed tree in a detached worktree
   before pushing (GitButler lanes split hunks across sessions).
 
+## Documentation Entry Points
+
+`CLAUDE.md` delegates to this guide; do not duplicate agent contracts there.
+`README.md` links to the public runtime at `../../platform/ocean-os` and uses
+that component-relative path for daemon startup.
+
 ## Current Build Focus
 
 ```sh
@@ -1584,7 +1590,7 @@ Native desktop:
 ./run-tauri.sh                          # build dist/ + launch Tauri
 ```
 
-The daemon must be running from `../ocean-os` for live agent behavior.
+The daemon must be running from `../../platform/ocean-os` for live agent behavior.
 
 ## Cursor / VS Code Extension UI Contract
 
