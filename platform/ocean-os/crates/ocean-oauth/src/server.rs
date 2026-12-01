@@ -8,15 +8,19 @@
 //! The browser always receives its response before the flow is resolved.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::timeout;
 
 const LAUNCH_PATH: &str = "/launch";
+// Bound the entire connection, including trickled request lines and stalled writes.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Outcome of a single callback hit.
 #[derive(Debug)]
@@ -84,18 +88,26 @@ impl CallbackServer {
 
         let accept_shared = shared.clone();
         let accept_task = tokio::spawn(async move {
+            // Dropping this set when the accept task is aborted also aborts all
+            // in-flight handlers, rather than detaching their tasks and sockets.
+            let mut connections = JoinSet::new();
             loop {
-                match listener.accept().await {
-                    Ok((stream, _addr)) => {
-                        let s = accept_shared.clone();
-                        tokio::spawn(async move {
-                            handle_connection(stream, s).await;
-                        });
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "callback accept error; stopping loop");
-                        break;
-                    }
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((stream, _addr)) => {
+                            let s = accept_shared.clone();
+                            connections.spawn(async move {
+                                // Expiry drops the handler future and its stream.
+                                let _ = timeout(CONNECTION_TIMEOUT, handle_connection(stream, s)).await;
+                            });
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "callback accept error; stopping loop");
+                            break;
+                        }
+                    },
+                    // Reap completed tasks throughout the login window.
+                    _ = connections.join_next(), if !connections.is_empty() => {}
                 }
             }
         });
@@ -337,16 +349,20 @@ fn html_escape(s: &str) -> String {
 mod tests {
     use super::{
         handle_callback, success_html, BindSpec, CallbackResult, CallbackServer, ServerShared,
+        CONNECTION_TIMEOUT,
     };
     use std::cell::Cell;
     use std::future::{poll_fn, Future};
     use std::pin::{pin, Pin};
+    use std::sync::Arc;
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use parking_lot::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     /// Explicitly polled by the test: stage 0 blocks writes, stage 1 blocks
     /// flush, and stage 2 allows the response to finish. No timers or scheduling
@@ -428,6 +444,61 @@ mod tests {
             .expect("numeric status");
         let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn idle_connection_times_out_without_consuming_flow() {
+        let mut server = CallbackServer::bind(&ephemeral_spec(), "S".to_string())
+            .await
+            .expect("bind");
+        let port = port_of(&server);
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let mut byte = [0];
+        let n = timeout(
+            CONNECTION_TIMEOUT + Duration::from_secs(2),
+            stream.read(&mut byte),
+        )
+        .await
+        .expect("idle connection should close by its deadline")
+        .expect("read");
+        assert_eq!(n, 0, "idle connection should close with EOF");
+
+        assert_eq!(
+            status_and_body(&get(port, "/callback?code=C&state=S").await).0,
+            200
+        );
+        assert!(matches!(
+            server.next_result().await.expect("result"),
+            CallbackResult::Ok { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_server_closes_in_flight_connection() {
+        let server = CallbackServer::bind(&ephemeral_spec(), "S".to_string())
+            .await
+            .expect("bind");
+        let mut stream = TcpStream::connect(("127.0.0.1", port_of(&server)))
+            .await
+            .expect("connect");
+        // Wait until a handler owns the connection, not merely the listen backlog.
+        timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&server.shared) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection accepted");
+        drop(server);
+
+        let mut byte = [0];
+        let n = timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .expect("drop should close handlers before their connection deadline")
+            .expect("read");
+        assert_eq!(n, 0, "dropping server should close accepted sockets");
     }
 
     #[tokio::test]
