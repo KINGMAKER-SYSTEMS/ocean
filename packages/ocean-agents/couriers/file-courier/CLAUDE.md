@@ -41,7 +41,10 @@ Do **not** hand-roll Slack API calls. Use the harness:
 4. **Send.** Run `bin/courier send --channel <id>` (add `--thread-ts <ts>` to
    land in a thread). The harness deletes on success.
 5. **Report.** Relay the final `sent=N failed=M` line. The ledger means
-   re-running `send` skips delivered files and retries only the rest.
+   re-running `send` skips delivered files and retries only known failures.
+   Unknown completions preserve the file and a `pending:` ledger record; re-runs
+   refuse to resend that path until delivery is checked. Follow the recovery
+   procedure in [`../README.md`](../README.md#retry-and-upload-recovery).
 
 ## Hard rules
 

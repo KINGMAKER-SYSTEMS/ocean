@@ -26,9 +26,18 @@ reference packages.
 
 - `python3 hub/router.py list`
 - `python3 -m py_compile hub/router.py transport/slack.py`
+- `python3 -m unittest discover -s tests -v` (offline transport and resume regressions)
 - run the narrow checks in the touched package contract
 
 ## Child index
 
 - `file-courier/` — generic Slack file/message delivery →
   `file-courier/AGENTS.md`
+
+## Transport maintenance
+
+Network failures return structured errors without replaying ambiguous writes.
+Rate limits consume the shared retry budget. Uncertain file completions retain
+a Slack file ID in the harness ledger and block resend until delivery is checked.
+
+- `tests/` — offline shared-transport and file-courier resume regression tests
