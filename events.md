@@ -2973,3 +2973,13 @@ area: [docs] [rooms]
 
 Proposed multiplayer Ocean in platform/ocean-os/docs/MULTIPLAYER_OCEAN.md: coworker rooms on the existing daemon, Tailscale as later enrollment and placement, the private factory kept as a deterministic client, a leased shared folder on top of Phase 2 grants, and Cursor as a harness client. Indexed from docs/README.md, docs/AGENTS.md, and ROADMAP.md. Authorizes no implementation.
 validation: cargo xtask docs-check and git diff --check, docs only.
+
+_________________________________________________________________________________
+time: [20:41] [01-12-26]
+agent: [Cursor cloud agent] [Grok 4.7]
+worktree: [cursor/multiplayer-ocean-design-2930]
+type: [design]
+area: [docs] [rooms]
+
+Rewrote platform/ocean-os/docs/MULTIPLAYER_OCEAN.md to Johnny's direction. The factory becomes in-process ocean-factory. Tailscale authenticates room routes, syncs coworker daemons, and places jobs from phase 1, and replaces Bedrock as room transport. Phase 1 is two tailnet coworkers and one dispatched job. Indexed blurbs in docs/README.md, docs/AGENTS.md, and ROADMAP.md updated. Docs only.
+validation: cargo xtask docs-check and git diff --check.

@@ -1,314 +1,246 @@
 # Multiplayer Ocean
 
-**Status:** proposal. Awaiting an operator ruling from Johnny (`Risingtides-dev`).
-**Date:** 2026-12-01
-**Authorizes:** nothing. No route, schema, crate, migration, or factory change follows from this file alone.
+**Status:** operator direction from Johnny (`Risingtides-dev`), revised 2026-12-01.
+**Authorizes:** this shape, including the phase 1 slice below. Code still lands only through a phase manifest that names the files. This revision replaces the earlier draft that kept the factory as a private client and postponed Tailscale.
 
-This is the product shape for the next Ocean: coworkers and their agents share a room, machines on one tailnet do the work, and a durable folder admits writes only through a steward. It sits on the shipped runtime and on the accepted Rooms architecture. It does not replace either.
+Coworkers send work into Ocean rooms. Their agents work in the same room. The factory is Ocean. The tailnet is the network.
 
-Current behavior stays in [`ARCHITECTURE.md`](ARCHITECTURE.md). The accepted distributed-workspace concept stays in [`specs/2026-08-16-ocean-rooms-distributed-workspace-architecture.md`](specs/2026-08-16-ocean-rooms-distributed-workspace-architecture.md), with Gate 0 in [`specs/2026-08-17-ocean-rooms-gate0-decisions-and-threat-model.md`](specs/2026-08-17-ocean-rooms-gate0-decisions-and-threat-model.md). Phase 2 local folder grants are shipped and recorded in [`specs/2026-09-08-ocean-rooms-phase2-room-profile-and-contributed-folders-manifest.md`](specs/2026-09-08-ocean-rooms-phase2-room-profile-and-contributed-folders-manifest.md). Open finish-line gaps stay in [`specs/2026-09-01-ocean-rooms-definition-of-done.md`](specs/2026-09-01-ocean-rooms-definition-of-done.md).
+Shipped behavior stays in [`ARCHITECTURE.md`](ARCHITECTURE.md) until a phase changes it. The 2026-08-16 distributed-workspace concept and Gate 0 remain the threat model this design tightens, not a second plan: [`specs/2026-08-16-ocean-rooms-distributed-workspace-architecture.md`](specs/2026-08-16-ocean-rooms-distributed-workspace-architecture.md), [`specs/2026-08-17-ocean-rooms-gate0-decisions-and-threat-model.md`](specs/2026-08-17-ocean-rooms-gate0-decisions-and-threat-model.md).
 
-## 1. What is already true
+## 1. What is true today
 
 Verified against this tree and against `Risingtides-dev/factory` `main` on 2026-12-01.
 
-Ocean is one local daemon. [`ARCHITECTURE.md`](ARCHITECTURE.md) is the composition: TUI, CLI, ACP, and Surface are clients of `ocean-daemon` on `:4780`. The daemon owns sessions, turns, permissions, and the SQLite room store. Clients do not call providers.
+One local `ocean-daemon` on `:4780` is the authority. TUI, CLI, ACP, and Surface are clients ([`ARCHITECTURE.md`](ARCHITECTURE.md)). Rooms already exist: `ocean-store` holds the roster, transcript, access row, and outbox; Surface speaks `/v1/rooms/persistent/*` (`apps/ocean-surface/docs/OCEAN_ROOMS_PRODUCT.md`). A local human post is authored as the single daemon owner from `GET /v1/me`. `GET /v1/identity` reads `member.toml` and is not caller authentication (`crates/ocean-daemon/src/identity.rs`, [`TEAM_ONBOARDING.md`](TEAM_ONBOARDING.md)). Room routes do not authenticate the caller. Definition of done item 3.1 records that gap. Several mutations are operator-ungated by the router contract in `crates/ocean-daemon/src/main.rs` (`OPERATOR_UNGATED_ROOM_MUTATIONS`). Per-reader cursor and prefs routes are loopback-trust on purpose (`ocean-daemon` AGENTS.md).
 
-A room is already a durable collaboration record. `ocean-store` holds the roster, transcript, access projection, and outbox. Surface's product contract (`apps/ocean-surface/docs/OCEAN_ROOMS_PRODUCT.md`) matches `/v1/rooms/persistent/*`: create, join, message, mention-as-`@id`, trigger policy, one `workspace_root`, access states `local` / `connecting` / `live` / `recovering` / `revoked`, and a room-scoped SSE tail. Human identity on a local room is the daemon owner from `GET /v1/me`. The client does not choose that id. `GET /v1/identity` projects `member.toml` and is host configuration, not caller authentication ([`TEAM_ONBOARDING.md`](TEAM_ONBOARDING.md), `crates/ocean-daemon/src/identity.rs`).
+Room transport to another person is Bedrock. `crates/ocean-daemon/src/room_federation.rs` is the outbound client. `create_invite` returns `IntentError::Unavailable` when that client or the owner token is missing, and `persistent_rooms.rs` maps that to HTTP 503 `federation_unavailable`. `crates/ocean-daemon/src/room_connection.rs` stores one service origin and does not prove the link is up. Onboarding does not activate federation.
 
-Federation is optional Bedrock. `crates/ocean-daemon/src/room_federation.rs` is the outbound client. `create_invite` returns `IntentError::Unavailable` when that client or the owner token is absent, and `persistent_rooms.rs` maps `Unavailable` to HTTP 503 `federation_unavailable`. The same status covers upstream 429 and 5xx. `crates/ocean-daemon/src/room_connection.rs` can store one service origin; the save does not claim connectivity and requires a restart. Onboarding prepares a package and a member file and performs no federation activation.
+There is no Tailscale implementation. `host_guard.rs` only comments that a loopback daemon may sit behind `tailscale serve`. No crate reads a peer identity, discovers nodes, or places a job.
 
-Room agents are authorized locally. Phase 1 bindings and Phase 2 contributed-folder grants are on one machine. `ResourceAccessMode` in `crates/ocean-store/src/room_resources.rs` is `list < read < write < execute`, generation-bound, with the local root kept off every projection and audit row. The admitted tools that shipped with Phase 2 are `room_list` and `room_read`. Writes, remote resources, and remote workers remain later manifests of the 2026-08-16 architecture (its Phases 3–5). Gate 0 Decision 1 limits the first distributed release to direct operations between enrolled Ocean nodes on one tailnet, and it excludes SSH as that transport.
+The factory is a separate Python process. It is a client of the daemon, which is the relationship this design ends.
 
-There is no Tailscale implementation in Ocean. The string appears in design docs, in `host_guard.rs` comments about a loopback daemon behind `tailscale serve`, and in Surface guidance that Tailscale must not be an extra login gate. No crate discovers peers, enrolls a node, or places a job.
-
-Cursor inside Ocean today is the editor extension at `apps/ocean-surface/vscode-extension/`: an ACP client. The daemon stays the runtime. Nothing in this repository imports `@cursor/sdk`.
-
-The factory is a private Python client (`Risingtides-dev/factory`), not a daemon. Its own `AGENTS.md` splits the process as follows.
-
-| Module | Owns |
+| Python module | What it does now |
 | --- | --- |
-| `factory/dispatcher.py` | claim, admit, reap, watch, merge, stuck. Deterministic. Models do not decide those transitions. |
-| `factory/harnesses.py` | `claude-cli`, `codex-cli`, `cursor-cli`, and `ocean` (`POST /v1/agent/turns`) |
-| `factory/ocean.py` | loopback daemon client, permission decisions, posts into the `factory` room |
-| `factory/hosts.py` | `LocalHost` and `SshHost`. The SSH host is a tailnet target. BatchMode SSH. Interactive Tailscale SSH re-checks fail closed. |
-| `factory/workspace.py` | per-job clones. Git worktrees are refused because they share refs. |
-| `factory/policy.py` | Ocean permission decisions inside the job checkout |
-| `factory/state.py` | SQLite resume memory. GitHub labels and PRs are the shared record. |
-| `factory/notify.py` | room lines and Telegram |
+| `factory/dispatcher.py` | Deterministic claim, admit, reap, watch, merge, stuck. Models do not make those decisions. |
+| `factory/harnesses.py` | `claude-cli`, `codex-cli`, disabled `cursor-cli` (`cursor-agent --sandbox enabled`), and `ocean` via `POST /v1/agent/turns` |
+| `factory/ocean.py` | Loopback client. Posts into the `factory` room as the daemon owner. |
+| `factory/hosts.py` | `LocalHost` and `SshHost`. The SSH target is a tailnet address. Interactive Tailscale SSH checks fail closed. `OceanTurn` refuses a non-local host. |
+| `factory/workspace.py` | One git clone per job. Shared worktrees are refused. |
+| `factory/policy.py` | Permission decisions for tools inside the checkout |
+| `factory/state.py` | SQLite job memory. GitHub is the shared record. |
+| `factory/gh.py` | CI watch and `merge --match-head-commit`. Workers do not push or merge. |
+| `factory/notify.py` | Room lines and Telegram |
+| `factory/launchd.py`, `factory/watchdog.py` | Separate LaunchAgents from `dev.risingtides.ocean-daemon` |
 
-Workers do not push, open PRs, or merge. The dispatcher merges with `--match-head-commit` only after required CI is green. `OceanTurn.run` refuses any host whose kind is not `local`, so an Ocean-routed model runs on the daemon machine. CLI harnesses can run on the SSH host. The example config ships `cursor` (`cursor-agent -p --sandbox enabled`) with `enabled: false`. Sandbox and approval bypass flags are rejected at config load.
+Cursor in this repository is only the ACP editor extension at `apps/ocean-surface/vscode-extension/`. Nothing imports `@cursor/sdk`.
 
-`docs/2026-11-24-rooms-job-spine-manifest.md` in that private repo is a separate proposal: one job, one `ocean.board` card, and a federated request is a proposal until an authenticated act confirms it. Its §11 rulings are unanswered. This document does not close them. The daemon already serves `GET /v1/rooms/persistent/{key}/board` (`persistent_rooms.rs` `room_board`). The TUI opens that fold with `/board` (`crates/ocean-tui/src/shell/components/board.rs`). Surface has no board renderer.
+Contributed folders are local and read-only in the tools that shipped. `ResourceAccessMode` in `crates/ocean-store/src/room_resources.rs` is `list < read < write < execute`. Admitted tools are `room_list` and `room_read`. The local root never leaves the node. Hashline (`crates/ocean-hashline/src/lib.rs`) already refuses a file edit whose 4-hex hash drifted.
 
-Core still must not grow a fleet scheduler. `platform/ocean-os/AGENTS.md` and `crates/AGENTS.md` keep subagent dispatch and orchestration in extensions. `ocean-heartbeat` is a client scheduler. `plugins/ocean-subagents/` dispatches child turns through `POST /v1/agent/turns` and is not a second runtime. `integrations/AGENTS.md` states the same rule for host adapters.
+`platform/ocean-os/AGENTS.md` and `crates/AGENTS.md` forbid a core fleet scheduler and a `spawn_worker` runtime. This direction amends that sentence for one crate, `ocean-factory`, when phase 1 is implemented. It does not put scheduling inside `ocean-runtime` or revive named subagents in the agent loop. `plugins/ocean-subagents/` stays a tool plugin over ordinary turns. It is not the factory.
 
 ## 2. Goals
 
-- A room is where coworkers send work and where agents answer, with the transcript and the board as the shared view.
-- Each coworker is a distinct human member. Their agents join under the room binding they already have to authorize.
-- One tailnet is the reachability and placement network for this team. Tailnet identity is an input to enrollment. It is not room permission.
-- The factory's deterministic dispatcher, harnesses, and CI gate become the way Ocean turns room work into merged work, including for more than one person.
-- A room can hold a durable folder. Humans and agents write it only through leases, expected hashes, and an audit row.
-- Cursor agents, local and cloud, participate as harness clients through `@cursor/sdk`, beside the Ocean turn and the existing CLIs.
+- Any coworker on the tailnet can send work into a room, and agents in that room work beside them.
+- The caller on a room route is a tailnet identity, checked before the handler runs.
+- Coworker daemons sync the room over the tailnet. Bedrock is not the room bus.
+- The factory dispatcher, harnesses, queue, CI gate, and merge run inside Ocean and place jobs on tailnet nodes that have capacity.
+- A durable room folder admits writes only through leases and hashline.
+- Cursor participates through `@cursor/sdk` as one harness.
 
 ## 3. Non-goals
 
-- A second agent runtime inside the daemon, Surface, or a Cursor process.
-- Publishing factory host inventory, tokens, Telegram configuration, or trusted-author lists into this public repository.
-- Replacing Ocean Bedrock's knowledge plane. [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md) keeps shared knowledge, ledger, and search there for authorized deployments.
-- Cross-tailnet federation, a public daemon listener, or an SSH fallback inside the room resource protocol. Gate 0 Decision 1 already rules those out.
-- Treating Phase 2 read grants as write authority. The `write` and `execute` variants exist; the write path does not.
-- Answering the factory job-spine rulings R1–R4, or rewriting the Crew stage order in [`specs/2026-07-18-ocean-crew-orchestration-and-durable-workflow-manifest.md`](specs/2026-07-18-ocean-crew-orchestration-and-durable-workflow-manifest.md).
-- Sandbox bypass for any harness, including Cursor.
+- A second agent runtime in Surface, in the editor, or in a Python process.
+- Publishing tailnet inventories, tokens, or Telegram configuration into this public tree.
+- Carrying folder bytes or shell sessions through a coordinator.
+- Cross-tailnet rooms. Gate 0 Decision 1 stays: one tailnet, direct operations, no SSH fallback and no public relay.
+- Sandbox or approval bypass flags. The factory config loader rejects them today; the Rust harness loader keeps that rejection.
+- Last-write-wins on the shared folder. Definition of done item 3.7 still has that mode open on Bedrock's tree; the folder steward does not copy it.
+- Deleting Bedrock's knowledge, search, and ledger role in [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md). Those stay optional and off the room path.
 
 ## 4. Shape
 
 ```text
-Surface / TUI / ACP editor          one client per coworker
-        |  post, mention, confirm, read the board
-        v
-ocean-daemon :4780                  room, transcript, grants, permissions
-        ^
-        |  documented routes only
-factory dispatcher                  private deterministic client
-        |  lease a checkout, choose harness + machine
-        v
-harness on a tailnet machine
-  ocean turn (daemon host only)
-  claude-cli / codex-cli / cursor-cli
-  cursor-sdk local or cloud
+coworker A daemon                         coworker B daemon
+tailnet identity A                        tailnet identity B
+        |                                         |
+        +---- tailnet room log (roster, transcript, jobs)
         |
-        v
-CI on the head the dispatcher saw, then merge --match-head-commit
+        +---- ocean-factory, in process
+                 |  pick a node with capacity
+                 v
+              node runs the harness
+                 ocean turn (ocean-agent / ocean-runtime)
+                 claude-cli | codex-cli | cursor-sdk
+                 |
+                 v
+              CI on the observed head, merge --match-head-commit
+              result appended to the room log
 ```
 
-The room is the front door. The dispatcher is the execution authority for factory jobs. The daemon is the execution authority for Ocean turns and for anything an authorized room agent does inside a grant. Those two authorities stay distinct, which is the job-spine rule and the core-scheduler rule at the same time.
+Every coworker runs Ocean. There is no factory process beside it.
 
-## 5. Multiplayer rooms
+## 5. Rooms where coworkers send work
 
-### Identity
+A room is still the durable record in `ocean-store`: roster, append-only transcript, mentions, trigger policy, board projection. `GET /v1/rooms/persistent/{key}/board` and the TUI `/board` view stay the job's public face. Surface grows that renderer in phase 1 because coworkers live in Surface, and it has no board today.
 
-Three names stay distinct, matching Gate 0 Decision 2 and the code that exists now.
+Membership kinds stay `ocean_core::RoomParticipantKind`: `Human`, `Agent`, `Bot`, `Tool`, `System`. Humans are tailnet users. Agents are the folder packages already authorized by `room_agent_authority.rs`, plus factory harness runs projected as work cards (`room_agent_runs.rs`). The factory account is a `Bot` row owned by Ocean, not a human post forged as the daemon owner. `factory/ocean.py` posts as the owner today because the daemon fills a missing author with `GET /v1/me`. That stops.
 
-| Name | Today | Multiplayer use |
+Any enrolled human may submit work: a room message, a mention, or a board card assigned to the factory bot. The durable transcript row is the request. Agent, bot, and system rows do not create jobs. Request text does not widen permissions or the merge rule. A model may still decline. A model does not merge.
+
+GitHub issues from an allowlisted repo remain an intake, served by the same queue. They are not the only door. The room is the door.
+
+Two Surface windows on one daemon are still one person. Two coworkers are two daemons whose tailnet identities are on the roster.
+
+## 6. Tailscale from day one
+
+Tailscale is how Ocean authenticates, finds nodes, syncs rooms, and places jobs. Phase 1 builds this. It is not a later transport under a Bedrock room.
+
+### 6.1 Identity is the auth
+
+Phase 1 changes room-route auth. Definition of done item 3.1 is the bug.
+
+`crates/ocean-daemon/src/tailnet.rs` (new) asks the local Tailscale API who the peer is. The proof is the Tailscale node key and the tailnet user on that connection. Gate 0 Decision 2 asked for an Ocean device key plus the observed peer. This direction uses the Tailscale node key as that credential so phase 1 does not mint a second key. A tailnet IP or MagicDNS name alone is not the proof. WhoIs of the source is.
+
+A room handler runs only when both are true:
+
+1. the connection's node key matches an enrolled node;
+2. that node is bound to a human member of this room, or it is the local node acting for its own enrolled user.
+
+`GET /v1/me` for that request is that member, not a single owner shared by every caller. `member.toml` remains the local display name. It stops being something a caller can lean on. `GET /v1/identity` stays a config projection and is not the gate.
+
+Loopback without a tailnet identity no longer authorizes a room mutation. The local Surface and TUI present the machine's own node identity. The operator key in `room_operator.rs` stays for machine-local provider login. It is not how a coworker joins a room. The router contract (`router_contract_operator_gates_match_the_room_route_table`, `OPERATOR_UNGATED_ROOM_MUTATIONS`, `PER_READER_ROOM_STATE_ROUTES`) is updated in the same change as the handlers, the room-route table in `OCEAN_ECOSYSTEM_CONTRACT.md`, and the route-count sentence in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+Tailnet membership is not room membership. A peer who is on the tailnet and not on the roster can see nothing in the room. Roster changes are an explicit admit by a member who is already on the room.
+
+### 6.2 Discovery
+
+Each daemon advertises, on the tailnet, its node key, Ocean build, free disk, and harness slots. Peers are the Tailscale status list filtered to nodes that answer that advertisement. `factory/hosts.py` `SshHost` is not this list. SSH is not the room protocol and not the job protocol. Gate 0 Decision 1 already excludes it.
+
+### 6.3 Room sync replaces Bedrock for room transport
+
+Bedrock is demoted off the room path.
+
+Today the other person's transcript arrives only through `room_federation.rs`: bearer auth, SSE, an outbox, and a Bedrock `global_sequence`. Without that client, invite mint is 503 and the room stays `local`. That is why coworkers cannot send work together.
+
+The replacement is tailnet replication of the log `ocean-store` already owns (`messages` and their `seq`, roster rows, job rows). One daemon, the room's ordering node (the creator, until the roster moves it), assigns the room order. Every other enrolled daemon submits a write over the tailnet with its node identity and then pulls the ordered log. Both coworkers write. Neither write is proxied through Bedrock. Access states `connecting`, `live`, `recovering`, and `revoked` describe the tailnet link to the ordering node, not a Bedrock SSE lease.
+
+`room_connection.rs` stops being the way a team is chosen. A new multiplayer room does not register with Bedrock and does not mint a Bedrock invite. Existing Bedrock rooms keep their current client until an operator migrates them. After migration, `room_federation.rs` is not on the delivery path. Bedrock, if a deployment still runs it, is the optional knowledge plane in [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md): shared documents, search, ledger. It does not authenticate members, order the transcript, or dispatch jobs.
+
+### 6.4 Placement
+
+`ocean-factory` reads the advertisements and assigns a job to a node with free disk at or above the current factory `min_free_gb` policy, a free harness slot, and a passing doctor (the CLI is logged in, or the local daemon can run an Ocean turn). Ocean-routed work runs inside the target daemon's `ocean-agent` and `ocean-runtime`. It no longer refuses every host that is not the dispatcher machine. CLI and Cursor harnesses run on the node that was assigned, in a per-job clone, and return the result to the ordering node over the tailnet. The assignee does not accept a raw shell. The request is a harness job.
+
+## 7. The factory becomes Ocean
+
+The Python process is deleted. The behavior moves into the daemon process as a crate the daemon hosts. It is not an HTTP client of itself, which is what `factory/ocean.py` is.
+
+### 7.1 Where the code goes
+
+| Factory today | Ocean owner | Notes |
 | --- | --- | --- |
-| Daemon owner | `GET /v1/me`, seeded once from the member id (`@` rewritten to `-` because `@` starts a mention) | The human who operates this Ocean |
-| Member projection | `GET /v1/identity` from `member.toml` | Configuration. Still not a proof that a caller is that member |
-| Federated member | Bedrock id on the room credential | The roster row other daemons see |
-| Tailnet peer | not recorded | Enrollment input in Phase 2. Insufficient alone |
+| `dispatcher.py` state machine | `crates/ocean-factory/src/dispatch.rs` | Same transitions: claim, admit, reap, watch, merge, stuck. Deterministic. Hosted in-process by `crates/ocean-daemon/src/factory.rs`. |
+| Job queue and resume memory | `crates/ocean-store/` tables `factory_jobs`, `factory_attempts` | New store module `factory_jobs.rs`. The daemon holds job state because the factory is Ocean. This reverses the private job-spine note that the daemon holds no job row. |
+| `harnesses.py` `claude-cli` | `crates/ocean-factory/src/harness/claude_cli.rs` | Same argv shape, sandbox flags still rejected at load. |
+| `harnesses.py` `codex-cli` | `crates/ocean-factory/src/harness/codex_cli.rs` | Sandbox stays `read-only` or `workspace-write`. |
+| `harnesses.py` `cursor-cli` and the new SDK | `crates/ocean-factory/src/harness/cursor.rs` | `@cursor/sdk`. See §9. The disabled CLI adapter is retired with the Python. |
+| `harnesses.py` `OceanTurn`, `ocean.py` | `crates/ocean-factory/src/harness/ocean_turn.rs` | Calls `ocean-agent` / `ocean-runtime` on the target node in process. No loopback `POST /v1/agent/turns` from a second program. |
+| `hosts.py` | `crates/ocean-factory/src/placement.rs` plus `tailnet.rs` | Tailnet advertisements. SSH host kind is deleted. |
+| `workspace.py` | `crates/ocean-factory/src/checkout.rs` | One clone per job. Shared git worktrees stay forbidden. |
+| `policy.py` | existing `ocean-runtime` permission gates | Path confinement for a job is the checkout lease. The Python decider is deleted, not reimplemented. |
+| `gh.py` CI and merge | `crates/ocean-factory/src/github_merge.rs` | Required checks, no `--admin`, `--match-head-commit` on the head this daemon saw. Distinct from the read-only projections in `crates/ocean-daemon/src/github.rs`. |
+| `notify.py` room posts | room transcript and `ocean-board` cards | Written through `ocean-store` and `room_board`. The bot row is the author. |
+| `notify.py` Telegram | not ported | Operator paging is outside this crate. |
+| `launchd.py`, `watchdog.py` | deleted | The supervised daemon (`ops/install-ocean-daemon.sh`, LaunchAgent `dev.risingtides.ocean-daemon`) is the process. Heartbeat failure restarts that agent, not a second one. |
+| `reclaim.py` | `crates/ocean-factory/src/reclaim.rs` | Same rule: only superseded build units, fail closed on unreadable process use. |
 
-A local human post is authored as the owner. Two Surface windows on one daemon are two views of one person. Distinct coworkers are distinct daemons, each with their own owner, joined to one room.
+`crates/AGENTS.md` gains an `ocean-factory` row when the crate exists. `publish = false` is inherited like every other member. The daemon module `factory.rs` is a thin host: start the loop, expose job status on the room, do not reimplement transitions.
 
-### Membership
+Workers still do not push, open PRs, or merge. The dispatch loop does, after CI. A harness that cannot start spends no attempt, on the adapter's own word or a failed doctor, which is the rule already in `HarnessResult.unavailable`.
 
-The roster kinds in `ocean_core::RoomParticipantKind` are `Human`, `Agent`, `Bot`, `Tool`, and `System`. Humans join with `{ "kind": "human" }`. Agents join only as a resolved folder package, then a generation-bound binding (`room_agent_authority.rs`). The factory joins and posts today as the owner, because `factory/ocean.py` sends no author id and the daemon fills in the owner. A multiplayer factory account is a `Bot` participant on a local room, which the job-spine proposal already requires, so its lines cannot be read as human requests. Federated posts ignore caller author fields and go out as the credential's human member. Until Bedrock grows a non-human member kind, factory lines in a federated room stay prefixed and are never parsed as requests. That limit is inherited from the job-spine §6 gap.
+### 7.2 What is deleted from `Risingtides-dev/factory`
 
-Invites stay the admission rail in `OCEAN_ROOMS_PRODUCT.md`. Mint and redeem go through the daemon. Codes stay out of logs and out of URL paths. With no federation client, mint is 503 `federation_unavailable`. Phase 1 does not invent a second invite protocol to hide that.
+After phase 1's canary runs on Ocean, delete the runner:
 
-### Mentions and intake
+- `factory/dispatcher.py`, `harnesses.py`, `ocean.py`, `hosts.py`, `workspace.py`, `policy.py`, `state.py`, `gh.py`, `notify.py`, `launchd.py`, `watchdog.py`, `reclaim.py`, `prompts.py`, `config.py`
+- `config.example.json`, the LaunchAgent labels `com.risingtides.factory` and `com.risingtides.factory-watchdog`, and the tests that drive that process
+- the package entry `python3 -m factory`
 
-Mentions stay `@` plus the participant alphabet (alphanumeric, `-`, `_`, `.`). The daemon parses them. Surface does not send a mention array. Wake policy on create is `on_mention` and `on_thread_reply`. A binding's activation is `explicit_only`, `mention`, or `task_and_thread`, chosen in the native consent sheet. `GET /v1/rooms/inbox` is the mention and reply inbox for the local reader.
+The private repo is then archived. It does not keep a second dispatcher "for emergencies." Room policy that was only in that config (which repos a coworker may queue, which checks are required) moves into the room profile references `ocean-store` already has for repos (`room_profile.rs`) plus operator config on the ordering node. It is not copied into public docs as a host list.
 
-Work intake has three classes, taken from the factory as it runs and from the job-spine proposal:
-
-| Class | Who | What starts work |
-| --- | --- | --- |
-| Issue | a `trusted_authors` GitHub account | the existing label discovery |
-| Host | the owner, posting in a local watched room | the dispatcher, after the message is on the durable transcript |
-| Remote | any human row that arrived through federation | a proposal card. Work starts after a trusted author confirms on GitHub, or the owner confirms in the local room |
-
-Agent, bot, and system rows never create jobs. Request text is task text. It does not widen the allowlist, the permission policy, or the merge rule. A model may decline (`FACTORY-DECLINE:`). A model does not merge.
-
-Phase 1 can implement the host class on the single local `factory` room. The remote class waits on the unanswered job-spine rulings and on a federation client that is actually up.
-
-## 6. Tailscale
-
-Tailscale is the team's network. It is not a room role and not a write grant.
-
-What the factory does with it now: `SshHost` runs CLI harnesses on a tailnet SSH target. The dispatcher, GitHub, and the Ocean daemon stay on the local machine. Ocean turns cannot move to that SSH host. An interactive Tailscale SSH check is an unavailable host, not a retry loop that prompts.
-
-What Gate 0 already decided for Ocean's own protocol: one tailnet, mutual reachability, an Ocean `node_id` plus a device key plus the observed peer identity plus operator approval on the enrolled node. A tailnet IP or MagicDNS name is not enough. File and execution payloads are not proxied through Bedrock or any other coordinator. Cross-tailnet is deferred.
-
-How the two fit:
-
-- Phase 1 leaves placement where it is. The private SSH host remains a factory host adapter. It is not described as the room resource transport, because Gate 0 forbids SSH in that role.
-- Phase 2 enrolls daemons. The enrollment record binds room member, `node_id`, device key, and Tailscale peer. Discovery is "which enrolled peers are on the tailnet right now," read from the local Tailscale API on that node. Ocean does not take a tailnet-wide auth key into the daemon.
-- Phase 3 schedules harness jobs onto enrolled nodes that advertise capacity: free disk at or above the factory's `min_free_gb`, harness concurrency, and a passing `doctor` (the CLI is logged in, or the daemon route is ready). Ocean-routed harnesses still run only on a node that is running the daemon whose credentials they use. CLI and Cursor-CLI harnesses run on any enrolled node that has that login. The node executes; it does not accept a raw shell from a peer. The request is a harness job with a leased checkout, the same shape as `RunContext` in `factory/harnesses.py`.
-- Bedrock stays the transcript bus for rooms that have a configured origin, and it stays the knowledge plane in the project map. A later tailnet room log can carry confirmed transcript rows between enrolled nodes on one tailnet. That log is a new manifest. It is how a team room works when the operator has not configured Bedrock. It does not delete Bedrock, and it does not carry folder bytes.
-
-`tailscale serve` in front of a loopback daemon can remain an operator convenience for reaching Surface. It is not enrollment and not federation. [`TEAM_ONBOARDING.md`](TEAM_ONBOARDING.md) continues to keep service origins and host inventories out of the public runbook.
-
-## 7. Folding the factory in
-
-"Fold in" means the factory stops being a parallel product and becomes the multiplayer work client of Ocean rooms. The public repository gains the room contract the client speaks. The private repository keeps policy, hostnames, and credentials until a ruling names a public subset. Root `AGENTS.md` forbids importing private deployments into this tree.
-
-| Concern | Stays | Moves, and where |
-| --- | --- | --- |
-| State machine, retries, cooldowns, merge, stuck | `factory/dispatcher.py` | Remains a client process. Never a daemon task, `spawn_worker`, or fleet scheduler |
-| Job store | `factory/state.py` | Remains outside `rooms.db`. The daemon holds no job row |
-| GitHub CI gate | `factory/gh.py` | Unchanged. Required checks, no `--admin`, `--match-head-commit` |
-| Permission decisions | `factory/policy.py` | Unchanged for factory jobs. Room-agent turns keep daemon permission gates |
-| Ocean turns | `factory/ocean.py`, `OceanTurn` | Already a client of `/v1/agent/turns`, `/v1/requests`, `/v1/permissions` |
-| CLI harnesses | `factory/harnesses.py` | Stay harness adapters. A public contract document can name their kinds; the bins stay on the node |
-| Cursor | disabled `cursor-cli` | Phase 1 proves that adapter. `@cursor/sdk` is a later integration client (§9) |
-| Placement | `factory/hosts.py` | Phase 3 speaks enrolled Ocean nodes. SSH remains until those nodes pass the same canary |
-| Status | `factory/notify.py` room posts | Become `ocean.board` card operations on the job's room. Chat lines stay rare: refusal, stuck, outcome |
-| Supervision | `launchd.py`, `watchdog.py` | Per machine that runs a dispatcher or a harness node. Not a daemon feature |
-| Who may ask | `trusted_authors`, allowlisted repos | Private config. Adding a team repo still needs an explicit yes, as the factory contract says |
-
-Multiplayer, for the factory, is the remote intake class plus a bot identity plus one card per job on every seat that can read the room. The merge rule does not relax because a second human asked. A federated request is a proposal. That is the job-spine rule, and it matches Gate 0 Decision 7: a coordinator's word alone does not cause execution.
-
-Crew remains the extension-owned workflow engine for later fan-out. This proposal does not schedule Crew Stages B–E. A factory job is one attempt pipeline with a CI gate, which is a smaller object than a Crew graph.
+`plugins/ocean-subagents/` is untouched. It spawns child Ocean turns inside one session. Factory jobs are queue rows with CI and a merge.
 
 ## 8. Durable shared folder
 
-The phrase to implement: a folder the room holds, with logic that steers the writes.
+The room holds a folder. A steward on the owning node admits writes. This is the shipped Phase 2 grant (`crates/ocean-store/src/room_resources.rs`) plus the write path the 2026-08-16 architecture left for its Phase 5.
 
-What exists is a stack of single-node roots, not that folder.
+The contributing daemon owns the bytes. The room profile stores a reference. The root, the bytes, and any credential stay off the tailnet log and off Bedrock. Audit rows store the lease id, actor member, grant id, generation, and outcome. They store a path digest, not the path, which is the rule already in `room_resources.rs`.
 
-1. `Room.workspace_root`, one absolute directory on the daemon machine, canonicalized at create and `PATCH` (`persistent_rooms.rs` `canonical_submitted_workspace_root`).
-2. A Phase 2 resource grant: opaque id, private canonical root, generation, status `available` / `suspended` / `revoked`. One live grant per root. Audit stores a path digest, not the path (`crates/ocean-store/src/room_resources.rs`).
-3. Turn cwd selection: agent folder, then an authorized grant, then `workspace_root`, otherwise `workspace_unavailable` (`ocean-daemon` AGENTS.md).
-4. Hashline edits: `crates/ocean-hashline/src/lib.rs` binds a patch to a 4-hex hash of the file the model read. A drifted file is a mismatch, with recovery against the snapshot the model saw.
-5. Factory checkouts: one clone per job, so concurrent agents do not share git refs.
+A lease is exclusive for one prefix of one grant generation. Overlapping prefixes collide; the later acquirer is refused. A factory checkout is a lease whose prefix is that job's clone. A human on the owning machine takes the same lease type. Disjoint prefixes proceed together. Revoke or generation bump invalidates the lease before the next write. A restart re-reads `factory_jobs` and re-acquires. It does not silently hand the directory to the next attempt.
 
-The steward is the missing layer on top of (2), (4), and (5). It is node-local. The room sees an alias and a generation. The node keeps the bytes.
+Edits carry the hashline tag from `crates/ocean-hashline/src/lib.rs`. A mismatch leaves the file untouched. Recovery uses only hashline's snapshot path. A git merge inside a checkout follows the current squash-rebase rule: nonempty head, successful conflict listing, continue only with the unmerged paths named. Two writers do not last-write-wins.
 
-### Ownership
+Room-agent write tools arrive with this steward, not before. Until then, agents in a granted folder keep `room_list` and `room_read`. Factory harnesses write only inside the lease. A write into the grant with no lease stays local and is not replicated.
 
-The contributing member's daemon owns the directory. The room profile may name it as a default folder, which is a reference, not a copy. Bedrock does not receive the root, the bytes, or a credential. That is Phase 2 §0 and Gate 0 Decision 13.
+## 9. Cursor harness
 
-### Leases
+`crates/ocean-factory/src/harness/cursor.rs` is the Cursor adapter. It is a harness inside Ocean, the same interface as `claude_cli` and `ocean_turn`. The ACP extension stays the way a person uses Ocean from the editor. The SDK harness is the way a room sends work to a Cursor agent.
 
-A lease is the right to mutate one prefix of one grant for one actor.
+Phase 1 uses the local SDK on the assigned node: `Agent.create({ local: { cwd } })` with `cwd` set to the job clone. Local agents do not branch or push, which matches "workers do not push." The SDK has no sandbox flag. Confinement is the lease directory plus the worker environment (no usable GitHub token). `settingSources` stays off. If a repo needs the CLI sandbox, that job uses the sandboxed `cursor-agent` binary through the same module until the SDK grows an equivalent, and the loader still rejects bypass flags.
 
-- The grant generation is part of the lease. A revoke or a generation bump invalidates it before the next write.
-- Overlapping prefixes are exclusive. Disjoint prefixes may proceed together.
-- A factory job's checkout is a lease whose prefix is that job's clone. The clone rule in `factory/workspace.py` stays: no shared worktree.
-- A human editor session on the owning machine takes a lease the same way, or it is a local scratch the room does not admit.
-- Lease expiry follows the job. A finished, cancelled, or stuck-and-reaped job drops the lease. A daemon restart does not silently hand the lease to the next attempt; the dispatcher re-reads the store and re-acquires, which is how `OceanTurn` already tracks a turn across restarts.
-- The lease id, actor member, grant id, generation, and outcome are the audit row. The row stays content-free.
+Cloud SDK runs (`cloud: { repos }`) are a later switch on the same harness. They push a branch, so they are off in phase 1. When enabled, they may push only the branch the dispatcher reserved, with `autoCreatePR` false. `github_merge.rs` still waits for required checks and merges with `--match-head-commit`. Omitting `cloud` silently runs local; the harness passes `local` explicitly.
 
-This lease is not the runtime artifact pin in `ocean-runtime` `artifacts.rs`, and it is not the session operation lease. Those bound memory and turn admission. The folder lease bounds who may change bytes.
-
-### Conflicts
-
-Last-write-wins is the failure mode the Rooms definition of done still lists as open for Bedrock's durable tree (item 3.7). The steward does not copy that mode.
-
-- A file edit carries the hashline tag from the read that preceded it. Mismatch refuses the write. Recovery runs only through `ocean-hashline`'s existing snapshot path, and a failed recovery leaves the file untouched.
-- Two leases that discover they overlap, because a prefix check was raced, abort the later acquirer. The earlier lease keeps the prefix.
-- A git merge inside a factory checkout stays the dispatcher's squash-rebase rule: a nonempty head, a successful conflict listing, and continuation only with unmerged paths named. The room folder is not the git remote. The dispatcher still pushes from its own environment after the worker exits.
-- A human and an agent on the same prefix: the human lease wins acquisition if it is already held. The agent gets a visible refusal on its work card, not a silent overwrite.
-
-### Who may write
-
-| Writer | Path |
-| --- | --- |
-| Owner, in the owning machine's editor or Surface files | a held human lease, or a local scratch that is not room-visible |
-| Authorized room agent | `room_list` / `room_read` today. A write tool arrives only with the architecture's Phase 5 manifest, and only inside a lease |
-| Factory worker | the job clone, dummy `GH_TOKEN`, policy.rs path checks, no push |
-| Cursor local SDK | the lease cwd only, scrubbed env, no push (§9) |
-| Cursor cloud SDK | a clone Cursor makes from GitHub. It is outside the contributed folder. The dispatcher treats its branch as an attempt result |
-
-Direct writes into the granted root with no lease are local disk events. They stay invisible to the room until a holder admits them under a new hash. The steward does not watch the tree and auto-publish.
-
-## 9. Harness model and Cursor
-
-A harness is an adapter with `doctor`, `run`, a concurrency cap, a family, and a host list. `factory/harnesses.py` is that interface. Ocean-native agents are the `ocean` kind: one daemon turn, a private decision token, permission polling, and a follow-up only when the checkout is still clean. That matches `plugins/ocean-subagents/`: child turns through the daemon, the plugin never calls a provider.
-
-Cursor joins as another kind of the same interface. It does not join as a daemon.
-
-| Adapter | Where it runs | Writes | Push |
-| --- | --- | --- | --- |
-| `cursor-cli` (`cursor-agent -p --sandbox enabled`) | factory host, already coded, `enabled: false` | job checkout, sandbox on | no |
-| `@cursor/sdk` local, `Agent.create({ local: { cwd } })` | the node that holds the lease | that cwd only. The SDK's local executor uses the first cwd and runs with the caller's permissions | no. Local agents do not branch or push |
-| `@cursor/sdk` cloud, `Agent.create({ cloud: { repos } })` | Cursor's VM, clones `startingRef` | the cloud clone, not the contributed folder | the SDK pushes a branch. `autoCreatePR` stays false unless a ruling says otherwise |
-
-The SDK facts used here are the public TypeScript SDK contract: local versus cloud is selected by which field the caller passes; omitting both silently runs local; cloud work outlives the caller and can be resumed by agent id; local work dies with the process. The integration lives where other host adapters live once it is public: `platform/ocean-os/integrations/`, a client, under `integrations/AGENTS.md`. Until that package exists, the private factory is the only place a Cursor harness runs, next to `CursorCli`.
-
-Local SDK confinement is weaker than `cursor-agent --sandbox enabled`. The SDK reuses the caller environment. A local SDK harness therefore runs with the factory worker environment (no usable GitHub token, `FACTORY_WORKER=1`) and with `local.cwd` set to the lease. There is no sandbox flag to turn on, and this proposal does not add a bypass flag to stand in for one. `settingSources` stays off so a checkout's ambient rules are not an authority channel. If that confinement is too thin for a repo, the harness used is `cursor-cli` with its sandbox, or cloud.
-
-Cloud is the isolated Cursor path and the one that can outlive the dispatcher process. It conflicts with "workers never push," because the cloud runtime pushes a branch. The proposed exception, which needs a ruling: a cloud attempt may push only the branch the dispatcher reserved for that job; the dispatcher still opens or adopts the PR, still waits for required CI, and still merges with `--match-head-commit`. The cloud agent does not merge. `skipReviewerRequest` stays on so Cursor does not page reviewers the factory will also page.
-
-Room participation for either Cursor runtime is a work card and a board column, fed by the dispatcher from the run result. Cursor does not post as a human, does not hold a federation credential, and does not read provider keys from the daemon. Ocean turns remain the path when the model is one the daemon already routes (`openai-codex/*`, `glm/*`, `claude-code/*`, and the other ids `OceanTurn` documents).
-
-ACP stays the way a person uses Ocean from inside Cursor the editor. The SDK harness is the way a room sends work to a Cursor agent. They are different directions and both stay clients.
+Ocean turns remain the path for models the daemon already routes. Cursor is the path for a Cursor account. Neither calls the other's credentials.
 
 ## 10. Phases
 
-Each phase needs its own implementation manifest before code, the same rule the 2026-08-16 architecture uses. The order below is the proposed sequence.
+### Phase 1 — two coworkers, one tailnet, one Ocean factory
 
-### Phase 1 — the room is the factory's front door
+This is the first slice that is already the product, not a preview of it.
 
-Smallest useful milestone. No Tailscale crate, no new daemon route, no Bedrock change, no public copy of the dispatcher.
+- Tailnet identity on every `/v1/rooms` route, as §6.1. A caller who is not an enrolled node for a roster member is refused. Update the router contract, the ecosystem route table, and the architecture route counts together.
+- Two daemons on one tailnet share one room. Either human submits work. The ordering node sequences the log. The other node submits and replicates over the tailnet. No Bedrock client on that room. Invite mint is not the join path.
+- `ocean-factory` runs inside the ordering daemon. A human message becomes one job row in `ocean-store`. The dispatcher places it on a tailnet node with capacity, including the other coworker's daemon.
+- The assignee runs an in-process Ocean turn or the local Cursor SDK harness in a per-job clone and appends the result to the room. Surface and the TUI both show the board card move.
+- For a git job on one canary repo, the dispatcher merges only when required CI is green on the head it saw.
 
-- Surface renders `GET /v1/rooms/persistent/{key}/board` and keeps card envelopes out of the chat transcript. The daemon route and the TUI `/board` view already exist. This is the public half.
-- The private dispatcher binds each job to one card in the local `factory` room and posts state changes as board operations. Restart and replay do not mint a second card.
-- A human message in that local room becomes a proposal the owner confirms before admission. GitHub issues from `trusted_authors` keep the path they have now.
-- One canary issue still merges only on green required CI at the observed head.
-- Optional: run one canary through the existing `cursor-cli` harness with `--sandbox enabled`, then leave it disabled. The SDK waits.
+Done when coworker A and coworker B, on two machines, both post into the room, one of those posts runs on the other machine, the room shows the result on both, and a non-tailnet caller cannot mutate the room.
 
-Done when one owner can see a canary job move across the board in Surface and in the TUI, and a room message does not start a worker until it is confirmed.
+Claude and Codex harness modules are in the same crate in this phase so the Python runner can be deleted at the end of it. The acceptance run uses the Ocean turn and one Cursor SDK job. The canary must not depend on `python3 -m factory`.
 
-Two coworkers are not this phase. A second human needs a second daemon and a federation client that is up. Today, mint without that client is 503.
+### Phase 2 — folder steward
 
-### Phase 2 — tailnet enrollment
+Leases, hashline admission, and content-free audit on a contributed grant, as §8. Room-agent writes go through that steward. Factory clones are leases. The Python checkout module is already gone.
 
-Implement Gate 0 Decisions 1 and 2 for one team tailnet: `node_id`, device key, peer binding, operator approval, unreachable when the peer is gone. Invite redemption may then accept an enrolled peer as the caller's proof, which is the first path for a second coworker when Bedrock is not configured. Bedrock rooms keep working. Enrollment does not grant a folder and does not place a job.
+### Phase 3 — cloud Cursor and migrated Bedrock rooms
 
-### Phase 3 — place work on enrolled nodes
+Enable the cloud switch on `harness/cursor.rs` under the push rules in §9. Migrate an existing Bedrock room onto the tailnet log, then stop calling `room_federation.rs` for delivery. Bedrock knowledge routes stay as they are.
 
-The dispatcher asks enrolled nodes for capacity and `doctor` results and runs CLI harnesses there. Ocean turns stay on the daemon that holds the provider login. The private SSH host is retired for a repo only after the same canary merges from an enrolled node. No peer sends a raw shell.
+## 11. Phase 1 scope
 
-### Phase 4 — the folder steward
+In:
 
-Leases, hashline admission, content-free audit, exclusive prefixes, on top of the shipped Phase 2 grants. Write tools for room agents are the architecture's Phase 5 manifest, using this steward as the enforcement point. Factory clones become leases. Humans on the owning machine take the same lease type.
+- `crates/ocean-daemon/src/tailnet.rs` and the room-route auth change
+- tailnet room log between two daemons
+- `crates/ocean-factory/` with dispatch, store-backed queue, placement, checkout, `ocean_turn`, `cursor`, `claude_cli`, `codex_cli`, and `github_merge`
+- `crates/ocean-daemon/src/factory.rs` hosting that crate
+- `crates/ocean-store` job tables
+- board rendering in Surface for those cards
+- deletion of the Python runner listed in §7.2 once the canary is green
 
-### Phase 5 — multiplayer factory
+Out:
 
-Watched team rooms, per-repository trusted authors, remote proposals, bot identity where the wire allows it, and the Cursor SDK harness under the §9 rules. Cloud Cursor is in this phase because it pushes. The CI gate is the same gate as Phase 1.
+- folder write tools and leases (phase 2)
+- Cursor cloud push (phase 3)
+- cross-tailnet rooms, SSH job hosts, Telegram, a second device-key format
+- moving Bedrock knowledge, search, or ledger
+- scheduling inside `ocean-runtime` or `plugins/ocean-subagents/`
 
-A tailnet-carried transcript, as a Bedrock alternative for one tailnet, is its own manifest after Phase 2 and is not required for Phases 3–5.
+## 12. Contract this direction changes
 
-## 11. Phase 1 acceptance
+When phase 1 is implemented, the root and `crates/AGENTS.md` sentences that forbid a core fleet scheduler gain one exception: `ocean-factory`, hosted by the daemon, owns this queue. `ocean-runtime` still does not spawn workers. Gate 0's tailnet boundary stays; its separate Ocean device key is satisfied by the Tailscale node key. The private job-spine proposal in the factory repo is superseded: the daemon does hold the job, and a federated Bedrock row is not how work is confirmed.
 
-- `cargo test -p ocean-daemon room_board` still passes, and a Surface test decodes a board fixture the daemon already emits.
-- A disposable local room shows one card move `next` → `doing` → `review` → `done` in the TUI and in Surface.
-- A human message with no confirm creates no clone, no turn, and no PR.
-- A confirmed canary on `Risingtides-dev/factory-canary` merges with required checks green and `--match-head-commit`.
-- `cargo xtask docs-check` from `platform/ocean-os` passes for any doc touch.
-- No change to `room_routes()`, the route-count sentence in [`ARCHITECTURE.md`](ARCHITECTURE.md), or the room-route table those tests pin.
+## 13. Breakage this is aimed at
 
-## 12. Breakage noticed while reading
+Not reproduced by booting the app. Public `Build` on `main` succeeded on 2026-12-01 (run 641, `94ed159b`).
 
-Not reproduced by booting Surface or the daemon. The latest public `Build` on `main` succeeded on 2026-12-01 (run 641, `94ed159b`).
-
-Gaps that block the multiplayer story, each already in source or in a contract:
-
-- Invite mint with no federation client is 503 `federation_unavailable` (`room_federation.rs` `create_invite`, mapped in `persistent_rooms.rs`). Onboarding does not configure federation.
-- Room routes still do not authenticate the caller. Definition of done item 3.1 is open. Local posts are trustworthy only as far as loopback and the Surface proxy login.
-- Surface does not render the board the daemon and the TUI already have, so a factory card is a raw envelope in the room transcript on the product UI.
-- [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md) still links the pre-monorepo `Risingtides-dev/ocean-os` and `ocean-surface` repositories. The canonical tree is `KINGMAKER-SYSTEMS/ocean`.
-- No Tailscale control plane exists in this repository. The only working placement is the private factory SSH host.
-- The factory example config leaves the `cursor` harness disabled. Ocean has no `@cursor/sdk` client.
-- Definition of done item 3.7 still has last-write-wins open on Bedrock's durable tree. That is why §8 refuses it for the folder.
-- Recent factory-authored commits on `main` record attempts that stopped at a tool-call limit before a final reply (the `#241` message on 2026-12-01). That is harness behavior inside an otherwise green build, not a compile break found here.
-
-The private job-spine note from 2026-11-24 said the operated daemon then returned 404 on the board route and that the running dispatcher checkout was behind `main`. Those observations were not rechecked against a live daemon for this document.
-
-## 13. Open questions
-
-1. For the first second coworker, is Bedrock turned on for one room, or does Phase 2 tailnet enrollment come before any two-human proof?
-2. Job-spine R1: which maintainers are trusted authors on which repositories, which rooms are watched, and which triples are relaxed? Proposed default here matches that proposal: one named team repository, one watched room, nothing relaxed.
-3. Job-spine R2: do factory lines in a federated room go out as the owner, with a handle prefix, until a non-human federated member exists?
-4. May a Cursor cloud attempt push the dispatcher's reserved branch, under the §9 exception, or is Cursor limited to `cursor-cli` until the SDK can run without pushing?
-5. Is the local SDK's scrubbed-env plus lease cwd enough confinement, or does every Cursor job stay on `cursor-agent --sandbox enabled`?
-6. Who may contribute the first shared folder, and is it a Phase 2 grant that already exists on one machine or a new directory?
-7. Does the folder steward live in `ocean-daemon` beside `room_resources.rs`, or in the factory client until room-agent writes are authorized? Proposed: enforcement in the daemon when a room agent writes; the factory enforces its own leases for job clones, and both write the same content-free audit shape.
-8. When a tailnet transcript bus exists, do configured Bedrock rooms dual-write, or does an operator pick one bus per room?
-9. Crew Stage A is ratified and unfinished as an engine. Does any multiplayer phase wait on it? Proposed: no. Factory jobs stay a client pipeline.
-
-## 14. What a ruling would unlock
-
-An explicit yes on Phase 1 unlocks a Surface board manifest and a private factory change that projects cards and requires confirmation. It does not unlock tailnet enrollment, folder writes, a public dispatcher port, or a Cursor cloud push. Those stay behind the later phases and their own manifests.
+The multiplayer failure is structural. Invite mint without a federation client is 503 `federation_unavailable`. Room routes do not authenticate the caller. Surface does not render the board. [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md) still links `Risingtides-dev/ocean-os` instead of this monorepo. The factory that actually merges work is a Python client outside Ocean, its Cursor harness ships disabled, and Ocean turns cannot leave the dispatcher machine. Phase 1 is the repair for the auth gap, the missing second coworker, and the split factory.
