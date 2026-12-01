@@ -113,19 +113,32 @@ class Slack:
         req.add_header("Content-Type", ctype)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
-                return json.loads(r.read())
+                response = json.loads(r.read())
+                if not isinstance(response, dict):
+                    return {"ok": False, "error": "network_error"}
+                return response
         except urllib.error.HTTPError as e:
             # 429 carries Retry-After in the header, not the body.
             if e.code == 429:
                 return {"ok": False, "error": "ratelimited",
                         "retry_after": int(e.headers.get("Retry-After", "5"))}
             try:
-                return json.loads(e.read())
+                response = json.loads(e.read())
+                if isinstance(response, dict):
+                    return response
+                return {"ok": False, "error": f"http_{e.code}"}
             except Exception:
                 return {"ok": False, "error": f"http_{e.code}"}
+        except (urllib.error.URLError, OSError, json.JSONDecodeError, UnicodeError):
+            # The request may have reached Slack. Do not blindly replay writes.
+            return {"ok": False, "error": "network_error"}
 
     def call(self, method, params=None, json_body=None, max_tries=3) -> dict:
-        """Slack API call with retry on ratelimited + transient errors."""
+        """Bounded retry on rate limits and explicit Slack transient errors.
+
+        Ambiguous network failures are returned without replaying the request:
+        callers of mutating methods must check whether the write took effect.
+        """
         attempt = 0
         while True:
             attempt += 1
@@ -133,7 +146,7 @@ class Slack:
             if resp.get("ok"):
                 return resp
             err = resp.get("error")
-            if err == "ratelimited":
+            if err == "ratelimited" and attempt < max_tries:
                 time.sleep(resp.get("retry_after", 5))
                 continue
             # Slack 'ok:false' errors are mostly terminal (bad scope, channel not
@@ -189,7 +202,17 @@ class Slack:
             body["initial_comment"] = initial_comment
         if thread_ts:
             body["thread_ts"] = thread_ts
-        return self.call("files.completeUploadExternal", json_body=body)
+        completed = self.call("files.completeUploadExternal", json_body=body)
+        error = str(completed.get("error", ""))
+        if not completed.get("ok") and (
+            error in ("network_error", "service_unavailable", "internal_error", "fatal_error")
+            or error.startswith("http_5")
+        ):
+            # Keep the reserved ID so callers can check Slack before reserving
+            # and sharing a second copy. Never treat an unknown result as sent.
+            return {"ok": False, "error": "completion_unknown",
+                    "file_id": file_id, "detail": completed}
+        return completed
 
     @staticmethod
     def _post_bytes(upload_url: str, path: Path):
