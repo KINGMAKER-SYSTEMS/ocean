@@ -179,6 +179,146 @@ async fn edit_replaces_single_occurrence() {
     assert_eq!(after, "foo BAR baz");
 }
 
+/// The no-op guard: identical old/new strings are rejected with an actionable
+/// diagnostic before the file is ever touched, even when the model tries to
+/// bypass it with replace_all=true.
+#[tokio::test]
+async fn edit_rejects_identical_replacement() {
+    let dir = scratch_dir();
+    let path = dir.join("a.txt");
+    let path_s = path.to_string_lossy().to_string();
+    let original = "fn a() { return 0; }\n";
+    std::fs::write(&path, original).unwrap();
+
+    let err = edit::EditTool::new()
+        .execute(
+            "1",
+            json!({
+                "path": path_s,
+                "old_string": "return 0;",
+                "new_string": "return 0;",
+            }),
+        )
+        .await
+        .expect_err("identical old_string and new_string must be rejected");
+    assert!(
+        err.contains("identical"),
+        "expected identical-strings diagnostic, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+    // The same no-op guard must hold with replace_all=true.
+    let err = edit::EditTool::new()
+        .execute(
+            "2",
+            json!({
+                "path": path_s,
+                "old_string": "return 0;",
+                "new_string": "return 0;",
+                "replace_all": true,
+            }),
+        )
+        .await
+        .expect_err("replace_all must not bypass the identical-strings no-op guard");
+    assert!(
+        err.contains("identical"),
+        "expected identical-strings diagnostic, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+/// The absent-match guard: a missing old_string is rejected without writing.
+#[tokio::test]
+async fn edit_rejects_absent_match_without_write() {
+    let dir = scratch_dir();
+    let path = dir.join("a.txt");
+    let path_s = path.to_string_lossy().to_string();
+    let original = "fn a() { return 0; }\n";
+    std::fs::write(&path, original).unwrap();
+
+    let err = edit::EditTool::new()
+        .execute(
+            "1",
+            json!({
+                "path": path_s,
+                "old_string": "return 42;",
+                "new_string": "return 1;",
+            }),
+        )
+        .await
+        .expect_err("a missing old_string must be rejected");
+    assert!(
+        err.contains("not found"),
+        "expected not-found diagnostic, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+/// The ambiguity guard: a repeated old_string is rejected without replace_all,
+/// so repeated code can never be silently edited at an arbitrary occurrence.
+#[tokio::test]
+async fn edit_rejects_ambiguous_match_without_replace_all() {
+    let dir = scratch_dir();
+    let path = dir.join("a.txt");
+    let path_s = path.to_string_lossy().to_string();
+    let original = "fn a() { return 0; }\nfn b() { return 0; }\n";
+    std::fs::write(&path, original).unwrap();
+
+    let err = edit::EditTool::new()
+        .execute(
+            "1",
+            json!({
+                "path": path_s,
+                "old_string": "return 0;",
+                "new_string": "return 1;",
+            }),
+        )
+        .await
+        .expect_err("a repeated old_string must be rejected without replace_all");
+    assert!(
+        err.contains("occurs 2 times"),
+        "expected occurrence-count diagnostic, got: {err}"
+    );
+    assert!(
+        err.contains("replace_all"),
+        "expected replace_all guidance, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+/// The replace_all branch: every repeated occurrence is replaced and the
+/// result reports the correct replacement count.
+#[tokio::test]
+async fn edit_replace_all_replaces_every_occurrence_and_reports_count() {
+    let dir = scratch_dir();
+    let path = dir.join("a.txt");
+    let path_s = path.to_string_lossy().to_string();
+    let original = "fn a() { return 0; }\nfn b() { return 0; }\nfn c() { return 0; }\n";
+    std::fs::write(&path, original).unwrap();
+
+    let res = edit::EditTool::new()
+        .execute(
+            "1",
+            json!({
+                "path": path_s,
+                "old_string": "return 0;",
+                "new_string": "return 1;",
+                "replace_all": true,
+            }),
+        )
+        .await
+        .unwrap();
+    let text = res.content[0].as_text().unwrap();
+    assert!(
+        text.contains("3 replacement(s)"),
+        "expected the correct replacement count, got: {text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "fn a() { return 1; }\nfn b() { return 1; }\nfn c() { return 1; }\n"
+    );
+}
+
 #[tokio::test]
 async fn ls_lists_dir() {
     let dir = scratch_dir();

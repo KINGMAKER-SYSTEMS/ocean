@@ -122,3 +122,4 @@ No child boundaries defined within `ocean-runtime/` at this time.
 ## PR completion note
 
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
+- EditTool guards are pinned by tempfile tests in `tests/tools_smoke.rs`: identical old/new (with and without `replace_all=true`), absent match, and ambiguous repeated match all reject with their exact diagnostic and leave file bytes unchanged; `replace_all=true` replaces every occurrence and reports the correct count.
