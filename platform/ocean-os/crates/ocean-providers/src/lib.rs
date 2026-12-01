@@ -6,8 +6,10 @@
 
 mod auth_file;
 mod native_claude;
+mod native_cli;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
+pub use native_cli::{native_cli_executable, native_cli_status, NativeCliStatus};
 
 use std::{
     collections::BTreeMap,
@@ -102,6 +104,10 @@ pub enum ProviderId {
     Glm,
     /// Google Generative AI (Gemini family; v1beta generativelanguage API).
     Google,
+    /// Grok subscription CLI; authentication remains CLI-owned.
+    Grok,
+    /// Cursor subscription CLI; authentication remains CLI-owned.
+    Cursor,
     OpenAiCompatible,
     Ollama,
     LlamaCpp,
@@ -122,6 +128,8 @@ impl ProviderId {
             Self::KimiCoding => "kimi-coding",
             Self::Glm => "glm",
             Self::Google => "google",
+            Self::Grok => "grok",
+            Self::Cursor => "cursor",
             Self::OpenAiCompatible => "openai-compatible",
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama-cpp",
@@ -156,13 +164,17 @@ impl ProviderId {
             // check must accept the same set — otherwise an operator who set
             // only GEMINI_API_KEY fails preflight ("missing credential") and
             // Gemini is silently unroutable even though the provider could auth.
+            Self::Grok | Self::Cursor => &[],
             Self::Google => &["OCEAN_GOOGLE_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"],
             Self::Ollama | Self::LlamaCpp | Self::Fake => &[],
         }
     }
 
     pub fn requires_credential(&self) -> bool {
-        !matches!(self, Self::Ollama | Self::LlamaCpp | Self::Fake)
+        !matches!(
+            self,
+            Self::Ollama | Self::LlamaCpp | Self::Grok | Self::Cursor | Self::Fake
+        )
     }
 }
 
@@ -323,22 +335,53 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     pub fn readiness(&self) -> ProviderReadiness {
-        let credential_present = self.credential.is_some();
-        let credential_source = self.credential.as_ref().map(|cred| cred.source.clone());
-        let credential_kind = self.credential.as_ref().map(|cred| cred.kind.clone());
-        let ok = credential_present || !self.selection.provider.requires_credential();
-        ProviderReadiness {
-            ok,
-            provider: self.selection.provider.clone(),
-            model: self.selection.model.clone(),
-            base_url_host: base_url_host(&self.selection.base_url),
-            credential_present,
-            credential_source,
-            credential_kind,
-            error: (!ok).then_some(ProviderConfigError::MissingCredential {
-                provider: self.selection.provider.as_str().to_string(),
-            }),
-        }
+        provider_readiness(
+            self,
+            native_cli::native_cli_status(&self.selection.provider),
+        )
+    }
+}
+
+fn provider_readiness(
+    config: &ProviderConfig,
+    native_status: NativeCliStatus,
+) -> ProviderReadiness {
+    let credential_present = config.credential.is_some();
+    let credential_source = config.credential.as_ref().map(|cred| cred.source.clone());
+    let credential_kind = config.credential.as_ref().map(|cred| cred.kind.clone());
+    let native = matches!(
+        config.selection.provider,
+        ProviderId::Grok | ProviderId::Cursor
+    );
+    let ok = if native {
+        native_status.is_ready()
+    } else {
+        credential_present || !config.selection.provider.requires_credential()
+    };
+    let error = if ok {
+        None
+    } else if native_status == NativeCliStatus::Unauthenticated {
+        Some(ProviderConfigError::NativeCliUnauthenticated {
+            provider: config.selection.provider.as_str().to_string(),
+        })
+    } else if native {
+        Some(ProviderConfigError::NativeCliUnavailable {
+            provider: config.selection.provider.as_str().to_string(),
+        })
+    } else {
+        Some(ProviderConfigError::MissingCredential {
+            provider: config.selection.provider.as_str().to_string(),
+        })
+    };
+    ProviderReadiness {
+        ok,
+        provider: config.selection.provider.clone(),
+        model: config.selection.model.clone(),
+        base_url_host: base_url_host(&config.selection.base_url),
+        credential_present,
+        credential_source,
+        credential_kind,
+        error,
     }
 }
 
@@ -374,6 +417,12 @@ pub enum ProviderConfigError {
     MissingCredential {
         provider: String,
     },
+    NativeCliUnavailable {
+        provider: String,
+    },
+    NativeCliUnauthenticated {
+        provider: String,
+    },
     InvalidAuthFile {
         path: String,
         message: String,
@@ -394,6 +443,12 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::MissingCredential { provider } => {
                 write!(f, "missing credential for provider {provider}")
+            }
+            Self::NativeCliUnavailable { provider } => {
+                write!(f, "native {provider} CLI executable is unavailable")
+            }
+            Self::NativeCliUnauthenticated { provider } => {
+                write!(f, "native {provider} CLI is not signed in")
             }
             Self::InvalidAuthFile { path, message } => {
                 write!(f, "invalid Ocean auth file {path}: {message}")
@@ -815,6 +870,10 @@ pub fn known_models() -> Vec<KnownModel> {
         label: label.to_string(),
     };
     vec![
+        // Safe local CLI discovery; no inference/entitlement claim.
+        m("grok-4.6", "grok", "Grok 4.6 (CLI)"),
+        m("grok-4.5", "grok", "Grok 4.5 (CLI)"),
+        m("auto", "cursor", "Cursor (CLI default)"),
         // The live DeepSeek API serves exactly these two (verified against
         // GET /models 2026-07-12). `deepseek-chat` / `deepseek-reasoner` were
         // advertised here until DeepSeek scheduled them for hard retirement on
@@ -928,6 +987,9 @@ pub struct ReadyModel {
 /// sends no effort parameter gets an empty list, which clients render as no
 /// effort control. `off` appears only where the encoder can turn thinking off.
 pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
+    if matches!(id, "auto" | "grok-4.6" | "grok-4.5") {
+        return &[];
+    }
     if matches!(
         id,
         "gpt-6-astra" | "gpt-6.1-sol" | "claude-fable-5-2" | "claude-fable-5-1" | "claude-opus-5-5"
@@ -994,7 +1056,13 @@ pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
                     probe.vars.remove("OCEAN_PROVIDER");
                     match resolve_provider_config(&probe) {
                         Ok(cfg) => {
-                            let r = cfg.readiness();
+                            let r = provider_readiness(
+                                &cfg,
+                                native_cli::native_cli_status_with(
+                                    &cfg.selection.provider,
+                                    &probe.vars,
+                                ),
+                            );
                             (r.ok, r.credential_source)
                         }
                         Err(_) => (false, None),
@@ -1047,7 +1115,11 @@ pub fn model_routes() -> Vec<ModelRoute> {
                 .iter()
                 .map(|s| (*s).into())
                 .collect(),
-            aliases: if model.provider == "deepseek" && model.id == DEEPSEEK_FLASH_MODEL {
+            aliases: if model.provider == "grok" && model.id == "grok-4.6" {
+                vec!["grok".into(), "grok-auto".into(), model.id.clone()]
+            } else if model.provider == "cursor" {
+                vec!["cursor".into(), "cursor-auto".into(), model.id.clone()]
+            } else if model.provider == "deepseek" && model.id == DEEPSEEK_FLASH_MODEL {
                 DEEPSEEK_FLASH_ALIASES
                     .iter()
                     .flat_map(|alias| [alias.to_string(), format!("deepseek/{alias}")])
@@ -1159,7 +1231,11 @@ pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
             route.ready = *readiness.entry(route.provider.clone()).or_insert_with(|| {
                 let mut probe = env.clone();
                 probe.vars.insert("OCEAN_MODEL".into(), route.id.clone());
-                resolve_provider_config(&probe).is_ok_and(|config| config.readiness().ok)
+                resolve_provider_config(&probe).is_ok_and(|config| {
+                    let status =
+                        native_cli::native_cli_status_with(&config.selection.provider, &probe.vars);
+                    provider_readiness(&config, status).ok
+                })
             });
             route
         })
@@ -1681,6 +1757,27 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             1_000_000,
             8_192,
         )),
+        "grok" | "grok-auto" | "grok-4.6" => Ok(model_selection(
+            ProviderId::Grok,
+            "grok-4.6",
+            "native-cli://grok",
+            200_000,
+            16_384,
+        )),
+        "grok-4.5" => Ok(model_selection(
+            ProviderId::Grok,
+            "grok-4.5",
+            "native-cli://grok",
+            200_000,
+            16_384,
+        )),
+        "auto" | "cursor" | "cursor-auto" => Ok(model_selection(
+            ProviderId::Cursor,
+            "auto",
+            "native-cli://cursor",
+            200_000,
+            16_384,
+        )),
         "fake" | "fake-ok" => Ok(model_selection(
             ProviderId::Fake,
             "fake-ok",
@@ -1947,6 +2044,20 @@ fn model_for_explicit_provider(
             GOOGLE_BASE_URL,
             1_000_000,
             8_192,
+        )),
+        "grok" => Ok(model_selection(
+            ProviderId::Grok,
+            model,
+            "native-cli://grok",
+            200_000,
+            16_384,
+        )),
+        "cursor" => Ok(model_selection(
+            ProviderId::Cursor,
+            model,
+            "native-cli://cursor",
+            200_000,
+            16_384,
         )),
         "openai-compatible" => {
             let base = env.get("OCEAN_OPENAI_BASE_URL").ok_or_else(|| {
@@ -3054,6 +3165,9 @@ mod tests {
         // arm is added to resolve_model_selection, add it here AND to
         // known_models() — this test is the tripwire that forces that.
         let routable_production_ids = [
+            "grok-4.6",
+            "grok-4.5",
+            "auto", // native CLI routes
             // `deepseek-chat` / `deepseek-reasoner` are absent for the same reason
             // the retired Claude 4-6/4-7 ids are: DeepSeek retires them 2026-07-24,
             // so they stay ROUTABLE as forward aliases onto v4-flash (pinned
@@ -3806,6 +3920,37 @@ mod tests {
             Some(CredentialOrigin::Env)
         );
     }
+    #[test]
+    fn native_cli_models_route_without_ocean_credentials() {
+        for (spec, provider, model) in [
+            ("grok", ProviderId::Grok, "grok-4.6"),
+            ("grok/grok-4.5", ProviderId::Grok, "grok-4.5"),
+            ("cursor", ProviderId::Cursor, "auto"),
+            ("cursor/auto", ProviderId::Cursor, "auto"),
+        ] {
+            let config = resolve_provider_config(&env(&[("OCEAN_MODEL", spec)])).unwrap();
+            assert_eq!(config.selection.provider, provider, "{spec}");
+            assert_eq!(config.selection.model, model, "{spec}");
+            assert_eq!(
+                config.selection.base_url,
+                format!("native-cli://{}", provider.as_str())
+            );
+            assert!(config.credential.is_none(), "CLI owns auth for {spec}");
+        }
+    }
+
+    #[test]
+    fn native_cli_catalog_is_qualified_and_model_accurate() {
+        let routes = model_routes();
+        for id in ["grok/grok-4.6", "grok/grok-4.5", "cursor/auto"] {
+            assert!(routes.iter().any(|route| route.id == id), "missing {id}");
+        }
+        assert_eq!(catalog_model("grok").unwrap().id, "grok-4.6");
+        assert_eq!(catalog_model("cursor").unwrap().id, "auto");
+        let models = known_models();
+        assert!(models.iter().any(|m| m.provider == "grok"));
+        assert!(models.iter().any(|m| m.provider == "cursor"));
+    }
 }
 
 #[cfg(test)]
@@ -3872,5 +4017,21 @@ mod profile_path_tests {
             Some(PathBuf::from(home).join(".config/ocean-rs"))
         );
         assert_eq!(config_dir_with(None, None, None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod native_readiness_tests {
+    use super::*;
+    #[test]
+    fn native_cli_not_signed_in_is_explicit() {
+        for spec in ["grok/grok-4.6", "cursor/auto"] {
+            let mut env = ProviderEnv::default();
+            env.vars.insert("OCEAN_MODEL".into(), spec.into());
+            let cfg = resolve_provider_config(&env).unwrap();
+            let status = provider_readiness(&cfg, NativeCliStatus::Unauthenticated);
+            assert!(!status.ok);
+            assert!(status.error.unwrap().to_string().contains("not signed in"));
+        }
     }
 }

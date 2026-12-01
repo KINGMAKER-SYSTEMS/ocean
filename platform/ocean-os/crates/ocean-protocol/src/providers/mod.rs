@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod codex;
 pub mod google;
+pub mod native_cli;
 pub mod openai;
 
 use async_trait::async_trait;
