@@ -290,7 +290,7 @@ struct OpenIdConfiguration {
     jwks_uri: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Debug)]
 struct ChatGptIdClaims {
     iss: String,
     sub: String,
@@ -307,16 +307,16 @@ async fn verify_chatgpt_id_token(
     client_id: &str,
     expected_nonce: &str,
 ) -> Result<ChatGptIdClaims> {
-    use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
-    const ISSUER: &str = "https://auth.openai.com";
     let discovery: OpenIdConfiguration = client
-        .get(format!("{ISSUER}/.well-known/openid-configuration"))
+        .get(format!(
+            "{CHATGPT_ID_TOKEN_ISSUER}/.well-known/openid-configuration"
+        ))
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    if discovery.issuer != ISSUER {
+    if discovery.issuer != CHATGPT_ID_TOKEN_ISSUER {
         bail!("ChatGPT identity issuer did not match the expected issuer");
     }
     let jwks_url = reqwest::Url::parse(&discovery.jwks_uri)?;
@@ -330,6 +330,28 @@ async fn verify_chatgpt_id_token(
         .error_for_status()?
         .json()
         .await?;
+    verify_chatgpt_id_token_with_jwks(&jwks, id_token, client_id, expected_nonce)
+}
+
+/// Trusted issuer for Sign in with ChatGPT ID tokens.
+const CHATGPT_ID_TOKEN_ISSUER: &str = "https://auth.openai.com";
+
+/// Verify a Sign in with ChatGPT ID token against a supplied key set.
+///
+/// Production discovery and trust policy stay in [`verify_chatgpt_id_token`]:
+/// it fetches the key set from the trusted issuer over an approved HTTPS
+/// origin. This seam owns only the token checks themselves — signature,
+/// algorithm and key id, issuer, audience, nonce, subject and expiry — so
+/// tests can drive them with locally signed fixture tokens and a fixture key
+/// set. It must stay exactly as strict as the production trust policy.
+pub(crate) fn verify_chatgpt_id_token_with_jwks(
+    jwks: &jsonwebtoken::jwk::JwkSet,
+    id_token: &str,
+    client_id: &str,
+    expected_nonce: &str,
+) -> Result<ChatGptIdClaims> {
+    use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+    let issuer = CHATGPT_ID_TOKEN_ISSUER;
     let header = decode_header(id_token)?;
     if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
         bail!("ChatGPT identity token used an unsupported signing algorithm");
@@ -343,10 +365,10 @@ async fn verify_chatgpt_id_token(
         .ok_or_else(|| anyhow!("ChatGPT identity signing key was not found"))?;
     let key = DecodingKey::from_jwk(jwk)?;
     let mut validation = Validation::new(header.alg);
-    validation.set_issuer(&[ISSUER]);
+    validation.set_issuer(&[issuer]);
     validation.set_audience(&[client_id]);
     let token = decode::<ChatGptIdClaims>(id_token, &key, &validation)?;
-    if token.claims.iss != ISSUER
+    if token.claims.iss != issuer
         || token.claims.nonce != expected_nonce
         || token.claims.sub.trim().is_empty()
         || token.claims.exp <= now_millis().max(0) as usize / 1000
@@ -589,11 +611,13 @@ pub(crate) fn build_block(provider: OAuthProvider, token: &ExchangedToken) -> se
 mod tests {
     use super::{
         build_authorize_url, build_block, build_chatgpt_authorize_url, check_exchange_status,
-        consts, decode_jwt_payload, extract_account_id, ExchangedToken, CHATGPT_PLAN, CODEX,
+        consts, decode_jwt_payload, extract_account_id, verify_chatgpt_id_token_with_jwks,
+        ChatGptIdClaims, ExchangedToken, Result, CHATGPT_PLAN, CODEX,
     };
     use crate::util::query_get;
     use crate::OAuthProvider;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use jsonwebtoken::jwk::JwkSet;
     use serde_json::{json, Value};
 
     fn query_of(url: &str) -> &str {
@@ -924,5 +948,234 @@ mod tests {
             let blk = build_block(OAuthProvider::Claude, &token("a", expires, None));
             assert_eq!(blk["expires"], json!(expires), "expires not passed through");
         }
+    }
+
+    // ---- ChatGPT ID-token verification ------------------------------------
+    //
+    // Locally signed fixtures: no credentials, no network, no provider access.
+    // Two pre-generated ES256 (P-256) private keys in PKCS#8 DER. `SIGNING_KEY_DER`
+    // publishes the `kid="signing-key"` entry of the fixture JWKS; `OTHER_KEY_DER`
+    // never appears in it, so tokens it signs fail signature verification with
+    // a present kid.
+
+    /// ES256 private key (PKCS#8 DER, prime256v1). Test fixture only — never
+    /// used anywhere outside this module.
+    const SIGNING_KEY_DER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglLw2zstg-UHtlALCE5Dnp-ifIqEJa8K5t1afCmhK5yihRANCAATSyzQFfPe2lg9PV2zQSPmV2JMtrVx3UDVm-K5YfxZYR0pH-ynian71UsSrkpRHyQ34-6hF-DA8h7iu9WT9bHnE";
+    /// A second ES256 private key (PKCS#8 DER), not published in the JWKS.
+    const OTHER_KEY_DER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYBybZGGTCWi63C95jrxMjwT3Ym8FbaI9d3dcB4rvWQihRANCAATFbC1y0Ucvu9Vh0Ffr52ap2JrD6Bej_ndoRoX4xY2-YB6E7DBxMTbJjzHBqOrSkCPPuNPnucwD9nAVVsnucjWX";
+
+    const KID: &str = "signing-key";
+    const CLIENT_ID: &str = "app_local_test_client";
+    const ISSUER: &str = "https://auth.openai.com";
+    const NONCE: &str = "nonce-1234567890abcdef";
+
+    fn now_secs() -> i64 {
+        crate::util::now_millis().max(0) / 1000
+    }
+
+    /// Fixture key set: one ES256 public JWK with `kid = "signing-key"`.
+    fn fixture_jwks() -> JwkSet {
+        let encoding_key =
+            jsonwebtoken::EncodingKey::from_ec_der(&decode_fixture_b64(SIGNING_KEY_DER));
+        let mut jwk =
+            jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, jsonwebtoken::Algorithm::ES256)
+                .expect("fixture JWK derives from the fixture key");
+        jwk.common.key_id = Some(KID.to_string());
+        JwkSet { keys: vec![jwk] }
+    }
+
+    fn decode_fixture_b64(input: &str) -> Vec<u8> {
+        URL_SAFE_NO_PAD
+            .decode(input)
+            .expect("fixture key bytes decode")
+    }
+
+    /// Sign fixture claims with the given key and return the compact JWT.
+    fn sign_fixture(claims: &Value, key_der: &str, kid: &str) -> String {
+        let key = jsonwebtoken::EncodingKey::from_ec_der(&decode_fixture_b64(key_der));
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        header.kid = Some(kid.to_string());
+        jsonwebtoken::encode(&header, claims, &key).expect("fixture token signs")
+    }
+
+    /// Well-formed claims for one successful verification, as raw JSON.
+    fn claims_json(iss: &str, sub: &str, aud: Value, exp: i64, nonce: &str) -> Value {
+        json!({
+            "iss": iss,
+            "sub": sub,
+            "aud": aud,
+            "exp": exp,
+            "nonce": nonce,
+            "email": "fixture@example.test",
+        })
+    }
+
+    /// A valid token: current expiry, matching issuer/audience/nonce/subject.
+    fn valid_claims() -> Value {
+        claims_json(
+            ISSUER,
+            "user|local-fixture",
+            json!(CLIENT_ID),
+            now_secs() + 600,
+            NONCE,
+        )
+    }
+
+    fn verify(jwks: &JwkSet, token: &str) -> Result<ChatGptIdClaims> {
+        verify_chatgpt_id_token_with_jwks(jwks, token, CLIENT_ID, NONCE)
+    }
+
+    #[test]
+    fn chatgpt_id_token_valid_string_audience_is_accepted() {
+        let claims = verify(&fixture_jwks(), &sign_fixture(&valid_claims(), SIGNING_KEY_DER, KID))
+            .expect("valid token verifies");
+        assert_eq!(claims.iss, ISSUER);
+        assert_eq!(claims.sub, "user|local-fixture");
+        assert_eq!(claims.email.as_deref(), Some("fixture@example.test"));
+    }
+
+    #[test]
+    fn chatgpt_id_token_valid_array_audience_is_accepted() {
+        let claims = claims_json(
+            ISSUER,
+            "user|local-fixture",
+            json!(["https://api.openai.com/v1", CLIENT_ID]),
+            now_secs() + 600,
+            NONCE,
+        );
+        verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect("array audience containing the client verifies");
+    }
+
+    #[test]
+    fn chatgpt_id_token_array_audience_without_client_is_rejected() {
+        let claims = claims_json(
+            ISSUER,
+            "user|local-fixture",
+            json!(["https://api.openai.com/v1", "other-client"]),
+            now_secs() + 600,
+            NONCE,
+        );
+        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("audience must contain the issued client");
+        assert!(
+            err.to_string().contains("audience"),
+            "expected an audience rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_wrong_nonce_is_rejected() {
+        let mut claims = valid_claims();
+        claims["nonce"] = json!("a-completely-different-nonce");
+        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("nonce mismatch must fail");
+        assert!(
+            err.to_string().contains("did not match this sign-in"),
+            "expected the claims-mismatch rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_wrong_issuer_is_rejected() {
+        let mut claims = valid_claims();
+        claims["iss"] = json!("https://evil.example.test");
+        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("issuer mismatch must fail");
+        // jsonwebtoken's Validation rejects the issuer first; the crate-level
+        // redundant check would also catch it. Either way it must be an error.
+        assert!(
+            err.to_string().contains("InvalidIssuer")
+                || err.to_string().contains("claims did not match"),
+            "expected an issuer rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_wrong_audience_is_rejected() {
+        let mut claims = valid_claims();
+        claims["aud"] = json!("app_someone_else");
+        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("audience mismatch must fail");
+        assert!(
+            err.to_string().contains("InvalidAudience")
+                || err.to_string().contains("did not match the issued client"),
+            "expected an audience rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_empty_subject_is_rejected() {
+        let claims = claims_json(ISSUER, "", json!(CLIENT_ID), now_secs() + 600, NONCE);
+        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("empty subject must fail");
+        assert!(
+            err.to_string().contains("claims did not match"),
+            "expected the claims-mismatch rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_whitespace_subject_is_rejected() {
+        let claims = claims_json(ISSUER, "   ", json!(CLIENT_ID), now_secs() + 600, NONCE);
+        verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("whitespace-only subject must fail");
+    }
+
+    #[test]
+    fn chatgpt_id_token_expired_token_is_rejected() {
+        let claims = claims_json(
+            ISSUER,
+            "user|local-fixture",
+            json!(CLIENT_ID),
+            now_secs() - 3600,
+            NONCE,
+        );
+        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
+            .expect_err("expired token must fail");
+        assert!(
+            err.to_string().contains("ExpiredSignature"),
+            "expected an expiry rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_unknown_kid_is_rejected() {
+        let token = sign_fixture(&valid_claims(), SIGNING_KEY_DER, "kid-not-in-jwks");
+        let err = verify(&fixture_jwks(), &token)
+            .expect_err("unknown key id must fail before any signature check");
+        assert!(
+            err.to_string().contains("signing key was not found"),
+            "expected the unknown-kid rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_invalid_signature_is_rejected() {
+        // Signed by a key that is not in the JWKS, but carrying the present kid.
+        let token = sign_fixture(&valid_claims(), OTHER_KEY_DER, KID);
+        let err = verify(&fixture_jwks(), &token)
+            .expect_err("signature from a different key must fail");
+        assert!(
+            err.to_string().contains("InvalidSignature"),
+            "expected a signature rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn chatgpt_id_token_unsupported_algorithm_is_rejected() {
+        // HS256 with the same kid: the algorithm gate must fire before the
+        // symmetric key is even tried against the EC JWK.
+        let secret = b"fixture-hmac-secret-not-a-credential";
+        let key = jsonwebtoken::EncodingKey::from_secret(secret);
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        header.kid = Some(KID.to_string());
+        let token = jsonwebtoken::encode(&header, &valid_claims(), &key).unwrap();
+        let err = verify(&fixture_jwks(), &token)
+            .expect_err("HS256 must be rejected by the algorithm allow-list");
+        assert!(
+            err.to_string().contains("unsupported signing algorithm"),
+            "expected the algorithm rejection, got: {err}"
+        );
     }
 }
