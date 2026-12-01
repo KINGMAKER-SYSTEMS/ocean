@@ -1,0 +1,50 @@
+# Multiplayer Phase 1 acceptance and rehearsal
+
+Run the offline component rehearsal from the repository root:
+
+```sh
+platform/ocean-os/docs/multiplayer-phase1-rehearsal.sh
+```
+
+It exercises fake-peer ordered replication after a lost response, fake-peer
+factory placement and uncertain delivery, and the CI gate and a disposable Git
+remote with lease rejection. It does not start two daemons or prove real
+network identity, provisioning, a harness run, or a canary merge.
+
+## Two-node acceptance procedure
+
+A complete two-person run is **blocked** until replica room operations and
+submissions and authenticated cross-node factory execution are wired. Do not
+interpret a successful rehearsal or an imported transcript as acceptance. The
+actual run must use two independently controlled nodes, two enrolled people,
+and a throwaway canary repository; it must not use a reverse proxy or Tailscale
+Serve, which would obscure the caller's socket identity.
+
+Once the missing paths are implemented:
+
+1. Build the candidate daemon from this checkout on both machines. Use separate
+   test configuration and databases, and bind the room-only listener on each
+   node's own Tailscale IP with `OCEAN_ROOM_BIND`. Keep the general listener on
+   loopback. Do not replace or restart an installed daemon.
+2. Create a disposable room on A, explicitly enroll both node/user/member
+   bindings on A, and add both people to its roster. Configure A as the ordering
+   node in its `room-replicas.toml`; on B configure the room key, A's node key,
+   and A's literal Tailscale address and room listener port. Configure equivalent
+   explicit enrollment on B. Check that B identifies A through Tailscale and
+   imports the roster and ordered transcript.
+3. Send one unique message as each person from their respective nodes. Confirm
+   both clients show the same ordered messages, and that an unenrolled node
+   cannot read or write. Revoke B and verify reads and writes fail immediately,
+   including after disconnection and restart; readmit explicitly before continuing.
+4. Configure a disposable permitted repository and harness capacity on B. Have
+   A submit one job that can only be placed on B, then confirm the assigned node,
+   single execution, result and matching board event on both nodes. Repeat with B
+   as submitter. Preserve the uncertain state if a response is lost; do not replay.
+5. For the canary, confirm all required checks succeeded on the observed head and
+   the base policy enforces those checks without allowing the factory credential
+   to bypass protections. Confirm the expected-old-base lease rejects a concurrent
+   base update and that only the tested fast-forward commits land. Record both
+   observed object IDs, required checks, resulting ref and actual job receipts.
+
+No command currently proves all these steps. Configuration alone does not grant
+membership or prove freshness, cross-node dispatch, or safe merge authority.

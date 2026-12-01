@@ -104,6 +104,87 @@ impl SqliteRoomStore {
             .map(|(node, role)| (node, role == "ordering")))
     }
 
+    /// Return room metadata, roster and transcript from one authoritative SQLite
+    /// snapshot. Membership and ordering role are checked in that same snapshot,
+    /// so another connection cannot revoke a member between the check and read.
+    pub fn authorized_replication_snapshot(
+        &mut self,
+        room: &RoomKey,
+        member: &str,
+        after: Option<u64>,
+    ) -> Result<(String, Vec<RoomParticipant>, TranscriptPage)> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let name: Option<String> = tx
+            .query_row(
+                "SELECT r.name FROM rooms r JOIN room_replication p ON p.room_id=r.id \
+             JOIN participants m ON m.room_id=r.id AND m.id=?2 AND m.kind='human' \
+             WHERE r.id=?1 AND r.closed_at IS NULL AND p.local_role='ordering'",
+                params![room.as_str(), member],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let name =
+            name.ok_or_else(|| RoomStoreError::Encode("replication access denied".into()))?;
+        let roster = self.load_participants(room)?;
+        let page = self.load_transcript_page(room, after, 128)?;
+        tx.commit()?;
+        Ok((name, roster, page))
+    }
+
+    /// Replace the replica's human roster with a snapshot supplied by the
+    /// authenticated ordering node. The caller must authenticate the transport;
+    /// this persisted snapshot alone never grants fresh read authority.
+    pub fn apply_replica_roster(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        roster: &[RoomParticipant],
+    ) -> Result<()> {
+        let humans: Vec<_> = roster
+            .iter()
+            .filter(|p| p.kind == RoomParticipantKind::Human)
+            .collect();
+        let mut ids = std::collections::HashSet::new();
+        if humans.len() > 128
+            || humans.iter().any(|p| {
+                p.id.trim().is_empty()
+                    || p.id.trim() != p.id
+                    || p.display_name.trim().is_empty()
+                    || !ids.insert(&p.id)
+            })
+        {
+            return Err(RoomStoreError::Encode("invalid replica roster".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let configured: Option<(String, String)> = tx
+            .query_row(
+                "SELECT ordering_node,local_role FROM room_replication WHERE room_id=?1",
+                [room.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if configured.as_ref().map(|(n, r)| (n.as_str(), r.as_str()))
+            != Some((ordering_node, "replica"))
+            || !Self::room_is_open_on(&tx, room)?
+        {
+            return Err(RoomStoreError::Encode(
+                "unexpected room ordering node".into(),
+            ));
+        }
+        tx.execute(
+            "DELETE FROM participants WHERE room_id=?1 AND kind='human'",
+            [room.as_str()],
+        )?;
+        for (position, p) in humans.iter().enumerate() {
+            tx.execute("INSERT INTO participants(room_id,id,kind,display_name,position) VALUES(?1,?2,'human',?3,?4)",
+                params![room.as_str(),p.id,p.display_name,position as i64])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Provision a new empty replica from trusted local configuration. The
     /// roster is a bootstrap snapshot; transcript rows still arrive in order.
     /// No existing room or local authority can be overwritten.
@@ -515,6 +596,52 @@ mod tests {
         assert_eq!(next.seq, first.seq + 1);
         assert!(store
             .configure_room_replication(&room, "another-node", true)
+            .is_err());
+    }
+
+    #[test]
+    fn snapshot_checks_current_membership_and_replica_roster_replaces_revoked_humans() {
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let mut owner = SqliteRoomStore::open_in_memory().unwrap();
+        let mut replica = SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        let roster: Vec<_> = ["alice", "bob"]
+            .into_iter()
+            .map(|id| RoomParticipant {
+                id: id.into(),
+                kind: RoomParticipantKind::Human,
+                display_name: id.into(),
+            })
+            .collect();
+        for p in &roster {
+            owner.add_participant(&room, p.clone(), now).unwrap();
+        }
+        owner
+            .configure_room_replication(&room, "owner", true)
+            .unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "owner", &roster, now)
+            .unwrap();
+        owner.remove_participant(&room, "bob", now).unwrap();
+        assert!(owner
+            .authorized_replication_snapshot(&room, "bob", None)
+            .is_err());
+        let (_, fresh, _) = owner
+            .authorized_replication_snapshot(&room, "alice", None)
+            .unwrap();
+        assert!(replica
+            .apply_replica_roster(&room, "wrong", &fresh)
+            .is_err());
+        replica
+            .apply_replica_roster(&room, "owner", &fresh)
+            .unwrap();
+        assert_eq!(
+            replica.room_participants(&room).unwrap(),
+            vec![roster[0].clone()]
+        );
+        assert!(replica
+            .enqueue_replica_message(&room, "node-b", "bob", "event", "work")
             .is_err());
     }
 

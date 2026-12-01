@@ -50,6 +50,7 @@ This child contract governs current architecture, operations, cross-repository r
   its implementation-status note distinguishes completed primitives from the
   missing host, transport, execution, and live acceptance evidence. Do not
   treat the design or partial code as proof of a working two-node room.
+- `MULTIPLAYER_OCEAN_ACCEPTANCE.md` and `multiplayer-phase1-rehearsal.sh` distinguish the fake-peer component rehearsal from the blocked two-node acceptance run.
 
 ## Proposed A3b amendment boundary
 

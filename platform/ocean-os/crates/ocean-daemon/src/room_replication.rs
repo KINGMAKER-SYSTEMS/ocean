@@ -10,7 +10,6 @@ use axum::{
     Extension, Json,
 };
 use ocean_core::RoomKey;
-use ocean_store::RoomStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -63,30 +62,13 @@ pub(crate) async fn transcript(
 ) -> (StatusCode, Json<Value>) {
     let room = RoomKey::new(key);
     let result = with_rooms(&state, |store| {
-        if !store
-            .room_participants(&room)?
-            .iter()
-            .any(|p| p.id == peer.member_id && p.kind == ocean_core::RoomParticipantKind::Human)
-        {
-            return Err(ocean_store::RoomStoreError::Encode(
-                "not a room member".into(),
-            ));
-        }
-        if !store
-            .room_replication_config(&room)?
-            .is_some_and(|(_, ordering)| ordering)
-        {
-            return Err(ocean_store::RoomStoreError::Encode(
-                "not room ordering node".into(),
-            ));
-        }
-        store.transcript_page(&room, page.after_seq, Some(128))
+        store.authorized_replication_snapshot(&room, &peer.member_id, page.after_seq)
     });
     match result {
-        Ok(p) => (
+        Ok((name, roster, p)) => (
             StatusCode::OK,
             Json(
-                json!({"ok":true,"messages":p.messages,"next_seq":p.next_seq,"has_more":p.has_more}),
+                json!({"ok":true,"name":name,"roster":roster,"messages":p.messages,"next_seq":p.next_seq,"has_more":p.has_more}),
             ),
         ),
         Err(_) => (
@@ -100,6 +82,7 @@ pub(crate) async fn transcript(
 mod tests {
     use super::*;
     use ocean_core::{RoomParticipant, RoomParticipantKind};
+    use ocean_store::RoomStore;
 
     #[tokio::test]
     async fn ordering_node_retries_one_message_and_rechecks_membership() {
@@ -201,11 +184,13 @@ pub(crate) trait OrderingTransport: Send + Sync {
         event_id: &str,
         body: &str,
     ) -> anyhow::Result<ocean_core::RoomMessage>;
-    async fn fetch(
-        &self,
-        room: &str,
-        after: Option<u64>,
-    ) -> anyhow::Result<Vec<ocean_core::RoomMessage>>;
+    async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage>;
+}
+
+pub(crate) struct ReplicaPage {
+    pub name: String,
+    pub roster: Vec<ocean_core::RoomParticipant>,
+    pub messages: Vec<ocean_core::RoomMessage>,
 }
 
 /// One bounded retry step. Lost responses are safe: ordering-node submission
@@ -241,7 +226,11 @@ pub(crate) async fn synchronize_once(
             if after.is_some_and(|seq| seq >= accepted.seq) {
                 break;
             }
-            let messages = transport.fetch(room.as_str(), after).await?;
+            let page = transport.fetch(room.as_str(), after).await?;
+            crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                store.apply_replica_roster(room, ordering_node, &page.roster)
+            })?;
+            let messages = page.messages;
             if messages.is_empty() {
                 break;
             }
@@ -263,7 +252,11 @@ pub(crate) async fn synchronize_once(
         let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
             store.room_latest_durable_seq(room)
         })?;
-        let messages = transport.fetch(room.as_str(), after).await?;
+        let page = transport.fetch(room.as_str(), after).await?;
+        crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+            store.apply_replica_roster(room, ordering_node, &page.roster)
+        })?;
+        let messages = page.messages;
         if messages.is_empty() {
             break;
         }
@@ -316,6 +309,31 @@ impl TailnetHttpTransport {
             .build()?)
     }
 }
+// Bound network memory even when the server omits Content-Length or lies about
+// it. Larger legacy transcript pages fail closed instead of exhausting the
+// replica; they require an operator-visible recovery path.
+const MAX_REPLICATION_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+async fn bounded_json<T: serde::de::DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<T> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        anyhow::bail!("replication response exceeds size limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            anyhow::bail!("replication response exceeds size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
 #[async_trait::async_trait]
 impl OrderingTransport for TailnetHttpTransport {
     async fn send(
@@ -330,27 +348,24 @@ impl OrderingTransport for TailnetHttpTransport {
             message: ocean_core::RoomMessage,
         }
         let url = self.endpoint(room, "submit").await?;
-        let response: Reply = Self::client()?
+        let response = Self::client()?
             .post(url)
             .json(&json!({"event_id":event_id,"body":body}))
             .send()
             .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .error_for_status()?;
+        let response: Reply = bounded_json(response, MAX_REPLICATION_RESPONSE_BYTES).await?;
         if !response.ok {
             anyhow::bail!("ordering node rejected submission");
         }
         Ok(response.message)
     }
-    async fn fetch(
-        &self,
-        room: &str,
-        after: Option<u64>,
-    ) -> anyhow::Result<Vec<ocean_core::RoomMessage>> {
+    async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage> {
         #[derive(Deserialize)]
         struct Reply {
             ok: bool,
+            name: String,
+            roster: Vec<ocean_core::RoomParticipant>,
             messages: Vec<ocean_core::RoomMessage>,
         }
         let url = self.endpoint(room, "transcript").await?;
@@ -358,11 +373,157 @@ impl OrderingTransport for TailnetHttpTransport {
         if let Some(seq) = after {
             request = request.query(&[("after_seq", seq)]);
         }
-        let response: Reply = request.send().await?.error_for_status()?.json().await?;
+        let response = request.send().await?.error_for_status()?;
+        let response: Reply = bounded_json(response, MAX_REPLICATION_RESPONSE_BYTES).await?;
         if !response.ok || response.messages.len() > 128 {
             anyhow::bail!("invalid ordering transcript page");
         }
-        Ok(response.messages)
+        Ok(ReplicaPage {
+            name: response.name,
+            roster: response.roster,
+            messages: response.messages,
+        })
+    }
+}
+
+/// Explicit local configuration only; the remote peer never chooses a room or
+/// a trusted ordering key on this daemon. Revoked/unavailable peers fail closed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplicaConfig {
+    #[serde(default)]
+    ordering_rooms: Vec<String>,
+    #[serde(default)]
+    rooms: Vec<ReplicaTarget>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplicaTarget {
+    key: String,
+    ordering_node: String,
+    address: std::net::SocketAddr,
+}
+
+pub(crate) fn start_replica_sync(
+    config_dir: &std::path::Path,
+    rooms: crate::persistent_rooms::RoomStoreHandle,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let path = config_dir.join("room-replicas.toml");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(config) = toml::from_str::<ReplicaConfig>(&raw) else {
+        tracing::error!("invalid room replica configuration; synchronization disabled");
+        return;
+    };
+    let mut configured_rooms = std::collections::HashSet::new();
+    if config.ordering_rooms.len() + config.rooms.len() > 128
+        || config
+            .ordering_rooms
+            .iter()
+            .any(|key| !configured_rooms.insert(key.as_str()))
+        || config
+            .rooms
+            .iter()
+            .any(|target| !configured_rooms.insert(target.key.as_str()))
+    {
+        tracing::error!("duplicate or excessive room replica targets; synchronization disabled");
+        return;
+    }
+    for key in config.ordering_rooms {
+        if key.trim().is_empty() || key.trim() != key {
+            tracing::error!("invalid ordering room; configuration ignored");
+            continue;
+        }
+        let rooms = rooms.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let provider = crate::tailnet::TailscaleLocalApi::from_config();
+            use crate::tailnet::PeerProvider as _;
+            let room = RoomKey::new(key);
+            loop {
+                let configured = async {
+                    let local = provider.identify("127.0.0.1:0".parse()?).await?;
+                    crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+                        store.configure_room_replication(&room, &local.node_key, true)
+                    })?;
+                    anyhow::Ok(())
+                }
+                .await;
+                if configured.is_ok() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            }
+        });
+    }
+    for target in config.rooms {
+        if target.key.trim().is_empty()
+            || target.key.trim() != target.key
+            || !target.ordering_node.starts_with("nodekey:")
+        {
+            tracing::error!("invalid room replica target; synchronization disabled");
+            continue;
+        }
+        let rooms = rooms.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let provider: std::sync::Arc<dyn crate::tailnet::PeerProvider> =
+                std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::from_config());
+            let transport = TailnetHttpTransport {
+                address: target.address,
+                ordering_node: target.ordering_node.clone(),
+                provider: provider.clone(),
+            };
+            let room = RoomKey::new(&target.key);
+            loop {
+                let step = async {
+                    let local = provider.identify("127.0.0.1:0".parse()?).await?;
+                    if local.node_key == target.ordering_node {
+                        anyhow::bail!("self ordering peer");
+                    }
+                    // This fetch proves membership at the ordering node before
+                    // any bootstrap and cannot follow redirects or proxies.
+                    let page = transport.fetch(room.as_str(), None).await?;
+                    let humans: Vec<_> = page
+                        .roster
+                        .into_iter()
+                        .filter(|p| p.kind == ocean_core::RoomParticipantKind::Human)
+                        .collect();
+                    crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+                        if store.room_replication_config(&room)?.is_none() {
+                            store.provision_room_replica(
+                                &room,
+                                &page.name,
+                                &target.ordering_node,
+                                &humans,
+                                chrono::Utc::now(),
+                            )?;
+                        }
+                        Ok::<(), ocean_store::RoomStoreError>(())
+                    })?;
+                    synchronize_once(
+                        &rooms,
+                        &room,
+                        &local.node_key,
+                        &target.ordering_node,
+                        &transport,
+                    )
+                    .await
+                };
+                if step.await.is_err() {
+                    tracing::warn!(room = %room.as_str(), "room replica synchronization failed");
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            }
+        });
     }
 }
 
@@ -370,6 +531,7 @@ impl OrderingTransport for TailnetHttpTransport {
 mod sync_tests {
     use super::*;
     use ocean_core::{RoomMessage, RoomParticipant, RoomParticipantKind};
+    use ocean_store::RoomStore;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -400,14 +562,56 @@ mod sync_tests {
             }
             Ok(msg)
         }
-        async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<Vec<RoomMessage>> {
-            Ok(self
-                .owner
-                .lock()
-                .unwrap()
-                .transcript_page(&RoomKey::new(room), after, Some(128))?
-                .messages)
+        async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage> {
+            let mut owner = self.owner.lock().unwrap();
+            let (name, roster, page) =
+                owner.authorized_replication_snapshot(&RoomKey::new(room), "bob", after)?;
+            Ok(ReplicaPage {
+                name,
+                roster,
+                messages: page.messages,
+            })
         }
+    }
+    #[tokio::test]
+    async fn replication_reply_size_limit_covers_content_length_and_chunked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn response(raw: &'static str) -> reqwest::Response {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                let _ = socket.read(&mut request).await;
+                socket.write_all(raw.as_bytes()).await.unwrap();
+            });
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .unwrap()
+        }
+        let normal =
+            response("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"x\":1}")
+                .await;
+        let value: Value = bounded_json(normal, 16).await.unwrap();
+        assert_eq!(value["x"], 1);
+        let large =
+            response("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").await;
+        assert!(bounded_json::<Value>(large, 16)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("size limit"));
+        let chunked = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n9\r\n123456789\r\n0\r\n\r\n").await;
+        assert!(bounded_json::<Value>(chunked, 16)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("size limit"));
     }
     #[tokio::test]
     async fn response_loss_retries_without_duplicate_and_replica_imports_ordered_log() {
@@ -469,6 +673,50 @@ mod sync_tests {
         assert_eq!(
             owner.lock().unwrap().transcript(&room, None).unwrap().len(),
             2
+        );
+        let alice = RoomParticipant {
+            id: "alice".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Alice".into(),
+        };
+        owner
+            .lock()
+            .unwrap()
+            .add_participant(&room, alice, now)
+            .unwrap();
+        synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+            .await
+            .unwrap();
+        assert_eq!(
+            replica
+                .lock()
+                .unwrap()
+                .room_participants(&room)
+                .unwrap()
+                .len(),
+            2
+        );
+        owner
+            .lock()
+            .unwrap()
+            .remove_participant(&room, "alice", now)
+            .unwrap();
+        synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+            .await
+            .unwrap();
+        assert_eq!(
+            replica.lock().unwrap().room_participants(&room).unwrap(),
+            roster
+        );
+        owner
+            .lock()
+            .unwrap()
+            .remove_participant(&room, "bob", now)
+            .unwrap();
+        assert!(
+            synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+                .await
+                .is_err()
         );
     }
 }

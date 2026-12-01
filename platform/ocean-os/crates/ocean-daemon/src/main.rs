@@ -119,6 +119,7 @@ mod extension_service;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "extension_service_unsupported.rs"]
 mod extension_service_unsupported_test;
+mod factory;
 /// Home-sandboxed directory listing and capped file-read HTTP policy.
 mod filesystem;
 /// Public, read-only GitHub projection for registered project origins.
@@ -773,12 +774,13 @@ async fn refuse_local_room_listener_source(
 /// The public Room surface includes host-local paths and legacy operator
 /// controls. Expose only the collaboration wire on a remote listener.
 fn remote_room_route_allowed(method: &axum::http::Method, path: &str) -> bool {
-    // Legacy transcript/board handlers do not bind roster authorization to
-    // their read transaction, so they can race a revocation. The replication
-    // writer does recheck the caller inside its immediate transaction.
+    // Only replication reads bind membership and data to one SQLite snapshot.
+    // Legacy handlers still need transactional authorization.
     matches!(
         (method.as_str(), path),
         ("POST", "/v1/rooms/persistent/{key}/replication/submit")
+            | ("POST", "/v1/rooms/persistent/{key}/work")
+            | ("GET", "/v1/rooms/persistent/{key}/replication/transcript")
     )
 }
 
@@ -1534,6 +1536,11 @@ async fn main() -> anyhow::Result<()> {
     // `with_graceful_shutdown` actually complete instead of hanging forever.
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
+    room_replication::start_replica_sync(
+        state.runtime.config_dir(),
+        state.rooms.clone(),
+        state.shutdown.clone(),
+    );
     let room_auth = tailnet::RoomAuth::from_config(state.runtime.config_dir(), state.rooms.clone());
     let room_service = match (room_config, room_hosts) {
         (Some((room_addr, sources)), Some(hosts)) => {
@@ -1947,6 +1954,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/rooms/persistent/{key}/transcript",
         "GET /v1/rooms/persistent/{key}/replication/transcript",
         "POST /v1/rooms/persistent/{key}/replication/submit",
+        "POST /v1/rooms/persistent/{key}/work",
         "GET /v1/rooms/persistent/{key}/board",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "GET /v1/rooms/persistent/{key}/artifacts",
@@ -3467,6 +3475,7 @@ fn room_routes() -> Router<AppState> {
             "/v1/rooms/persistent/{key}/replication/submit",
             post(room_replication::submit),
         )
+        .route("/v1/rooms/persistent/{key}/work", post(factory::submit))
         .route(
             "/v1/rooms/persistent/{key}/artifacts",
             post(persistent_rooms::room_create_artifact).get(persistent_rooms::room_list_artifacts),
@@ -27636,6 +27645,7 @@ mod tests {
         "POST /v1/rooms/persistent/invites/redeem",
         "POST /v1/rooms/persistent/{key}/members/agents",
         "POST /v1/rooms/persistent/{key}/replication/submit",
+        "POST /v1/rooms/persistent/{key}/work",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "POST /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",
         "PUT /v1/rooms/persistent/{key}/prefs",
@@ -27753,6 +27763,10 @@ mod tests {
             &Method::GET,
             "/v1/rooms/persistent/{key}/transcript"
         ));
+        assert!(remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent/{key}/replication/transcript"
+        ));
         assert!(!remote_room_route_allowed(&Method::GET, "/v1/me"));
         assert!(remote_room_route_allowed(
             &Method::POST,
@@ -27786,9 +27800,11 @@ mod tests {
             .uri("/v1/me")
             .body(axum::body::Body::empty())
             .unwrap();
-        remote_request.extensions_mut().insert(axum::extract::ConnectInfo(
-            "100.64.1.4:1234".parse::<SocketAddr>().unwrap(),
-        ));
+        remote_request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "100.64.1.4:1234".parse::<SocketAddr>().unwrap(),
+            ));
         assert_eq!(
             remote_probe.oneshot(remote_request).await.unwrap().status(),
             StatusCode::FORBIDDEN
@@ -32255,6 +32271,7 @@ fn legacy_room_routes() -> Router<AppState> {
             "/v1/rooms/persistent/{key}/replication/submit",
             post(room_replication::submit),
         )
+        .route("/v1/rooms/persistent/{key}/work", post(factory::submit))
         .route(
             "/v1/rooms/persistent/{key}/artifacts",
             post(persistent_rooms::room_create_artifact).get(persistent_rooms::room_list_artifacts),

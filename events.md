@@ -3023,3 +3023,13 @@ area: [backend]
 
 Added an unwired fast-forward canary Git gate with an expected-base lease and conservative required-check evaluation, plus a local Cursor SDK sidecar with offline contract tests. The gate relies on non-bypass GitHub credentials and server-side protections; it does not guard a later PR head change. Neither adapter is activated for production execution.
 validation: cargo test -p ocean-factory github_merge::tests (8 passed, including a disposable bare remote); Cursor sidecar npm tests (4 passed); no live Cursor call or canary push.
+
+_________________________________________________________________________________
+time: [16:59] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
+
+Added policy-bound authenticated factory intake, ordering-node replication snapshots, explicitly configured replica synchronization and live enrollment-file reload. Replica local reads and writes remain denied pending per-request freshness; the dispatcher and production worker transport remain inactive. Added a fake-peer rehearsal and acceptance procedure, plus bounded replication responses.
+validation: cargo build passed; targeted store replication (3), live enrollment (1), bounded response (1), factory intake (2), and offline rehearsal passed. Full crate and Surface tests remain in progress. No installed binaries changed.

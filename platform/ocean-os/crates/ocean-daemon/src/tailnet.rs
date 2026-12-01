@@ -112,13 +112,21 @@ struct EnrollmentFile {
 }
 
 #[derive(Clone)]
+enum EnrollmentSource {
+    #[cfg(test)]
+    Fixed(Arc<Vec<Enrollment>>),
+    File(PathBuf),
+}
+
+#[derive(Clone)]
 pub(crate) struct RoomAuth {
     provider: Arc<dyn PeerProvider>,
-    enrollments: Arc<Vec<Enrollment>>,
+    enrollments: EnrollmentSource,
     rooms: crate::persistent_rooms::RoomStoreHandle,
     allow_local_clients: bool,
 }
 impl RoomAuth {
+    #[cfg(test)]
     pub(crate) fn new(
         provider: Arc<dyn PeerProvider>,
         enrollments: Vec<Enrollment>,
@@ -126,7 +134,7 @@ impl RoomAuth {
     ) -> Self {
         Self {
             provider,
-            enrollments: Arc::new(enrollments),
+            enrollments: EnrollmentSource::Fixed(Arc::new(enrollments)),
             rooms,
             allow_local_clients: true,
         }
@@ -135,25 +143,34 @@ impl RoomAuth {
         config: &std::path::Path,
         rooms: crate::persistent_rooms::RoomStoreHandle,
     ) -> Self {
-        let path = config.join("tailnet.toml");
-        let enrollments = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| toml::from_str::<EnrollmentFile>(&s).ok())
-            .map(|f| f.nodes)
-            .unwrap_or_default();
-        let mut auth = Self::new(
-            Arc::new(TailscaleLocalApi::from_config()),
-            enrollments,
+        let mut auth = Self {
+            provider: Arc::new(TailscaleLocalApi::from_config()),
+            enrollments: EnrollmentSource::File(config.join("tailnet.toml")),
             rooms,
-        );
+            allow_local_clients: false,
+        };
         // This opt-in is only for direct machine-local clients. A reverse proxy
         // destroys the TCP peer identity and must never forward requests here.
         auth.allow_local_clients = std::env::var("OCEAN_ROOM_LOCAL_CLIENTS").as_deref() == Ok("1");
         auth
     }
+    // Read the whole policy for every admission; missing or partially written
+    // files deny access. Operators should publish changes using atomic rename.
+    fn enrollment_snapshot(&self) -> Option<Arc<Vec<Enrollment>>> {
+        match &self.enrollments {
+            #[cfg(test)]
+            EnrollmentSource::Fixed(items) => Some(items.clone()),
+            EnrollmentSource::File(path) => {
+                let data = std::fs::read_to_string(path).ok()?;
+                let file: EnrollmentFile = toml::from_str(&data).ok()?;
+                Some(Arc::new(file.nodes))
+            }
+        }
+    }
     async fn resolve(&self, remote: SocketAddr) -> Option<PeerIdentity> {
         let peer = self.provider.identify(remote).await.ok()?;
-        let mut matched = self.enrollments.iter().filter(|e| {
+        let enrollments = self.enrollment_snapshot()?;
+        let mut matched = enrollments.iter().filter(|e| {
             e.node_key == peer.node_key
                 && e.user_id == peer.user_id
                 && !e.member_id.trim().is_empty()
@@ -282,7 +299,8 @@ pub(crate) async fn authorize(
             || (method != Method::GET
                 && !matched.ends_with("/messages")
                 && !matched.ends_with("/participants")
-                && matched != "/v1/rooms/persistent/{key}/replication/submit")
+                && matched != "/v1/rooms/persistent/{key}/replication/submit"
+                && matched != "/v1/rooms/persistent/{key}/work")
         {
             return denied(StatusCode::FORBIDDEN);
         }
@@ -346,7 +364,10 @@ pub(crate) async fn admit_participant(
             Json(json!({"ok":false,"error":"human_admission_required"})),
         );
     }
-    if !auth.enrollments.iter().any(|e| e.member_id == req.id) || req.display_name.trim().is_empty()
+    if !auth
+        .enrollment_snapshot()
+        .is_some_and(|items| items.iter().any(|e| e.member_id == req.id))
+        || req.display_name.trim().is_empty()
     {
         return (
             StatusCode::FORBIDDEN,
@@ -513,6 +534,40 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }
+    #[tokio::test]
+    async fn file_enrollment_changes_apply_without_restart_and_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let path = temp.path().join("tailnet.toml");
+        let mut auth = RoomAuth::new(Arc::new(Fake), vec![], state.rooms.clone());
+        auth.enrollments = EnrollmentSource::File(path.clone());
+        let app = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state)
+        .layer(axum::Extension(auth));
+        let check = |app: axum::Router| async move {
+            app.oneshot(request(Method::GET, "/v1/me", 1001, ""))
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(check(app.clone()).await, StatusCode::UNAUTHORIZED);
+        std::fs::write(
+            &path,
+            "[[nodes]]\nnode_key = 'nodekey:one'\nuser_id = 1\nmember_id = 'alice'\n",
+        )
+        .unwrap();
+        assert_eq!(check(app.clone()).await, StatusCode::OK);
+        std::fs::write(&path, "nodes = []\n").unwrap();
+        assert_eq!(check(app.clone()).await, StatusCode::UNAUTHORIZED);
+        std::fs::write(&path, "not valid toml [").unwrap();
+        assert_eq!(check(app.clone()).await, StatusCode::UNAUTHORIZED);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(check(app).await, StatusCode::UNAUTHORIZED);
+    }
+
     struct FixedPeer;
     #[async_trait]
     impl PeerProvider for FixedPeer {

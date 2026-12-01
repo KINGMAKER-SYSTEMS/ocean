@@ -640,6 +640,7 @@ GET    /v1/rooms/persistent/{key}/board                   project the room trans
 GET    /v1/rooms/persistent/{key}/transcript              read transcript (?after_seq=N&limit=M)
 GET    /v1/rooms/persistent/{key}/replication/transcript  read the ordering node transcript page
 POST   /v1/rooms/persistent/{key}/replication/submit      submit an idempotent authenticated human message
+POST   /v1/rooms/persistent/{key}/work                    queue a policy-admitted human factory request
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first
 GET    /v1/rooms/persistent/{key}/artifacts/{artifact_id}  read one artifact; the cheap half of the CAS loop (409 -> re-read -> retry in one round trip); 404 unknown
@@ -1000,3 +1001,19 @@ cargo run -q -p ocean-tui -- --help
 ```
 
 No code changes are required by this document. Known gaps called out above should be fixed in code before operators rely on automated health/exit-status checks.
+
+### Factory intake policy
+
+The ordering daemon reads `factory.toml` from its config directory on each
+submission. Without an exact rule, intake is denied. Example:
+
+```toml
+[[rules]]
+room = "shared"
+repo = "owner/repository"
+harness = "ocean"
+```
+
+The `/work` JSON body has `event_id`, `job_id`, `body`, `repo`, and `harness`.
+An exact retry reuses its IDs and returns the existing job. Accepted requests
+are queued, not executed: worker transport and confinement are not yet wired.
