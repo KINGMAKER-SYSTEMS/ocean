@@ -3013,3 +3013,13 @@ area: [backend]
 
 Factory job creation, claim, and settlement now append bot-authored board events atomically with the job transition. Exact retries and refused transitions add no event; result comments are bounded. Replica and daemon activation remain separate work.
 validation: cargo test -p ocean-store factory_jobs:: -- --test-threads=1 (7 passed); git diff --check for changed paths passed.
+
+_________________________________________________________________________________
+time: [16:56] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
+
+Added an unwired fast-forward canary Git gate with an expected-base lease and conservative required-check evaluation, plus a local Cursor SDK sidecar with offline contract tests. The gate relies on non-bypass GitHub credentials and server-side protections; it does not guard a later PR head change. Neither adapter is activated for production execution.
+validation: cargo test -p ocean-factory github_merge::tests (8 passed, including a disposable bare remote); Cursor sidecar npm tests (4 passed); no live Cursor call or canary push.

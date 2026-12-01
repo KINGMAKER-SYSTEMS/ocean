@@ -17,6 +17,17 @@ pub struct CommandOutput {
 /// A fake runner can exercise the entire gate without network access or GitHub credentials.
 pub trait CommandRunner: Send + Sync {
     fn run<'a>(&'a self, args: &'a [String]) -> CommandFuture<'a>;
+
+    /// The implementation must check ancestry and atomically compare the remote base.
+    fn push_cas<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+        _old: &'a str,
+        _head: &'a str,
+    ) -> CommandFuture<'a> {
+        Box::pin(async { Err("CAS push is not supported by this runner".into()) })
+    }
 }
 
 pub struct GhCommand;
@@ -38,6 +49,106 @@ impl CommandRunner for GhCommand {
             })
         })
     }
+
+    fn push_cas<'a>(
+        &'a self,
+        repo: &'a str,
+        base: &'a str,
+        old: &'a str,
+        head: &'a str,
+    ) -> CommandFuture<'a> {
+        Box::pin(async move {
+            let url = format!("https://github.com/{repo}.git");
+            push_git_cas(&url, base, old, head).await
+        })
+    }
+}
+
+async fn push_git_cas(
+    url: &str,
+    base: &str,
+    old: &str,
+    head: &str,
+) -> Result<CommandOutput, String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("create isolated git repository: {e}"))?;
+    let base_ref = format!("refs/heads/{base}");
+    let lease = format!("--force-with-lease={base_ref}:{old}");
+    let refspec = format!("{head}:{base_ref}");
+    let git = |args: Vec<String>| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .current_dir(dir.path())
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.helper=!gh auth git-credential",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "/usr/bin/false")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
+    };
+    for args in [
+        vec!["init".into(), "--bare".into(), ".".into()],
+        vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            "--".into(),
+            url.to_owned(),
+            old.into(),
+            head.into(),
+        ],
+        vec![
+            "merge-base".into(),
+            "--is-ancestor".into(),
+            old.into(),
+            head.into(),
+        ],
+    ] {
+        let output = git(args)
+            .output()
+            .await
+            .map_err(|e| format!("could not run git: {e}"))?;
+        if !output.status.success() {
+            return Err("cannot establish that tested head fast-forwards the observed base".into());
+        }
+    }
+    let output = git(vec![
+        "push".into(),
+        "--porcelain".into(),
+        lease,
+        "--".into(),
+        url.to_owned(),
+        refspec,
+    ])
+    .output()
+    .await
+    .map_err(|e| format!("could not run git push: {e}"))?;
+    Ok(CommandOutput {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 /// The configured repo and base are a canary allowlist, not job-supplied authority.
@@ -63,7 +174,17 @@ impl<R: CommandRunner> GithubGate<R> {
         };
         if !matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if valid_part(a) && valid_part(b))
             || base_branch.is_empty()
-            || base_branch.chars().any(char::is_control)
+            || base_branch.starts_with(['-', '/', '.'])
+            || base_branch.ends_with(['/', '.'])
+            || base_branch.contains("..")
+            || base_branch.contains("//")
+            || base_branch.contains("@{")
+            || base_branch
+                .split('/')
+                .any(|s| s.starts_with('.') || s.ends_with(".lock"))
+            || base_branch
+                .bytes()
+                .any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
         {
             return Err("invalid canary repository or base branch".into());
         }
@@ -87,7 +208,7 @@ impl<R: CommandRunner> GithubGate<R> {
             "--repo".into(),
             self.repo.clone(),
             "--json".into(),
-            "state,isDraft,baseRefName,headRefOid,statusCheckRollup".into(),
+            "state,isDraft,baseRefName,baseRefOid,headRefOid,statusCheckRollup".into(),
         ];
         let out = self.runner.run(&args).await?;
         if !out.success {
@@ -107,6 +228,10 @@ impl<R: CommandRunner> GithubGate<R> {
             .as_str()
             .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or("PR has no valid observed head")?;
+        let old = pr_data["baseRefOid"]
+            .as_str()
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("PR has no valid observed base")?;
         let branch = percent_encode(&self.base);
         let protection = self
             .api(
@@ -135,13 +260,19 @@ impl<R: CommandRunner> GithubGate<R> {
         if let Some(reason) = check_rollup(&required, &pr_data["statusCheckRollup"]) {
             return Ok(GateResult::Waiting(reason));
         }
-        // GitHub's --match-head-commit guards only the head. A retarget to a
-        // different base can race the policy read, and gh offers no atomic
-        // base+head precondition. Never perform the merge under this provider.
-        let _ = head;
-        Ok(GateResult::Waiting(
-            "merge disabled: GitHub cannot atomically guard the observed base and head".into(),
-        ))
+        // The exact tested object is pushed to the configured base, only if the
+        // base is still the one observed and the update is a fast-forward.
+        // Server-side protection still applies and may reject direct pushes.
+        let out = self
+            .runner
+            .push_cas(&self.repo, &self.base, old, head)
+            .await?;
+        if !out.success {
+            return Err(format!("CAS push rejected: {}", out.stderr.trim()));
+        }
+        Ok(GateResult::Merged {
+            head: head.to_owned(),
+        })
     }
 
     async fn api(&self, path: &str, allow_not_found: bool) -> Result<Option<Value>, String> {
@@ -256,6 +387,11 @@ fn check_rollup(required: &BTreeSet<String>, rollup: &Value) -> Option<String> {
         Some(c) => c,
         None => return Some("CI checks unavailable".into()),
     };
+    // gh's GraphQL projection may be capped. A full page cannot establish
+    // that a later duplicate context is absent or failing.
+    if checks.len() >= 100 {
+        return Some("CI rollup may be truncated".into());
+    }
     let mut success = false;
     for name in required {
         let matching: Vec<_> = checks
@@ -277,7 +413,6 @@ fn check_rollup(required: &BTreeSet<String>, rollup: &Value) -> Option<String> {
                         success = true;
                         true
                     }
-                    Some("SKIPPED" | "NEUTRAL") => true,
                     _ => false,
                 },
                 Some(_) => false,
@@ -344,10 +479,32 @@ mod tests {
                 })
             })
         }
+        fn push_cas<'a>(
+            &'a self,
+            repo: &'a str,
+            base: &'a str,
+            old: &'a str,
+            head: &'a str,
+        ) -> CommandFuture<'a> {
+            Box::pin(async move {
+                self.commands.lock().unwrap().push(vec![
+                    "cas".into(),
+                    repo.into(),
+                    base.into(),
+                    old.into(),
+                    head.into(),
+                ]);
+                Ok(CommandOutput {
+                    success: self.merge_ok,
+                    stdout: String::new(),
+                    stderr: "lease rejected".into(),
+                })
+            })
+        }
     }
     fn fake(checks: Value) -> Fake {
         Fake {
-            pr: json!({"state":"OPEN", "isDraft":false,"baseRefName":"main", "headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "statusCheckRollup":checks}),
+            pr: json!({"state":"OPEN", "isDraft":false,"baseRefName":"main", "baseRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "statusCheckRollup":checks}),
             protection: Some(json!({"contexts":["build"],"checks":[]})),
             rules: json!([]),
             merge_ok: true,
@@ -362,18 +519,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn green_still_waits_without_an_atomic_base_and_head_guard() {
-        let g = gate(fake(green()));
-        assert!(
-            matches!(g.try_merge(42).await.unwrap(), GateResult::Waiting(reason) if reason.contains("atomically"))
+    async fn git_cas_rejects_stale_base_on_a_real_remote() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let remote = temp.path().join("remote.git");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(temp.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(&work, &["init"]);
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.invalid"]);
+        let mut commits = Vec::new();
+        for i in 0..3 {
+            std::fs::write(work.join("file"), i.to_string()).unwrap();
+            git(&work, &["add", "file"]);
+            git(&work, &["commit", "-m", &format!("commit {i}")]);
+            commits.push(git(&work, &["rev-parse", "HEAD"]));
+        }
+        let url = remote.to_str().unwrap();
+        git(
+            &work,
+            &[
+                "push",
+                url,
+                &format!("{}:refs/heads/main", commits[0]),
+                &format!("{}:refs/heads/work", commits[2]),
+            ],
         );
-        assert!(!g
-            .runner
-            .commands
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c[0] == "pr" && c[1] == "merge"));
+        assert!(
+            push_git_cas(url, "main", &commits[0], &commits[1])
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            !push_git_cas(url, "main", &commits[0], &commits[2])
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), commits[1]);
+        assert!(
+            push_git_cas(url, "main", &commits[1], &commits[2])
+                .await
+                .unwrap()
+                .success
+        );
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), commits[2]);
+        assert!(push_git_cas(url, "main", &commits[2], &commits[0])
+            .await
+            .is_err());
+    }
+    #[tokio::test]
+    async fn green_pushes_exact_head_with_expected_base() {
+        let g = gate(fake(green()));
+        assert_eq!(
+            g.try_merge(42).await.unwrap(),
+            GateResult::Merged {
+                head: "a".repeat(40)
+            }
+        );
+        let commands = g.runner.commands.lock().unwrap();
+        let cas = commands.last().unwrap();
+        assert_eq!(
+            cas,
+            &vec![
+                "cas".to_owned(),
+                "owner/canary".into(),
+                "main".into(),
+                "b".repeat(40),
+                "a".repeat(40)
+            ]
+        );
+    }
+    #[tokio::test]
+    async fn failed_lease_is_not_reported_as_a_merge() {
+        let mut f = fake(green());
+        f.merge_ok = false;
+        assert!(gate(f)
+            .try_merge(42)
+            .await
+            .unwrap_err()
+            .contains("CAS push rejected"));
     }
     #[tokio::test]
     async fn missing_pending_failed_and_absent_required_checks_block_merge() {
@@ -394,7 +635,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|c| c[0] == "pr" && c[1] == "merge"));
+                .any(|c| c[0] == "cas"));
         }
         let mut f = fake(green());
         f.protection = None;
@@ -425,6 +666,13 @@ mod tests {
         f.rules = Value::Array(vec![json!({"type":"creation"}); 100]);
         let g = gate(f);
         assert!(g.try_merge(42).await.unwrap_err().contains("too many"));
+    }
+    #[tokio::test]
+    async fn full_ci_page_fails_closed() {
+        let checks = Value::Array(vec![green()[0].clone(); 100]);
+        assert!(
+            matches!(gate(fake(checks)).try_merge(42).await.unwrap(), GateResult::Waiting(reason) if reason.contains("truncated"))
+        );
     }
     #[tokio::test]
     async fn draft_and_wrong_base_never_merge() {
