@@ -107,6 +107,20 @@ pub fn clamp_selection(selected: usize, len: usize) -> usize {
     selected.min(len.saturating_sub(1))
 }
 
+pub const SLASH_LISTBOX_ID: &str = "ocean-slash-menu";
+
+pub fn slash_option_id(command_id: &str) -> String {
+    format!("ocean-slash-option-{command_id}")
+}
+
+/// Match the rendered selection, including clamping after filtering. Empty
+/// lists have no active descendant; disabled rows remain discoverable.
+pub fn slash_active_descendant(items: &[SlashRow], selected: usize) -> Option<String> {
+    items
+        .get(clamp_selection(selected, items.len()))
+        .map(|row| slash_option_id(&row.id))
+}
+
 // ── Rendering ──────────────────────────────────────────────────────────────
 
 /// One rendered element of the projected menu: a group header, or a row at a
@@ -160,10 +174,13 @@ pub fn SlashMenu(
     selected: usize,
     on_pick: Callback<String>,
 ) -> impl IntoView {
+    let selected = clamp_selection(selected, items.len());
     let rendered = render_rows(items)
         .into_iter()
         .map(|entry| match entry {
-            RenderRow::Header(group) => view! { <div class=GROUP_CLASS>{group}</div> }.into_any(),
+            RenderRow::Header(group) => {
+                view! { <div class=GROUP_CLASS role="presentation">{group}</div> }.into_any()
+            }
             RenderRow::Item { flat_idx, row } => {
                 let id = row.id.clone();
                 let alias = row.alias.clone();
@@ -175,6 +192,10 @@ pub fn SlashMenu(
                 view! {
                     <div
                         class="ocean-slash-menu__row"
+                        role="option"
+                        id=slash_option_id(&row.id)
+                        aria-selected=is_selected.to_string()
+                        aria-disabled=is_disabled.to_string()
                         class:is-selected=is_selected
                         class:is-disabled=is_disabled
                         on:click=move |_| {
@@ -205,7 +226,7 @@ pub fn SlashMenu(
         })
         .collect::<Vec<_>>();
 
-    view! { <div class="ocean-slash-menu">{rendered}</div> }
+    view! { <div class="ocean-slash-menu" id=SLASH_LISTBOX_ID role="listbox" aria-label="Slash commands">{rendered}</div> }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -213,6 +234,28 @@ pub fn SlashMenu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_descendant_tracks_selection_and_filtering() {
+        let items = project_rows(vec![
+            row("new", "Session", true),
+            row("model", "Model", false),
+        ]);
+        assert_eq!(
+            slash_active_descendant(&items, 0),
+            Some(slash_option_id("new"))
+        );
+        assert_eq!(
+            slash_active_descendant(&items, 1),
+            Some(slash_option_id("model"))
+        );
+        assert_eq!(
+            slash_active_descendant(&items[..1], 1),
+            Some(slash_option_id("new"))
+        );
+        assert_eq!(slash_active_descendant(&[], 0), None);
+        assert_ne!(slash_option_id("new"), slash_option_id("model"));
+    }
 
     fn row(id: &str, group: &str, enabled: bool) -> SlashRow {
         SlashRow {
