@@ -3,6 +3,7 @@ use super::{
     DateTime, MessageDraft, RawMessageRow, Result, RoomKey, RoomMessage, RoomMessageKind,
     RoomParticipantKind, RoomStoreError, SqliteRoomStore, Utc, MESSAGE_ROW_COLUMNS,
 };
+use ocean_board::{CardEnvelope, CardOp};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,49 @@ fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<FactoryJob> {
     })
 }
 const SELECT_JOB: &str = "SELECT id,room_id,message_seq,requested_by,prompt,repo,harness,state,assigned_node,result FROM factory_jobs";
+
+// Board events are committed with the job transition, so replicas can project
+// the same ordered transcript without trusting a separate mutable job table.
+fn append_board_event(
+    tx: &rusqlite::Transaction<'_>,
+    room: &RoomKey,
+    job_id: &str,
+    op: CardOp,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let body = CardEnvelope::new(format!("factory:{job_id}"), op)
+        .encode()
+        .map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+    SqliteRoomStore::insert_message_on(
+        tx,
+        room,
+        MessageDraft {
+            author_id: "ocean-factory",
+            author_kind: RoomParticipantKind::Bot,
+            kind: RoomMessageKind::Message,
+            body: &body,
+            thread_parent_seq: None,
+            session_id: None,
+            attachment_id: None,
+        },
+        now,
+    )?;
+    Ok(())
+}
+
+fn board_title(prompt: &str) -> String {
+    let title: String = prompt
+        .trim()
+        .chars()
+        .take(ocean_board::MAX_TITLE_CHARS)
+        .collect();
+    if title.is_empty() {
+        "Factory work".into()
+    } else {
+        title
+    }
+}
+
 impl SqliteRoomStore {
     /// On the configured ordering node, append the human request and its job
     /// atomically. Caller authenticates the node/member binding and validates
@@ -176,6 +220,16 @@ impl SqliteRoomStore {
             .map_err(|_| RoomStoreError::Encode("sequence overflow".into()))?;
         tx.execute("INSERT INTO room_replication_submissions(room_id,event_id,source_node,author_id,body,seq) VALUES(?1,?2,?3,?4,?5,?6)",params![room.as_str(),event_id,source_node,member,body,seq])?;
         tx.execute("INSERT INTO factory_jobs(id,room_id,message_seq,requested_by,prompt,repo,harness,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued')",params![job_id,room.as_str(),seq,member,body,repo,harness])?;
+        append_board_event(
+            &tx,
+            room,
+            job_id,
+            CardOp::Create {
+                title: board_title(body),
+                column: "backlog".into(),
+            },
+            now,
+        )?;
         let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [job_id], read_job)?;
         Self::touch_on(&tx, room, now)?;
         tx.commit()?;
@@ -215,6 +269,19 @@ impl SqliteRoomStore {
             return Ok(job);
         }
         tx.execute("INSERT INTO factory_jobs(id,room_id,message_seq,requested_by,prompt,repo,harness,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued')",params![input.id,input.room_id,input.message_seq,author,prompt,input.repo,input.harness])?;
+        let room = RoomKey::new(&input.room_id);
+        let now = Utc::now();
+        append_board_event(
+            &tx,
+            &room,
+            &input.id,
+            CardOp::Create {
+                title: board_title(&prompt),
+                column: "backlog".into(),
+            },
+            now,
+        )?;
+        Self::touch_on(&tx, &room, now)?;
         let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [&input.id], read_job)?;
         tx.commit()?;
         Ok(job)
@@ -248,6 +315,19 @@ impl SqliteRoomStore {
                 "INSERT INTO factory_attempts(job_id,node,state) VALUES(?1,?2,'running')",
                 params![id, node],
             )?;
+            let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [id], read_job)?;
+            let room = RoomKey::new(&job.room_id);
+            let now = Utc::now();
+            append_board_event(
+                &tx,
+                &room,
+                id,
+                CardOp::Move {
+                    column: "doing".into(),
+                },
+                now,
+            )?;
+            Self::touch_on(&tx, &room, now)?;
         }
         tx.commit()?;
         Ok(changed == 1)
@@ -274,6 +354,32 @@ impl SqliteRoomStore {
         let changed = tx.execute("UPDATE factory_jobs SET state=?3, result=?4, assigned_node=CASE WHEN ?3='queued' THEN NULL ELSE assigned_node END WHERE id=?1 AND assigned_node=?2 AND state='running' AND EXISTS (SELECT 1 FROM rooms WHERE rooms.id=factory_jobs.room_id AND rooms.closed_at IS NULL)",params![id,node,state,result])?;
         if changed == 1 {
             tx.execute("UPDATE factory_attempts SET state=?3,result=?4 WHERE id=(SELECT MAX(id) FROM factory_attempts WHERE job_id=?1 AND node=?2 AND state='running')",params![id,node,outcome,result])?;
+            let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [id], read_job)?;
+            let room = RoomKey::new(&job.room_id);
+            let now = Utc::now();
+            let column = match outcome {
+                "done" => "done",
+                "failed" => "review",
+                _ => "backlog",
+            };
+            append_board_event(
+                &tx,
+                &room,
+                id,
+                CardOp::Move {
+                    column: column.into(),
+                },
+                now,
+            )?;
+            let comment: String = result
+                .trim()
+                .chars()
+                .take(ocean_board::MAX_COMMENT_CHARS)
+                .collect();
+            if !comment.is_empty() {
+                append_board_event(&tx, &room, id, CardOp::Comment { text: comment }, now)?;
+            }
+            Self::touch_on(&tx, &room, now)?;
         }
         tx.commit()?;
         Ok(changed == 1)
@@ -376,6 +482,37 @@ mod tests {
             .settle_factory_job("j", "peer-b", "done", "twice")
             .unwrap());
     }
+    #[test]
+    fn board_events_follow_only_committed_job_transitions() {
+        let mut store = fixture();
+        store.create_factory_job(&input()).unwrap();
+        store.create_factory_job(&input()).unwrap();
+        assert!(store.claim_factory_job("j", "node-a").unwrap());
+        assert!(!store.claim_factory_job("j", "node-b").unwrap());
+        assert!(!store
+            .settle_factory_job("j", "node-b", "done", "wrong")
+            .unwrap());
+        assert!(store
+            .settle_factory_job("j", "node-a", "done", "finished")
+            .unwrap());
+        let events: Vec<(u64, String, String)> = store.conn.prepare(
+            "SELECT seq,author_id,body FROM messages WHERE room_id='r' AND author_kind='bot' ORDER BY seq"
+        ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap().collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(events.len(), 4);
+        let board = ocean_board::project(events.iter().map(|(seq, author, body)| {
+            ocean_board::BoardEvent {
+                clock: ocean_board::EventClock::Pending(*seq),
+                author_id: author,
+                body,
+            }
+        }));
+        let card = board.cards.get("factory:j").unwrap();
+        assert_eq!(card.title, "do work");
+        assert_eq!(card.column, "done");
+        assert_eq!(card.created_by, "ocean-factory");
+        assert_eq!(card.comments[0].text, "finished");
+    }
     fn setup_atomic(store: &mut SqliteRoomStore) {
         store.conn.execute("INSERT INTO rooms(id,name,created_at,updated_at) VALUES('team','team','now','now')",[]).unwrap();
         store.conn.execute("INSERT INTO participants(room_id,id,kind,display_name,position) VALUES('team','alice','human','Alice',0),('team','bot','bot','Bot',1)",[]).unwrap();
@@ -422,7 +559,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
     #[test]
     fn atomic_intake_race_has_one_message_and_survives_reopen() {
@@ -458,7 +595,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
 
     #[test]

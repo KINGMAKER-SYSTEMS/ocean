@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 chrono.workspace = true
 ocean-core.workspace = true
+ocean-board = { path = "../ocean-board" }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

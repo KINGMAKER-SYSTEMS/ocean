@@ -3830,6 +3830,7 @@ name = "ocean-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ocean-board",
  "ocean-core",
  "rusqlite",
  "serde",

@@ -3003,3 +3003,13 @@ area: [backend]
 
 Added partial multiplayer foundations: fail-closed tailnet room authentication, a restricted room-only listener, durable ordering and factory queue primitives, fake-transport dispatch, isolated public checkout, and a CI evaluator. Replica sync, factory execution, a real canary merge, and two-node acceptance remain incomplete. Legacy room routes have documented restrictions.
 validation: cargo build -p ocean-daemon -p ocean-store -p ocean-factory passed; cargo test for those crates passed (1090 daemon, 317 store, 10 factory); cargo xtask docs-check and git diff --check passed. No installed binaries or live services changed.
+
+_________________________________________________________________________________
+time: [16:54] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
+
+Factory job creation, claim, and settlement now append bot-authored board events atomically with the job transition. Exact retries and refused transitions add no event; result comments are bounded. Replica and daemon activation remain separate work.
+validation: cargo test -p ocean-store factory_jobs:: -- --test-threads=1 (7 passed); git diff --check for changed paths passed.

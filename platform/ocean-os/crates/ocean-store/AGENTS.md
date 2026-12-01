@@ -25,7 +25,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 
 ### Schema (private; consumers use APIs, never SQL)
 
-- `factory_jobs` ties one job to a committed human message; exact retries are idempotent, conflicting retries fail. An immediate transaction claims a queued job once and records an attempt; only its assigned node can settle it. Unavailable attempts return to the queue; uncertain running claims remain held across restart. The ordering-node `submit_factory_message` atomically writes a roster-checked human transcript row, idempotent submission receipt and job; it requires the daemon to authenticate the source and enforce repo/harness policy. Existing `create_factory_job` is a separate operation; a recovery scan is not implemented.
+- `factory_jobs` ties one job to a committed human message; exact retries are idempotent, conflicting retries fail. An immediate transaction claims a queued job once and records an attempt; only its assigned node can settle it. Unavailable attempts return to the queue; uncertain running claims remain held across restart. Job creation, claim and settlement atomically append `ocean-board` card events to the ordered room transcript under the synthetic bot author `ocean-factory`; results are included as bounded card comments. The ordering-node `submit_factory_message` atomically writes a roster-checked human transcript row, idempotent submission receipt and job; it requires the daemon to authenticate the source and enforce repo/harness policy. Existing `create_factory_job` is a separate operation; a recovery scan is not implemented.
 
 - `src/room_connection.rs` owns the singleton initial team-service origin.
   Initialization is an IMMEDIATE transaction, refuses any existing federation
