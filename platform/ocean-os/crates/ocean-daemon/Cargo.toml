@@ -90,6 +90,9 @@ reqwest = { workspace = true, features = ["multipart"] }
 # S2 P2-B: parse Bedrock's durable room SSE stream. Already locked through
 # ocean-protocol/ocean-mcp; direct here because the daemon owns the supervisor.
 eventsource-stream = "0.2"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
@@ -109,7 +112,6 @@ futures = "0.3"
 # are already in the workspace lock as transitive deps of axum, so this adds no
 # new downloads. Versions match axum 0.8's `http`/`http-body` stack.
 tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 # OCEAN-255: the persistence-retry tests construct a `RoomStoreError::Db` (the
 # transient class) via its public `From<rusqlite::Error>`, so they need to name a
 # `rusqlite::Error`. Test-only; the production daemon talks to the store only

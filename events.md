@@ -3063,3 +3063,13 @@ area: [testing] [writing]
 
 Updated PHASE1_REPORT.md with the current implementation, safety limits, remaining work and acceptance procedure. Phase 1 is not complete; no real two-node job, live canary, or provider execution was performed. The root devlog contract is unchanged because this handoff records status rather than a new durable rule.
 validation: cargo build; daemon 1,096, store 319 and factory 15 tests; Surface 1,111 unit tests and integration suites; docs-check; TUI check and release build; Cursor sidecar tests/typecheck; and offline rehearsal all passed. Installed Ocean binaries were not touched.
+
+_________________________________________________________________________________
+time:  [17:13] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Tailnet room authentication
+area: [backend]: Connection identity and macOS LocalAPI
+
+Held remote room admission and replication closed because LocalAPI WhoIs resolves the current network map rather than proving a TCP flow's node key. Outbound requests now connect before checking the peer and refuse to send without a provider that proves connection binding. Added macOS Tailscale CLI LocalAPI discovery. On this tailnet the signed identity-token endpoint returned HTTP 503, not enabled for tailnet. Validation: daemon tailnet tests 6 passed; room replication tests 4 passed; macOS LocalAPI status succeeded.
+_________________________________________________________________________________

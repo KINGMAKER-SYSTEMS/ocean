@@ -887,20 +887,8 @@ fn validate_room_bind_status(
 async fn room_listener_sources(addr: SocketAddr) -> anyhow::Result<RoomListenerSources> {
     #[cfg(unix)]
     {
-        let socket = std::env::var_os("OCEAN_TAILSCALE_SOCKET")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/var/run/tailscale/tailscaled.sock"));
-        let client = reqwest::Client::builder()
-            .unix_socket(socket)
-            .timeout(std::time::Duration::from_secs(3))
-            .build()?;
-        let status = client
-            .get("http://local-tailscaled.sock/localapi/v0/status?peers=false")
-            .header("Sec-Tailscale", "localapi")
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
+        let status = tailnet::TailscaleLocalApi::from_config()
+            .local_api("/localapi/v0/status?peers=false")
             .await?;
         validate_room_bind_status(addr, &status)
     }

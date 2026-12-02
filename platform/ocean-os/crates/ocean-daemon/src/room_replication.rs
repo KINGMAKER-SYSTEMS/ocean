@@ -269,15 +269,15 @@ pub(crate) async fn synchronize_once(
     Ok(())
 }
 
-/// HTTP over a Tailscale address, revalidated with local WhoIs before each
-/// request. No proxy, redirects, hostnames, or caller-provided shell commands.
+/// One TCP connection per request, authenticated after connect and before any
+/// request bytes are sent. No proxy, redirects, pooling or hostnames.
 pub(crate) struct TailnetHttpTransport {
     pub address: std::net::SocketAddr,
     pub ordering_node: String,
     pub provider: std::sync::Arc<dyn crate::tailnet::PeerProvider>,
 }
 impl TailnetHttpTransport {
-    async fn endpoint(&self, room: &str, action: &str) -> anyhow::Result<reqwest::Url> {
+    fn endpoint(&self, room: &str, action: &str) -> anyhow::Result<reqwest::Url> {
         let tailnet_address = match self.address.ip() {
             std::net::IpAddr::V4(ip) => {
                 let o = ip.octets();
@@ -291,45 +291,101 @@ impl TailnetHttpTransport {
         if !tailnet_address || self.address.port() == 0 {
             anyhow::bail!("invalid tailnet address");
         }
-        let observed = self.provider.identify(self.address).await?;
-        if observed.node_key != self.ordering_node {
-            anyhow::bail!("ordering node identity mismatch");
-        }
         let mut url = reqwest::Url::parse(&format!("http://{}/", self.address))?;
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("invalid ordering address"))?
             .extend(["v1", "rooms", "persistent", room, "replication", action]);
         Ok(url)
     }
-    fn client() -> anyhow::Result<reqwest::Client> {
-        Ok(reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(10))
-            .build()?)
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: hyper::Method,
+        url: reqwest::Url,
+        body: Vec<u8>,
+    ) -> anyhow::Result<T> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let socket = tokio::net::TcpStream::connect(self.address).await?;
+            // Query the peer of this *established* socket; never authorize a
+            // future connection using a separate address lookup or pool.
+            let peer = socket.peer_addr()?;
+            if peer != self.address {
+                anyhow::bail!("ordering peer address mismatch");
+            }
+            let observed = self.provider.identify(peer).await?;
+            if observed.node_key != self.ordering_node {
+                anyhow::bail!("ordering node identity mismatch");
+            }
+            if !self.provider.verifies_connection_binding() {
+                anyhow::bail!("Tailscale WhoIs does not bind identity to this connection");
+            }
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+            let driver = AbortOnDrop(tokio::spawn(async move { connection.await }));
+            let path = match url.query() {
+                Some(query) => format!("{}?{}", url.path(), query),
+                None => url.path().to_owned(),
+            };
+            let request = hyper::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(hyper::header::HOST, self.address.to_string())
+                .header(hyper::header::CONTENT_TYPE, "application/json")
+                .header(hyper::header::CONNECTION, "close")
+                .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))?;
+            let result = async {
+                let response = sender.send_request(request).await?;
+                if !response.status().is_success() {
+                    anyhow::bail!("ordering request rejected: {}", response.status());
+                }
+                bounded_json(response, MAX_REPLICATION_RESPONSE_BYTES).await
+            }
+            .await;
+            // Dropping the send handle closes the one-use connection. Abort the
+            // driver on early failure too; never leave detached network work.
+            drop(sender);
+            drop(driver);
+            result
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("ordering request timed out"))?
     }
 }
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 // Bound network memory even when the server omits Content-Length or lies about
 // it. Larger legacy transcript pages fail closed instead of exhausting the
 // replica; they require an operator-visible recovery path.
 const MAX_REPLICATION_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 async fn bounded_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: hyper::Response<hyper::body::Incoming>,
     limit: usize,
 ) -> anyhow::Result<T> {
+    use http_body_util::BodyExt;
     if response
-        .content_length()
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|length| length > limit as u64)
     {
         anyhow::bail!("replication response exceeds size limit");
     }
+    let mut incoming = response.into_body();
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > limit.saturating_sub(body.len()) {
-            anyhow::bail!("replication response exceeds size limit");
+    while let Some(frame) = incoming.frame().await {
+        if let Ok(chunk) = frame?.into_data() {
+            if chunk.len() > limit.saturating_sub(body.len()) {
+                anyhow::bail!("replication response exceeds size limit");
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
     }
     Ok(serde_json::from_slice(&body)?)
 }
@@ -347,14 +403,14 @@ impl OrderingTransport for TailnetHttpTransport {
             ok: bool,
             message: ocean_core::RoomMessage,
         }
-        let url = self.endpoint(room, "submit").await?;
-        let response = Self::client()?
-            .post(url)
-            .json(&json!({"event_id":event_id,"body":body}))
-            .send()
-            .await?
-            .error_for_status()?;
-        let response: Reply = bounded_json(response, MAX_REPLICATION_RESPONSE_BYTES).await?;
+        let url = self.endpoint(room, "submit")?;
+        let response: Reply = self
+            .request(
+                hyper::Method::POST,
+                url,
+                serde_json::to_vec(&json!({"event_id":event_id,"body":body}))?,
+            )
+            .await?;
         if !response.ok {
             anyhow::bail!("ordering node rejected submission");
         }
@@ -368,13 +424,12 @@ impl OrderingTransport for TailnetHttpTransport {
             roster: Vec<ocean_core::RoomParticipant>,
             messages: Vec<ocean_core::RoomMessage>,
         }
-        let url = self.endpoint(room, "transcript").await?;
-        let mut request = Self::client()?.get(url);
+        let mut url = self.endpoint(room, "transcript")?;
         if let Some(seq) = after {
-            request = request.query(&[("after_seq", seq)]);
+            url.query_pairs_mut()
+                .append_pair("after_seq", &seq.to_string());
         }
-        let response = request.send().await?.error_for_status()?;
-        let response: Reply = bounded_json(response, MAX_REPLICATION_RESPONSE_BYTES).await?;
+        let response: Reply = self.request(hyper::Method::GET, url, Vec::new()).await?;
         if !response.ok || response.messages.len() > 128 {
             anyhow::bail!("invalid ordering transcript page");
         }
@@ -537,6 +592,63 @@ mod sync_tests {
         Arc, Mutex,
     };
 
+    struct ConnectionProbe {
+        accepted: Arc<tokio::sync::Notify>,
+        bound: bool,
+    }
+    #[async_trait::async_trait]
+    impl crate::tailnet::PeerProvider for ConnectionProbe {
+        async fn identify(
+            &self,
+            _: std::net::SocketAddr,
+        ) -> anyhow::Result<crate::tailnet::ObservedPeer> {
+            self.accepted.notified().await;
+            Ok(crate::tailnet::ObservedPeer {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+            })
+        }
+        fn verifies_connection_binding(&self) -> bool {
+            self.bound
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_whois_follows_connect_and_unbound_identity_sends_no_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for bound in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let accepted = Arc::new(tokio::sync::Notify::new());
+            let signal = accepted.clone();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                signal.notify_one();
+                let mut bytes = [0; 1024];
+                let n = socket.read(&mut bytes).await.unwrap();
+                if bound {
+                    assert!(n > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"x\":1}")
+                        .await
+                        .unwrap();
+                } else {
+                    assert_eq!(n, 0);
+                }
+            });
+            let transport = TailnetHttpTransport {
+                address,
+                ordering_node: "nodekey:one".into(),
+                provider: Arc::new(ConnectionProbe { accepted, bound }),
+            };
+            let url = format!("http://{address}/").parse().unwrap();
+            let result: anyhow::Result<Value> =
+                transport.request(hyper::Method::GET, url, Vec::new()).await;
+            assert_eq!(result.is_ok(), bound);
+            server.await.unwrap();
+        }
+    }
+
     struct FakeTransport {
         owner: Arc<Mutex<ocean_store::SqliteRoomStore>>,
         lose_first_response: AtomicBool,
@@ -576,7 +688,7 @@ mod sync_tests {
     #[tokio::test]
     async fn replication_reply_size_limit_covers_content_length_and_chunked() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        async fn response(raw: &'static str) -> reqwest::Response {
+        async fn response(raw: &'static str) -> hyper::Response<hyper::body::Incoming> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             tokio::spawn(async move {
@@ -585,12 +697,22 @@ mod sync_tests {
                 let _ = socket.read(&mut request).await;
                 socket.write_all(raw.as_bytes()).await.unwrap();
             });
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .get(format!("http://{address}/"))
-                .send()
+            let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            sender
+                .send_request(
+                    hyper::Request::builder()
+                        .uri("/")
+                        .header("host", "localhost")
+                        .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
         }

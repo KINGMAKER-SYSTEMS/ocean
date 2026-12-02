@@ -29,21 +29,81 @@ pub(crate) struct ObservedPeer {
 #[async_trait]
 pub(crate) trait PeerProvider: Send + Sync {
     async fn identify(&self, remote: SocketAddr) -> anyhow::Result<ObservedPeer>;
+    // WhoIs currently maps the address through the *current* netmap, not the
+    // node key that authenticated an established TCP flow. A provider must
+    // prove that stronger property before remote room access can be enabled.
+    fn verifies_connection_binding(&self) -> bool {
+        false
+    }
 }
 
 /// Tailscale's local socket is the trust anchor; the client never chooses it.
 pub(crate) struct TailscaleLocalApi {
     socket: PathBuf,
+    use_macos_cli: bool,
 }
 impl TailscaleLocalApi {
+    #[cfg(test)]
     pub(crate) fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            use_macos_cli: false,
+        }
     }
     pub(crate) fn from_config() -> Self {
         let socket = std::env::var_os("OCEAN_TAILSCALE_SOCKET")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/var/run/tailscale/tailscaled.sock"));
-        Self::new(socket)
+        let use_macos_cli = cfg!(target_os = "macos")
+            && std::env::var_os("OCEAN_TAILSCALE_SOCKET").is_none()
+            && !socket.exists();
+        Self {
+            socket,
+            use_macos_cli,
+        }
+    }
+
+    pub(crate) async fn local_api(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        if self.use_macos_cli {
+            // The official CLI owns macOS same-user-proof discovery. Never
+            // request or log local credentials, and do not invoke a shell.
+            let cli = ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .ok_or_else(|| anyhow::anyhow!("Tailscale CLI unavailable"))?;
+            let output = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(cli)
+                    .args(["debug", "localapi", path])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            anyhow::ensure!(
+                output.status.success() && output.stdout.len() <= 1024 * 1024,
+                "Tailscale LocalAPI unavailable"
+            );
+            return Ok(serde_json::from_slice(&output.stdout)?);
+        }
+        #[cfg(unix)]
+        {
+            let _ = self.use_macos_cli;
+            let client = reqwest::Client::builder()
+                .unix_socket(self.socket.clone())
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            return Ok(client
+                .get(format!("http://local-tailscaled.sock{path}"))
+                .header("Sec-Tailscale", "localapi")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?);
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("Tailscale LocalAPI unsupported on this platform")
     }
 }
 #[async_trait]
@@ -51,22 +111,18 @@ impl PeerProvider for TailscaleLocalApi {
     async fn identify(&self, remote: SocketAddr) -> anyhow::Result<ObservedPeer> {
         #[cfg(unix)]
         {
-            let client = reqwest::Client::builder()
-                .unix_socket(self.socket.clone())
-                .timeout(Duration::from_secs(3))
-                .build()?;
             let local = remote.ip().is_loopback();
-            let mut req = client
-                .get(if local {
-                    "http://local-tailscaled.sock/localapi/v0/status?peers=false"
-                } else {
-                    "http://local-tailscaled.sock/localapi/v0/whois"
-                })
-                .header("Sec-Tailscale", "localapi");
-            if !local {
-                req = req.query(&[("addr", remote.to_string()), ("proto", "tcp".to_string())]);
-            }
-            let value: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
+            let path = if local {
+                "/localapi/v0/status?peers=false".to_owned()
+            } else {
+                let mut url =
+                    reqwest::Url::parse("http://local-tailscaled.sock/localapi/v0/whois")?;
+                url.query_pairs_mut()
+                    .append_pair("addr", &remote.to_string())
+                    .append_pair("proto", "tcp");
+                format!("{}?{}", url.path(), url.query().unwrap_or_default())
+            };
+            let value = self.local_api(&path).await?;
             if local && value["BackendState"].as_str() != Some("Running") {
                 anyhow::bail!("Tailscale is not running");
             }
@@ -264,6 +320,9 @@ pub(crate) async fn authorize(
     if remote.ip().is_loopback() && !auth.allow_local_clients {
         return denied(StatusCode::UNAUTHORIZED);
     }
+    if !remote.ip().is_loopback() && !auth.provider.verifies_connection_binding() {
+        return denied(StatusCode::UNAUTHORIZED);
+    }
     let Some(peer) = auth.resolve(remote).await else {
         return denied(StatusCode::UNAUTHORIZED);
     };
@@ -403,6 +462,9 @@ mod tests {
     struct Fake;
     #[async_trait]
     impl PeerProvider for Fake {
+        fn verifies_connection_binding(&self) -> bool {
+            true
+        }
         async fn identify(&self, remote: SocketAddr) -> anyhow::Result<ObservedPeer> {
             let (node_key, user_id) = match remote.port() {
                 1001 => ("nodekey:one", 1),
@@ -571,12 +633,58 @@ mod tests {
     struct FixedPeer;
     #[async_trait]
     impl PeerProvider for FixedPeer {
+        fn verifies_connection_binding(&self) -> bool {
+            true
+        }
         async fn identify(&self, _remote: SocketAddr) -> anyhow::Result<ObservedPeer> {
             Ok(ObservedPeer {
                 node_key: "nodekey:one".into(),
                 user_id: 1,
             })
         }
+    }
+
+    struct CurrentAddressOnly;
+    #[async_trait]
+    impl PeerProvider for CurrentAddressOnly {
+        async fn identify(&self, _: SocketAddr) -> anyhow::Result<ObservedPeer> {
+            Ok(ObservedPeer {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_access_denies_address_only_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let auth = RoomAuth::new(
+            Arc::new(CurrentAddressOnly),
+            vec![Enrollment {
+                node_key: "nodekey:one".into(),
+                user_id: 1,
+                member_id: "alice".into(),
+            }],
+            state.rooms.clone(),
+        );
+        let app = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state)
+        .layer(axum::Extension(auth));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/me")
+            .header("host", "localhost")
+            .extension(ConnectInfo(SocketAddr::from(([100, 100, 100, 1], 1234))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
