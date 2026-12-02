@@ -1583,6 +1583,10 @@ marker do not replace actual running-binary and served-WASM verification. Releas
 compatibility with the active original daemon remains a separate rollout gate.
 `OCEAN_SURFACE_OWNER_HOME` scopes non-live fixtures without changing real `HOME`;
 production defaults and owner-only auth custody remain unchanged.
+Build/deploy entry points prepend only the owner’s `.cargo/bin` for Rust tools,
+never a direct `.rustup/toolchains/` directory, so rustup honors the component’s
+`rust-toolchain.toml` compiler and WASM target pin. Verify this PATH contract with
+`node scripts/surface-scripts.test.mjs`.
 Run `node scripts/surface-auto-deploy.test.mjs` from Surface for the atomic
 promotion, rendered installer and both-layout deployment contracts. Its temporary Git fixtures
 exercise real worktree and promotion operations with fixture Rust/Trunk tools;
@@ -1657,6 +1661,20 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
 - Verification: `cargo test -p ocean-surface-ui` (including
   `tests/command_menu_accessibility.rs` and selection/filtering unit coverage),
   and `cargo check -p ocean-surface-ui --target wasm32-unknown-unknown`.
+
+## Buffered daemon reply integrity (#278)
+
+- All buffered proxy lanes, including coding plans and attachment downloads,
+  use `read_daemon_body`. Body-read failures log through
+  `daemon_unreachable_body` and return 502 with the fixed `daemon unreachable`
+  body, never the upstream success status or attachment headers. Streaming
+  responses are unchanged; complete responses retain their status and bytes.
+- Regression fixtures in `src/tests/daemon_body.rs` cover premature EOF across
+  every buffered lane, timeout after headers, complete upstream errors, and
+  legitimate empty bodies without live services or credentials.
+- Verification: from `apps/ocean-surface`, run
+  `cargo test --locked -p ocean-surface-proxy` (76 passed).
+- Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol).
 
 ## Child devlog Index
 

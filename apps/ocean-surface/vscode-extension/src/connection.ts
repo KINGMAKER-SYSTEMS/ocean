@@ -142,8 +142,8 @@ export class OceanConnection {
       failConnect = undefined;
       if (this.process === child) {
         this.process = null;
+        this.teardownConnection();
       }
-      this.teardownConnection();
       logError("ocean-acp process error", error);
       if (!rejectConnect) {
         return;
@@ -167,9 +167,12 @@ export class OceanConnection {
       log(`[ocean-acp stderr] ${chunk.toString().trim()}`);
     });
 
-    this.process.on("exit", (code, signal) => {
+    child.on("exit", (code, signal) => {
       log(`ocean-acp exited (code=${code}, signal=${signal ?? "none"})`);
-      this.teardownConnection();
+      if (this.process === child) {
+        this.process = null;
+        this.teardownConnection();
+      }
     });
 
     if (!this.process.stdout || !this.process.stdin) {

@@ -34,8 +34,8 @@ function loadConnection({ resolveAcpPath, spawnError, initialize }) {
   };
   const child_process = {
     spawn: (binary, args, options) => {
-      spawns.push({ binary, args, options });
       const child = new EventEmitter();
+      spawns.push({ binary, args, options, child });
       child.stdout = new EventEmitter();
       child.stdin = new EventEmitter();
       child.stderr = new EventEmitter();
@@ -66,7 +66,7 @@ function loadConnection({ resolveAcpPath, spawnError, initialize }) {
     if (id === '../package.json') return { version: '0.0.0-test' };
     if (id === './acpClient') return { OceanAcpClient: class {} };
     if (id === './handlers/filesystem') return { FileSystemHandler: class {} };
-    if (id === './handlers/terminal') return { TerminalHandler: class {} };
+    if (id === './handlers/terminal') return { TerminalHandler: class { dispose() {} } };
     if (id === './handlers/permissions') return { PermissionHandler: class {} };
     return require(id);
   };
@@ -132,6 +132,7 @@ test('exit after a healthy connect tears down connection state', async () => {
   conn.process.emit('exit', 1, null);
   assert.equal(conn.connected, false);
   assert.equal(conn.sessionId, null);
+  assert.equal(conn.process, null);
 });
 
 test('a resolver not-found error fails connect before any spawn', async () => {
@@ -145,4 +146,76 @@ test('a resolver not-found error fails connect before any spawn', async () => {
   conn.ensureDaemonHealthy = async () => {};
   await assert.rejects(conn.connect(), /binary not found/);
   assert.equal(spawns.length, 0);
+});
+
+
+test('retired child errors and exits cannot tear down a replacement connection', async () => {
+  const { OceanConnection, spawns, shown, commands } = loadConnection({
+    resolveAcpPath: resolved,
+    initialize: async () => ({ agentInfo: { name: 'Ocean' } }),
+  });
+  const conn = makeConnection(OceanConnection);
+  conn.ensureDaemonHealthy = async () => {};
+  await conn.connect();
+  const retired = spawns[0].child;
+  conn.disconnect();
+  await conn.connect();
+  const replacement = spawns[1].child;
+  const connection = conn.connection;
+  conn.sessionId = 'replacement-session';
+  const commandCount = commands.length;
+  retired.emit('error', enoent);
+  retired.emit('exit', 1, null);
+  assert.equal(conn.process, replacement);
+  assert.equal(conn.connection, connection);
+  assert.equal(conn.sessionId, 'replacement-session');
+  assert.equal(commands.length, commandCount, 'retired events emit no disconnected context');
+  assert.equal(shown.length, 0, 'retired errors show no new connect failure');
+});
+
+
+test('current child error after initialization clears its connection without another connect rejection', async () => {
+  const { OceanConnection, spawns, shown } = loadConnection({
+    resolveAcpPath: resolved,
+    initialize: async () => ({ agentInfo: { name: 'Ocean' } }),
+  });
+  const conn = makeConnection(OceanConnection);
+  conn.ensureDaemonHealthy = async () => {};
+  await conn.connect();
+  conn.sessionId = 'current-session';
+  spawns[0].child.emit('error', new Error('late process failure'));
+  assert.equal(conn.process, null);
+  assert.equal(conn.connected, false);
+  assert.equal(conn.sessionId, null);
+  assert.equal(shown.length, 0);
+});
+
+test('retired pending connect rejects its own spawn failure without clearing a replacement', async () => {
+  let signalFirstInitialize;
+  const firstInitializeStarted = new Promise((resolve) => { signalFirstInitialize = resolve; });
+  let attempts = 0;
+  const { OceanConnection, spawns } = loadConnection({
+    resolveAcpPath: resolved,
+    initialize: () => {
+      attempts += 1;
+      if (attempts === 1) {
+        signalFirstInitialize();
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ agentInfo: { name: 'Replacement' } });
+    },
+  });
+  const conn = makeConnection(OceanConnection);
+  conn.ensureDaemonHealthy = async () => {};
+  const oldFailure = assert.rejects(conn.connect(), /Failed to start ocean-acp/);
+  await firstInitializeStarted;
+  const retired = spawns[0].child;
+  conn.disconnect();
+  await conn.connect();
+  const replacementConnection = conn.connection;
+  retired.emit('error', enoent);
+  await oldFailure;
+  assert.equal(conn.process, spawns[1].child);
+  assert.equal(conn.connection, replacementConnection);
+  assert.equal(conn.connected, true);
 });
