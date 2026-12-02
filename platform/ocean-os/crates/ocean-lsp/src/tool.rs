@@ -326,9 +326,10 @@ impl AgentTool for LspTool {
                     out.push_str("(pass apply:true to write)");
                     return Ok(AgentToolResult::text(out));
                 }
+                let prepared = prepare_workspace_edit(&per_file).await?;
+                write_prepared_edits(&prepared).await?;
                 let mut out = format!("renamed → {new_name}\n");
                 for (file, edits) in &per_file {
-                    apply_edits_to_file(file, edits).await?;
                     // The server's view of the file is now stale; re-sync.
                     let _ = client.ensure_open(file).await;
                     out.push_str(&format!(
@@ -408,12 +409,44 @@ fn collect_workspace_edit(edit: &Value) -> Result<Vec<(PathBuf, Vec<Edit>)>, Str
     Ok(out)
 }
 
-/// Apply LSP text edits to one file on disk. Edits are applied last-first so
-/// earlier offsets stay valid.
-async fn apply_edits_to_file(path: &Path, edits: &[Edit]) -> Result<(), String> {
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+/// Read and validate every file before any workspace edit is written.
+async fn prepare_workspace_edit(
+    per_file: &[(PathBuf, Vec<Edit>)],
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut prepared = Vec::with_capacity(per_file.len());
+    for (path, edits) in per_file {
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        prepared.push((path.clone(), edited_text(path, &text, edits)?));
+    }
+    Ok(prepared)
+}
+
+/// I/O failures can still interrupt the commit; identify completed writes and
+/// the failed path (whose contents may have been partially written).
+async fn write_prepared_edits(prepared: &[(PathBuf, String)]) -> Result<(), String> {
+    let mut written = Vec::new();
+    for (path, text) in prepared {
+        tokio::fs::write(path, text).await.map_err(|e| {
+            format!(
+                "write {}: {e}; failed file may be partially written; already written files: {}",
+                path.display(),
+                if written.is_empty() {
+                    "(none)".into()
+                } else {
+                    written.join(", ")
+                }
+            )
+        })?;
+        written.push(path.display().to_string());
+    }
+    Ok(())
+}
+
+/// Compute one file's new text, applying edits last-first so earlier offsets
+/// stay valid. This function never writes to disk.
+fn edited_text(path: &Path, text: &str, edits: &[Edit]) -> Result<String, String> {
     // Byte offset of each line start.
     let mut line_starts = vec![0usize];
     for (i, b) in text.bytes().enumerate() {
@@ -430,6 +463,9 @@ async fn apply_edits_to_file(path: &Path, edits: &[Edit]) -> Result<(), String> 
     };
     let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
     for (sl, sc, el, ec, new_text) in edits {
+        if (sl, sc) > (el, ec) {
+            return Err(format!("reversed rename edit range in {}", path.display()));
+        }
         spans.push((offset(*sl, *sc)?, offset(*el, *ec)?, new_text));
     }
     spans.sort_by_key(|s| std::cmp::Reverse(s.0));
@@ -439,13 +475,11 @@ async fn apply_edits_to_file(path: &Path, edits: &[Edit]) -> Result<(), String> 
             return Err(format!("overlapping rename edits in {}", path.display()));
         }
     }
-    let mut out = text.clone();
+    let mut out = text.to_string();
     for (start, end, new_text) in spans {
         out.replace_range(start..end, new_text);
     }
-    tokio::fs::write(path, out)
-        .await
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    Ok(out)
 }
 
 /// Render Location | Location[] | LocationLink[] as `path:line` rows.
@@ -628,14 +662,100 @@ mod tests {
         ]}});
         let per_file = collect_workspace_edit(&changes).unwrap();
         assert_eq!(per_file[0].0, file);
-        apply_edits_to_file(&per_file[0].0, &per_file[0].1)
-            .await
-            .unwrap();
+        let prepared = prepare_workspace_edit(&per_file).await.unwrap();
+        write_prepared_edits(&prepared).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "fn bar() {}\nbar();\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_preflight_failure_leaves_all_files_untouched() {
+        let dir = std::env::temp_dir().join(format!("ocean-lsp-preflight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.rs");
+        let second = dir.join("second.rs");
+        let missing = dir.join("missing.rs");
+        std::fs::write(&first, "foo();\n").unwrap();
+        std::fs::write(&second, "abcdef\n").unwrap();
+        let valid = vec![(0, 0, 0, 3, "longer_name".into())];
+        let cases = vec![
+            (
+                second.clone(),
+                vec![(0, 0, 0, 4, "X".into()), (0, 2, 0, 6, "Y".into())],
+                "overlapping",
+            ),
+            (
+                second.clone(),
+                vec![(2, 0, 2, 1, "X".into())],
+                "out of range",
+            ),
+            (second.clone(), vec![(0, 4, 0, 2, "X".into())], "reversed"),
+            (second.clone(), vec![(1, 0, 0, 2, "X".into())], "reversed"),
+            (missing.clone(), valid.clone(), "read"),
+        ];
+        for (path, edits, expected) in cases {
+            let err =
+                prepare_workspace_edit(&[(first.clone(), valid.clone()), (path.clone(), edits)])
+                    .await
+                    .unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert!(err.contains(&path.display().to_string()), "{err}");
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "foo();\n");
+            assert_eq!(std::fs::read_to_string(&second).unwrap(), "abcdef\n");
+            assert!(!missing.exists());
+        }
+        // A valid multi-file edit is staged without writes, then committed.
+        let prepared = prepare_workspace_edit(&[
+            (first.clone(), valid),
+            (second.clone(), vec![(0, 0, 0, 6, "renamed".into())]),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "foo();\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "abcdef\n");
+        write_prepared_edits(&prepared).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "longer_name();\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "renamed\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_failure_reports_completed_files_and_stops() {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-lsp-write-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.rs");
+        let second = dir.join("second.rs");
+        let third = dir.join("third.rs");
+        for path in [&first, &second, &third] {
+            std::fs::write(path, "foo").unwrap();
+        }
+        let per_file: Vec<_> = [&first, &second, &third]
+            .into_iter()
+            .map(|path| (path.clone(), vec![(0, 0, 0, 3, "bar".into())]))
+            .collect();
+        let prepared = prepare_workspace_edit(&per_file).await.unwrap();
+        // Deterministically force a commit failure even when running as root.
+        std::fs::remove_file(&second).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let err = write_prepared_edits(&prepared).await.unwrap_err();
+        assert!(
+            err.contains(&format!("write {}:", second.display())),
+            "{err}"
+        );
+        assert!(
+            err.ends_with(&format!("already written files: {}", first.display())),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "bar");
+        assert_eq!(std::fs::read_to_string(&third).unwrap(), "foo");
+        // Failure on the very first write explicitly reports no completed files.
+        let err = write_prepared_edits(&prepared[1..]).await.unwrap_err();
+        assert!(err.ends_with("already written files: (none)"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -645,7 +765,9 @@ mod tests {
         let file = dir.join("a.rs");
         std::fs::write(&file, "abcdef\n").unwrap();
         let edits: Vec<Edit> = vec![(0, 0, 0, 4, "X".into()), (0, 2, 0, 6, "Y".into())];
-        let err = apply_edits_to_file(&file, &edits).await.unwrap_err();
+        let err = prepare_workspace_edit(&[(file.clone(), edits)])
+            .await
+            .unwrap_err();
         assert!(err.contains("overlapping"), "{err}");
         // File untouched on refusal.
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdef\n");
