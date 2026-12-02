@@ -91,6 +91,12 @@ async fn dispatch_one_excluding(
         Ok(result) => result,
         Err(_) => return Ok((DispatchOutcome::Uncertain(job.id), false)),
     };
+    // A launched worker may have completed even if its response is invalid.
+    // Hold this claim without letting one malformed peer stop unrelated work.
+    // The store independently enforces the bound for every settlement caller.
+    if result.summary.len() > ocean_store::MAX_FACTORY_RESULT_BYTES {
+        return Ok((DispatchOutcome::Uncertain(job.id), false));
+    }
     let outcome = match result.outcome {
         RunOutcome::Done => "done",
         RunOutcome::Failed => "failed",
@@ -483,5 +489,90 @@ mod tests {
         drop(times);
         stop.send(true).unwrap();
         host.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_result_holds_its_claim_without_stopping_other_work() {
+        use std::sync::Arc;
+        struct OversizedPeer;
+        #[async_trait]
+        impl Transport for OversizedPeer {
+            async fn advertisements(&self) -> Result<Vec<NodeAdvertisement>> {
+                Peer { fail: false }.advertisements().await
+            }
+            async fn run(&self, _node: &NodeAdvertisement, job: &FactoryJob) -> Result<RunResult> {
+                Ok(RunResult {
+                    outcome: RunOutcome::Done,
+                    summary: if job.id == "job" {
+                        "x".repeat(ocean_store::MAX_FACTORY_RESULT_BYTES + 1)
+                    } else {
+                        "finished".into()
+                    },
+                })
+            }
+        }
+        let db = Arc::new(store());
+        {
+            let mut store = db.lock().unwrap();
+            let room = RoomKey::new("room");
+            let message = store
+                .append_message(
+                    &room,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "second",
+                    Utc::now(),
+                )
+                .unwrap();
+            store
+                .create_factory_job(&NewFactoryJob {
+                    id: "later".into(),
+                    room_id: "room".into(),
+                    message_seq: message.seq as i64,
+                    repo: "org/repo".into(),
+                    harness: "ocean".into(),
+                })
+                .unwrap();
+        }
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let loop_db = Arc::clone(&db);
+        let host = tokio::spawn(async move {
+            dispatch_loop(
+                &loop_db,
+                &OversizedPeer,
+                10,
+                std::time::Duration::from_millis(10),
+                shutdown,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if db
+                    .lock()
+                    .unwrap()
+                    .factory_job("later")
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    == "done"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(true).unwrap();
+        host.await.unwrap().unwrap();
+        let store = db.lock().unwrap();
+        let held = store.factory_job("job").unwrap().unwrap();
+        assert_eq!(held.state, "running");
+        assert_eq!(held.result, None);
+        let attempts = store.factory_attempts("job").unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].state, "running");
     }
 }

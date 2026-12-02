@@ -3143,3 +3143,13 @@ area: [backend]: Durable intake, checkout, result bounds
 
 Added a durable replica-work outbox with exact retries, receipt validation and restart/revocation tests using fake transport; production replica routes and network remain held closed. Checkout retains its parent descriptor to detect changed reservations at clone completion, without claiming race-safe launch. Worker summaries over 16 KiB leave the claim running and append no event. Validation: daemon replication 5, store replication 4, store factory 8, checkout 4 and sandbox 1 tests passed. Production transport, credential custody and worker execution remain unfinished.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:28] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Oversized factory result handling
+area: [review]: Dispatch loop availability
+
+Classified oversized worker replies as uncertain before settlement, preserving the running claim while allowing later jobs to proceed. Actual store errors still stop the loop. Validation: 7 focused dispatch tests passed.
+_________________________________________________________________________________
