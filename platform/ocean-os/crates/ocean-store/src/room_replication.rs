@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS room_replication_receipts (
  seq INTEGER NOT NULL, job_json TEXT,
  PRIMARY KEY(room_id,event_id,scope)
 );
+CREATE TABLE IF NOT EXISTS room_replication_rejections (
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ event_id TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('ordering','replica')),
+ item_json TEXT NOT NULL, reason TEXT NOT NULL,
+ PRIMARY KEY(room_id,event_id,scope)
+);
 CREATE TABLE IF NOT EXISTS room_replication_principals (
  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
  event_id TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('ordering','replica')),
@@ -98,7 +104,8 @@ pub struct ReplicationPending {
 }
 
 /// A durable request only; it grants neither room authority nor execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicationWorkPending {
     pub event_id: String,
     pub source_node: String,
@@ -108,6 +115,19 @@ pub struct ReplicationWorkPending {
     pub job_id: String,
     pub repo: String,
     pub harness: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationRejection {
+    pub item: ReplicationWorkPending,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderingRejection {
+    Rejected,
+    AlreadyAccepted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,7 +257,43 @@ impl SqliteRoomStore {
         member: &str,
         after: Option<u64>,
     ) -> Result<(String, Vec<RoomParticipant>, TranscriptPage)> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        self.authorized_replication_snapshot_inner(room, member, after, None)
+    }
+
+    /// Snapshot authorized by the exact current connection enrollment.
+    pub fn authorized_replication_snapshot_bound(
+        &mut self,
+        room: &RoomKey,
+        enrollment: &AuthorityEnrollment,
+        after: Option<u64>,
+    ) -> Result<(String, Vec<RoomParticipant>, TranscriptPage)> {
+        self.authorized_replication_snapshot_inner(
+            room,
+            &enrollment.member_id,
+            after,
+            Some(enrollment),
+        )
+    }
+
+    fn authorized_replication_snapshot_inner(
+        &mut self,
+        room: &RoomKey,
+        member: &str,
+        after: Option<u64>,
+        enrollment: Option<&AuthorityEnrollment>,
+    ) -> Result<(String, Vec<RoomParticipant>, TranscriptPage)> {
+        // An immediate transaction serializes admission with an enrollment
+        // revoke on another SQLite connection, not only the in-process mutex.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(expected) = enrollment {
+            room_authority::require_current_on(
+                &tx,
+                expected,
+                &expected.node_key,
+                expected.user_id,
+                member,
+            )?;
+        }
         let name: Option<String> = tx
             .query_row(
                 "SELECT r.name FROM rooms r JOIN room_replication p ON p.room_id=r.id \
@@ -405,6 +461,55 @@ impl SqliteRoomStore {
         body: &str,
         now: DateTime<Utc>,
     ) -> Result<RoomMessage> {
+        self.submit_replicated_human_message_inner(
+            room,
+            source_node,
+            member,
+            user_id,
+            event_id,
+            body,
+            now,
+            None,
+        )
+    }
+
+    /// Append a replica message only while its live connection enrollment is current.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_replicated_human_message_bound(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        member: &str,
+        user_id: u64,
+        event_id: &str,
+        body: &str,
+        now: DateTime<Utc>,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<RoomMessage> {
+        self.submit_replicated_human_message_inner(
+            room,
+            source_node,
+            member,
+            user_id,
+            event_id,
+            body,
+            now,
+            Some(enrollment),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_replicated_human_message_inner(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        member: &str,
+        user_id: u64,
+        event_id: &str,
+        body: &str,
+        now: DateTime<Utc>,
+        enrollment: Option<&AuthorityEnrollment>,
+    ) -> Result<RoomMessage> {
         if [source_node, member, event_id]
             .iter()
             .any(|s| s.trim().is_empty() || s.len() > 512)
@@ -418,6 +523,9 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = enrollment {
+            room_authority::require_current_on(&tx, expected, source_node, user_id, member)?;
+        }
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
@@ -430,6 +538,12 @@ impl SqliteRoomStore {
             .optional()?;
         if role.as_deref() != Some("ordering") {
             return Err(RoomStoreError::Encode("not room ordering node".into()));
+        }
+        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='ordering')",params![room.as_str(),event_id],|r|r.get(0))?;
+        if rejected {
+            return Err(RoomStoreError::Encode(
+                "event was definitively rejected".into(),
+            ));
         }
         let current: Option<String> = tx
             .query_row(
@@ -552,6 +666,10 @@ impl SqliteRoomStore {
         if work_exists {
             return Err(RoomStoreError::Encode("replica event type conflict".into()));
         }
+        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='replica')",params![room.as_str(),event_id],|r|r.get(0))?;
+        if rejected {
+            return Err(RoomStoreError::Encode("replica event type conflict".into()));
+        }
         let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2) OR EXISTS(SELECT 1 FROM room_replication_outbox_done WHERE room_id=?1 AND event_id=?2)",params![room.as_str(),event_id],|r|r.get(0))?;
         check_replication_principal(&tx, room, event_id, "replica", user_id, !known)?;
         let done: Option<(String,String,String,String)> = tx.query_row(
@@ -618,6 +736,18 @@ impl SqliteRoomStore {
             return Err(RoomStoreError::Encode(
                 "replica or member unavailable".into(),
             ));
+        }
+        let rejection: Option<String> = tx.query_row("SELECT item_json FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='replica'",params![room.as_str(),item.event_id],|r|r.get(0)).optional()?;
+        if let Some(json) = rejection {
+            let old: ReplicationWorkPending =
+                serde_json::from_str(&json).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+            return if old == *item {
+                Ok(())
+            } else {
+                Err(RoomStoreError::Encode(
+                    "conflicting rejected event replay".into(),
+                ))
+            };
         }
         let message_exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2)",
@@ -752,6 +882,122 @@ impl SqliteRoomStore {
             }
         }
         Ok(result)
+    }
+
+    /// Atomically reserve an exact policy rejection only when no accepted
+    /// submission exists. An already accepted event must be resolved through
+    /// the original authoritative receipt, never converted to a rejection.
+    pub fn reject_ordering_work(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+    ) -> Result<OrderingRejection> {
+        self.reject_ordering_work_inner(room, item, None)
+    }
+
+    /// Reject an exact pending work item only while its caller remains enrolled.
+    pub fn reject_ordering_work_bound(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<OrderingRejection> {
+        self.reject_ordering_work_inner(room, item, Some(enrollment))
+    }
+
+    fn reject_ordering_work_inner(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+        enrollment: Option<&AuthorityEnrollment>,
+    ) -> Result<OrderingRejection> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = enrollment {
+            room_authority::require_current_on(
+                &tx,
+                expected,
+                &item.source_node,
+                item.user_id,
+                &item.author_id,
+            )?;
+        }
+        let eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication p JOIN rooms r ON r.id=p.room_id JOIN participants m ON m.room_id=p.room_id WHERE p.room_id=?1 AND p.local_role='ordering' AND r.closed_at IS NULL AND m.kind='human' AND m.id=?2)",params![room.as_str(),item.author_id],|r|r.get(0))?;
+        if !eligible {
+            return Err(RoomStoreError::Encode(
+                "ordering authority unavailable".into(),
+            ));
+        }
+        let accepted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_submissions WHERE room_id=?1 AND event_id=?2)",params![room.as_str(),item.event_id],|r|r.get(0))?;
+        if accepted {
+            return Ok(OrderingRejection::AlreadyAccepted);
+        }
+        let json =
+            serde_json::to_string(item).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+        if json.len() > 70_000
+            || item.event_id.is_empty()
+            || item.source_node.is_empty()
+            || item.author_id.is_empty()
+            || item.user_id == 0
+        {
+            return Err(RoomStoreError::Encode("invalid rejection request".into()));
+        }
+        let prior: Option<(String,String)> = tx.query_row("SELECT item_json,reason FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='ordering'",params![room.as_str(),item.event_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match prior {
+            Some((old, reason)) if old == json && reason == "policy_denied" => {}
+            Some(_) => {
+                return Err(RoomStoreError::Encode(
+                    "conflicting rejected event replay".into(),
+                ))
+            }
+            None => {
+                if enrollment.is_some()
+                    && room_authority::factory_rule_on(&tx, room, &item.repo, &item.harness)?
+                {
+                    // Existing rejections replay above even after a later policy
+                    // change, but a stale policy check cannot create a new one.
+                    return Err(RoomStoreError::Encode("factory policy changed".into()));
+                }
+                super::room_replication::check_replication_principal(
+                    &tx,
+                    room,
+                    &item.event_id,
+                    "ordering",
+                    item.user_id,
+                    true,
+                )?;
+                tx.execute("INSERT INTO room_replication_rejections(room_id,event_id,scope,item_json,reason) VALUES(?1,?2,'ordering',?3,'policy_denied')",params![room.as_str(),item.event_id,json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(OrderingRejection::Rejected)
+    }
+
+    /// Persist only an authenticated ordering-node rejection for the exact
+    /// queued work item. All transport errors leave the queue unchanged.
+    pub fn reject_replica_work(
+        &mut self,
+        room: &RoomKey,
+        rejection: &ReplicationRejection,
+    ) -> Result<bool> {
+        if rejection.reason != "policy_denied" {
+            return Err(RoomStoreError::Encode("unknown rejection reason".into()));
+        }
+        let item = &rejection.item;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_replication_principal(&tx, room, &item.event_id, "replica", item.user_id, false)?;
+        let removed = tx.execute("DELETE FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5 AND job_id=?6 AND repo=?7 AND harness=?8",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
+        if removed != 1 {
+            return Ok(false);
+        }
+        let json =
+            serde_json::to_string(item).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+        tx.execute("INSERT INTO room_replication_rejections(room_id,event_id,scope,item_json,reason) VALUES(?1,?2,'replica',?3,?4)",params![room.as_str(),item.event_id,json,rejection.reason])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Forget only an exact request whose human transcript row is durable.
@@ -968,6 +1214,119 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_work_is_durable_and_cannot_replace_a_lost_acceptance() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner_path = temp.path().join("owner.db");
+        let replica_path = temp.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = SqliteRoomStore::open(&owner_path).unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "node-a", true)
+            .unwrap();
+        let item = ReplicationWorkPending {
+            event_id: "event".into(),
+            source_node: "node-b".into(),
+            author_id: "bob".into(),
+            user_id: 2,
+            body: "work".into(),
+            job_id: "job".into(),
+            repo: "org/repo".into(),
+            harness: "ocean".into(),
+        };
+        let (message, job) = owner
+            .submit_factory_message(
+                &room, "node-b", "bob", 2, "event", "work", "job", "org/repo", "ocean", now,
+            )
+            .unwrap();
+        assert_eq!(
+            owner.reject_ordering_work(&room, &item).unwrap(),
+            OrderingRejection::AlreadyAccepted
+        );
+        drop(owner);
+        let mut owner = SqliteRoomStore::open(&owner_path).unwrap();
+        assert_eq!(
+            owner
+                .submit_factory_message(
+                    &room, "node-b", "bob", 2, "event", "work", "job", "org/repo", "ocean", now
+                )
+                .unwrap(),
+            (message, job)
+        );
+        let mut rejected = item.clone();
+        rejected.event_id = "rejected".into();
+        rejected.job_id = "other-job".into();
+        assert_eq!(
+            owner.reject_ordering_work(&room, &rejected).unwrap(),
+            OrderingRejection::Rejected
+        );
+        drop(owner);
+        let mut owner = SqliteRoomStore::open(&owner_path).unwrap();
+        assert_eq!(
+            owner.reject_ordering_work(&room, &rejected).unwrap(),
+            OrderingRejection::Rejected
+        );
+        assert!(owner
+            .submit_factory_message(
+                &room,
+                "node-b",
+                "bob",
+                2,
+                "rejected",
+                "work",
+                "other-job",
+                "org/repo",
+                "ocean",
+                now
+            )
+            .is_err());
+        let mut changed = rejected.clone();
+        changed.body = "changed".into();
+        assert!(owner.reject_ordering_work(&room, &changed).is_err());
+        let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "node-a", &[bob], now)
+            .unwrap();
+        replica.enqueue_replica_work(&room, &rejected).unwrap();
+        replica
+            .enqueue_replica_message(&room, "node-b", "bob", 2, "next", "next")
+            .unwrap();
+        let bad = ReplicationRejection {
+            item: changed,
+            reason: "policy_denied".into(),
+        };
+        assert!(!replica.reject_replica_work(&room, &bad).unwrap());
+        assert_eq!(
+            replica
+                .pending_replica_ordered(&room, "node-b", "bob", 2)
+                .unwrap()
+                .len(),
+            2
+        );
+        let good = ReplicationRejection {
+            item: rejected.clone(),
+            reason: "policy_denied".into(),
+        };
+        assert!(replica.reject_replica_work(&room, &good).unwrap());
+        drop(replica);
+        let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+        replica.enqueue_replica_work(&room, &rejected).unwrap();
+        assert!(matches!(
+            &replica
+                .pending_replica_ordered(&room, "node-b", "bob", 2)
+                .unwrap()[..],
+            [ReplicationQueueItem::Message(_)]
+        ));
+    }
 
     #[test]
     fn replica_receipts_survive_restart_and_enforce_exact_retry() {

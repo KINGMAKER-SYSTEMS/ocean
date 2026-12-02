@@ -178,12 +178,69 @@ impl RoomTls {
     }
 }
 
+/// Owns a duplicate of the accepted connection socket. Shutting it down
+/// affects the exact TLS connection, even if its response body is stalled.
+#[derive(Debug)]
+pub(crate) struct ConnectionCloser {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl ConnectionCloser {
+    pub(crate) fn capture(socket: &TcpStream) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            // SAFETY: the borrowed socket is live; F_DUPFD_CLOEXEC returns a
+            // new independently owned descriptor, checked before ownership.
+            let fd = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self {
+                fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "room connection shutdown unsupported",
+            ))
+        }
+    }
+
+    pub(crate) fn close(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is owned and remains live for this call.
+            if unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOTCONN) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        #[cfg(not(unix))]
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "room connection shutdown unsupported",
+        ))
+    }
+}
+
 /// The certificate digest comes exclusively from the accepted TLS stream.
 /// It is not sufficient authorization until enrolled under the room fence.
 #[derive(Clone, Debug)]
 pub(crate) struct RoomConnectionInfo {
     pub(crate) remote: std::net::SocketAddr,
     pub(crate) certificate: Option<CertificatePin>,
+    pub(crate) closer: Option<Arc<ConnectionCloser>>,
 }
 
 pub(crate) struct RoomTlsListener {
@@ -219,8 +276,9 @@ impl axum::serve::Listener for RoomTlsListener {
                         Ok((socket, remote)) => {
                             let tls = self.tls.clone();
                             self.handshakes.spawn(async move {
-                                tls.accept(socket).await.ok().map(|(stream, certificate)|
-                                    (stream, RoomConnectionInfo { remote, certificate: Some(certificate) }))
+                                let (stream, certificate) = tls.accept(socket).await.ok()?;
+                                let closer = Arc::new(ConnectionCloser::capture(stream.get_ref().0).ok()?);
+                                Some((stream, RoomConnectionInfo { remote, certificate: Some(certificate), closer: Some(closer) }))
                             });
                         }
                         Err(error) => {
@@ -240,6 +298,7 @@ impl axum::serve::Listener for RoomTlsListener {
         Ok(RoomConnectionInfo {
             remote: self.listener.local_addr()?,
             certificate: None,
+            closer: None,
         })
     }
 }
@@ -500,6 +559,93 @@ pub(crate) mod tests {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await.unwrap();
         assert!(String::from_utf8_lossy(&response).ends_with("verified"));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revocation_closes_the_exact_stalled_tls_stream_before_commit() {
+        use axum::{
+            extract::ConnectInfo,
+            response::sse::{Event, Sse},
+            routing::get,
+            Router,
+        };
+        use std::{
+            convert::Infallible,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, alice, bob, alice_pin, bob_pin) = fixture();
+        let fence = Arc::new(crate::room_permit::AuthorityFence::default());
+        let router_fence = fence.clone();
+        let pin_bytes = *alice_pin.as_bytes();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = RoomTlsListener::new(tcp, bob);
+        let app = Router::new().route(
+            "/",
+            get(move |ConnectInfo(info): ConnectInfo<RoomConnectionInfo>| {
+                let fence = router_fence.clone();
+                let expected = alice_pin.clone();
+                async move {
+                    assert_eq!(info.certificate, Some(expected));
+                    let permit = fence
+                        .acquire_stream(pin_bytes, info.closer.unwrap(), || true)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let source =
+                        tokio_stream::iter((0..100_000).map(|_| {
+                            Ok::<_, Infallible>(Event::default().data("x".repeat(65_536)))
+                        }));
+                    Sse::new(crate::room_permit::guarded_stream(source, permit, || true))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = alice
+            .connect(
+                TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut headers = [0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut headers))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&headers[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        // Stop reading while the stream has much more data than socket buffers.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let committed = AtomicBool::new(false);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fence.revoke(pin_bytes, || {
+                committed.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(committed.load(Ordering::SeqCst));
+        drop(client);
         server.abort();
     }
 }

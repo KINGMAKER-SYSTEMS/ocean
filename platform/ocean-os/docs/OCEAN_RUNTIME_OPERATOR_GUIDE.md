@@ -597,6 +597,8 @@ GET    /v1/permissions                    list pending permission requests
 POST   /v1/permissions/{id}/decision      allow/deny a mutating-tool request
 PUT    /v1/multiplayer/enrollments         enroll a room certificate (operator)
 DELETE /v1/multiplayer/enrollments         revoke a room certificate (operator)
+PUT    /v1/multiplayer/factory-rules       grant a factory rule (operator)
+DELETE /v1/multiplayer/factory-rules       revoke a factory rule (operator)
 
 # Rooms — persistent lifecycle (SQLite-backed; survives restarts)
 GET    /v1/me                             authenticated member identity { participant_id, display_name }; display_name currently equals member id

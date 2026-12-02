@@ -112,7 +112,7 @@ pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
-pub use room_replication::{ReplicationPending, ReplicationQueueItem, ReplicationWorkPending};
+pub use room_replication::{OrderingRejection, ReplicationPending, ReplicationQueueItem, ReplicationRejection, ReplicationWorkPending};
 pub use room_resources::{
     GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceAuditInput,
     RoomResourceAuditRow, RoomResourceGrant, SetResourceStatusInput,
@@ -3678,6 +3678,8 @@ impl SqliteRoomStore {
             "room_replication_outbox_done",
             "room_replication_receipts",
             "room_replication_queue_order",
+            "room_replication_rejections",
+            "room_factory_policy",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE room_id = ?1"),
@@ -17902,6 +17904,8 @@ mod tests {
         s.conn.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body) VALUES(?1,'done','message','node','alice','private-done')",params![key.as_str()]).unwrap();
 
         s.conn.execute("INSERT INTO room_replication_principals(room_id,event_id,scope,user_id) VALUES(?1,'done','replica','1')",params![key.as_str()]).unwrap();
+        s.conn.execute("INSERT INTO room_replication_receipts(room_id,event_id,scope,seq) VALUES(?1,'done','replica',1)",params![key.as_str()]).unwrap();
+        s.conn.execute("INSERT INTO room_replication_rejections(room_id,event_id,scope,item_json,reason) VALUES(?1,'rejected','replica','{}','policy_denied')",params![key.as_str()]).unwrap();
 
         // An OPEN room is refused with nothing written.
         assert!(matches!(
@@ -17909,11 +17913,14 @@ mod tests {
             Err(RoomStoreError::RoomNotClosed(_))
         ));
         assert!(!s.get(&key).unwrap().unwrap().transcript.is_empty());
-        for table in [
-            "room_replication_outbox",
-            "room_replication_work_outbox",
-            "room_replication_outbox_done",
-            "room_replication_principals",
+        for (table, expected) in [
+            ("room_replication_outbox", 1),
+            ("room_replication_work_outbox", 1),
+            ("room_replication_outbox_done", 1),
+            ("room_replication_receipts", 1),
+            ("room_replication_queue_order", 2),
+            ("room_replication_rejections", 1),
+            ("room_replication_principals", 1),
         ] {
             let n: i64 = s
                 .conn
@@ -17923,7 +17930,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(n, 1, "open-room refusal preserves {table}");
+            assert_eq!(n, expected, "open-room refusal preserves {table}");
         }
 
         s.close_with_marker(&key, RoomCloser::Member("alice"), now())
@@ -17935,11 +17942,14 @@ mod tests {
             .unwrap()
             .messages
             .is_empty());
-        for table in [
-            "room_replication_outbox",
-            "room_replication_work_outbox",
-            "room_replication_outbox_done",
-            "room_replication_principals",
+        for (table, expected) in [
+            ("room_replication_outbox", 1),
+            ("room_replication_work_outbox", 1),
+            ("room_replication_outbox_done", 1),
+            ("room_replication_receipts", 1),
+            ("room_replication_queue_order", 2),
+            ("room_replication_rejections", 1),
+            ("room_replication_principals", 1),
         ] {
             let n: i64 = s
                 .conn
@@ -17949,7 +17959,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(n, 1, "failed cut rolls back {table}");
+            assert_eq!(n, expected, "failed cut rolls back {table}");
         }
         s.conn
             .execute_batch("DROP TRIGGER fail_replica_receipt_cut")
@@ -17983,11 +17993,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "a dangling index row would fail ingest");
-        for table in [
-            "room_replication_outbox",
-            "room_replication_work_outbox",
-            "room_replication_outbox_done",
-            "room_replication_principals",
+        for (table, expected) in [
+            ("room_replication_outbox", 1),
+            ("room_replication_work_outbox", 1),
+            ("room_replication_outbox_done", 1),
+            ("room_replication_receipts", 1),
+            ("room_replication_queue_order", 2),
+            ("room_replication_rejections", 1),
+            ("room_replication_principals", 1),
         ] {
             let n: i64 = s
                 .conn
@@ -17997,7 +18010,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(n, 0, "cut clears {table}");
+            assert_eq!(n, 0, "cut clears {table} (previously {expected})");
         }
 
         // An absent room is still UnknownRoom, not a silent no-op cut.

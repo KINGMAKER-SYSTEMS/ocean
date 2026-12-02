@@ -694,6 +694,7 @@ mod tests {
                 .insert(ConnectInfo(crate::room_tls::RoomConnectionInfo {
                     remote: SocketAddr::from(([127, 0, 0, 1], 1001)),
                     certificate: Some(pin.clone()),
+                    closer: None,
                 }));
             req
         };

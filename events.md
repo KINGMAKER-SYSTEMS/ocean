@@ -3203,3 +3203,13 @@ area: [backend]: Room authority
 
 Added direct mutual TLS handshake and exact certificate pinning, durable operator-managed certificate enrollment with non-reused generations, and a generation and roster check in the human-message append transaction. The mTLS listener, tailnet lookup, store authority and enrollment handler focused tests passed. Remote access remains denied while other reads, mutations, SSE and replica freshness lack the same fence. Updated the design and owning devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [18:49] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica transport and revocation fences
+area: [backend]: Authorization and recovery
+
+Added outbound certificate-pinned mTLS, transactional certificate and factory-policy checks, durable exact rejection receipts, and cancellation/drain permits with socket shutdown. Pending certificate and rule revocations survive restart and remain denied until finalized. Focused replication 9/9, factory 3/3, authority 6/6, enrollment 3/3, permit 6/6 and real stalled mTLS stream tests passed. Replica clients, roster-writer fencing and general remote admission remain closed. Updated daemon and store devlogs; no child index changed.
+_________________________________________________________________________________

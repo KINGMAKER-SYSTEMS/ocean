@@ -1,7 +1,8 @@
 //! Durable factory queue and attempts. The ordering node owns these rows.
 use super::{
-    DateTime, MessageDraft, RawMessageRow, Result, RoomKey, RoomMessage, RoomMessageKind,
-    RoomParticipantKind, RoomStoreError, SqliteRoomStore, Utc, MESSAGE_ROW_COLUMNS,
+    room_authority, AuthorityEnrollment, DateTime, MessageDraft, RawMessageRow, Result, RoomKey,
+    RoomMessage, RoomMessageKind, RoomParticipantKind, RoomStoreError, SqliteRoomStore, Utc,
+    MESSAGE_ROW_COLUMNS,
 };
 use ocean_board::{CardEnvelope, CardOp};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -131,6 +132,68 @@ impl SqliteRoomStore {
         harness: &str,
         now: DateTime<Utc>,
     ) -> Result<(RoomMessage, FactoryJob)> {
+        self.submit_factory_message_inner(
+            room,
+            source_node,
+            member,
+            user_id,
+            event_id,
+            body,
+            job_id,
+            repo,
+            harness,
+            now,
+            None,
+        )
+    }
+
+    /// Atomically verify the connection enrollment and current factory rule
+    /// before accepting new work. Exact accepted retries return their receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_factory_message_bound(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        member: &str,
+        user_id: u64,
+        event_id: &str,
+        body: &str,
+        job_id: &str,
+        repo: &str,
+        harness: &str,
+        now: DateTime<Utc>,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<(RoomMessage, FactoryJob)> {
+        self.submit_factory_message_inner(
+            room,
+            source_node,
+            member,
+            user_id,
+            event_id,
+            body,
+            job_id,
+            repo,
+            harness,
+            now,
+            Some(enrollment),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_factory_message_inner(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        member: &str,
+        user_id: u64,
+        event_id: &str,
+        body: &str,
+        job_id: &str,
+        repo: &str,
+        harness: &str,
+        now: DateTime<Utc>,
+        enrollment: Option<&AuthorityEnrollment>,
+    ) -> Result<(RoomMessage, FactoryJob)> {
         if [source_node, member, event_id, job_id, repo, harness]
             .iter()
             .any(|s| s.trim().is_empty() || s.len() > 512)
@@ -142,6 +205,9 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = enrollment {
+            room_authority::require_current_on(&tx, expected, source_node, user_id, member)?;
+        }
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
@@ -154,6 +220,12 @@ impl SqliteRoomStore {
             .optional()?;
         if role.as_deref() != Some("ordering") {
             return Err(RoomStoreError::Encode("not room ordering node".into()));
+        }
+        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='ordering')",params![room.as_str(),event_id],|r|r.get(0))?;
+        if rejected {
+            return Err(RoomStoreError::Encode(
+                "event was definitively rejected".into(),
+            ));
         }
         let kind: Option<String> = tx
             .query_row(
@@ -168,6 +240,12 @@ impl SqliteRoomStore {
             ));
         }
         let prior: Option<(String,String,String,i64)> = tx.query_row("SELECT source_node,author_id,body,seq FROM room_replication_submissions WHERE room_id=?1 AND event_id=?2",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if enrollment.is_some()
+            && prior.is_none()
+            && !room_authority::factory_rule_on(&tx, room, repo, harness)?
+        {
+            return Err(RoomStoreError::Encode("factory policy denied".into()));
+        }
         super::room_replication::check_replication_principal(
             &tx,
             room,

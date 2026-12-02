@@ -87,11 +87,134 @@ pub(crate) async fn transcript(
     }
 }
 
+/// Production route: certificate-bearing requests recheck the exact durable
+/// enrollment and roster in the same transaction as the replicated append.
+pub(crate) async fn submit_authenticated(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<ocean_store::AuthorityEnrollment>>,
+    Path(key): Path<String>,
+    Json(req): Json<Submission>,
+) -> (StatusCode, Json<Value>) {
+    let Some(Extension(enrollment)) = enrollment else {
+        return submit(State(state), Extension(peer), Path(key), Json(req)).await;
+    };
+    if req.expected_member != peer.member_id
+        || req.expected_user_id != peer.user_id
+        || enrollment.node_key != peer.node_key
+        || enrollment.user_id != peer.user_id
+        || enrollment.member_id != peer.member_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"replicated_member_changed"})),
+        );
+    }
+    let Ok(Some(_permit)) = state
+        .room_authority_fence
+        .acquire(enrollment.certificate_sha256, || true)
+        .await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"error":"room_authority_unavailable"})));
+    };
+    let room = RoomKey::new(key);
+    let result = with_rooms(&state, |store| {
+        store.submit_replicated_human_message_bound(
+            &room,
+            &peer.node_key,
+            &peer.member_id,
+            peer.user_id,
+            &req.event_id,
+            &req.body,
+            chrono::Utc::now(),
+            &enrollment,
+        )
+    });
+    match result {
+        Ok(message) => {
+            publish_room_wake(&state, &room, &message);
+            (StatusCode::OK, Json(json!({"ok":true,"message":message})))
+        }
+        Err(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"error":"replicated_submission_rejected"})),
+        ),
+    }
+}
+
+/// Production snapshot: certificate membership is checked together with the
+/// roster and data in one transaction; stale generations cannot read.
+pub(crate) async fn transcript_authenticated(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<ocean_store::AuthorityEnrollment>>,
+    Path(key): Path<String>,
+    Query(page): Query<Page>,
+) -> (StatusCode, Json<Value>) {
+    let Some(Extension(enrollment)) = enrollment else {
+        return transcript(State(state), Extension(peer), Path(key), Query(page)).await;
+    };
+    if enrollment.node_key != peer.node_key
+        || enrollment.user_id != peer.user_id
+        || enrollment.member_id != peer.member_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"replication_unavailable"})),
+        );
+    }
+    let Ok(Some(_permit)) = state
+        .room_authority_fence
+        .acquire(enrollment.certificate_sha256, || true)
+        .await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"error":"room_authority_unavailable"})));
+    };
+    let room = RoomKey::new(key);
+    let result = with_rooms(&state, |store| {
+        store.authorized_replication_snapshot_bound(&room, &enrollment, page.after_seq)
+    });
+    match result {
+        Ok((name, roster, p)) => (
+            StatusCode::OK,
+            Json(
+                json!({"ok":true,"name":name,"roster":roster,"messages":p.messages,"next_seq":p.next_seq,"has_more":p.has_more}),
+            ),
+        ),
+        Err(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"error":"replication_unavailable"})),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ocean_core::{RoomParticipant, RoomParticipantKind};
     use ocean_store::RoomStore;
+
+    #[tokio::test]
+    async fn certificate_generation_is_rechecked_for_ordering_reads_and_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("shared");
+        let now = chrono::Utc::now();
+        let enrollment = {
+            let mut store = state.rooms.lock().unwrap();
+            store.create(room.clone(), "Shared", None, now).unwrap();
+            store.add_participant(&room, RoomParticipant { id: "bob".into(), kind: RoomParticipantKind::Human, display_name: "Bob".into() }, now).unwrap();
+            store.configure_room_replication(&room, "nodekey:owner", true).unwrap();
+            store.authority_enroll([7; 32], "nodekey:bob", 2, "bob").unwrap()
+        };
+        let peer = PeerIdentity { node_key: "nodekey:bob".into(), user_id: 2, member_id: "bob".into() };
+        let read = || transcript_authenticated(State(state.clone()), Extension(peer.clone()), Some(Extension(enrollment.clone())), Path("shared".into()), Query(Page { after_seq: None }));
+        assert_eq!(read().await.0, StatusCode::OK);
+        state.rooms.lock().unwrap().authority_revoke(&[7; 32]).unwrap();
+        assert_eq!(read().await.0, StatusCode::CONFLICT);
+        let result = submit_authenticated(State(state.clone()), Extension(peer), Some(Extension(enrollment)), Path("shared".into()), Json(Submission { event_id:"new".into(), body:"hello".into(), expected_member:"bob".into(), expected_user_id:2 })).await;
+        assert_eq!(result.0, StatusCode::CONFLICT);
+    }
 
     #[tokio::test]
     async fn ordering_node_retries_one_message_and_rechecks_membership() {
@@ -228,9 +351,14 @@ pub(crate) trait OrderingTransport: Send + Sync {
         &self,
         _room: &str,
         _item: &ocean_store::ReplicationWorkPending,
-    ) -> anyhow::Result<(ocean_core::RoomMessage, ocean_store::FactoryJob)> {
+    ) -> anyhow::Result<WorkDelivery> {
         anyhow::bail!("authenticated work transport unavailable")
     }
+}
+
+pub(crate) enum WorkDelivery {
+    Accepted(ocean_core::RoomMessage, ocean_store::FactoryJob),
+    Rejected(ocean_store::ReplicationRejection),
 }
 
 pub(crate) struct ReplicaPage {
@@ -267,7 +395,20 @@ pub(crate) async fn synchronize_once(
                 {
                     anyhow::bail!("work outbox node or member identity changed");
                 }
-                let (accepted, job) = transport.send_work(room.as_str(), &item).await?;
+                let (accepted, job) = match transport.send_work(room.as_str(), &item).await? {
+                    WorkDelivery::Accepted(message, job) => (message, job),
+                    WorkDelivery::Rejected(rejection) => {
+                        if rejection.item != item || rejection.reason != "policy_denied" {
+                            anyhow::bail!("ordering node returned a different rejection");
+                        }
+                        if !crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                            store.reject_replica_work(room, &rejection)
+                        })? {
+                            anyhow::bail!("work outbox entry changed");
+                        }
+                        continue;
+                    }
+                };
                 if accepted.author_id != item.author_id
                     || accepted.body != item.body
                     || accepted.author_kind != ocean_core::RoomParticipantKind::Human
@@ -389,7 +530,15 @@ pub(crate) struct TailnetHttpTransport {
     pub address: std::net::SocketAddr,
     pub ordering_node: String,
     pub provider: std::sync::Arc<dyn crate::tailnet::PeerProvider>,
+    pub tls: Option<ReplicaTls>,
 }
+pub(crate) struct ReplicaTls {
+    pub tls: crate::room_tls::RoomTls,
+    pub server_name: String,
+    pub rooms: crate::persistent_rooms::RoomStoreHandle,
+}
+trait AsyncRoomIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncRoomIo for T {}
 impl TailnetHttpTransport {
     fn endpoint(&self, room: &str, action: &str) -> anyhow::Result<reqwest::Url> {
         let tailnet_address = match self.address.ip() {
@@ -419,21 +568,45 @@ impl TailnetHttpTransport {
     ) -> anyhow::Result<T> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let socket = tokio::net::TcpStream::connect(self.address).await?;
-            // Query the peer of this *established* socket; never authorize a
-            // future connection using a separate address lookup or pool.
             let peer = socket.peer_addr()?;
             if peer != self.address {
                 anyhow::bail!("ordering peer address mismatch");
             }
-            let observed = self.provider.identify(peer).await?;
-            if observed.node_key != self.ordering_node {
-                anyhow::bail!("ordering node identity mismatch");
-            }
-            if !self.provider.verifies_connection_binding() {
-                anyhow::bail!("Tailscale WhoIs does not bind identity to this connection");
-            }
+            let mut enrollment = None;
+            let stream: Box<dyn AsyncRoomIo> = if let Some(tls) = &self.tls {
+                let expected = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
+                    store.authority_lookup_node(&self.ordering_node)
+                })?
+                .ok_or_else(|| anyhow::anyhow!("ordering node is not enrolled"))?;
+                let hex: String = expected
+                    .certificate_sha256
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let pin = crate::room_tls::CertificatePin::parse(&hex)?;
+                let connected = tls
+                    .tls
+                    .connect(socket, tls.server_name.clone(), &pin)
+                    .await?;
+                let current = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
+                    store.authority_lookup_node(&self.ordering_node)
+                })?;
+                if current.as_ref() != Some(&expected) {
+                    anyhow::bail!("ordering enrollment changed during handshake");
+                }
+                enrollment = Some(expected);
+                Box::new(connected)
+            } else {
+                let observed = self.provider.identify(peer).await?;
+                if observed.node_key != self.ordering_node
+                    || !self.provider.verifies_connection_binding()
+                {
+                    anyhow::bail!("ordering connection identity unavailable");
+                }
+                Box::new(socket)
+            };
             let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
             let driver = AbortOnDrop(tokio::spawn(async move { connection.await }));
             let path = match url.query() {
                 Some(query) => format!("{}?{}", url.path(), query),
@@ -458,7 +631,16 @@ impl TailnetHttpTransport {
             // driver on early failure too; never leave detached network work.
             drop(sender);
             drop(driver);
-            result
+            let result = result?;
+            if let (Some(tls), Some(expected)) = (&self.tls, enrollment) {
+                let current = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
+                    store.authority_lookup_node(&self.ordering_node)
+                })?;
+                if current.as_ref() != Some(&expected) {
+                    anyhow::bail!("ordering enrollment changed during request");
+                }
+            }
+            Ok(result)
         })
         .await
         .map_err(|_| anyhow::anyhow!("ordering request timed out"))?
@@ -510,12 +692,13 @@ impl OrderingTransport for TailnetHttpTransport {
         &self,
         room: &str,
         item: &ocean_store::ReplicationWorkPending,
-    ) -> anyhow::Result<(ocean_core::RoomMessage, ocean_store::FactoryJob)> {
+    ) -> anyhow::Result<WorkDelivery> {
         #[derive(Deserialize)]
         struct Reply {
             ok: bool,
-            message: ocean_core::RoomMessage,
-            job: ocean_store::FactoryJob,
+            message: Option<ocean_core::RoomMessage>,
+            job: Option<ocean_store::FactoryJob>,
+            rejection: Option<ocean_store::ReplicationRejection>,
         }
         let mut url = self.endpoint(room, "submit")?;
         url.path_segments_mut()
@@ -525,10 +708,11 @@ impl OrderingTransport for TailnetHttpTransport {
         let body = serde_json::to_vec(&json!({"event_id":item.event_id,"job_id":item.job_id,
             "body":item.body,"repo":item.repo,"harness":item.harness,"expected_member":item.author_id,"expected_user_id":item.user_id}))?;
         let reply: Reply = self.request(hyper::Method::POST, url, body).await?;
-        if !reply.ok {
-            anyhow::bail!("ordering node rejected work");
+        match (reply.ok, reply.message, reply.job, reply.rejection) {
+            (true, Some(message), Some(job), None) => Ok(WorkDelivery::Accepted(message, job)),
+            (false, None, None, Some(rejection)) => Ok(WorkDelivery::Rejected(rejection)),
+            _ => anyhow::bail!("invalid ordering work reply"),
         }
-        Ok((reply.message, reply.job))
     }
     async fn send(
         &self,
@@ -599,6 +783,8 @@ struct ReplicaTarget {
     key: String,
     ordering_node: String,
     address: std::net::SocketAddr,
+    #[serde(default)]
+    tls_server_name: Option<String>,
 }
 
 pub(crate) fn start_replica_sync(
@@ -672,10 +858,41 @@ pub(crate) fn start_replica_sync(
         tokio::spawn(async move {
             let provider: std::sync::Arc<dyn crate::tailnet::PeerProvider> =
                 std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::from_config());
+            let tls = match (
+                std::env::var_os("OCEAN_ROOM_TLS_DIR"),
+                target.tls_server_name,
+            ) {
+                (Some(dir), Some(server_name)) if !server_name.trim().is_empty() => {
+                    let dir = std::path::PathBuf::from(dir);
+                    match crate::room_tls::RoomTls::load(
+                        &dir.join("ca.pem"),
+                        &dir.join("node.pem"),
+                        &dir.join("node.key"),
+                    ) {
+                        Ok(tls) => Some(ReplicaTls {
+                            tls,
+                            server_name,
+                            rooms: rooms.clone(),
+                        }),
+                        Err(_) => {
+                            tracing::error!(
+                                "invalid replica TLS credentials; synchronization disabled"
+                            );
+                            return;
+                        }
+                    }
+                }
+                (None, None) => None,
+                _ => {
+                    tracing::error!("replica TLS requires credentials and a server name; synchronization disabled");
+                    return;
+                }
+            };
             let transport = TailnetHttpTransport {
                 address: target.address,
                 ordering_node: target.ordering_node.clone(),
                 provider: provider.clone(),
+                tls,
             };
             let auth = crate::tailnet::RoomAuth::from_config(&config_dir, rooms.clone());
             let room = RoomKey::new(&target.key);
@@ -788,11 +1005,75 @@ mod sync_tests {
                 address,
                 ordering_node: "nodekey:one".into(),
                 provider: Arc::new(ConnectionProbe { accepted, bound }),
+                tls: None,
             };
             let url = format!("http://{address}/").parse().unwrap();
             let result: anyhow::Result<Value> =
                 transport.request(hyper::Method::GET, url, Vec::new()).await;
             assert_eq!(result.is_ok(), bound);
+            server.await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outbound_tls_requires_current_enrollment_and_rechecks_after_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, alice, bob, _alice_pin, bob_pin) = crate::room_tls::tests::fixture();
+        for mode in ["valid", "wrong_pin", "revoked"] {
+            let rooms = Arc::new(Mutex::new(
+                ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
+            ));
+            let pin = if mode == "wrong_pin" {
+                [0u8; 32]
+            } else {
+                *bob_pin.as_bytes()
+            };
+            rooms
+                .lock()
+                .unwrap()
+                .authority_enroll(pin, "nodekey:one", 1, "alice")
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server_tls = bob.clone();
+            let server_rooms = rooms.clone();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                if let Ok((mut stream, _)) = server_tls.accept(socket).await {
+                    let mut bytes = [0; 1024];
+                    let n = stream.read(&mut bytes).await.unwrap_or(0);
+                    if mode == "wrong_pin" {
+                        assert_eq!(n, 0, "no HTTP may precede pin verification");
+                    } else {
+                        assert!(n > 0);
+                        if mode == "revoked" {
+                            server_rooms.lock().unwrap().authority_revoke(&pin).unwrap();
+                        }
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"x\":1}")
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            let transport = TailnetHttpTransport {
+                address,
+                ordering_node: "nodekey:one".into(),
+                provider: Arc::new(ConnectionProbe {
+                    accepted: Arc::new(tokio::sync::Notify::new()),
+                    bound: false,
+                }),
+                tls: Some(ReplicaTls {
+                    tls: alice.clone(),
+                    server_name: "ocean-room.test".into(),
+                    rooms,
+                }),
+            };
+            let url = format!("http://{address}/").parse().unwrap();
+            let response: anyhow::Result<Value> =
+                transport.request(hyper::Method::GET, url, Vec::new()).await;
+            assert_eq!(response.is_ok(), mode == "valid", "{mode}");
             server.await.unwrap();
         }
     }
@@ -809,7 +1090,7 @@ mod sync_tests {
             &self,
             room: &str,
             item: &ocean_store::ReplicationWorkPending,
-        ) -> anyhow::Result<(RoomMessage, ocean_store::FactoryJob)> {
+        ) -> anyhow::Result<WorkDelivery> {
             anyhow::ensure!(
                 item.author_id == self.member && item.user_id == 2,
                 "principal changed"
@@ -832,7 +1113,7 @@ mod sync_tests {
             if self.corrupt_work_receipt.load(Ordering::SeqCst) {
                 result.1.repo = "unexpected/repo".into();
             }
-            Ok(result)
+            Ok(WorkDelivery::Accepted(result.0, result.1))
         }
         async fn send(
             &self,
@@ -870,6 +1151,127 @@ mod sync_tests {
                 messages: page.messages,
             })
         }
+    }
+
+    struct RejectionTransport(Arc<Mutex<ocean_store::SqliteRoomStore>>);
+    #[async_trait::async_trait]
+    impl OrderingTransport for RejectionTransport {
+        async fn send_work(
+            &self,
+            room: &str,
+            item: &ocean_store::ReplicationWorkPending,
+        ) -> anyhow::Result<WorkDelivery> {
+            assert_eq!(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .reject_ordering_work(&RoomKey::new(room), item)?,
+                ocean_store::OrderingRejection::Rejected
+            );
+            Ok(WorkDelivery::Rejected(ocean_store::ReplicationRejection {
+                item: item.clone(),
+                reason: "policy_denied".into(),
+            }))
+        }
+        async fn send(
+            &self,
+            room: &str,
+            event: &str,
+            body: &str,
+            member: &str,
+            user: u64,
+        ) -> anyhow::Result<RoomMessage> {
+            Ok(self.0.lock().unwrap().submit_replicated_human_message(
+                &RoomKey::new(room),
+                "node-b",
+                member,
+                user,
+                event,
+                body,
+                chrono::Utc::now(),
+            )?)
+        }
+        async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage> {
+            let (name, roster, page) = self.0.lock().unwrap().authorized_replication_snapshot(
+                &RoomKey::new(room),
+                "bob",
+                after,
+            )?;
+            Ok(ReplicaPage {
+                name,
+                roster,
+                messages: page.messages,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_rejection_unblocks_the_next_ordered_submission() {
+        let room = RoomKey::new("shared");
+        let now = chrono::Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "node-a", true)
+            .unwrap();
+        let mut replica = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "node-a", &[bob], now)
+            .unwrap();
+        let work = ocean_store::ReplicationWorkPending {
+            event_id: "denied".into(),
+            source_node: "node-b".into(),
+            author_id: "bob".into(),
+            user_id: 2,
+            body: "work".into(),
+            job_id: "job".into(),
+            repo: "org/repo".into(),
+            harness: "ocean".into(),
+        };
+        replica.enqueue_replica_work(&room, &work).unwrap();
+        replica
+            .enqueue_replica_message(&room, "node-b", "bob", 2, "next", "after rejection")
+            .unwrap();
+        let owner = Arc::new(Mutex::new(owner));
+        let replica = Arc::new(Mutex::new(replica));
+        synchronize_once(
+            &replica,
+            &room,
+            "node-b",
+            "bob",
+            2,
+            "node-a",
+            &RejectionTransport(owner.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(replica
+            .lock()
+            .unwrap()
+            .pending_replica_ordered(&room, "node-b", "bob", 2)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            owner.lock().unwrap().transcript(&room, None).unwrap(),
+            replica.lock().unwrap().transcript(&room, None).unwrap()
+        );
+        replica
+            .lock()
+            .unwrap()
+            .enqueue_replica_work(&room, &work)
+            .unwrap();
+        assert!(replica
+            .lock()
+            .unwrap()
+            .pending_replica_work(&room)
+            .unwrap()
+            .is_empty());
     }
     #[tokio::test]
     async fn replica_work_retries_after_lost_response_but_revocation_blocks_delivery_after_restart()

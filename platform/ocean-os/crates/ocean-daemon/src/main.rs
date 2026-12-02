@@ -179,6 +179,7 @@ mod room_federation;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
+mod room_permit;
 mod room_profile;
 mod room_replication;
 mod room_resources;
@@ -355,6 +356,8 @@ struct AppState {
     room_wakes: RoomWakeBus,
     /// Bounded room-scoped wake hints for access-projection changes.
     room_access_wakes: RoomAccessWakeBus,
+    /// Shared ordering-node fence for enrollment and protected output.
+    room_authority_fence: Arc<room_permit::AuthorityFence>,
     /// Bounded room-scoped wake hints for read-cursor changes.
     room_read_cursor_wakes: RoomReadCursorWakeBus,
     /// AppState-owned cloneable outbound Bedrock supervisor. P2-C reuses its
@@ -988,6 +991,11 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
             "/v1/multiplayer/enrollments",
             axum::routing::put(room_enrollment::enroll).delete(room_enrollment::revoke),
         )
+        .route(
+            "/v1/multiplayer/factory-rules",
+            axum::routing::put(room_enrollment::allow_factory_rule)
+                .delete(room_enrollment::revoke_factory_rule),
+        )
         .merge(room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize)))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
@@ -1396,6 +1404,7 @@ async fn main() -> anyhow::Result<()> {
         provider_logins: Arc::default(),
         room_wakes,
         room_access_wakes,
+        room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
         room_read_cursor_wakes,
         room_federation,
         titles: Arc::new(Mutex::new(title_registry)),
@@ -1936,6 +1945,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/permissions/{id}/decision",
         "PUT /v1/multiplayer/enrollments",
         "DELETE /v1/multiplayer/enrollments",
+        "PUT /v1/multiplayer/factory-rules",
+        "DELETE /v1/multiplayer/factory-rules",
         "POST /v1/rooms/{room_id}/livekit-token",
         "GET /v1/me",
         "PUT /v1/me",
@@ -3498,13 +3509,16 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/transcript",
-            get(room_replication::transcript),
+            get(room_replication::transcript_authenticated),
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/submit",
-            post(room_replication::submit),
+            post(room_replication::submit_authenticated),
         )
-        .route("/v1/rooms/persistent/{key}/work", post(factory::submit))
+        .route(
+            "/v1/rooms/persistent/{key}/work",
+            post(factory::submit_authenticated),
+        )
         .route(
             "/v1/rooms/persistent/{key}/artifacts",
             post(persistent_rooms::room_create_artifact).get(persistent_rooms::room_list_artifacts),
@@ -15110,6 +15124,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -17332,6 +17347,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -18009,6 +18025,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -20276,6 +20293,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(titles)),
@@ -27500,7 +27518,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            156,
+            158,
             "route baseline changed; review the manifest"
         );
 
