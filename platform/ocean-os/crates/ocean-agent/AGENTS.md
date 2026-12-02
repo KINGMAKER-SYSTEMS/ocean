@@ -19,6 +19,8 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
+
 - Persist the latest terminal turn outcome under the same session operation lease. Store the failure classification without retaining raw provider error text.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
 - OCEAN_AGENT_MAX_TURNS supplies the default round count. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
