@@ -11,7 +11,7 @@
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -951,6 +951,10 @@ impl Provider for CodexProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
+                    Err(EventStreamError::Transport(e)) => {
+                        yield Err(Error::Http(e));
+                        return;
+                    }
                     Err(e) => {
                         yield Err(Error::InvalidResponse(format!("sse: {e}")));
                         return;
