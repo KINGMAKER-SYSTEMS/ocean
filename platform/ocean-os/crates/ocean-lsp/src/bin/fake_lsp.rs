@@ -53,6 +53,13 @@ fn main() {
                             .unwrap_or(""),
                     )
                 };
+                // Exercise delayed and absent publishes after a document sync.
+                if text.contains("NO_PUBLISH") {
+                    continue;
+                }
+                if method == "textDocument/didChange" {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 let diags = if text.contains("BUG") {
                     json!([{ "range": { "start": { "line": 0, "character": 0 },
                                          "end": { "line": 0, "character": 3 } },

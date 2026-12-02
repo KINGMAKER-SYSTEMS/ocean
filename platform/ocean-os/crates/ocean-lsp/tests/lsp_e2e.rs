@@ -39,9 +39,75 @@ async fn handshake_open_and_diagnostics_flow() {
     // Fix the file, re-sync (didChange), diagnostics clear.
     std::fs::write(&file, "clean now\n").unwrap();
     client.ensure_open(&file).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let diags = client.diagnostics_for(&file);
+    let diags = client
+        .wait_for_diagnostics(&file, Duration::from_secs(5))
+        .await;
     assert!(diags.is_empty(), "fixed file publishes empty diagnostics");
+
+    // Introduce an error again: the cached empty publish must not win either.
+    std::fs::write(&file, "BUG again\n").unwrap();
+    client.ensure_open(&file).await.unwrap();
+    let diags = client
+        .wait_for_diagnostics(&file, Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        diags.len(),
+        1,
+        "new errors appear on the first post-edit wait"
+    );
+
+    // A publish that arrives before wait_for_diagnostics starts is still fresh.
+    client.ensure_open(&file).await.unwrap();
+    // The synchronous fake server processes the change and publish before hover.
+    client
+        .request("textDocument/hover", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .wait_for_diagnostics(&file, Duration::ZERO)
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_timeout_falls_back_to_cache() {
+    let root = scratch("diag-timeout");
+    let file = root.join("lib.rs");
+    std::fs::write(&file, "BUG\n").unwrap();
+    let client = start_client(&root).await;
+    client.ensure_open(&file).await.unwrap();
+    assert_eq!(
+        client
+            .wait_for_diagnostics(&file, Duration::from_secs(5))
+            .await
+            .len(),
+        1
+    );
+
+    std::fs::write(&file, "NO_PUBLISH\n").unwrap();
+    client.ensure_open(&file).await.unwrap();
+    let wait = Duration::from_millis(100);
+    let started = tokio::time::Instant::now();
+    let diags = client.wait_for_diagnostics(&file, wait).await;
+    assert!(
+        started.elapsed() >= wait,
+        "cached result must wait for timeout"
+    );
+    assert_eq!(diags.len(), 1, "timeout retains the last known diagnostics");
+
+    // No cached publish at all: didOpen also waits, then returns empty.
+    let unopened = root.join("other.rs");
+    std::fs::write(&unopened, "NO_PUBLISH\n").unwrap();
+    client.ensure_open(&unopened).await.unwrap();
+    let started = tokio::time::Instant::now();
+    assert!(client
+        .wait_for_diagnostics(&unopened, wait)
+        .await
+        .is_empty());
+    assert!(started.elapsed() >= wait);
 }
 
 #[tokio::test]
