@@ -3,7 +3,10 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use ocean_store::{FactoryJob, SqliteRoomStore};
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,12 +43,28 @@ pub async fn dispatch_one(
     transport: &dyn Transport,
     minimum_free_gb: u64,
 ) -> Result<DispatchOutcome> {
+    let (outcome, _) =
+        dispatch_one_excluding(store, transport, minimum_free_gb, &HashSet::new()).await?;
+    Ok(outcome)
+}
+
+// The second return value is true only when the selected worker definitively
+// did not start. The host uses that fact to try other jobs before retrying it.
+async fn dispatch_one_excluding(
+    store: &Mutex<SqliteRoomStore>,
+    transport: &dyn Transport,
+    minimum_free_gb: u64,
+    excluded: &HashSet<String>,
+) -> Result<(DispatchOutcome, bool)> {
     let jobs = store
         .lock()
         .map_err(|_| anyhow!("factory store poisoned"))?
-        .queued_factory_jobs()?;
+        .queued_factory_jobs()?
+        .into_iter()
+        .filter(|job| !excluded.contains(&job.id))
+        .collect::<Vec<_>>();
     if jobs.is_empty() {
-        return Ok(DispatchOutcome::Idle);
+        return Ok((DispatchOutcome::Idle, false));
     }
     let nodes = transport.advertisements().await?;
     // An unavailable harness must not block later jobs for which there is
@@ -54,14 +73,14 @@ pub async fn dispatch_one(
         .into_iter()
         .find_map(|job| select_node(&nodes, &job.harness, minimum_free_gb).map(|node| (job, node)))
     else {
-        return Ok(DispatchOutcome::NoCapacity);
+        return Ok((DispatchOutcome::NoCapacity, false));
     };
     if !store
         .lock()
         .map_err(|_| anyhow!("factory store poisoned"))?
         .claim_factory_job(&job.id, &node.node_id)?
     {
-        return Ok(DispatchOutcome::Contended);
+        return Ok((DispatchOutcome::Contended, false));
     }
     let claimed = store
         .lock()
@@ -70,7 +89,7 @@ pub async fn dispatch_one(
         .ok_or_else(|| anyhow!("claimed job missing"))?;
     let result = match transport.run(node, &claimed).await {
         Ok(result) => result,
-        Err(_) => return Ok(DispatchOutcome::Uncertain(job.id)),
+        Err(_) => return Ok((DispatchOutcome::Uncertain(job.id), false)),
     };
     let outcome = match result.outcome {
         RunOutcome::Done => "done",
@@ -84,13 +103,18 @@ pub async fn dispatch_one(
     {
         return Err(anyhow!("factory claim changed before settlement"));
     }
-    Ok(DispatchOutcome::Settled(job.id))
+    Ok((
+        DispatchOutcome::Settled(job.id),
+        result.outcome == RunOutcome::Unavailable,
+    ))
 }
 
 /// Serial host loop. The caller owns exactly one loop for a store and must
 /// supply an authenticated transport and a confined worker implementation.
 /// Cancelling while a run is in flight leaves its durable claim untouched:
 /// the remote may have started, so a restart must not replay that work.
+/// A definitive unavailable result is retried no sooner than five seconds
+/// in this process so other queued jobs can run; restart resets that cooldown.
 /// Store/transport setup errors stop the loop; the host must surface them.
 pub async fn dispatch_loop(
     store: &Mutex<SqliteRoomStore>,
@@ -104,16 +128,27 @@ pub async fn dispatch_loop(
     }
     let mut ticks = tokio::time::interval(poll_interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut unavailable = HashMap::new();
     loop {
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
             _ = ticks.tick() => {}
         }
+        unavailable.retain(|_, retry_at| *retry_at > std::time::Instant::now());
+        let excluded: HashSet<_> = unavailable.keys().cloned().collect();
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
-            result = dispatch_one(store, transport, minimum_free_gb) => { result?; }
+            result = dispatch_one_excluding(store, transport, minimum_free_gb, &excluded) => {
+                let (outcome, did_not_start) = result?;
+                match outcome {
+                    DispatchOutcome::Settled(id) if did_not_start => {
+                        unavailable.insert(id, std::time::Instant::now() + std::time::Duration::from_secs(5));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 }
@@ -308,5 +343,145 @@ mod tests {
             dispatch_one(&db, &Peer { fail: false }, 10).await.unwrap(),
             DispatchOutcome::Idle
         );
+    }
+
+    #[tokio::test]
+    async fn unavailable_worker_does_not_starve_later_queued_work() {
+        use std::sync::Arc;
+        struct StalePeer(Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl Transport for StalePeer {
+            async fn advertisements(&self) -> Result<Vec<NodeAdvertisement>> {
+                Peer { fail: false }.advertisements().await
+            }
+            async fn run(&self, _node: &NodeAdvertisement, job: &FactoryJob) -> Result<RunResult> {
+                self.0.lock().unwrap().push(job.id.clone());
+                Ok(RunResult {
+                    outcome: if job.id == "job" {
+                        RunOutcome::Unavailable
+                    } else {
+                        RunOutcome::Done
+                    },
+                    summary: "fixture".into(),
+                })
+            }
+        }
+        let db = Arc::new(store());
+        {
+            let mut store = db.lock().unwrap();
+            let room = RoomKey::new("room");
+            let message = store
+                .append_message(
+                    &room,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "second",
+                    Utc::now(),
+                )
+                .unwrap();
+            store
+                .create_factory_job(&NewFactoryJob {
+                    id: "later".into(),
+                    room_id: "room".into(),
+                    message_seq: message.seq as i64,
+                    repo: "org/repo".into(),
+                    harness: "ocean".into(),
+                })
+                .unwrap();
+        }
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let peer = StalePeer(Arc::clone(&runs));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let loop_db = Arc::clone(&db);
+        let host = tokio::spawn(async move {
+            dispatch_loop(
+                &loop_db,
+                &peer,
+                10,
+                std::time::Duration::from_millis(10),
+                shutdown,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if db
+                    .lock()
+                    .unwrap()
+                    .factory_job("later")
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    == "done"
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(true).unwrap();
+        host.await.unwrap().unwrap();
+        assert_eq!(&runs.lock().unwrap()[..2], &["job", "later"]);
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .factory_job("job")
+                .unwrap()
+                .unwrap()
+                .state,
+            "queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_cooldown_expires_without_restarting() {
+        use std::sync::Arc;
+        struct UnavailablePeer(
+            Arc<Mutex<Vec<std::time::Instant>>>,
+            Arc<tokio::sync::Notify>,
+        );
+        #[async_trait]
+        impl Transport for UnavailablePeer {
+            async fn advertisements(&self) -> Result<Vec<NodeAdvertisement>> {
+                Peer { fail: false }.advertisements().await
+            }
+            async fn run(&self, _node: &NodeAdvertisement, _job: &FactoryJob) -> Result<RunResult> {
+                let mut attempts = self.0.lock().unwrap();
+                attempts.push(std::time::Instant::now());
+                if attempts.len() == 2 {
+                    self.1.notify_one();
+                }
+                Ok(RunResult {
+                    outcome: RunOutcome::Unavailable,
+                    summary: "offline".into(),
+                })
+            }
+        }
+        let db = Arc::new(store());
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let retried = Arc::new(tokio::sync::Notify::new());
+        let peer = UnavailablePeer(Arc::clone(&attempts), Arc::clone(&retried));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let host = tokio::spawn(async move {
+            dispatch_loop(
+                &db,
+                &peer,
+                10,
+                std::time::Duration::from_millis(10),
+                shutdown,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), retried.notified())
+            .await
+            .unwrap();
+        let times = attempts.lock().unwrap();
+        assert!(times[1].duration_since(times[0]) >= std::time::Duration::from_secs(5));
+        drop(times);
+        stop.send(true).unwrap();
+        host.await.unwrap().unwrap();
     }
 }

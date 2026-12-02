@@ -52,8 +52,10 @@ mod tests {
             .arg("-D").arg(format!("CHECKOUT={}", checkout.display()))
             .args(["-p", OFFLINE_PROFILE, "/bin/sh", "-c"])
             .arg(format!("printf permitted > result; /bin/cat ../secret >/dev/null 2>&1 && exit 1; /bin/cat escape >/dev/null 2>&1 && exit 2; /usr/bin/nc -w 1 127.0.0.1 {port} >/dev/null 2>&1 && exit 3; /bin/cat /dev/fd/{secret_fd} >/dev/null 2>&1 && exit 4; printf denied > ../outside 2>/dev/null && exit 5; /usr/bin/nc -U socket </dev/null >/dev/null 2>&1 && exit 6; exit 0"));
-        // The eventual launcher must close every inherited descriptor, not just
-        // clear environment variables. This test supplies that launcher step.
+        // This test closes the low-numbered fixture descriptor only. Its
+        // capped loop does not cover higher FDs, and sysconf in pre_exec is not
+        // an appropriate multithreaded production-launcher implementation.
+        // A real launcher must close every unapproved descriptor safely.
         unsafe {
             child.pre_exec(|| {
                 let limit = libc::sysconf(libc::_SC_OPEN_MAX).clamp(0, 65536) as i32;

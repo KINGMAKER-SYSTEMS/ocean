@@ -3093,3 +3093,13 @@ area: [backend]: Credential identity and compare-and-swap
 
 Hardened the unhosted gate with distinct pinned push and policy-inspector credentials, verified user identities and push role, expected job head, policy checks, and a rechecked PR before the expected-base lease. Validation: 10 gate tests passed. A local bare remote with a check-enforcing hook advanced 1813be5625f81b6e3cc5812f22121c8e7aa89109 to 4fea0efe3e3cd511d32ba976851c2fb3802e1d15, rejected a stale lease and rejected unchecked 168efd7e35fd0c690522f18b7cbba2a50db362d7. This was not hosted protection or a factory job receipt; the required non-bypass push credential is unavailable.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:18] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Factory dispatcher fairness
+area: [review]: Definitively unavailable workers
+
+Independent review found that a worker advertising capacity but returning unavailable could repeatedly starve later jobs. Added a five-second per-job cooldown for definitive unavailable results; uncertain running claims are never replayed. Clarified that the offline sandbox fixture's descriptor cleanup is not a production launcher. Validation: 6 dispatch tests and 1 sandbox test passed.
+_________________________________________________________________________________
