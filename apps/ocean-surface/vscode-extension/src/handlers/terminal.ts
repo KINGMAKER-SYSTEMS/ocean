@@ -23,6 +23,9 @@ interface ManagedTerminal {
   exitSignal: string | null;
   exited: boolean;
   exitPromise: Promise<void>;
+  terminal: vscode.Terminal;
+  writeEmitter: vscode.EventEmitter<string>;
+  released: boolean;
 }
 
 export class TerminalHandler {
@@ -58,7 +61,7 @@ export class TerminalHandler {
       },
       close() {},
     };
-    vscode.window.createTerminal({ name: `Ocean: ${params.command}`, pty });
+    const terminal = vscode.window.createTerminal({ name: `Ocean: ${params.command}`, pty });
 
     let resolveExit: () => void;
     const exitPromise = new Promise<void>((resolve) => {
@@ -73,11 +76,18 @@ export class TerminalHandler {
       exitSignal: null,
       exited: false,
       exitPromise,
+      terminal,
+      writeEmitter,
+      released: false,
     };
     this.terminals.set(terminalId, managed);
 
+    // The closure below captures the emitter; assign output plumbing after
+    // the managed record exists so post-release writes skip the disposed one.
     const appendOutput = (text: string) => {
-      writeEmitter.fire(text.replace(/\n/g, "\r\n"));
+      if (!managed.released) {
+        writeEmitter.fire(text.replace(/\n/g, "\r\n"));
+      }
       managed.output.append(text);
     };
 
@@ -152,6 +162,20 @@ export class TerminalHandler {
     return {};
   }
 
+  private disposeTerminal(managed: ManagedTerminal): void {
+    managed.released = true;
+    try {
+      managed.terminal.dispose();
+    } catch (error) {
+      logError(`Failed to dispose terminal ${managed.id}`, error);
+    }
+    try {
+      managed.writeEmitter.dispose();
+    } catch (error) {
+      logError(`Failed to dispose terminal emitter ${managed.id}`, error);
+    }
+  }
+
   async releaseTerminal(params: ReleaseTerminalRequest): Promise<ReleaseTerminalResponse> {
     const managed = this.terminals.get(params.terminalId);
     if (!managed) {
@@ -164,6 +188,7 @@ export class TerminalHandler {
         // ignore
       }
     }
+    this.disposeTerminal(managed);
     this.terminals.delete(params.terminalId);
     return {};
   }
@@ -177,6 +202,7 @@ export class TerminalHandler {
       } catch {
         // ignore
       }
+      this.disposeTerminal(managed);
     }
     this.terminals.clear();
   }

@@ -54,7 +54,7 @@ dim "Daemon reachable at $DAEMON"
 
 # 3. Build the bundle so smoke + launch use current code.
 bold "building wasm bundle…"
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTUP_HOME="$HOME/.rustup"; export CARGO_HOME="$HOME/.cargo"
 ( cd "$REPO" && trunk build --release >/dev/null 2>&1 ) && dim "bundle built" || { bold "✗ trunk build failed"; exit 1; }
 
