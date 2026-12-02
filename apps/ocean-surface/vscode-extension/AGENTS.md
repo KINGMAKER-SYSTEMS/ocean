@@ -29,3 +29,13 @@ VS Code and Cursor ACP client, including editor-backed file operations and local
 ## Child devlog Index
 
 - None.
+
+## Terminal capture queue (#286)
+
+- `src/handlers/terminal.ts` retains decoded output in a linked UTF-8 chunk queue
+  with incremental byte accounting. Eviction drops whole chunks or advances the
+  leading chunk past a complete code point; only snapshots assemble the capture.
+- `tests/handlers.test.cjs` checks interleaved streams, zero/small limits,
+  oversized chunks, sticky truncation, and bounded byte measurement during
+  chatty output at the default 1 MiB limit.
+- Validation: `npm test` (20 passed), `npm run lint`, `npm run package`.

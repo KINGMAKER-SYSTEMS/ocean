@@ -18,9 +18,7 @@ import { log, logError } from "../logger";
 interface ManagedTerminal {
   id: string;
   process: ChildProcess;
-  output: string;
-  truncated: boolean;
-  outputByteLimit: number;
+  output: TerminalOutputBuffer;
   exitCode: number | null;
   exitSignal: string | null;
   exited: boolean;
@@ -70,9 +68,7 @@ export class TerminalHandler {
     const managed: ManagedTerminal = {
       id: terminalId,
       process: child,
-      output: "",
-      truncated: false,
-      outputByteLimit,
+      output: new TerminalOutputBuffer(outputByteLimit),
       exitCode: null,
       exitSignal: null,
       exited: false,
@@ -82,10 +78,7 @@ export class TerminalHandler {
 
     const appendOutput = (text: string) => {
       writeEmitter.fire(text.replace(/\n/g, "\r\n"));
-      managed.output += text;
-      const trimmed = trimToByteLimit(managed.output, managed.outputByteLimit);
-      managed.output = trimmed.output;
-      managed.truncated = managed.truncated || trimmed.truncated;
+      managed.output.append(text);
     };
 
     for (const stream of [child.stdout, child.stderr]) {
@@ -115,8 +108,8 @@ export class TerminalHandler {
       return null;
     }
     const response: TerminalOutputResponse = {
-      output: managed.output,
-      truncated: managed.truncated,
+      output: managed.output.snapshot(),
+      truncated: managed.output.truncated,
     };
     if (managed.exited) {
       response.exitStatus = {
@@ -189,24 +182,51 @@ export class TerminalHandler {
   }
 }
 
-function trimToByteLimit(
-  output: string,
-  outputByteLimit: number,
-): { output: string; truncated: boolean } {
-  if (Buffer.byteLength(output, "utf-8") <= outputByteLimit) {
-    return { output, truncated: false };
-  }
+interface OutputChunk {
+  data: Buffer;
+  next?: OutputChunk;
+}
 
-  let bytes = 0;
-  const retained: string[] = [];
-  for (const char of Array.from(output).reverse()) {
-    const charBytes = Buffer.byteLength(char, "utf-8");
-    if (bytes + charBytes > outputByteLimit) {
-      break;
+// A linked queue avoids shifting or rescanning the retained capture on each event.
+class TerminalOutputBuffer {
+  private head?: OutputChunk;
+  private tail?: OutputChunk;
+  private bytes = 0;
+  truncated = false;
+
+  constructor(private readonly byteLimit: number) {}
+
+  append(text: string): void {
+    if (!text) return;
+    const chunk: OutputChunk = { data: Buffer.from(text, "utf8") };
+    if (this.tail) this.tail.next = chunk;
+    else this.head = chunk;
+    this.tail = chunk;
+    this.bytes += chunk.data.length;
+
+    while (this.head && this.bytes > this.byteLimit) {
+      this.truncated = true;
+      const data = this.head.data;
+      const excess = this.bytes - this.byteLimit;
+      if (data.length <= excess) {
+        this.bytes -= data.length;
+        this.head = this.head.next;
+        if (!this.head) this.tail = undefined;
+      } else {
+        // Discard a partial leading code point too: capture must remain valid UTF-8.
+        let offset = Math.ceil(excess);
+        while (offset < data.length && (data[offset] & 0xc0) === 0x80) offset++;
+        this.head.data = data.subarray(offset);
+        this.bytes -= offset;
+      }
     }
-    retained.push(char);
-    bytes += charBytes;
   }
 
-  return { output: retained.reverse().join(""), truncated: true };
+  snapshot(): string {
+    const chunks: string[] = [];
+    for (let chunk = this.head; chunk; chunk = chunk.next) {
+      chunks.push(chunk.data.toString("utf8"));
+    }
+    return chunks.join("");
+  }
 }
