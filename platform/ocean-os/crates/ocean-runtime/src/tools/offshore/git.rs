@@ -13,6 +13,7 @@ use super::{
     generate_job_id, head, is_clone_url, job_paths, json_text, repo_name, tail, validate_name,
     OffshoreToolCtx, SUBPROCESS_TIMEOUT,
 };
+use crate::tools::path::resolve_against_cwd;
 use crate::types::{AgentTool, AgentToolResult};
 
 pub struct OffshoreWorkspaceTool {
@@ -148,7 +149,7 @@ impl AgentTool for OffshoreFetchTool {
             "properties": {
                 "job": { "type": "string", "description": "Job id from offshore_workspace" },
                 "repo": { "type": "string", "description": "Repo mirror name (or its clone URL)" },
-                "dest": { "type": "string", "description": "Local git repo to fetch into" }
+                "dest": { "type": "string", "description": "Local git repo to fetch into; relative paths resolve against the session cwd" }
             },
             "required": ["job", "repo", "dest"]
         })
@@ -162,10 +163,7 @@ impl AgentTool for OffshoreFetchTool {
             .get("dest")
             .and_then(|v| v.as_str())
             .ok_or("missing 'dest'")?;
-        let dest = std::path::absolute(dest)
-            .map_err(|e| format!("resolving dest '{dest}': {e}"))?
-            .display()
-            .to_string();
+        let dest = resolve_dest(self.ctx.cwd.as_deref(), dest)?;
         let url = fetch_remote_url(&self.ctx.cfg.ssh_host, &self.ctx.cfg.remote_root, repo);
         let branch = format!("offshore/{job}");
         let refspec = format!("{branch}:{branch}");
@@ -233,6 +231,21 @@ fn job_repo_args(args: &Value) -> Result<(&str, &str), String> {
     validate_name("job id", job)?;
     validate_name("repo name", &repo_name(repo))?;
     Ok((job, repo))
+}
+
+/// Resolve the fetch `dest` against the turn's session cwd, never the daemon
+/// process cwd (`AGENTS.md` built-in filesystem contract). An absolute `dest`
+/// passes through untouched; a relative one must have a bound session cwd —
+/// without one there is nothing trustworthy to resolve against, so the call
+/// fails closed instead of silently falling into the daemon's cwd.
+pub(crate) fn resolve_dest(cwd: Option<&std::path::Path>, dest: &str) -> Result<String, String> {
+    let resolved = resolve_against_cwd(cwd, dest);
+    if !resolved.is_absolute() {
+        return Err(format!(
+            "dest '{dest}' is relative and no session cwd is bound; pass an absolute path"
+        ));
+    }
+    Ok(resolved.display().to_string())
 }
 
 /// Run one LOCAL git command with output capture and the family's subprocess
@@ -332,6 +345,7 @@ pub(crate) fn fetch_remote_url(ssh_host: &str, remote_root: &str, repo: &str) ->
 mod tests {
     use super::super::test_ctx;
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn workspace_script_clones_a_mirror_on_first_url_use() {
@@ -488,5 +502,51 @@ mod tests {
             .await
             .expect_err("missing dest must error before running git");
         assert!(err.contains("dest"), "{err}");
+    }
+
+    #[test]
+    fn resolve_dest_pins_the_cwd_contract() {
+        // Absolute paths pass through untouched, whatever the binding.
+        assert_eq!(
+            resolve_dest(Some(PathBuf::from("/work/repo").as_path()), "/abs/clone").unwrap(),
+            "/abs/clone"
+        );
+        // A bound session cwd anchors a relative dest (including ".").
+        assert_eq!(
+            resolve_dest(Some(PathBuf::from("/work/repo").as_path()), "sibling/clone").unwrap(),
+            "/work/repo/sibling/clone"
+        );
+        assert_eq!(
+            resolve_dest(Some(PathBuf::from("/work/repo").as_path()), ".").unwrap(),
+            "/work/repo"
+        );
+        // No session cwd → a relative dest fails closed instead of resolving
+        // against the daemon process cwd (the historical bug).
+        let err = resolve_dest(None, "sibling/clone")
+            .expect_err("a relative dest with no bound cwd must fail closed");
+        assert!(err.contains("relative"), "the error names the problem: {err}");
+        assert!(err.contains("no session cwd"), "{err}");
+        assert!(
+            err.contains("absolute"),
+            "the error says what to pass instead: {err}"
+        );
+        // An absolute dest still works with no binding at all.
+        assert_eq!(resolve_dest(None, "/abs/clone").unwrap(), "/abs/clone");
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_a_relative_dest_before_running_git() {
+        // Unbound tool, relative dest: the call must fail before any ssh/git
+        // subprocess — never silently resolve against the process cwd.
+        let fetch = OffshoreFetchTool { ctx: test_ctx() };
+        let err = fetch
+            .execute(
+                "t",
+                json!({ "job": "j1", "repo": "ocean-os", "dest": "some/relative/dir" }),
+            )
+            .await
+            .expect_err("relative dest with no session cwd must fail closed");
+        assert!(err.contains("dest 'some/relative/dir' is relative"), "{err}");
+        assert!(err.contains("no session cwd"), "{err}");
     }
 }

@@ -1,7 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   ClientSideConnection,
@@ -27,6 +24,7 @@ import { PermissionHandler } from "./handlers/permissions";
 import { log, logError, logTraffic } from "./logger";
 import { workspaceRoot } from "./editorContext";
 import { version as extensionVersion } from "../package.json";
+import { resolveOceanAcpPath } from "./acpPath";
 
 export type ConnectionStateListener = (connected: boolean) => void;
 
@@ -371,36 +369,4 @@ function safeResolveOceanAcpPath(): string {
   } catch {
     return "not found";
   }
-}
-
-function resolveOceanAcpPath(): string {
-  const config = vscode.workspace.getConfiguration("ocean");
-  const configured = config.get<string>("acp.path", "").trim();
-  if (configured && existsSync(configured)) {
-    return configured;
-  }
-
-  const candidates = [
-    join(homedir(), ".cargo", "bin", "ocean-acp"),
-    join(homedir(), "dev", "ocean-os", "target", "release", "ocean-acp"),
-    join(homedir(), "dev", "ocean-os", "target", "debug", "ocean-acp"),
-    join(homedir(), "ocean-os", "target", "release", "ocean-acp"),
-    join(homedir(), "ocean-os", "target", "debug", "ocean-acp"),
-    join(homedir(), "ocean-os-repo", "target", "release", "ocean-acp"),
-    join(homedir(), "ocean-os-repo", "target", "debug", "ocean-acp"),
-    resolve(__dirname, "..", "..", "..", "ocean-os", "target", "release", "ocean-acp"),
-    resolve(__dirname, "..", "..", "..", "ocean-os", "target", "debug", "ocean-acp"),
-    "ocean-acp",
-  ];
-
-  for (const candidate of candidates) {
-    if (candidate === "ocean-acp" || existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  throw new Error(
-    "ocean-acp binary not found. Build it: `cargo build -p ocean-acp --release` in ocean-os, " +
-      "then set ocean.acp.path in settings.",
-  );
 }

@@ -16,16 +16,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::BufReader;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use url::Url;
 
 use crate::framing::{read_frame, write_frame};
 
@@ -64,8 +66,15 @@ impl Diagnostic {
 
 type ResponseSlot = oneshot::Sender<std::result::Result<Value, String>>;
 type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
-/// path → (doc version at publish time if known, diagnostics)
-type DiagStore = Arc<Mutex<HashMap<PathBuf, Vec<Diagnostic>>>>;
+/// Keep the last publish for timeout fallback, but invalidate its freshness
+/// before each document sync.
+#[derive(Default)]
+struct PublishedDiagnostics {
+    diagnostics: Vec<Diagnostic>,
+    fresh_since_sync: bool,
+}
+
+type DiagStore = Arc<Mutex<HashMap<PathBuf, PublishedDiagnostics>>>;
 
 /// Server busy-ness derived from `$/progress` begin/end notifications. Real
 /// servers (rust-analyzer especially) answer `null` to queries that arrive
@@ -90,6 +99,10 @@ pub struct LspClient {
     /// Workspace root the server was initialized against.
     pub root: PathBuf,
     outbound: mpsc::UnboundedSender<String>,
+    child: Mutex<Option<Child>>,
+    stopped: AtomicBool,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
     next_id: AtomicU64,
     pending: Pending,
     diagnostics: DiagStore,
@@ -125,7 +138,7 @@ impl LspClient {
 
         // Writer task: sole owner of stdin. Serializes writes without callers
         // holding a lock across their response wait.
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = out_rx.recv().await {
                 if write_frame(&mut stdin, &line).await.is_err() {
@@ -136,19 +149,17 @@ impl LspClient {
 
         // Reader task: sole owner of stdout. Routes responses to waiters,
         // folds publishDiagnostics into the store, answers server→client
-        // requests, and tracks $/progress busy-ness. `_child` moves in so the
-        // process handle lives exactly as long as the reader (kill_on_drop
-        // fires when the reader ends and drops it).
-        {
+        // requests, and tracks $/progress busy-ness. The client owns the child
+        // and both tasks, including while initialize is in flight.
+        let reader_task = {
             let pending = pending.clone();
             let diagnostics = diagnostics.clone();
             let diag_notify = diag_notify.clone();
             let progress = progress.clone();
             let progress_notify = progress_notify.clone();
-            let outbound = out_tx.clone();
+            let outbound = out_tx.downgrade();
             let server_name = server.to_string();
             tokio::spawn(async move {
-                let _child = child;
                 let mut reader = BufReader::new(stdout);
                 loop {
                     match read_frame(&mut reader).await {
@@ -179,13 +190,17 @@ impl LspClient {
                 for (_, slot) in map.drain() {
                     let _ = slot.send(Err("language server exited".into()));
                 }
-            });
-        }
+            })
+        };
 
         let client = Self {
             server: server.to_string(),
             root: root.to_path_buf(),
             outbound: out_tx,
+            child: Mutex::new(Some(child)),
+            stopped: AtomicBool::new(false),
+            reader_task,
+            writer_task,
             next_id: AtomicU64::new(1),
             pending,
             diagnostics,
@@ -226,14 +241,63 @@ impl LspClient {
         Ok(client)
     }
 
+    /// Best-effort protocol shutdown for reload, with a bounded kill fallback.
+    /// Also stops clients still held by an in-flight tool call.
+    pub async fn shutdown(&self) {
+        const GRACE: Duration = Duration::from_secs(2);
+        let _ = timeout(GRACE, self.request("shutdown", Value::Null)).await;
+        let _ = self.notify("exit", Value::Null);
+        let _ = timeout(GRACE, async {
+            loop {
+                let exited = self
+                    .child
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                    .map(|child| child.try_wait());
+                if !matches!(exited, Some(Ok(None))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Drop the handle after signalling: Tokio then reaps the child even if
+        // an in-flight caller retains this client after reload.
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = child.start_kill();
+        }
+        self.reader_task.abort();
+        self.writer_task.abort();
+        // Aborting the reader skips its EOF cleanup; fail outstanding callers here.
+        for (_, slot) in self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+        {
+            let _ = slot.send(Err("language server stopped".into()));
+        }
+    }
+
     /// Send a request and await its response, bounded by [`REQUEST_TIMEOUT`].
     pub async fn request(&self, method: &str, params: Value) -> std::result::Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            // Check under the registry lock so stop() cannot drain just before
+            // a retained client registers a new waiter on the aborted reader.
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err("language server stopped".into());
+            }
+            pending.insert(id, tx);
+        }
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.outbound.send(frame.to_string()).is_err() {
             self.pending
@@ -261,6 +325,9 @@ impl LspClient {
 
     /// Send a notification (no response expected).
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(anyhow!("language server stopped"));
+        }
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         self.outbound
             .send(frame.to_string())
@@ -276,6 +343,13 @@ impl LspClient {
             .with_context(|| format!("read {}", path.display()))?;
         let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
         let uri = uri_for(path);
+        // Hold the store lock through queueing the sync so a fast publish cannot
+        // race with invalidation. Keep the old value only as a timeout fallback.
+        let mut store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+        store
+            .entry(path.to_path_buf())
+            .or_default()
+            .fresh_since_sync = false;
         match docs.get_mut(&path.to_path_buf()) {
             None => {
                 docs.insert(path.to_path_buf(), 1);
@@ -362,30 +436,38 @@ impl LspClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(path)
-            .cloned()
+            .map(|entry| entry.diagnostics.clone())
             .unwrap_or_default()
     }
 
-    /// Wait up to `wait` for a diagnostics publish for `path`, then return
-    /// whatever is known. Never errors — no publish within the window just
-    /// means "no (new) diagnostics yet", which is itself an answer.
+    /// Wait up to `wait` for a publish since the latest document sync for
+    /// `path`. Only on timeout fall back to the last cached diagnostics.
     pub async fn wait_for_diagnostics(&self, path: &Path, wait: Duration) -> Vec<Diagnostic> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let notified = self.diag_notify.notified();
+            tokio::pin!(notified);
+            // Register before checking the store: notify_waiters does not save
+            // a permit for a future that has not yet been polled or enabled.
+            notified.as_mut().enable();
             {
                 let store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
-                if store.contains_key(path) {
-                    return store.get(path).cloned().unwrap_or_default();
+                if let Some(entry) = store.get(path) {
+                    if entry.fresh_since_sync {
+                        return entry.diagnostics.clone();
+                    }
                 }
             }
-            if timeout(deadline - tokio::time::Instant::now(), notified)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return self.diagnostics_for(path);
             }
         }
+    }
+}
+
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -400,7 +482,7 @@ fn route_incoming(
     diag_notify: &Arc<Notify>,
     progress: &Arc<Mutex<Progress>>,
     progress_notify: &Arc<Notify>,
-    outbound: &mpsc::UnboundedSender<String>,
+    outbound: &mpsc::WeakUnboundedSender<String>,
 ) {
     // Response: has an id and result/error, no method.
     if msg.get("method").is_none() {
@@ -443,7 +525,9 @@ fn route_incoming(
             Value::Null
         };
         let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-        let _ = outbound.send(reply.to_string());
+        if let Some(outbound) = outbound.upgrade() {
+            let _ = outbound.send(reply.to_string());
+        }
         return;
     }
     // Notifications.
@@ -467,7 +551,13 @@ fn route_incoming(
             diagnostics
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(path, diags);
+                .insert(
+                    path,
+                    PublishedDiagnostics {
+                        diagnostics: diags,
+                        fresh_since_sync: true,
+                    },
+                );
             diag_notify.notify_waiters();
         }
         // rust-analyzer's direct readiness signal (requires the
@@ -515,17 +605,16 @@ fn route_incoming(
     }
 }
 
-/// `file://` URI for a path.
+/// `file://` URI for an absolute filesystem path.
 pub fn uri_for(path: &Path) -> String {
-    // Percent-encode the minimal set that breaks URIs in practice (spaces).
-    let s = path.to_string_lossy().replace(' ', "%20");
-    format!("file://{s}")
+    Url::from_file_path(path)
+        .expect("LSP file paths must be absolute")
+        .into()
 }
 
-/// Path from a `file://` URI.
+/// Local filesystem path from a `file://` URI, percent-decoded exactly once.
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(raw.replace("%20", " ")))
+    Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 /// LSP languageId from the file extension.
@@ -599,7 +688,56 @@ mod tests {
 
     #[test]
     fn uri_round_trip() {
-        let p = Path::new("/tmp/my project/main.rs");
-        assert_eq!(path_from_uri(&uri_for(p)).unwrap(), p);
+        let root = std::env::temp_dir();
+        for name in [
+            "main.rs",
+            "my project.rs",
+            "café 中文 😀.rs",
+            "a#b%c?d.rs",
+            "%20.rs",
+        ] {
+            let path = root.join(name);
+            assert_eq!(path_from_uri(&uri_for(&path)).unwrap(), path);
+        }
+    }
+
+    #[test]
+    fn uri_encodes_unicode_and_reserved_characters() {
+        let path = std::env::temp_dir().join("café #100%? %20.rs");
+        let uri = uri_for(&path);
+        assert!(
+            uri.ends_with("/caf%C3%A9%20%23100%25%3F%20%2520.rs"),
+            "{uri}"
+        );
+        assert_eq!(path_from_uri(&uri).unwrap(), path);
+    }
+
+    #[test]
+    fn decodes_server_uri_including_lowercase_escapes() {
+        let root = uri_for(&std::env::temp_dir());
+        let uri = format!(
+            "{}/caf%c3%a9%20%23%25%3f%2520.rs",
+            root.trim_end_matches('/')
+        );
+        assert_eq!(
+            path_from_uri(&uri).unwrap(),
+            std::env::temp_dir().join("café #%?%20.rs")
+        );
+    }
+
+    #[test]
+    fn rejects_non_file_uris() {
+        for uri in ["https://example.com/a.rs", "untitled:main.rs", "not a uri"] {
+            assert_eq!(path_from_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = std::env::temp_dir().join(std::ffi::OsStr::from_bytes(b"file-\xff.rs"));
+        assert_eq!(path_from_uri(&uri_for(&path)).unwrap(), path);
     }
 }

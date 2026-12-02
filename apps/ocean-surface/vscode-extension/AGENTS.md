@@ -8,6 +8,7 @@ VS Code and Cursor ACP client, including editor-backed file operations and local
 
 - `src/handlers/` owns ACP editor I/O; the Surface parent owns shared UI direction.
 - `tests/handlers.test.cjs` executes production handlers with disposable editor/provider seams.
+- `src/acpPath.ts` owns bridge discovery; `tests/acpPath.test.cjs` runs the production resolver with isolated filesystem, PATH, and editor seams.
 
 ## Local Contracts
 
@@ -22,10 +23,40 @@ VS Code and Cursor ACP client, including editor-backed file operations and local
 
 ## Verification
 
-- `npm test` — production handler regressions with editor mocks and a disposable literal-argv child.
+- `npm test` — bridge discovery and production handler regressions with editor mocks and a disposable literal-argv child.
 - `npm run lint` — TypeScript checking.
 - `npm run package` — actual extension bundle.
 
 ## Child devlog Index
 
 - None.
+
+## Terminal capture queue (#286)
+
+- `src/handlers/terminal.ts` retains decoded output in a linked UTF-8 chunk queue
+  with incremental byte accounting. Eviction drops whole chunks or advances the
+  leading chunk past a complete code point; only snapshots assemble the capture.
+- `tests/handlers.test.cjs` checks interleaved streams, zero/small limits,
+  oversized chunks, sticky truncation, and bounded byte measurement during
+  chatty output at the default 1 MiB limit.
+- Validation: `npm test` (20 passed), `npm run lint`, `npm run package`.
+
+## Monorepo ACP discovery (#284)
+
+- Auto-detection checks monorepo release/debug builds relative to the extension
+  bundle, then PATH in directory order, then the Cargo home installation.
+  Explicit existing settings win; retired standalone checkouts are not searched.
+- Tests cover lookup precedence, missing settings, absent PATH, retired layouts,
+  and Windows executable names/path delimiters.
+- Validation: `npm test` (28 passed), `npm run lint`, `npm run package`.
+
+## Terminal tab lifecycle (#285)
+
+- `ManagedTerminal` retains the editor terminal and its write emitter with a
+  `released` flag. `appendOutput` skips `writeEmitter.fire` after release while
+  capture keeps appending; `disposeTerminal` closes the editor terminal and the
+  emitter, and both `releaseTerminal` and `dispose` invoke it so no agent
+  command leaves a terminal tab behind.
+- `tests/handlers.test.cjs` regresses release and full-dispose disposal of the
+  editor terminal and emitter, plus no post-release emitter fires.
+- Validation: `npm test` (22 passed), `npm run lint`, `npm run package`.

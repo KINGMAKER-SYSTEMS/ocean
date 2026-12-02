@@ -7,8 +7,8 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Risingtides-dev/ocean-surface.git",
-    "directory": "vscode-extension"
+    "url": "https://github.com/KINGMAKER-SYSTEMS/ocean.git",
+    "directory": "apps/ocean-surface/vscode-extension"
   },
   "engines": {
     "vscode": "^1.85.0"
@@ -294,7 +294,7 @@
         "ocean.acp.path": {
           "type": "string",
           "default": "",
-          "description": "Path to the ocean-acp binary. Empty auto-detects from PATH or ../ocean-os/target/release/ocean-acp."
+          "description": "Path to the ocean-acp binary. Empty checks monorepo platform/ocean-os/target/{release,debug}, then PATH, then ~/.cargo/bin."
         },
         "ocean.daemon.url": {
           "type": "string",

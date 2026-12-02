@@ -117,6 +117,11 @@ transcripts by session id.
   its historical relative `.ocean-rs` fallback.
 - `AgentRuntime::config_dir()` is the read-only daemon authority captured at construction; daemon-owned adapters must use it instead of re-reading process-global config environment during requests.
 - Do not add new instruction sources without tests proving ancestor/nested cwd behavior.
+- Project index mutations in `src/project.rs` hold the stable
+  `.projects.json.lock` file lock across fresh read, mutation and durable
+  publication. Independently opened handles serialize both threads and processes;
+  never unlink the lock file. Publish through unique create-new temp siblings,
+  and keep lock-free readers on complete atomic snapshots.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
@@ -259,9 +264,13 @@ transcripts by session id.
   provider thinking, image bytes, and MIME metadata never enter this response.
 - `compact_session` is owned here: one-shot no-tools model call, atomically
   replaces session transcript with summary + protected recent window. The
-  session lock must be held for the entire load-call-save cycle. Only the
-  current-runtime model is used; session-historical model is ignored. The
-  protected window keeps at most 20 messages and at most 20% of the context
+  session lock must be held for the entire load-call-save cycle. The
+  session pin is resolved through `SessionModelConfig` with the same model,
+  provider credentials and routing as a normal turn; unpinned sessions use the
+  current runtime selection. Summarizer requests pass through
+  `trim_to_context_window`, reserving the system prompt and summary output
+  (`model.max_tokens / 4`); oversized tool arguments cannot bypass this trim.
+  The protected window keeps at most 20 messages and at most 20% of the context
   window (always the newest message) and never begins on an orphan tool
   result. A fully-protected transcript is an `ok:true` no-op with no model
   call. Provider readiness fails closed before the call; the call is bounded
@@ -301,6 +310,8 @@ transcripts by session id.
 
 ## Verification
 
+- `cargo test -p ocean-agent compact_session --locked` — bounded summary
+  requests, pinned model limits/credentials, and failure/no-op persistence.
 - `cargo test -p ocean-agent strict_named_agent --locked` — synthetic real-loop
   tool visibility, zero-match refusal, fallback preservation and subprocess refusal.
 
@@ -322,6 +333,8 @@ transcripts by session id.
   distinction, symlink and legacy layouts, and duplicate selection/preservation.
 - `cargo test -p ocean-agent save_preserves_success_when_duplicate_discovery_fails --locked`
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
+- `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
+  mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test -p ocean-agent project_prompt_loads_ocean_agents_md_from_ancestor`
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes

@@ -123,13 +123,106 @@ class WorktreeSafetyTests(unittest.TestCase):
         file = wt / "new.txt"
         file.write_text("untracked work\n")
         decisions = self.root / "decisions.json"
-        decisions.write_text(json.dumps({"delete": ["repo  feature"]}))
-        # apply_decisions resolves repositories below ~/dev; keep the test local.
-        with patch.object(bonzai.Path, "expanduser", return_value=self.root):
-            result = bonzai.apply_decisions(decisions)
-        self.assertEqual(result["failed"], ["repo  feature"])
+        entry = {"repo": "repo", "path": str(self.repo), "branch": "feature"}
+        decisions.write_text(json.dumps({"delete": [entry]}))
+        result = bonzai.apply_decisions(decisions)
+        self.assertEqual(result["failed"], [entry])
         self.assertFalse(result["deleted"])
         self.assertEqual(file.read_text(), "untracked work\n")
+        self.assert_branch_exists()
+
+    def decisions(self, branch="feature"):
+        entry = {"repo": "repo", "path": str(self.repo), "branch": branch}
+        path = self.root / "decisions.json"
+        path.write_text(json.dumps({"delete": [entry]}))
+        return path, entry
+
+    def test_missing_base_keeps_unmerged_branches(self):
+        self.git("branch", "feature")
+        decisions, entry = self.decisions()
+        self.git("branch", "-m", "main", "trunk")
+        self.assertIsNone(bonzai.base_branch(self.repo))
+        rows = bonzai.scan([self.repo])
+        self.assertTrue(rows)
+        self.assertTrue(all(row["tier"] == "work" for row in rows))
+        self.assertTrue(all("error" in row for row in rows))
+        self.assertFalse(bonzai.prune([self.repo], drop_noise=True, apply=True)["deleted"])
+        self.assertEqual(bonzai.apply_decisions(decisions)["failed"], [entry])
+        self.assert_branch_exists()
+
+    def test_remote_default_without_local_branch_and_with_slashes(self):
+        self.git("branch", "-m", "main", "trunk")
+        self.git("update-ref", "refs/remotes/origin/release/stable", "HEAD")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD",
+                 "refs/remotes/origin/release/stable")
+        self.git("checkout", "-b", "feature")
+        (self.repo / "tracked.txt").write_text("real work\n")
+        self.git("commit", "-am", "implement feature")
+        base = bonzai.base_branch(self.repo)
+        self.assertEqual(base, "refs/remotes/origin/release/stable")
+        self.assertEqual(bonzai.classify(self.repo, base, "feature")[0], "work")
+        self.assertFalse(any("feature" in label for label in bonzai.prune([self.repo], apply=True)["deleted"]))
+        self.assert_branch_exists()
+
+    def test_invalid_remote_default_falls_back_to_verified_local_base(self):
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing")
+        self.assertEqual(bonzai.base_branch(self.repo), "refs/heads/main")
+        self.git("branch", "-m", "main", "master")
+        self.assertEqual(bonzai.base_branch(self.repo), "refs/heads/master")
+
+    def test_all_classification_git_errors_prevent_deletion(self):
+        self.git("checkout", "-b", "feature")
+        (self.repo / "tracked.txt").write_text("unique work\n")
+        self.git("commit", "-am", "standup: unique work")
+        self.git("checkout", "main")
+        decisions, entry = self.decisions()
+        real_git = bonzai.git
+        operations = [
+            ("cherry",), ("log", "main..feature", "--format=%s"),
+            ("diff", "--name-only"), ("diff", "--shortstat"),
+            ("log", "-1", "--format=%cr"), ("log", "-1", "--format=%cI"),
+        ]
+        for operation in operations:
+            with self.subTest(operation=operation):
+                def fail(repo, *args, **kwargs):
+                    normalized = tuple(a.replace("refs/heads/main", "main") for a in args)
+                    if normalized[:len(operation)] == operation:
+                        if kwargs.get("check"):
+                            raise RuntimeError("simulated Git inspection error")
+                        return "", 1
+                    return real_git(repo, *args, **kwargs)
+
+                with patch.object(bonzai, "git", side_effect=fail):
+                    tier, tag, detail = bonzai.classify(self.repo, "main", "feature")
+                    self.assertEqual((tier, tag), ("work", "GIT ERROR"))
+                    self.assertIn("error", detail)
+                    self.assertFalse(bonzai.prune([self.repo], drop_noise=True, apply=True)["deleted"])
+                    self.assertEqual(bonzai.apply_decisions(decisions)["failed"], [entry])
+                self.assert_branch_exists()
+
+    def test_invalid_cherry_ref_is_not_shipped(self):
+        self.assertEqual(bonzai.classify(self.repo, "missing", "main")[0], "work")
+
+    def test_decisions_use_scanned_absolute_path_outside_dev(self):
+        self.git("branch", "feature")
+        rows = bonzai.scan([self.repo])
+        self.assertEqual(rows[0]["path"], str(self.repo))
+        path = self.root / "decisions.json"
+        entry = {key: rows[0][key] for key in ("repo", "path", "branch")}
+        path.write_text(json.dumps({"delete": [entry]}))
+        self.assertEqual(bonzai.apply_decisions(path)["deleted"], [entry])
+        self.assertNotIn("feature", self.git("branch", "--format=%(refname:short)"))
+
+    def test_legacy_and_missing_path_decisions_are_refused(self):
+        self.git("branch", "feature")
+        entries = ["repo  feature", {"branch": "feature"},
+                   {"path": "repo", "branch": "feature"},
+                   {"path": str(self.root / "missing"), "branch": "feature"}]
+        path = self.root / "decisions.json"
+        path.write_text(json.dumps({"delete": entries}))
+        result = bonzai.apply_decisions(path)
+        self.assertEqual(result["failed"], entries)
+        self.assertFalse(result["deleted"])
         self.assert_branch_exists()
 
 

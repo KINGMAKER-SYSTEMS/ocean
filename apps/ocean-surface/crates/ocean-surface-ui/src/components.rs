@@ -499,8 +499,26 @@ fn TableView(component_id: String, kind_props: Value, daemon: Daemon) -> impl In
                     {rows.iter().enumerate().map(|(i, row)| {
                         let cells = row.as_array().cloned().unwrap_or_default();
                         let oc = on_row_click.clone();
+                        let oc_key = on_row_click.clone();
+                        let row_name = cells
+                            .first()
+                            .map(cell_text)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("row {}", i + 1));
                         view! {
-                            <tr on:click=move |_| oc(i) class="data-table__row">
+                            <tr
+                                class="data-table__row"
+                                tabindex="0"
+                                role="button"
+                                aria-label=move || format!("Select {}", row_name)
+                                on:click=move |_| oc(i)
+                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                    if ev.key() == "Enter" || ev.key() == " " {
+                                        ev.prevent_default();
+                                        oc_key(i);
+                                    }
+                                }
+                            >
                                 {cells.iter().enumerate().map(|(j, cell)| {
                                     let col_label = columns.get(j).map(cell_text).unwrap_or_default();
                                     view! { <td data-label=col_label>{cell_text(cell)}</td> }
@@ -1914,6 +1932,52 @@ mod tests {
         assert_eq!(cell_text(&Value::Null), "");
         assert_eq!(cell_text(&json!({"a": 1})), r#"{"a":1}"#);
         assert_eq!(cell_text(&json!([1, "two"])), r#"[1,"two"]"#);
+    }
+
+    /// Table rows emit `row_clicked` to the agent, so a row must be operable
+    /// from the keyboard: focusable (`tabindex="0"`), announced as interactive
+    /// (`role="button"` + accessible name), and Enter/Space must fire the same
+    /// `row_clicked` dispatch a mouse click does.
+    #[test]
+    fn table_rows_are_keyboard_focusable_and_activatable() {
+        let src = include_str!("components.rs");
+        let row = src
+            .find(r#"class="data-table__row""#)
+            .expect("data row markup exists");
+        let attrs = &src[row..row + 520];
+        assert!(
+            attrs.contains(r#"tabindex="0""#),
+            "rows are keyboard-focusable"
+        );
+        assert!(
+            attrs.contains(r#"role="button""#),
+            "rows expose button semantics to assistive tech"
+        );
+        assert!(
+            attrs.contains("aria-label="),
+            "rows carry an accessible name derived from the first cell"
+        );
+        assert!(
+            attrs.contains(r#"on:keydown=move |ev: web_sys::KeyboardEvent|"#),
+            "rows handle keydown"
+        );
+        assert!(
+            attrs.contains(r#"ev.key() == "Enter" || ev.key() == " ""#),
+            "Enter and Space both activate a row"
+        );
+        assert!(
+            attrs.contains("ev.prevent_default();"),
+            "Space must not scroll the page when activating a row"
+        );
+        // Both activation paths dispatch the SAME on_row_click closure, so
+        // keyboard and mouse deliver the identical row_clicked payload.
+        let open = src[..row].rfind("<tr").expect("row tag opens");
+        let handlers = &src[open..open + 900];
+        assert_eq!(
+            handlers.matches("oc(i)").count() + handlers.matches("oc_key(i)").count(),
+            2,
+            "click and keydown both call the row_clicked dispatcher"
+        );
     }
 
     #[test]

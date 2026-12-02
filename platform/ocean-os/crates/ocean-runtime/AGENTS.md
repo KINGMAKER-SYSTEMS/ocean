@@ -28,6 +28,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- Grep and glob blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `LazyBrowser` (legacy-chromium feature only) startup remains mutex-single-flight: one caller probes/launches while peers wait. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while cancellation/launch timeout must cache nothing partial and leave the slot retryable. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`; never let a default build launch or probe a browser.
@@ -86,6 +87,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   declaration on resume.
 - The reproducible history-cost kernel is `examples/history_cost_bench.rs`: run it in release mode from a clean revision with the fixed 10/100/1,000-message × 1/5/20-round matrix. Treat it as trim/serialization/clone scaling evidence, not end-to-end turn latency.
 - Hashline-enabled sessions expose both `edit` and `hashline_edit`; every profile retains `write`. Artifact spill is enabled by the daemon for TUI/ACP/CLI/web and disabled for voice; direct callers default off. Code intelligence (the `lsp` tool) is enabled for TUI/ACP/CLI/web and disabled for voice, whose spoken replies cannot carry definitions/references/diagnostics; direct callers default ON so legacy behavior is unchanged. These are the only effective profile gates currently copied into `SessionContext`. Controlled GPT-5.6 Terra benchmarks showed that hiding `edit` changed model exploration behavior and doubled wall time even when the model still selected `hashline_edit`.
+- Snapshot, artifact and no-op-guard stores share a session LRU in
+  `capability.rs`, targeting 128 sessions and 256 MiB of retained payload.
+  Every acquisition (including a hit) rechecks shared-store growth and evicts
+  least-recently-used idle bundles. Any outstanding store handle pins all three
+  stores, preserving identity across concurrent turns and registry spill wiring;
+  bounds are soft during active use and reclaimed on the next acquisition after
+  release. Evicted sessions start fresh; these stores are not durable history.
+  Snapshots additionally enforce a 64 MiB retained-text ceiling per store.
 - `TodoTool` state is session-scoped in memory for bound sessions so the
   Files-sidebar todo pin and executable tool remain consistent across turns.
   Separate sessions are isolated; unbound/ad-hoc runs receive fresh state; a
@@ -107,6 +116,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- `cargo test -p ocean-runtime --test round_retry --locked` — scripted availability
+  failures and actual mid-body socket drops: replay clean rounds only, never
+  duplicate visible partial text; each replay remains operator-visible.
+
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`
 - `cargo test -p ocean-runtime --features legacy-chromium lazy_browser_ -- --test-threads=1`
@@ -124,3 +137,8 @@ No child boundaries defined within `ocean-runtime/` at this time.
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
 - EditTool guards are pinned by tempfile tests in `tests/tools_smoke.rs`: identical old/new (with and without `replace_all=true`), absent match, and ambiguous repeated match all reject with their exact diagnostic and leave file bytes unchanged; `replace_all=true` replaces every occurrence and reports the correct count.
 - Web-fetch cap regression (`oversized_body_is_capped_not_buffered_whole`) checks the exact 16-KiB prefix and excludes an over-cap sentinel with an excerpt budget above the cap. A synchronized incomplete response must finish within a two-second outer deadline, before the five-second fetch timeout; fixture futures are canceled together on failure. Validation: `cargo test -p ocean-runtime tools::web_fetch::tests` (3 passed); continuing reads after the cap was temporarily injected and correctly rejected. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #233. Canonical ledger append deferred under the factory's working-copy-only restriction; this note retains the receipt for worktree `factory/233-make-the-web-fetch-cap-test-prov-03339c`.
+- Hashline patches preflight every section before writing files or refreshing snapshots; repeated-file sections consume staged content. Late stale-tag, range, read and no-op-guard failures leave all file bytes and snapshots unchanged. Commit-phase I/O failures still report already-written paths and warn that the failing file may be partially written (this is not a filesystem transaction). Regression command: `cargo test -p ocean-runtime --test hashline_wiring` (5 passed). Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #270. Full crate suite currently hits the unrelated `tools::offshore::git::tests::resolve_dest_pins_the_cwd_contract` assertion (`/work/repo/.` versus `/work/repo`); excluding that test passes all remaining 242 tests. Canonical ledger receipt is retained in the root task scratch under the factory working-copy-only restriction.
+
+- Issue #269: grep/glob stop cooperatively when the async owner is dropped or times out; walks have an independent 30-second budget. Glob uses checked directory traversal because `glob::Paths::next()` can hide an entire non-matching walk. Regression coverage includes drop, async deadline, exhausted budget, and compatibility with recursive, hidden, directory-only, literal and symlink glob matches. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol). Validation: `cargo test -p ocean-runtime -- --skip tools::offshore::git::tests::resolve_dest_pins_the_cwd_contract` — 247 passed; the full crate command still hits the previously recorded unrelated offshore path assertion. Canonical ledger receipt retained in root task scratch under the factory working-copy-only restriction.
+
+- Issue #266: unified snapshot/artifact/no-op state under count- and byte-aware idle-session LRU eviction; added a 64 MiB snapshot text ceiling and retained-payload accounting. Regressions cover count/byte pressure on hits, recency, all-store release and fresh recreation, every handle type pinning siblings, nonblocking acquisition during active locks, snapshot version/path eviction, dedup/provenance, UTF-8 and oversize handling. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol). Validation: `cargo test -p ocean-hashline -p ocean-runtime -- --skip tools::offshore::git::tests::resolve_dest_pins_the_cwd_contract` — 313 passed, one existing unrelated offshore path assertion excluded. The unfiltered command reproduces that known assertion failure. Canonical ledger receipt retained in root task scratch under the factory working-copy-only restriction.

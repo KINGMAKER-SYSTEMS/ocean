@@ -13,6 +13,11 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 ## Local Contracts
 
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
+- Legacy `/v1/prompt` and `/v1/requests` arm a registry-only terminal guard
+  immediately after registration, before advisory preparation. Async requests
+  capture the armed guard before spawning; abnormal drop/panic settles through
+  `update_request_finished` without inventing agent-bus events. Disarm only after
+  `record_prompt_result` completes; cancellation retains its terminal precedence.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
@@ -124,6 +129,14 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   (`await_pending_outbox_row` in `main.rs` tests), or poll the row with a
   deadline as the `p2c_` fixtures do. Never read the row right after the
   registry poll, and never fix this with a sleep.
+- Call-room admission reserves a generation-tagged lease before outbound dialing
+  or inbound tap setup. Concurrent/redelivered `room_started` events cannot
+  publish another `CallStarted` or attach another tap. Task teardown releases
+  only its own generation; unavailable feature/config paths retain ownership
+  until `room_finished`. The live sink persists the orchestrator's start without
+  republishing the already-announced lifecycle event. Verify with
+  `cargo test --locked -p ocean-daemon call_session -- --test-threads=1` and the
+  same command with `--features livekit-tap` before the test filter.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
 - `POST /v1/voice/stt` remains the credential-owning batch transcription seam
@@ -675,6 +688,20 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   use the full durable sequence. Deploy with Surface's matching attention filter.
 
 ## Verification
+
+- `cargo test --locked -p ocean-daemon legacy_prompt_terminal -- --test-threads=1`
+  — legacy guard panic, dropped-handler, pre-poll abort, cancellation, disarm,
+  and both handler wiring regressions (issue #248).
+
+- All infinite SSE responses must use `sse_until_shutdown` with the daemon token,
+  including Observatory live tails and browser screencasts in both default and
+  `legacy-chromium` builds. Otherwise open views block axum graceful shutdown
+  before supervised draining can start. `ObservatoryServices` carries the same
+  boot-wide token as `AppState`; the legacy browser producer also observes it.
+- `cargo test --locked -p ocean-daemon graceful_shutdown_completes_with_live_sse_connection -- --nocapture`
+  and the same command with `--features legacy-chromium` before the test filter
+  — real sockets hold all four event/Observatory/browser SSE routes open while
+  the server shuts down.
 
 - `cargo test -p ocean-daemon session_detail_http_ --locked -- --test-threads=1`
   — registered-route absence, corrupt/non-file storage, retained bytes, successful
