@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinSet;
 
 /// Transport-level failures, modeled explicitly so callers can fail fast on a
@@ -88,6 +88,22 @@ pub trait Transport: Send + Sync {
     /// Submit a line with a bound for transports that perform background I/O.
     async fn send_with_timeout(&mut self, json_line: &str, _timeout: Duration) -> Result<()> {
         self.send(json_line).await
+    }
+    /// Submit a notification and acknowledge completion, not just submission.
+    /// Background transports transfer the sender to their tracked I/O task.
+    async fn send_with_ack(
+        &mut self,
+        json_line: &str,
+        timeout: Duration,
+        ack: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        let result = self.send_with_timeout(json_line, timeout).await;
+        let acknowledgement = result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("{error:#}"));
+        let _ = ack.send(acknowledgement);
+        result
     }
     /// Read the next JSON line. `Ok(None)` means the peer closed the stream
     /// (EOF) — i.e. the server exited.
@@ -238,7 +254,9 @@ impl Transport for StdioTransport {
 ///   nothing is queued, matching stdio (where a notification draws no reply).
 ///   Send acknowledges submission, not the round trip. POST failures are queued
 ///   as local JSON-RPC errors for the matching request id; notification failures
-///   are logged. Each POST is bounded by the client's timeout (30s by default),
+///   are logged unless a completion acknowledgement was requested. That sender
+///   is completed by the tracked POST, so initialized waits for acceptance. Each
+///   POST is bounded by the client's timeout (30s by default),
 ///   and all remaining POSTs are aborted on close or drop.
 /// - `recv()` pops the next queued message. `Ok(None)` means the transport was
 ///   closed (the client's I/O task is shutting down).
@@ -310,6 +328,46 @@ impl HttpTransport {
             inbound_rx,
             posts: JoinSet::new(),
         })
+    }
+
+    fn spawn_post(
+        &mut self,
+        json_line: &str,
+        timeout: Duration,
+        ack: Option<oneshot::Sender<Result<()>>>,
+    ) {
+        // Reap finished tasks; JoinSet aborts any remaining POSTs on drop.
+        while self.posts.try_join_next().is_some() {}
+        let poster = self.poster.clone();
+        let line = json_line.to_owned();
+        self.posts.spawn(async move {
+            let result = tokio::time::timeout(timeout, poster.post_line(&line))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP HTTP POST timed out")));
+            if let Some(ack) = ack {
+                let _ = ack.send(result);
+                return;
+            }
+            if let Err(error) = result {
+                // A failed POST belongs only to its request, not every waiter
+                // sharing this transport. Route it through the same id registry.
+                let message = format!("{error:#}");
+                let id = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned());
+                if let Some(id) = id {
+                    let _ = poster.inbound_tx.send(
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32603, "message": message }
+                        })
+                        .to_string(),
+                    );
+                } else {
+                    tracing::warn!(%message, "MCP HTTP notification POST failed");
+                }
+            }
+        });
     }
 }
 
@@ -424,34 +482,17 @@ impl Transport for HttpTransport {
     }
 
     async fn send_with_timeout(&mut self, json_line: &str, timeout: Duration) -> Result<()> {
-        // Reap finished tasks; JoinSet aborts any remaining POSTs on drop.
-        while self.posts.try_join_next().is_some() {}
-        let poster = self.poster.clone();
-        let line = json_line.to_owned();
-        self.posts.spawn(async move {
-            let result = tokio::time::timeout(timeout, poster.post_line(&line))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP HTTP POST timed out")));
-            if let Err(error) = result {
-                // A failed POST belongs only to its request, not every waiter
-                // sharing this transport. Route it through the same id registry.
-                let message = format!("{error:#}");
-                let id = serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|v| v.get("id").cloned());
-                if let Some(id) = id {
-                    let _ = poster.inbound_tx.send(
-                        serde_json::json!({
-                            "jsonrpc": "2.0", "id": id,
-                            "error": { "code": -32603, "message": message }
-                        })
-                        .to_string(),
-                    );
-                } else {
-                    tracing::warn!(%message, "MCP HTTP notification POST failed");
-                }
-            }
-        });
+        self.spawn_post(json_line, timeout, None);
+        Ok(())
+    }
+
+    async fn send_with_ack(
+        &mut self,
+        json_line: &str,
+        timeout: Duration,
+        ack: oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        self.spawn_post(json_line, timeout, Some(ack));
         Ok(())
     }
 
@@ -484,6 +525,308 @@ impl Transport for HttpTransport {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[derive(Clone)]
+    struct InitializeFixture {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        listed: Arc<std::sync::atomic::AtomicUsize>,
+        status: axum::http::StatusCode,
+    }
+
+    async fn initialized_fixture(
+        status: axum::http::StatusCode,
+    ) -> (
+        crate::client::McpClient,
+        InitializeFixture,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        async fn handle(
+            State(state): State<InitializeFixture>,
+            Json(req): Json<Value>,
+        ) -> axum::response::Response {
+            match req["method"].as_str().unwrap() {
+                "initialize" => Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"serverInfo":{"name":"fixture"}}})).into_response(),
+                "notifications/initialized" => {
+                    state.entered.notify_one();
+                    state.release.notified().await;
+                    state.status.into_response()
+                }
+                "tools/list" => {
+                    state.listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[]}})).into_response()
+                }
+                _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+        let state = InitializeFixture {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            listed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            status,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/mcp", post(handle))
+            .with_state(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        transport.poster.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        (
+            crate::client::McpClient::new(Box::new(transport)).with_timeout(Duration::from_secs(2)),
+            state,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn http_initialized_waits_for_acceptance_before_following_request() {
+        let (client, state, server) = initialized_fixture(axum::http::StatusCode::ACCEPTED).await;
+        let retained_client = Arc::new(client);
+        let client = retained_client.clone();
+        let mut task = tokio::spawn(async move {
+            let name = client.initialize("fixture-client").await?;
+            client.list_tools().await?;
+            Ok::<_, anyhow::Error>(name)
+        });
+        tokio::time::timeout(Duration::from_secs(2), state.entered.notified())
+            .await
+            .unwrap();
+        let premature = tokio::time::timeout(Duration::from_millis(100), &mut task).await;
+        let listed_before_acceptance = state.listed.load(std::sync::atomic::Ordering::SeqCst);
+        state.release.notify_one();
+        let stayed_pending = premature.is_err();
+        let result = match premature {
+            Ok(result) => result,
+            Err(_) => tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap(),
+        };
+        server.abort();
+        let _ = server.await;
+        assert!(
+            stayed_pending,
+            "initialize returned before initialized POST acceptance"
+        );
+        assert_eq!(
+            listed_before_acceptance, 0,
+            "tools/list preceded initialized acceptance"
+        );
+        assert_eq!(result.unwrap().unwrap(), "fixture");
+    }
+
+    #[tokio::test]
+    async fn http_initialized_rejection_reaches_initialize_caller() {
+        let (client, state, server) =
+            initialized_fixture(axum::http::StatusCode::BAD_GATEWAY).await;
+        let retained_client = Arc::new(client);
+        let client = retained_client.clone();
+        let task = tokio::spawn(async move { client.initialize("fixture-client").await });
+        tokio::time::timeout(Duration::from_secs(2), state.entered.notified())
+            .await
+            .unwrap();
+        state.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+        let error = result.expect_err("rejected initialized POST must fail initialize");
+        assert!(
+            format!("{error:#}").contains("502 Bad Gateway"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_initialized_wait_does_not_block_independent_requests() {
+        let (client, state, server) = initialized_fixture(axum::http::StatusCode::ACCEPTED).await;
+        let client = Arc::new(client);
+        let initializing = client.clone();
+        let task = tokio::spawn(async move { initializing.initialize("fixture-client").await });
+        tokio::time::timeout(Duration::from_secs(2), state.entered.notified())
+            .await
+            .unwrap();
+        // An already independent caller must still get responses while the
+        // required notification waits; this is not the sequential startup flow.
+        let result = tokio::time::timeout(Duration::from_millis(500), client.list_tools()).await;
+        let pending = !task.is_finished();
+        state.release.notify_one();
+        let initialized = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+        assert!(result
+            .expect("notification wait must not block I/O routing")
+            .unwrap()
+            .is_empty());
+        assert!(pending);
+        initialized.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_initialized_acceptance_deadline_reaches_caller() {
+        let (client, state, server) = initialized_fixture(axum::http::StatusCode::ACCEPTED).await;
+        let client = client.with_timeout(Duration::from_millis(100));
+        let task = tokio::spawn(async move { client.initialize("fixture-client").await });
+        tokio::time::timeout(Duration::from_secs(2), state.entered.notified())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        state.release.notify_one();
+        server.abort();
+        let _ = server.await;
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("MCP HTTP POST timed out"),
+            "{error:#}"
+        );
+    }
+
+    async fn read_fixture_request(
+        socket: tokio::net::TcpStream,
+    ) -> BufReader<tokio::net::TcpStream> {
+        let mut socket = BufReader::new(socket);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(socket.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        assert!(length < 4096);
+        socket.read_exact(&mut vec![0; length]).await.unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn http_initialized_last_client_drop_cancels_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = read_fixture_request(socket).await;
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"fixture"}}}"#;
+            socket.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+            socket.get_mut().shutdown().await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = read_fixture_request(socket).await;
+            started_tx.send(()).unwrap();
+            assert_eq!(
+                socket.read(&mut [0; 1]).await.unwrap(),
+                0,
+                "last client drop must abort initialized POST"
+            );
+        });
+        let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        transport.poster.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::client::McpClient::new(Box::new(transport))
+            .with_timeout(Duration::from_secs(60));
+        let task = tokio::spawn(async move { client.initialize("fixture-client").await });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_completion_ack_is_released_on_transport_close_and_drop() {
+        for close in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (started_tx, started_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = read_fixture_request(socket).await;
+                started_tx.send(()).unwrap();
+                assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+            });
+            let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+                .await
+                .unwrap();
+            transport.poster.client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let (ack, result) = oneshot::channel();
+            transport
+                .send_with_ack(
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    Duration::from_secs(60),
+                    ack,
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if close {
+                transport.close().await.unwrap();
+            }
+            drop(transport);
+            assert!(tokio::time::timeout(Duration::from_secs(2), result)
+                .await
+                .unwrap()
+                .is_err());
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn default_completion_ack_preserves_returned_send_error() {
+        struct FailedSend;
+        #[async_trait]
+        impl Transport for FailedSend {
+            async fn send(&mut self, _: &str) -> Result<()> {
+                bail!("fixture send failure")
+            }
+            async fn recv(&mut self) -> Result<Option<String>> {
+                std::future::pending().await
+            }
+            async fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let (ack, result) = oneshot::channel();
+        let error = FailedSend
+            .send_with_ack("{}", Duration::from_secs(1), ack)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("fixture send failure"));
+        assert!(result
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("fixture send failure"));
+    }
 
     /// Exercise the actual client I/O task: a silent POST must neither prevent
     /// another POST nor stop responses from being routed to their waiters.
