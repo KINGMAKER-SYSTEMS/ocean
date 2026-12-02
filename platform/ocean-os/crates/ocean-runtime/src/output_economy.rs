@@ -472,7 +472,7 @@ mod tests {
         let s = store.lock().unwrap();
         assert_eq!(s.len(), 1, "exactly the ordinary spill artifact");
         assert_eq!(s.pinned_len(), 0);
-        assert_eq!(s.get("a1").unwrap().text, raw);
+        assert_eq!(s.list()[0].text, raw);
     }
 
     #[tokio::test]
