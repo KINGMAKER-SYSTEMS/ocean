@@ -1098,13 +1098,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
+    let shutdown = CancellationToken::new();
     let agent_event_bus = AgentEventBus::new(1024);
     let observatory_boot_id = Uuid::new_v4().to_string();
     let observatory_auth =
         observatory_auth::ObservatoryAuthState::load(&config_dir, observatory_boot_id.clone())
             .context("initializing Observatory authentication")?;
     let observatory_services =
-        observatory::ObservatoryServices::load(&config_dir, observatory_boot_id);
+        observatory::ObservatoryServices::load(&config_dir, observatory_boot_id, shutdown.clone());
     let observatory_adapter = Arc::new(observatory_adapter::ObservatoryAdapter::new(
         observatory_services.observatory_id().to_owned(),
         observatory_services.daemon_instance_id().to_owned(),
@@ -1152,7 +1153,6 @@ async fn main() -> anyhow::Result<()> {
     let room_wakes = RoomWakeBus::default();
     let room_access_wakes = RoomAccessWakeBus::default();
     let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
-    let shutdown = CancellationToken::new();
 
     // Observatory retention (G3): the Gate 0 7-day / 1-GiB bounds were dead
     // code with no production caller. Run a pass shortly after boot and then
@@ -1928,8 +1928,8 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// once shutdown has begun the stream reports `Poll::Ready(None)` (completed)
 /// and stops yielding, regardless of the inner stream still being live.
 ///
-/// Why this exists: the two live SSE rails (`/v1/events`, `/v1/agent/events`)
-/// run over a `BroadcastStream` that never completes on its own, so their HTTP
+/// Why this exists: live SSE rails (events, room events, Observatory, and
+/// browser screencast) do not complete on their own, so their HTTP
 /// connections stay open forever. While such a connection is open,
 /// `axum::serve(...).with_graceful_shutdown(...)` blocks indefinitely waiting
 /// for it to close, and the in-flight turn drain (`drain_request_tasks`) never
@@ -2168,6 +2168,8 @@ async fn prompt(
         RequestState::Running,
     )
     .await;
+    // Arm before any further await, including advisory preparation.
+    let mut terminal_guard = LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id);
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
@@ -2232,6 +2234,7 @@ async fn prompt(
     };
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result(&state, request_id, &res, None, None).await;
+    terminal_guard.disarm();
     if let Some(session_id) = res.session_id {
         emit_session_changed(&state.agent_events, AgentSessionId(session_id));
     }
@@ -2312,6 +2315,8 @@ async fn create_request(
         RequestState::Running,
     )
     .await;
+    // Arm before any further await, including advisory preparation.
+    let terminal_guard = LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id);
     let session_id = req.session_id;
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
     let permission_mode = resolve_request_permission_mode(req.yolo);
@@ -2335,6 +2340,8 @@ async fn create_request(
         // `permit` is moved in and dropped when this future ends (or is aborted),
         // releasing the turn slot on every exit path (OCEAN-304).
         let _turn_permit = permit;
+        // Capture an already-armed guard so even abort-before-first-poll settles.
+        let mut terminal_guard = terminal_guard;
         // OCEAN-318: Longhouse pre-turn consult inside the spawned task so the
         // async await does not block the `create_request` response path. Same
         // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
@@ -2351,6 +2358,7 @@ async fn create_request(
         };
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result(&task_state, request_id, &res, None, None).await;
+        terminal_guard.disarm();
         if let Some(session_id) = res.session_id {
             emit_session_changed(&task_state.agent_events, AgentSessionId(session_id));
         }
@@ -6010,6 +6018,61 @@ async fn terminate_orphaned_turn(
         None,
     )
     .await;
+}
+
+const LEGACY_ORPHANED_PROMPT_ERROR: &str = "legacy prompt dropped or panicked before completing";
+
+/// Registry-only counterpart to `TurnTerminalGuard` for legacy prompt routes.
+/// These routes have no agent turn identity and must not fabricate agent-bus
+/// terminal frames. Arm immediately after registration and move into an async
+/// request's task before its first poll; disarm only after recording the result.
+struct LegacyPromptTerminalGuard {
+    requests: RequestRegistry,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl LegacyPromptTerminalGuard {
+    fn arm(requests: RequestRegistry, request_id: RequestId) -> Self {
+        Self {
+            requests,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LegacyPromptTerminalGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let requests = self.requests.clone();
+        let request_id = self.request_id;
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    update_request_finished(
+                        &requests,
+                        request_id,
+                        None,
+                        RequestState::Errored,
+                        LEGACY_ORPHANED_PROMPT_ERROR.to_owned(),
+                        |_| {},
+                    )
+                    .await;
+                });
+            }
+            Err(_) => tracing::error!(
+                %request_id,
+                "legacy prompt dropped without a tokio runtime; registry entry lingers until process exit"
+            ),
+        }
+    }
 }
 
 /// RAII guard that orphan-proofs a spawned turn task (TASK-56), mirroring the
@@ -11560,6 +11623,137 @@ mod tests {
         assert!(requests.read().await.is_empty());
     }
 
+    async fn await_legacy_terminal(requests: &RequestRegistry, request_id: RequestId) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if requests.read().await[&request_id].is_terminal() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("legacy prompt guard must settle the registry");
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_terminal_guard_settles_panic_and_abort() {
+        // Panic during execution, drop after polling (disconnected inline
+        // handler), and abort before the async request task is ever polled.
+        for exit in 0..3 {
+            let request_id = RequestId::new_v4();
+            let session_id = SessionId::new_v4();
+            let mut entry = status(request_id, RequestState::Running);
+            entry.status.session_id = Some(session_id);
+            let requests = Arc::new(RwLock::new(HashMap::from([(request_id, entry)])));
+            let guard = LegacyPromptTerminalGuard::arm(requests.clone(), request_id);
+            if exit == 1 {
+                let mut handler = Box::pin(async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                });
+                assert!(futures::poll!(&mut handler).is_pending());
+                drop(handler);
+            } else {
+                let task = tokio::spawn(async move {
+                    let _guard = guard;
+                    if exit == 0 {
+                        panic!("simulated legacy prompt panic");
+                    }
+                    std::future::pending::<()>().await;
+                });
+                if exit == 2 {
+                    task.abort();
+                }
+                assert!(task.await.is_err());
+            }
+            await_legacy_terminal(&requests, request_id).await;
+            let registry = requests.read().await;
+            let entry = &registry[&request_id];
+            assert_eq!(entry.status.state, RequestState::Errored);
+            assert_eq!(entry.status.session_id, Some(session_id));
+            assert_eq!(entry.status.message.as_deref(), Some(LEGACY_ORPHANED_PROMPT_ERROR));
+            assert!(entry.status.finished_at.is_some());
+            assert!(entry.is_terminal(), "orphan must be GC-eligible");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_terminal_guard_preserves_cancellation_and_completion() {
+        for initial in [RequestState::Cancelling, RequestState::Completed] {
+            let request_id = RequestId::new_v4();
+            let requests = Arc::new(RwLock::new(HashMap::from([(
+                request_id,
+                status(request_id, initial),
+            )])));
+            drop(LegacyPromptTerminalGuard::arm(requests.clone(), request_id));
+            // The cleanup owns the only other registry Arc. Await its release
+            // even when the entry was already terminal before the guard dropped.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while Arc::strong_count(&requests) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("legacy cleanup task must finish");
+            let registry = requests.read().await;
+            let expected = if initial == RequestState::Cancelling {
+                RequestState::Cancelled
+            } else {
+                RequestState::Completed
+            };
+            assert_eq!(registry[&request_id].status.state, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_terminal_guard_disarmed_is_inert() {
+        let request_id = RequestId::new_v4();
+        let requests = Arc::new(RwLock::new(HashMap::from([(
+            request_id,
+            status(request_id, RequestState::Running),
+        )])));
+        let mut guard = LegacyPromptTerminalGuard::arm(requests.clone(), request_id);
+        guard.disarm();
+        drop(guard);
+        assert_eq!(
+            Arc::strong_count(&requests),
+            1,
+            "disarmed guard must not spawn cleanup"
+        );
+        assert_eq!(
+            requests.read().await[&request_id].status.state,
+            RequestState::Running
+        );
+    }
+
+    #[test]
+    fn legacy_prompt_terminal_guards_cover_both_handlers() {
+        let source = include_str!("main.rs");
+        for (start, end) in [
+            ("async fn prompt(", "async fn create_request("),
+            ("async fn create_request(", "async fn cancel_request("),
+        ] {
+            let section = source
+                .split_once(start)
+                .unwrap()
+                .1
+                .split_once(end)
+                .unwrap()
+                .0;
+            let register = section.find("register_running_request(").unwrap();
+            let arm = section.find("LegacyPromptTerminalGuard::arm(").unwrap();
+            let prep = section.find("let consult =").unwrap();
+            let record = section.find("record_prompt_result(").unwrap();
+            let disarm = section.find("terminal_guard.disarm()").unwrap();
+            assert!(register < arm && arm < prep && prep < record && record < disarm);
+            if let Some(spawn) = section.find("tokio::spawn(async move") {
+                assert!(arm < spawn);
+                assert!(section.contains("let mut terminal_guard = terminal_guard;"));
+            }
+        }
+    }
+
     /// Await the next `TurnFinished` off a live agent-bus receiver, returning its
     /// status + error. Panics if the bus closes first. (TASK-56 test helper.)
     async fn next_turn_finished(
@@ -13278,8 +13472,8 @@ mod tests {
 
     /// OCEAN-300 end-to-end: prove the LIVE INCIDENT is fixed against real axum.
     /// A real `axum::serve(...).with_graceful_shutdown(...)` over a real socket,
-    /// with a real client holding the `/v1/agent/events` SSE connection OPEN,
-    /// must still complete graceful shutdown the moment the shutdown token fires.
+    /// with real clients holding event, Observatory, and browser SSE connections
+    /// OPEN, must still complete graceful shutdown when the shutdown token fires.
     /// Before the fix, the never-ending broadcast stream kept the connection (and
     /// thus `serve`) alive forever; `serve().await` would never return. We assert
     /// it returns within a tight bound after cancelling the token.
@@ -13294,11 +13488,33 @@ mod tests {
         };
         let shutdown = state.shutdown.clone();
 
-        // A minimal router carrying the two REAL infinite SSE handlers, wired to
-        // a real AppState — the same handlers `main` mounts at these paths.
+        // Mount all affected real handlers, including an authenticated Observatory
+        // tail backed by a disposable durable store. The browser route resolves
+        // to the stub or legacy implementation according to the build feature.
+        let observatory_dir = tempfile::tempdir().expect("observatory tempdir");
+        let observatory_auth = observatory_auth::ObservatoryAuthState::load(
+            observatory_dir.path(),
+            "shutdown-test".to_owned(),
+        )
+        .expect("observatory auth");
+        let observer_token =
+            std::fs::read_to_string(observatory_dir.path().join("observatory-token"))
+                .expect("observer token");
+        let observatory_services = observatory::ObservatoryServices::load(
+            observatory_dir.path(),
+            "shutdown-test".to_owned(),
+            shutdown.clone(),
+        );
         let app = Router::new()
             .route("/v1/agent/events", get(agent_events))
             .route("/v1/events", get(events))
+            .route("/v1/observatory/events", get(observatory::events))
+            .route(
+                "/v1/browser/screencast",
+                get(browser_stream::screencast_stream),
+            )
+            .layer(axum::Extension(observatory_auth))
+            .layer(axum::Extension(observatory_services))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -13319,42 +13535,56 @@ mod tests {
                 .await
         });
 
-        // Open a real client connection and start the never-ending SSE stream.
-        let mut sock = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("client connect");
-        let req = format!(
-            "GET /v1/agent/events?all=1 HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
-        );
-        {
-            use tokio::io::AsyncWriteExt;
-            sock.write_all(req.as_bytes()).await.expect("write request");
-            sock.flush().await.expect("flush");
-        }
-
-        // Read until we have the response head — proves the SSE connection is
-        // open and the handler is streaming (the connection axum must now drain).
-        {
-            use tokio::io::AsyncReadExt;
-            let mut buf = [0u8; 1024];
-            let mut seen = Vec::new();
-            loop {
-                let read =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
-                        .await
-                        .expect("timed out reading SSE response head")
-                        .expect("read SSE response");
-                assert!(read > 0, "server closed before sending response head");
-                seen.extend_from_slice(&buf[..read]);
-                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break; // got status line + headers
-                }
-            }
-            let head = String::from_utf8_lossy(&seen);
-            assert!(
-                head.starts_with("HTTP/1.1 200"),
-                "expected 200 SSE response, got: {head:?}"
+        // Keep every connection alive across shutdown, not just the last one.
+        let mut sockets = Vec::new();
+        for path in [
+            "/v1/agent/events?all=1",
+            "/v1/events",
+            "/v1/observatory/events",
+            "/v1/browser/screencast",
+        ] {
+            let mut sock = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("client connect");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\
+                 Accept: text/event-stream\r\nAuthorization: Bearer {}\r\n\r\n",
+                observer_token.trim()
             );
+            {
+                use tokio::io::AsyncWriteExt;
+                sock.write_all(req.as_bytes()).await.expect("write request");
+                sock.flush().await.expect("flush");
+            }
+
+            // Read until we have the response head — proves the SSE connection is
+            // open and the handler is streaming (the connection axum must now drain).
+            {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 1024];
+                let mut seen = Vec::new();
+                loop {
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sock.read(&mut buf),
+                    )
+                    .await
+                    .expect("timed out reading SSE response head")
+                    .expect("read SSE response");
+                    assert!(read > 0, "server closed before sending response head");
+                    seen.extend_from_slice(&buf[..read]);
+                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break; // got status line + headers
+                    }
+                }
+                let head = String::from_utf8_lossy(&seen);
+                assert!(
+                    head.starts_with("HTTP/1.1 200"),
+                    "expected 200 SSE response for {path}, got: {head:?}"
+                );
+            }
+
+            sockets.push(sock);
         }
 
         // The connection is open and held by our client. Fire shutdown. With the
@@ -13373,7 +13603,7 @@ mod tests {
 
         // Keep the client socket alive until after shutdown so the connection was
         // genuinely open across the drain (not closed early by a dropped client).
-        drop(sock);
+        drop(sockets);
     }
 
     // ---- OCEAN-301: shutdown watchdog + second-signal force-exit -------------
