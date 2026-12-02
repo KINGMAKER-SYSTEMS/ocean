@@ -7,6 +7,10 @@ use ocean_board::{CardEnvelope, CardOp};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+/// Maximum UTF-8 byte length of a worker summary stored with a job/attempt.
+/// Transports must also bound their response bodies before deserialization.
+pub const MAX_FACTORY_RESULT_BYTES: usize = 16 * 1024;
+
 pub(crate) const FACTORY_JOBS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS factory_jobs (
  id TEXT PRIMARY KEY, room_id TEXT NOT NULL, message_seq INTEGER NOT NULL,
@@ -343,6 +347,13 @@ impl SqliteRoomStore {
         if !matches!(outcome, "done" | "failed" | "unavailable") {
             return Err(RoomStoreError::Encode("invalid factory outcome".into()));
         }
+        if result.len() > MAX_FACTORY_RESULT_BYTES {
+            // Refuse atomically: never settle or return a claim to the queue
+            // after receiving a result whose durable representation is invalid.
+            return Err(RoomStoreError::Encode(
+                "factory result exceeds byte limit".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -481,6 +492,45 @@ mod tests {
         assert!(!store
             .settle_factory_job("j", "peer-b", "done", "twice")
             .unwrap());
+    }
+    #[test]
+    fn oversized_worker_result_preserves_claim_and_emits_no_board_event() {
+        let mut store = fixture();
+        store.create_factory_job(&input()).unwrap();
+        assert!(store.claim_factory_job("j", "peer-a").unwrap());
+        let before: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE room_id='r'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let oversized = "é".repeat(MAX_FACTORY_RESULT_BYTES / 2 + 1);
+        for outcome in ["done", "failed", "unavailable"] {
+            assert!(store
+                .settle_factory_job("j", "peer-a", outcome, &oversized)
+                .is_err());
+        }
+        let job = store.factory_job("j").unwrap().unwrap();
+        assert_eq!(job.state, "running");
+        assert_eq!(job.result, None);
+        let attempts = store.factory_attempts("j").unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].state, "running");
+        let after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE room_id='r'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(before, after);
+        let at_limit = "é".repeat(MAX_FACTORY_RESULT_BYTES / 2);
+        assert!(store
+            .settle_factory_job("j", "peer-a", "done", &at_limit)
+            .unwrap());
+        assert_eq!(
+            store.factory_job("j").unwrap().unwrap().result.as_deref(),
+            Some(at_limit.as_str())
+        );
     }
     #[test]
     fn board_events_follow_only_committed_job_transitions() {

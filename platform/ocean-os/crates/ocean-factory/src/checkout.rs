@@ -8,6 +8,10 @@ use std::path::Path;
 pub struct Checkout {
     #[cfg(unix)]
     directory: std::fs::File,
+    #[cfg(unix)]
+    parent: std::fs::File,
+    #[cfg(unix)]
+    name: std::ffi::CString,
 }
 
 #[cfg(unix)]
@@ -15,6 +19,36 @@ impl Checkout {
     /// Duplicate the identity-pinned directory handle for descriptor-based tools.
     pub fn try_clone_directory(&self) -> std::io::Result<std::fs::File> {
         self.directory.try_clone()
+    }
+
+    /// Check the job name relative to the retained parent descriptor. This is
+    /// a momentary check, not authority to reopen that name: a concurrent
+    /// rename can occur immediately afterwards. Consumers must keep using the
+    /// pinned descriptor and need a separate launch-time confinement design.
+    pub fn is_current_reservation(&self) -> std::io::Result<bool> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        let metadata = self.directory.metadata()?;
+        let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let status = unsafe {
+            libc::fstatat(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                entry.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if status != 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        let entry = unsafe { entry.assume_init() };
+        Ok(entry.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && entry.st_dev as u64 == metadata.dev()
+            && entry.st_ino as u64 == metadata.ino())
     }
 }
 
@@ -151,7 +185,15 @@ async fn clone_with_git(root: &Path, job_id: &str, repo_url: &str, git: &Path) -
     if !output.status.success() {
         bail!("git clone failed");
     }
-    Ok(Checkout { directory })
+    let checkout = Checkout {
+        directory,
+        parent: root_dir,
+        name,
+    };
+    if !checkout.is_current_reservation()? {
+        bail!("checkout reservation changed during clone");
+    }
+    Ok(checkout)
 }
 
 #[cfg(all(test, unix))]
@@ -221,14 +263,45 @@ mod tests {
         let fake = temp.path().join("git-swap");
         std::fs::write(&fake, "#!/bin/sh\n/bin/mv ../job ../moved\n/bin/mkdir ../job\n/usr/bin/printf anchored > proof\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _checkout = clone_with_git(&root, "job", "https://github.com/owner/repo", &fake)
-            .await
-            .unwrap();
+        assert!(
+            clone_with_git(&root, "job", "https://github.com/owner/repo", &fake)
+                .await
+                .is_err()
+        );
         assert_eq!(
             std::fs::read(root.join("moved/proof")).unwrap(),
             b"anchored"
         );
         assert!(!root.join("job/proof").exists());
+    }
+    #[tokio::test]
+    async fn reservation_detects_replacement_after_clone_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let checkout = clone_with_git(
+            &root,
+            "job",
+            "https://github.com/owner/repo",
+            Path::new("/usr/bin/true"),
+        )
+        .await
+        .unwrap();
+        assert!(checkout.is_current_reservation().unwrap());
+        std::fs::rename(root.join("job"), root.join("moved")).unwrap();
+        assert!(!checkout.is_current_reservation().unwrap());
+        symlink(root.join("moved"), root.join("job")).unwrap();
+        assert!(!checkout.is_current_reservation().unwrap());
+        std::fs::remove_file(root.join("job")).unwrap();
+        std::fs::create_dir(root.join("job")).unwrap();
+        assert!(!checkout.is_current_reservation().unwrap());
+        assert!(checkout
+            .try_clone_directory()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .is_dir());
     }
     #[tokio::test]
     async fn child_gets_clean_environment_fixed_args_and_reserved_cwd() {

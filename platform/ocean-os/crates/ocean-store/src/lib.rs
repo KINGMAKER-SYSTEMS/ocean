@@ -105,11 +105,12 @@ mod room_profile;
 mod room_replication;
 mod room_resources;
 mod room_retirement;
-pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob};
+pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RESULT_BYTES};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
+pub use room_replication::ReplicationWorkPending;
 pub use room_resources::{
     GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceAuditInput,
     RoomResourceAuditRow, RoomResourceGrant, SetResourceStatusInput,

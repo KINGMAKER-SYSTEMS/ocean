@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS room_replication_outbox (
  body TEXT NOT NULL, position INTEGER PRIMARY KEY AUTOINCREMENT,
  UNIQUE(room_id,event_id)
 );
+CREATE TABLE IF NOT EXISTS room_replication_work_outbox (
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ event_id TEXT NOT NULL, source_node TEXT NOT NULL, author_id TEXT NOT NULL,
+ body TEXT NOT NULL, job_id TEXT NOT NULL, repo TEXT NOT NULL, harness TEXT NOT NULL,
+ position INTEGER PRIMARY KEY AUTOINCREMENT,
+ UNIQUE(room_id,event_id)
+);
 CREATE TABLE IF NOT EXISTS room_replication_submissions (
   room_id TEXT NOT NULL,
   event_id TEXT NOT NULL,
@@ -43,6 +50,18 @@ pub struct ReplicationPending {
     pub source_node: String,
     pub author_id: String,
     pub body: String,
+}
+
+/// A durable request only; it grants neither room authority nor execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicationWorkPending {
+    pub event_id: String,
+    pub source_node: String,
+    pub author_id: String,
+    pub body: String,
+    pub job_id: String,
+    pub repo: String,
+    pub harness: String,
 }
 
 impl SqliteRoomStore {
@@ -325,6 +344,16 @@ impl SqliteRoomStore {
                     "conflicting replicated submission replay".into(),
                 ));
             }
+            let is_work: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM factory_jobs WHERE room_id=?1 AND message_seq=?2)",
+                params![room.as_str(), seq],
+                |r| r.get(0),
+            )?;
+            if is_work {
+                return Err(RoomStoreError::Encode(
+                    "replicated event type conflict".into(),
+                ));
+            }
             let msg = tx
                 .query_row(
                     &format!(
@@ -410,6 +439,12 @@ impl SqliteRoomStore {
                 "replica or member unavailable".into(),
             ));
         }
+        let work_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2)",
+            params![room.as_str(),event_id], |r| r.get(0))?;
+        if work_exists {
+            return Err(RoomStoreError::Encode("replica event type conflict".into()));
+        }
         let prior: Option<(String,String,String)> = tx.query_row("SELECT source_node,author_id,body FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         match prior {
             Some((node, id, text)) if node == source_node && id == author && text == body => {
@@ -425,6 +460,105 @@ impl SqliteRoomStore {
         tx.execute("INSERT INTO room_replication_outbox(room_id,event_id,source_node,author_id,body) VALUES(?1,?2,?3,?4,?5)",params![room.as_str(),event_id,source_node,author,body])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Persist a work request for later authenticated delivery. Callers must
+    /// authenticate the local node/member and check fresh ordering authority;
+    /// the local roster is only a fail-closed filter, never an authority grant.
+    pub fn enqueue_replica_work(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+    ) -> Result<()> {
+        if [
+            &item.source_node,
+            &item.author_id,
+            &item.event_id,
+            &item.job_id,
+            &item.repo,
+            &item.harness,
+        ]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.len() > 512)
+            || item.body.is_empty()
+            || item.body.len() > 65536
+        {
+            return Err(RoomStoreError::Encode("invalid replica work".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_replication p JOIN rooms r ON r.id=p.room_id JOIN participants m ON m.room_id=p.room_id WHERE p.room_id=?1 AND p.local_role='replica' AND r.closed_at IS NULL AND m.kind='human' AND m.id=?2)",
+            params![room.as_str(),item.author_id], |r| r.get(0))?;
+        if !eligible {
+            return Err(RoomStoreError::Encode(
+                "replica or member unavailable".into(),
+            ));
+        }
+        let message_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2)",
+            params![room.as_str(), item.event_id],
+            |r| r.get(0),
+        )?;
+        if message_exists {
+            return Err(RoomStoreError::Encode("replica event type conflict".into()));
+        }
+        let prior = tx.query_row("SELECT event_id,source_node,author_id,body,job_id,repo,harness FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2", params![room.as_str(),item.event_id], |r| Ok(ReplicationWorkPending { event_id:r.get(0)?,source_node:r.get(1)?,author_id:r.get(2)?,body:r.get(3)?,job_id:r.get(4)?,repo:r.get(5)?,harness:r.get(6)? })).optional()?;
+        match prior {
+            Some(existing) if existing == *item => return Ok(()),
+            Some(_) => {
+                return Err(RoomStoreError::Encode(
+                    "conflicting replica work replay".into(),
+                ))
+            }
+            None => {}
+        }
+        tx.execute("INSERT INTO room_replication_work_outbox(room_id,event_id,source_node,author_id,body,job_id,repo,harness) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_replica_work(&self, room: &RoomKey) -> Result<Vec<ReplicationWorkPending>> {
+        let mut stmt = self.conn.prepare("SELECT o.event_id,o.source_node,o.author_id,o.body,o.job_id,o.repo,o.harness FROM room_replication_work_outbox o JOIN participants p ON p.room_id=o.room_id AND p.id=o.author_id AND p.kind='human' JOIN rooms r ON r.id=o.room_id AND r.closed_at IS NULL WHERE o.room_id=?1 ORDER BY o.position LIMIT 128")?;
+        let rows = stmt
+            .query_map([room.as_str()], |r| {
+                Ok(ReplicationWorkPending {
+                    event_id: r.get(0)?,
+                    source_node: r.get(1)?,
+                    author_id: r.get(2)?,
+                    body: r.get(3)?,
+                    job_id: r.get(4)?,
+                    repo: r.get(5)?,
+                    harness: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forget only an exact request whose human transcript row is durable.
+    /// The caller first validates the authoritative factory receipt in full.
+    pub fn confirm_replica_work(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+        seq: u64,
+    ) -> Result<bool> {
+        let seq = i64::try_from(seq)
+            .map_err(|_| RoomStoreError::Encode("replica sequence overflow".into()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let matched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE room_id=?1 AND seq=?2 AND author_id=?3 AND author_kind='human' AND kind='message' AND body=?4)",params![room.as_str(),seq,item.author_id,item.body],|r|r.get(0))?;
+        if !matched {
+            return Err(RoomStoreError::Encode(
+                "confirmed work message absent from replica".into(),
+            ));
+        }
+        let removed = tx.execute("DELETE FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5 AND job_id=?6 AND repo=?7 AND harness=?8",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
+        tx.commit()?;
+        Ok(removed == 1)
     }
 
     pub fn pending_replica_messages(&self, room: &RoomKey) -> Result<Vec<ReplicationPending>> {
@@ -549,6 +683,49 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_work_outbox_reopens_and_rejects_replay_or_message_type_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let roster = [RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        }];
+        let item = ReplicationWorkPending {
+            event_id: "event".into(),
+            source_node: "node-b".into(),
+            author_id: "bob".into(),
+            body: "fix it".into(),
+            job_id: "job".into(),
+            repo: "owner/repo".into(),
+            harness: "ocean".into(),
+        };
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store
+            .provision_room_replica(&room, "Shared", "node-a", &roster, Utc::now())
+            .unwrap();
+        store.enqueue_replica_work(&room, &item).unwrap();
+        store.enqueue_replica_work(&room, &item).unwrap();
+        let mut conflict = item.clone();
+        conflict.repo = "owner/other".into();
+        assert!(store.enqueue_replica_work(&room, &conflict).is_err());
+        assert!(store
+            .enqueue_replica_message(&room, "node-b", "bob", "event", "fix it")
+            .is_err());
+        assert!(store.confirm_replica_work(&room, &item, 1).is_err());
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        assert_eq!(store.pending_replica_work(&room).unwrap(), vec![item]);
+        store
+            .enqueue_replica_message(&room, "node-b", "bob", "other", "hi")
+            .unwrap();
+        let mut conflict = conflict;
+        conflict.event_id = "other".into();
+        assert!(store.enqueue_replica_work(&room, &conflict).is_err());
+    }
 
     #[test]
     fn submissions_are_roster_checked_idempotent_and_survive_restart() {

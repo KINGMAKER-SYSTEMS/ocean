@@ -51,7 +51,7 @@ mod tests {
         child.env_clear().env("PATH", "/usr/bin:/bin").current_dir(&checkout)
             .arg("-D").arg(format!("CHECKOUT={}", checkout.display()))
             .args(["-p", OFFLINE_PROFILE, "/bin/sh", "-c"])
-            .arg(format!("printf permitted > result; /bin/cat ../secret >/dev/null 2>&1 && exit 1; /bin/cat escape >/dev/null 2>&1 && exit 2; /usr/bin/nc -w 1 127.0.0.1 {port} >/dev/null 2>&1 && exit 3; /bin/cat /dev/fd/{secret_fd} >/dev/null 2>&1 && exit 4; printf denied > ../outside 2>/dev/null && exit 5; /usr/bin/nc -U socket </dev/null >/dev/null 2>&1 && exit 6; exit 0"));
+            .arg(format!("printf permitted > result; /bin/cat ../secret >/dev/null 2>&1 && exit 1; /bin/cat escape >/dev/null 2>&1 && exit 2; /usr/bin/nc -w 1 127.0.0.1 {port} >/dev/null 2>&1 && exit 3; /bin/cat /dev/fd/{secret_fd} >/dev/null 2>&1 && exit 4; printf denied > ../outside 2>/dev/null && exit 5; /usr/bin/nc -U socket </dev/null >/dev/null 2>&1 && exit 6; /bin/ln ../secret hardlink >/dev/null 2>&1 && exit 7; exit 0"));
         // This test closes the low-numbered fixture descriptor only. Its
         // capped loop does not cover higher FDs, and sysconf in pre_exec is not
         // an appropriate multithreaded production-launcher implementation.
@@ -78,6 +78,7 @@ mod tests {
         assert!(listener.accept().is_err());
         assert!(unix_listener.accept().is_err());
         assert!(!root.path().join("outside").exists());
+        assert!(!checkout.join("hardlink").exists());
         assert!(listener.as_raw_fd() >= 3);
     }
 }

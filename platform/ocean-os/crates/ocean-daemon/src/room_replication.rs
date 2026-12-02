@@ -185,6 +185,13 @@ pub(crate) trait OrderingTransport: Send + Sync {
         body: &str,
     ) -> anyhow::Result<ocean_core::RoomMessage>;
     async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage>;
+    async fn send_work(
+        &self,
+        _room: &str,
+        _item: &ocean_store::ReplicationWorkPending,
+    ) -> anyhow::Result<(ocean_core::RoomMessage, ocean_store::FactoryJob)> {
+        anyhow::bail!("authenticated work transport unavailable")
+    }
 }
 
 pub(crate) struct ReplicaPage {
@@ -202,6 +209,59 @@ pub(crate) async fn synchronize_once(
     ordering_node: &str,
     transport: &dyn OrderingTransport,
 ) -> anyhow::Result<()> {
+    // Before considering any cached outbox or roster, require a fresh
+    // ordering-node response that checks the authenticated member. This is a
+    // fail-closed preflight, not a lease: each submission is independently
+    // rechecked by the ordering node in its write transaction.
+    transport.fetch(room.as_str(), None).await?;
+    let work = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+        store.pending_replica_work(room)
+    })?;
+    for item in work {
+        if item.source_node != local_node {
+            anyhow::bail!("work outbox node identity changed");
+        }
+        let (accepted, job) = transport.send_work(room.as_str(), &item).await?;
+        if accepted.author_id != item.author_id
+            || accepted.body != item.body
+            || accepted.author_kind != ocean_core::RoomParticipantKind::Human
+            || accepted.kind != ocean_core::RoomMessageKind::Message
+            || job.id != item.job_id
+            || job.room_id != room.as_str()
+            || u64::try_from(job.message_seq).ok() != Some(accepted.seq)
+            || job.requested_by != item.author_id
+            || job.prompt != item.body
+            || job.repo != item.repo
+            || job.harness != item.harness
+        {
+            anyhow::bail!("ordering node returned a different work submission");
+        }
+        for _ in 0..32 {
+            let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                store.room_latest_durable_seq(room)
+            })?;
+            if after.is_some_and(|seq| seq >= accepted.seq) {
+                break;
+            }
+            let page = transport.fetch(room.as_str(), after).await?;
+            crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                store.apply_replica_roster(room, ordering_node, &page.roster)
+            })?;
+            if page.messages.is_empty() {
+                break;
+            }
+            for message in page.messages {
+                crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                    store.ingest_replicated_room_message(room, ordering_node, &message)
+                })?;
+            }
+        }
+        if !crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+            store.confirm_replica_work(room, &item, accepted.seq)
+        })? {
+            anyhow::bail!("work outbox entry changed");
+        }
+    }
     let pending = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
         store.pending_replica_messages(room)
     })?;
@@ -392,6 +452,30 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
 
 #[async_trait::async_trait]
 impl OrderingTransport for TailnetHttpTransport {
+    async fn send_work(
+        &self,
+        room: &str,
+        item: &ocean_store::ReplicationWorkPending,
+    ) -> anyhow::Result<(ocean_core::RoomMessage, ocean_store::FactoryJob)> {
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+            message: ocean_core::RoomMessage,
+            job: ocean_store::FactoryJob,
+        }
+        let mut url = self.endpoint(room, "submit")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid ordering address"))?
+            .clear()
+            .extend(["v1", "rooms", "persistent", room, "work"]);
+        let body = serde_json::to_vec(&json!({"event_id":item.event_id,"job_id":item.job_id,
+            "body":item.body,"repo":item.repo,"harness":item.harness}))?;
+        let reply: Reply = self.request(hyper::Method::POST, url, body).await?;
+        if !reply.ok {
+            anyhow::bail!("ordering node rejected work");
+        }
+        Ok((reply.message, reply.job))
+    }
     async fn send(
         &self,
         room: &str,
@@ -652,9 +736,34 @@ mod sync_tests {
     struct FakeTransport {
         owner: Arc<Mutex<ocean_store::SqliteRoomStore>>,
         lose_first_response: AtomicBool,
+        corrupt_work_receipt: AtomicBool,
     }
     #[async_trait::async_trait]
     impl OrderingTransport for FakeTransport {
+        async fn send_work(
+            &self,
+            room: &str,
+            item: &ocean_store::ReplicationWorkPending,
+        ) -> anyhow::Result<(RoomMessage, ocean_store::FactoryJob)> {
+            let mut result = self.owner.lock().unwrap().submit_factory_message(
+                &RoomKey::new(room),
+                "node-b",
+                "bob",
+                &item.event_id,
+                &item.body,
+                &item.job_id,
+                &item.repo,
+                &item.harness,
+                chrono::Utc::now(),
+            )?;
+            if self.lose_first_response.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("lost response after commit");
+            }
+            if self.corrupt_work_receipt.load(Ordering::SeqCst) {
+                result.1.repo = "unexpected/repo".into();
+            }
+            Ok(result)
+        }
         async fn send(
             &self,
             room: &str,
@@ -684,6 +793,115 @@ mod sync_tests {
                 messages: page.messages,
             })
         }
+    }
+    #[tokio::test]
+    async fn replica_work_retries_after_lost_response_but_revocation_blocks_delivery_after_restart()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let room = RoomKey::new("shared");
+        let now = chrono::Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "node-a", true)
+            .unwrap();
+        let path = temp.path().join("replica.db");
+        let mut replica = ocean_store::SqliteRoomStore::open(&path).unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "node-a", &[bob.clone()], now)
+            .unwrap();
+        let work = ocean_store::ReplicationWorkPending {
+            event_id: "event-1".into(),
+            source_node: "node-b".into(),
+            author_id: "bob".into(),
+            body: "fix it".into(),
+            job_id: "job-1".into(),
+            repo: "owner/repo".into(),
+            harness: "ocean".into(),
+        };
+        replica.enqueue_replica_work(&room, &work).unwrap();
+        let owner = Arc::new(Mutex::new(owner));
+        let transport = FakeTransport {
+            owner: owner.clone(),
+            lose_first_response: AtomicBool::new(true),
+            corrupt_work_receipt: AtomicBool::new(false),
+        };
+        let replica = Arc::new(Mutex::new(replica));
+        assert!(
+            synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            replica.lock().unwrap().pending_replica_work(&room).unwrap(),
+            vec![work.clone()]
+        );
+        // A revoked member cannot finish even an earlier request on restart.
+        owner
+            .lock()
+            .unwrap()
+            .remove_participant(&room, "bob", now)
+            .unwrap();
+        drop(replica);
+        let replica = Arc::new(Mutex::new(
+            ocean_store::SqliteRoomStore::open(&path).unwrap(),
+        ));
+        assert!(
+            synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            replica.lock().unwrap().pending_replica_work(&room).unwrap(),
+            vec![work]
+        );
+        owner
+            .lock()
+            .unwrap()
+            .add_participant(&room, bob, now)
+            .unwrap();
+        transport.corrupt_work_receipt.store(true, Ordering::SeqCst);
+        assert!(
+            synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            replica
+                .lock()
+                .unwrap()
+                .pending_replica_work(&room)
+                .unwrap()
+                .len(),
+            1
+        );
+        transport
+            .corrupt_work_receipt
+            .store(false, Ordering::SeqCst);
+        synchronize_once(&replica, &room, "node-b", "node-a", &transport)
+            .await
+            .unwrap();
+        assert!(replica
+            .lock()
+            .unwrap()
+            .pending_replica_work(&room)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            replica.lock().unwrap().transcript(&room, None).unwrap(),
+            owner.lock().unwrap().transcript(&room, None).unwrap()
+        );
+        assert!(owner
+            .lock()
+            .unwrap()
+            .submit_replicated_human_message(&room, "node-b", "bob", "event-1", "fix it", now)
+            .is_err());
     }
     #[tokio::test]
     async fn replication_reply_size_limit_covers_content_length_and_chunked() {
@@ -764,6 +982,7 @@ mod sync_tests {
         let transport = FakeTransport {
             owner: owner.clone(),
             lose_first_response: AtomicBool::new(true),
+            corrupt_work_receipt: AtomicBool::new(false),
         };
         assert!(
             synchronize_once(&replica, &room, "node-b", "node-a", &transport)
