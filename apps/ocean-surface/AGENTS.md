@@ -19,6 +19,14 @@ Do not put provider calls, agent reasoning, session storage, permission policy,
 or tool execution authority in this repo. Surface code should render state,
 collect intent, attach to sessions, and call the daemon.
 
+## CI ownership
+
+Automatic monorepo checks are `Build Ocean` and `Build Surface`, owned by the
+repository-root `.github/workflows/ci.yml`. Routine CI is build-only, not a
+test/Clippy gate. This component's `.github/workflows/ci.yml` is historical
+standalone-repository configuration; GitHub does not load nested workflows.
+Run the relevant local checks documented below for the actual change.
+
 ## Platform Contract (binding — web + desktop + mobile)
 
 `docs/OCEAN_PLATFORM_CONTRACT.md` is the cross-team alignment layer; the

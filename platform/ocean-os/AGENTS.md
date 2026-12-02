@@ -102,6 +102,8 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 - `cargo xtask ci --dry-run` prints the portable command manifest plus omitted CI-only matrix/setup lanes without executing them.
 - Fresh reviewer acknowledgement is required for feature, logic, security, protocol, or architecture changes.
 
+The component-local `.github/workflows/ci.yml` is historical standalone-repository
+configuration, not an active gate: GitHub does not load nested workflows.
 The monorepo root `.github/` owns automatic CI. Do not restore test, lint,
 audit, MSRV, documentation or compatibility matrices as merge requirements.
 
