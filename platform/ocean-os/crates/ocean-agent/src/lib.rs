@@ -2100,7 +2100,14 @@ impl AgentRuntime {
             return Ok(fail("session not found".into(), &start));
         };
 
-        let snapshot = self.snapshot();
+        let mut snapshot = self.snapshot();
+        let config = SessionModelConfig::from_session(session.clone());
+        if config.is_session_pinned(&snapshot.model.id) {
+            snapshot = match self.resolve_state_for_model(&config.model_spec()) {
+                Ok(state) => state,
+                Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
+            };
+        }
         let model = snapshot.model.clone();
 
         // Protected window FIRST: if nothing would be elided (short session),
@@ -2141,7 +2148,7 @@ impl AgentRuntime {
             "Summarize the conversation above now, following the system instructions.",
         ));
 
-        let ctx = Context {
+        let mut ctx = Context {
             system_prompt: Some(
                 "You are a session summarizer. Summarize this conversation concisely, \
                  preserving key facts, decisions, open tasks, and the user's goals. \
@@ -2154,12 +2161,23 @@ impl AgentRuntime {
             tool_choice: Default::default(),
         };
 
+        // Reserve the summary output and system prompt before dispatch, just as
+        // a normal turn does. The final, small user instruction remains even
+        // when an oversized tool-call batch must be dropped from the request.
+        let summary_max_tokens = model.max_tokens / 4;
+        ctx.messages = ocean_runtime::agent_loop::trim_to_context_window(
+            &ctx.messages,
+            ctx.system_prompt.as_deref().unwrap_or_default(),
+            model.context_window,
+            summary_max_tokens,
+        );
+
         // Full credential wiring, mirroring `complete_once`: api key, provider
         // base URL, auth method, and the codex account header when present.
         // `session_id` keeps provider prompt-cache routing stable for the
         // session being compacted.
         let mut options = StreamOptions {
-            max_tokens: Some(model.max_tokens / 4),
+            max_tokens: Some(summary_max_tokens),
             api_key: snapshot.api_key.clone(),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
             auth: auth_method_for(&snapshot.provider_config),
@@ -6500,6 +6518,178 @@ mod tests {
                 "protected messages must be byte-identical"
             );
         }
+        let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
+    #[derive(Default)]
+    struct CapturingCompactProvider {
+        request: std::sync::Mutex<
+            Option<(
+                Model,
+                ocean_protocol::Context,
+                ocean_protocol::StreamOptions,
+            )>,
+        >,
+    }
+
+    #[async_trait]
+    impl ocean_protocol::Provider for CapturingCompactProvider {
+        async fn stream(
+            &self,
+            model: &Model,
+            ctx: &ocean_protocol::Context,
+            options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            *self.request.lock().unwrap() = Some((model.clone(), ctx.clone(), options.clone()));
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                ocean_protocol::AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: scripted_assistant("bounded summary"),
+                },
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_session_trims_oversized_tool_arguments_and_reserves_summary_output() {
+        let (mut rt, _) = compact_runtime("compact-trim", Vec::new());
+        {
+            let mut state = rt.state.write().unwrap();
+            state.model.context_window = 2_000;
+            state.model.max_tokens = 800;
+        }
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+        let mut call = scripted_assistant("");
+        call.content = vec![Content::ToolCall {
+            id: "oversized-call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"pad": "x".repeat(40_000)}),
+        }];
+        let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
+            tool_call_id: "oversized-call".into(),
+            tool_name: "read".into(),
+            content: vec![Content::text("small result")],
+            is_error: false,
+            timestamp: 0,
+        });
+        let mut original = vec![Message::Assistant(call), result];
+        original.extend((0..8).map(|_| big_user(1_000)));
+        let split = compact_protected_split(&original, 2_000);
+        let (id, _) = seeded_session(&rt, original.clone());
+        let res = rt.compact_session(id).await.unwrap();
+        assert!(res.ok, "{}", res.stderr);
+        let request = provider.request.lock().unwrap();
+        let (model, ctx, options) = request.as_ref().expect("provider called");
+        assert_eq!(options.max_tokens, Some(200));
+        let mut untrimmed = original.clone();
+        let instruction = ctx.messages.last().expect("summary instruction");
+        let Message::User { content, .. } = instruction else {
+            panic!("summary request must end on a user instruction");
+        };
+        assert_eq!(
+            content[0].as_text(),
+            Some("Summarize the conversation above now, following the system instructions.")
+        );
+        untrimmed.push(instruction.clone());
+        let expected = ocean_runtime::agent_loop::trim_to_context_window(
+            &untrimmed,
+            ctx.system_prompt.as_deref().unwrap(),
+            model.context_window,
+            200,
+        );
+        assert_eq!(
+            serde_json::to_value(&ctx.messages).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert!(ctx.messages.len() < untrimmed.len());
+        assert!(!ctx
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::ToolResult(_))));
+        let tokens: usize = ctx.messages.iter().map(estimate_tokens).sum();
+        assert!(
+            tokens + estimate_tokens(&ctx.system_prompt.as_deref().unwrap()) + 200 + 100 <= 2_000
+        );
+        assert_eq!(
+            serde_json::to_value(ctx.messages.last()).unwrap(),
+            serde_json::to_value(untrimmed.last()).unwrap()
+        );
+        let saved = session::load(&rt.config_dir, id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved.messages[2..]).unwrap(),
+            serde_json::to_value(&original[split..]).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
+    #[tokio::test]
+    async fn compact_session_uses_pinned_model_limits_and_credentials() {
+        let (mut rt, _) = compact_runtime("compact-pinned", Vec::new());
+        rt.test_env = Some(provider_env(&[(
+            "DEEPSEEK_API_KEY",
+            "hermetic-compact-key",
+        )]));
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+        let original: Vec<_> = (0..30).map(|_| big_user(600)).collect();
+        let (id, _) = seeded_session(&rt, original.clone());
+        let mut session = session::load(&rt.config_dir, id).unwrap();
+        session.model = "deepseek-v4-pro".into();
+        session.provider = "deepseek".into();
+        session.config_revision = 1;
+        session::save(&rt.config_dir, &session).unwrap();
+        let pinned = rt
+            .resolve_state_for_model("deepseek/deepseek-v4-pro")
+            .unwrap();
+        let split = compact_protected_split(&original, pinned.model.context_window);
+        assert_ne!(
+            split,
+            compact_protected_split(&original, rt.snapshot().model.context_window)
+        );
+        let res = rt.compact_session(id).await.unwrap();
+        assert!(res.ok, "{}", res.stderr);
+        assert_eq!(res.elided_messages, split as u64);
+        let request = provider.request.lock().unwrap();
+        let (model, _, options) = request.as_ref().expect("provider called");
+        assert_eq!(model.id, pinned.model.id);
+        assert_eq!(model.context_window, pinned.model.context_window);
+        assert_eq!(options.max_tokens, Some(pinned.model.max_tokens / 4));
+        assert_eq!(options.api_key.as_deref(), Some("hermetic-compact-key"));
+        assert_eq!(
+            options.base_url.as_deref(),
+            Some(pinned.provider_config.selection.base_url.as_str())
+        );
+        assert_eq!(
+            rt.snapshot().model.id,
+            "fake-ok",
+            "global selection unchanged"
+        );
+        let saved = session::load(&rt.config_dir, id).unwrap();
+        assert_eq!(saved.model, "deepseek-v4-pro");
+        assert_eq!(saved.config_revision, 1);
+        let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
+    #[tokio::test]
+    async fn compact_session_unresolvable_pin_leaves_transcript_untouched() {
+        let (mut rt, calls) = compact_runtime("compact-bad-pin", Vec::new());
+        rt.test_env = Some(provider_env(&[]));
+        let (id, path) = seeded_session(&rt, (0..30).map(|_| big_user(600)).collect());
+        let mut session = session::load(&rt.config_dir, id).unwrap();
+        session.model = "not-a-real-compact-model".into();
+        session.config_revision = 1;
+        session::save(&rt.config_dir, &session).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let res = rt.compact_session(id).await.unwrap();
+        assert!(!res.ok);
+        assert!(
+            res.stderr.contains("failed to resolve model"),
+            "{}",
+            res.stderr
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&rt.config_dir);
     }
 
