@@ -3,8 +3,8 @@
 //! cases, and the no-op loop guard. Hermetic — in-memory strings only.
 
 use ocean_hashline::{
-    apply_patch, compute_file_hash, ApplyError, InsertPos, NoopLoopGuard, Op, Patch, Recovery,
-    Section, SnapshotStore, RECOVERY_EXTERNAL_WARNING, RECOVERY_LINE_REMAP_WARNING,
+    apply_patch, apply_section, compute_file_hash, ApplyError, InsertPos, NoopLoopGuard, Op, Patch,
+    Recovery, Section, SnapshotStore, RECOVERY_EXTERNAL_WARNING, RECOVERY_LINE_REMAP_WARNING,
     RECOVERY_SESSION_REPLAY_WARNING,
 };
 
@@ -404,6 +404,147 @@ fn rejects_reversed_range() {
 fn rejects_malformed_header_with_hash_in_path() {
     // `#` inside the path (non-trailing-tag) is malformed.
     assert!(Patch::parse("[f#oo.rs#1A2B]\nDEL 1\n").is_err());
+}
+
+// ── Unbounded-range hardening (issue #262) ──────────────────────────────────
+
+#[test]
+fn parser_rejects_range_spanning_more_than_max_span_lines() {
+    // A `DEL 1.=9999999999` must be rejected at parse time, before any
+    // per-line expansion happens in the patcher or mismatch context.
+    for body in [
+        "DEL 1.=9999999999\n",
+        "DEL 1.=18446744073709551615\n", // usize::MAX
+        "SWAP 1.=9999999999:\n+x\n",
+        "SWAP 5.=20005:\n+x\n", // just past the 10k cap
+    ] {
+        let src = format!("[f.rs#1A2B]\n{body}");
+        let e = Patch::parse(&src).unwrap_err();
+        assert!(
+            e.message.contains("capped at"),
+            "span cap diagnostic for {body:?}: {e}"
+        );
+    }
+    // A range at exactly the cap is still accepted by the parser.
+    assert!(Patch::parse("[f.rs#1A2B]\nDEL 1.=10000\n").is_ok());
+}
+
+#[test]
+fn apply_rejects_range_past_eof_before_lowering() {
+    // Build the op directly (bypassing the parser cap) so the patcher's own
+    // pre-lowering bounds check is what rejects it: end past EOF must return
+    // LineOutOfBounds without materializing one edit per line.
+    let text = "a\nb\n";
+    let section = Section {
+        path: "f.rs".into(),
+        expected_hash: compute_file_hash(text),
+        ops: vec![Op::Del {
+            start: 1,
+            end: usize::MAX,
+        }],
+    };
+    match apply_section(text, &section).unwrap_err() {
+        ApplyError::LineOutOfBounds { line, file_lines } => {
+            assert_eq!(file_lines, 3); // "a", "b", trailing-newline phantom
+            assert_eq!(line, usize::MAX);
+        }
+        other => panic!("expected out-of-bounds, got {other:?}"),
+    }
+    // The stale-tag path (hash mismatch) must not expand the span either.
+    let stale = Section {
+        path: "f.rs".into(),
+        expected_hash: "0000".into(),
+        ops: vec![Op::Del {
+            start: 1,
+            end: usize::MAX,
+        }],
+    };
+    match apply_section(text, &stale).unwrap_err() {
+        ApplyError::Mismatch(m) => {
+            // Only lines that exist carry context rows.
+            assert!(m.anchor_lines.iter().all(|&l| l <= 3));
+        }
+        other => panic!("expected mismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn apply_rejects_ins_anchor_past_eof_before_lowering() {
+    let text = "a\nb\n";
+    let section = Section {
+        path: "f.rs".into(),
+        expected_hash: compute_file_hash(text),
+        ops: vec![Op::Ins {
+            pos: InsertPos::Post(usize::MAX),
+            body: vec!["x".into()],
+        }],
+    };
+    match apply_section(text, &section).unwrap_err() {
+        ApplyError::LineOutOfBounds { line, file_lines } => {
+            assert_eq!(file_lines, 3);
+            assert_eq!(line, usize::MAX);
+        }
+        other => panic!("expected out-of-bounds, got {other:?}"),
+    }
+}
+
+#[test]
+fn recovery_declines_oversized_range_without_expansion() {
+    // A stale-tag recovery attempt with an oversized range must decline
+    // (map miss / bounds miss) instead of iterating the raw span.
+    let snapshot = "1\n2\n3\n";
+    let current = "ONE\n2\n3\n";
+    let mut store = SnapshotStore::default();
+    let h = store.record("f.rs", snapshot, []);
+    let section = Section {
+        path: "f.rs".into(),
+        expected_hash: h,
+        ops: vec![Op::Swap {
+            start: 1,
+            end: usize::MAX,
+            body: vec!["X".into()],
+        }],
+    };
+    assert!(Recovery::try_recover(&store, &section, current).is_none());
+}
+
+#[test]
+fn anchor_span_returns_pair_not_materialized_vector() {
+    // Range ops report their span; anchored inserts report (l, l); Head/Tail
+    // have no anchor.
+    assert_eq!(
+        Op::Swap {
+            start: 3,
+            end: 9,
+            body: vec![]
+        }
+        .anchor_span(),
+        Some((3, 9))
+    );
+    assert_eq!(
+        Op::Del {
+            start: 2,
+            end: 2
+        }
+        .anchor_span(),
+        Some((2, 2))
+    );
+    assert_eq!(
+        Op::Ins {
+            pos: InsertPos::Pre(5),
+            body: vec![]
+        }
+        .anchor_span(),
+        Some((5, 5))
+    );
+    assert_eq!(
+        Op::Ins {
+            pos: InsertPos::Tail,
+            body: vec![]
+        }
+        .anchor_span(),
+        None
+    );
 }
 
 // ── Parser leniency: bare body auto-pipe ────────────────────────────────────
