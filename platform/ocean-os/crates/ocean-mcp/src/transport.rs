@@ -15,9 +15,11 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinSet;
 
 /// Transport-level failures, modeled explicitly so callers can fail fast on a
 /// connection problem instead of swallowing it as a generic warning. Today the
@@ -83,6 +85,10 @@ async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
 pub trait Transport: Send + Sync {
     /// Write one JSON line (the impl appends the newline).
     async fn send(&mut self, json_line: &str) -> Result<()>;
+    /// Submit a line with a bound for transports that perform background I/O.
+    async fn send_with_timeout(&mut self, json_line: &str, _timeout: Duration) -> Result<()> {
+        self.send(json_line).await
+    }
     /// Read the next JSON line. `Ok(None)` means the peer closed the stream
     /// (EOF) — i.e. the server exited.
     async fn recv(&mut self) -> Result<Option<String>>;
@@ -223,13 +229,17 @@ impl Transport for StdioTransport {
 /// The wire is request/response, not a long-lived duplex pipe, so we bridge it
 /// to the trait's streaming shape with an internal inbound queue:
 ///
-/// - `send(line)` HTTP-POSTs the JSON-RPC message to the endpoint with
+/// - `send(line)` starts a background POST of the JSON-RPC message with
 ///   `Accept: application/json, text/event-stream`. Per spec the server answers
 ///   a request with **either** a single `application/json` body **or** a
 ///   `text/event-stream` (SSE) carrying one or more JSON-RPC messages. Either
 ///   way, every JSON-RPC message in the response is pushed onto the inbound
 ///   queue. A notification/response we send gets `202 Accepted` with no body —
 ///   nothing is queued, matching stdio (where a notification draws no reply).
+///   Send acknowledges submission, not the round trip. POST failures are queued
+///   as local JSON-RPC errors for the matching request id; notification failures
+///   are logged. Each POST is bounded by the client's timeout (30s by default),
+///   and all remaining POSTs are aborted on close or drop.
 /// - `recv()` pops the next queued message. `Ok(None)` means the transport was
 ///   closed (the client's I/O task is shutting down).
 ///
@@ -238,20 +248,20 @@ impl Transport for StdioTransport {
 /// The server **MAY** assign an `Mcp-Session-Id` on the `initialize` response.
 /// If it does, we capture it and echo it on every subsequent request, as the
 /// spec requires. A `404` to a request carrying a session id means the session
-/// was terminated server-side; we surface that as a transport error so the
-/// connection is torn down (the provider then contributes no tools rather than
-/// hanging).
+/// was terminated server-side; we fail the matching request without retrying
+/// or automatically reinitializing the session.
 #[derive(Debug)]
 pub struct HttpTransport {
+    poster: HttpPoster,
+    inbound_rx: mpsc::UnboundedReceiver<String>,
+    posts: JoinSet<()>,
+}
+
+#[derive(Clone, Debug)]
+struct HttpPoster {
     client: reqwest::Client,
     endpoint: String,
-    /// Negotiated session id, set from the `Mcp-Session-Id` response header (if
-    /// the server assigns one) and echoed on every later request. Shared so the
-    /// `send` task can update it after `initialize` without `&mut`.
     session_id: Arc<Mutex<Option<String>>>,
-    /// Inbound JSON-RPC messages parsed out of POST responses (single JSON or
-    /// SSE), waiting for `recv` to drain them.
-    inbound_rx: mpsc::UnboundedReceiver<String>,
     inbound_tx: mpsc::UnboundedSender<String>,
 }
 
@@ -282,9 +292,7 @@ impl HttpTransport {
         }
 
         let client = reqwest::Client::builder()
-            // No global request timeout here: per-request bounds live in the
-            // client (handshake) and `McpClient` (live calls). A streaming SSE
-            // response can legitimately stay open longer than a single call.
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| McpTransportError::HttpConnectionFailed {
                 endpoint: endpoint.clone(),
@@ -293,14 +301,19 @@ impl HttpTransport {
 
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         Ok(Self {
-            client,
-            endpoint,
-            session_id: Arc::new(Mutex::new(None)),
+            poster: HttpPoster {
+                client,
+                endpoint,
+                session_id: Arc::new(Mutex::new(None)),
+                inbound_tx,
+            },
             inbound_rx,
-            inbound_tx,
+            posts: JoinSet::new(),
         })
     }
+}
 
+impl HttpPoster {
     /// POST one JSON-RPC line and route every JSON-RPC message in the response
     /// onto the inbound queue. Handles both response shapes the spec permits:
     /// a single `application/json` body, or a `text/event-stream` (SSE) of one
@@ -329,10 +342,9 @@ impl HttpTransport {
         let status = resp.status();
 
         // A terminated session: the client must start a fresh one. We don't
-        // auto-reinitialize mid-stream; tearing down is the safe, visible
-        // behavior (the provider then contributes no tools rather than wedging).
+        // auto-reinitialize mid-stream; fail the request visibly instead.
         if status == reqwest::StatusCode::NOT_FOUND {
-            bail!("MCP HTTP session was terminated by the server (404); connection closed");
+            bail!("MCP HTTP session was terminated by the server (404); request failed");
         }
         if let Some(length) = resp.content_length() {
             check_response_size(length)?;
@@ -371,8 +383,8 @@ impl HttpTransport {
             // SSE: each `data:` event is one JSON-RPC message. The stream ends
             // when the server closes it after sending the request's response.
             // Bound the entire reply, not just completed events: the parser
-            // buffers partial lines/events internally, and the inbound queue
-            // retains all messages until this POST completes.
+            // buffers partial lines/events internally. Completed events are
+            // delivered immediately, without waiting for the stream to close.
             let mut received = 0u64;
             let bounded = resp.bytes_stream().map(move |chunk| {
                 let chunk = chunk.context("reading MCP SSE response body")?;
@@ -381,18 +393,12 @@ impl HttpTransport {
                 Ok::<_, anyhow::Error>(chunk)
             });
             let mut events = bounded.eventsource();
-            // Commit only a complete, bounded reply. A late size/parse failure
-            // must not leave earlier events available as a partial response.
-            let mut messages = Vec::new();
             while let Some(event) = events.next().await {
                 let event = event.context("reading MCP SSE event")?;
                 let data = event.data;
                 if data.trim().is_empty() {
                     continue;
                 }
-                messages.push(data);
-            }
-            for data in messages {
                 // Drop only if the client (and its inbound queue) is gone.
                 if self.inbound_tx.send(data).is_err() {
                     break;
@@ -413,7 +419,40 @@ impl HttpTransport {
 #[async_trait]
 impl Transport for HttpTransport {
     async fn send(&mut self, json_line: &str) -> Result<()> {
-        self.post_line(json_line).await
+        self.send_with_timeout(json_line, Duration::from_secs(30))
+            .await
+    }
+
+    async fn send_with_timeout(&mut self, json_line: &str, timeout: Duration) -> Result<()> {
+        // Reap finished tasks; JoinSet aborts any remaining POSTs on drop.
+        while self.posts.try_join_next().is_some() {}
+        let poster = self.poster.clone();
+        let line = json_line.to_owned();
+        self.posts.spawn(async move {
+            let result = tokio::time::timeout(timeout, poster.post_line(&line))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP HTTP POST timed out")));
+            if let Err(error) = result {
+                // A failed POST belongs only to its request, not every waiter
+                // sharing this transport. Route it through the same id registry.
+                let message = format!("{error:#}");
+                let id = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned());
+                if let Some(id) = id {
+                    let _ = poster.inbound_tx.send(
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32603, "message": message }
+                        })
+                        .to_string(),
+                    );
+                } else {
+                    tracing::warn!(%message, "MCP HTTP notification POST failed");
+                }
+            }
+        });
+        Ok(())
     }
 
     async fn recv(&mut self) -> Result<Option<String>> {
@@ -426,10 +465,13 @@ impl Transport for HttpTransport {
         // Best-effort: tell the server to drop the session (spec: HTTP DELETE
         // with the session id). Failure is ignored — the connection is going
         // away regardless.
-        if let Some(sid) = self.session_id.lock().await.clone() {
+        self.posts.abort_all();
+        if let Some(sid) = self.poster.session_id.lock().await.clone() {
             let _ = self
+                .poster
                 .client
-                .delete(&self.endpoint)
+                .delete(&self.poster.endpoint)
+                .timeout(Duration::from_secs(5))
                 .header("Mcp-Session-Id", sid)
                 .send()
                 .await;
@@ -442,6 +484,173 @@ impl Transport for HttpTransport {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    /// Exercise the actual client I/O task: a silent POST must neither prevent
+    /// another POST nor stop responses from being routed to their waiters.
+    #[tokio::test]
+    async fn http_silent_post_does_not_block_other_client_requests() {
+        use crate::client::McpClient;
+        use axum::{extract::State, routing::post, Json, Router};
+        use serde_json::{json, Value};
+        use tokio::sync::Notify;
+
+        async fn handle(State(started): State<Arc<Notify>>, Json(req): Json<Value>) -> Json<Value> {
+            if req["method"] == "tools/call" {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": {"tools": []}}))
+        }
+
+        let started = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/mcp", post(handle))
+            .with_state(started.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        let client =
+            Arc::new(McpClient::new(Box::new(transport)).with_timeout(Duration::from_millis(500)));
+        let slow_client = client.clone();
+        let slow = tokio::spawn(async move { slow_client.call_tool("silent", json!({})).await });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let tools = tokio::time::timeout(Duration::from_millis(250), client.list_tools())
+            .await
+            .expect("a silent POST must not block a later request")
+            .unwrap();
+        assert!(tools.is_empty());
+        let error = slow.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(client.list_tools().await.unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_routes_sse_response_before_stream_closes() {
+        use crate::client::McpClient;
+        use axum::{
+            body::{Body, Bytes},
+            routing::post,
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(req): Json<Value>| async move {
+                let data = format!(
+                    "data: {}\n\n",
+                    json!({
+                        "jsonrpc": "2.0", "id": req["id"], "result": {"tools": []}
+                    })
+                );
+                let stream = futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(Bytes::from(data))
+                })
+                .chain(futures_util::stream::pending());
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        let client = McpClient::new(Box::new(transport)).with_timeout(Duration::from_secs(2));
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), client.list_tools())
+                    .await
+                    .expect("SSE response must not wait for EOF")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_post_timeout_fails_matching_id_and_cancels_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            // Hold the response open; the POST deadline must close the socket.
+            assert_eq!(socket.read(&mut request).await.unwrap(), 0);
+        });
+        let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        transport
+            .send_with_timeout(
+                r#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(2), transport.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(response["id"], 42);
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("timed out"));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_close_and_drop_cancel_outstanding_posts() {
+        for close in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                started_tx.send(()).unwrap();
+                assert_eq!(socket.read(&mut request).await.unwrap(), 0);
+            });
+            let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+                .await
+                .unwrap();
+            transport
+                .send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), started_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if close {
+                transport.close().await.unwrap();
+            }
+            drop(transport);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn try_take_line_extracts_and_keeps_remainder() {
@@ -545,7 +754,7 @@ mod tests {
                     ),
                     Vec::new(),
                 ).await;
-                let err = transport.send("{}").await.unwrap_err();
+                let err = transport.poster.post_line("{}").await.unwrap_err();
                 assert!(err.to_string().contains("exceeds"), "{err:#}");
                 assert!(transport.inbound_rx.try_recv().is_err());
             }
@@ -560,7 +769,7 @@ mod tests {
                     format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{framing}Connection: close\r\n\r\n"),
                     vec![b'x'; MAX_MESSAGE_BYTES as usize + 1],
                 ).await;
-                let err = transport.send("{}").await.unwrap_err();
+                let err = transport.poster.post_line("{}").await.unwrap_err();
                 assert!(err.to_string().contains("exceeds"), "{err:#}");
                 assert!(transport.inbound_rx.try_recv().is_err());
             }
@@ -576,15 +785,15 @@ mod tests {
             format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
             body.clone(),
         ).await;
-        transport.send("{}").await.unwrap();
+        transport.poster.post_line("{}").await.unwrap();
         assert_eq!(transport.recv().await.unwrap().unwrap().as_bytes(), body);
 
-        let mut transport = response_transport(
+        let transport = response_transport(
             "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n".into(),
             b"diagnostic".to_vec(),
         )
         .await;
-        let err = transport.send("{}").await.unwrap_err();
+        let err = transport.poster.post_line("{}").await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("500 Internal Server Error: diagnostic"),
@@ -602,14 +811,11 @@ mod tests {
                 .repeat(MAX_MESSAGE_BYTES as usize / line.len() + 1)
                 .into_bytes();
             body.truncate(MAX_MESSAGE_BYTES as usize + 1);
-            // A completed early event must not escape a subsequently rejected
-            // reply, even though it was individually below the message limit.
-            body.splice(..0, b"data: {\"id\":1}\n\n".iter().copied());
             let mut transport = response_transport(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".into(),
                 body,
             ).await;
-            let err = transport.send("{}").await.unwrap_err();
+            let err = transport.poster.post_line("{}").await.unwrap_err();
             assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
             assert!(transport.inbound_rx.try_recv().is_err());
         }
@@ -621,7 +827,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".into(),
             b"data: {\n data ignored\ndata: \"id\":1}\n\ndata: {\"id\":2}\n\n".to_vec(),
         ).await;
-        transport.send("{}").await.unwrap();
+        transport.poster.post_line("{}").await.unwrap();
         assert_eq!(transport.recv().await.unwrap().unwrap(), "{\n\"id\":1}");
         assert_eq!(transport.recv().await.unwrap().unwrap(), "{\"id\":2}");
         assert!(transport.inbound_rx.try_recv().is_err());
@@ -727,7 +933,7 @@ mod tests {
 
         // The session id from the initialize response is captured for reuse.
         assert_eq!(
-            t.session_id.lock().await.clone(),
+            t.poster.session_id.lock().await.clone(),
             Some("test-session-123".to_string())
         );
 
@@ -763,10 +969,19 @@ mod tests {
         let mut t = HttpTransport::connect(&format!("http://{addr}/mcp"))
             .await
             .unwrap();
-        let err = t
-            .send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+        t.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("terminated"), "got: {err}");
+            .unwrap();
+        let raw = tokio::time::timeout(Duration::from_secs(2), t.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("terminated"));
     }
 }
