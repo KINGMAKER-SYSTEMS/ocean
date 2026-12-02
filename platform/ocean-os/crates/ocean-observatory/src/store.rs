@@ -339,27 +339,26 @@ impl ObservatoryStore {
         let cutoff =
             chrono::Utc::now() - chrono::Duration::days(self.retention_policy.max_age_days as i64);
 
-        // Age: the contiguous run of oldest prunable events recorded before
-        // the cutoff.
-        let mut stmt = db.prepare(
-            "SELECT cursor, envelope_json FROM observatory_events WHERE cursor <= ?1 ORDER BY cursor",
-        )?;
-        let rows = stmt
-            .query_map([prunable_through], |r| {
-                Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
+        // Age: scan only timestamps, lazily, stopping at the first non-old
+        // event. Do not load or decode envelopes for the retained tail.
         let mut boundary = 0;
-        for (cursor, raw) in &rows {
-            let event: EventEnvelope = serde_json::from_str(raw)?;
-            let old = chrono::DateTime::parse_from_rfc3339(&event.recorded_at)
-                .map(|t| t.with_timezone(&chrono::Utc).lt(&cutoff))
-                .unwrap_or(false);
-            if !old {
-                break;
+        {
+            let mut stmt = db.prepare(
+                "SELECT cursor, created_at FROM observatory_events WHERE cursor <= ?1 ORDER BY cursor",
+            )?;
+            let rows = stmt.query_map([prunable_through], |r| {
+                Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (cursor, created_at) = row?;
+                let old = chrono::DateTime::parse_from_rfc3339(&created_at)
+                    .map(|t| t.with_timezone(&chrono::Utc).lt(&cutoff))
+                    .unwrap_or(false);
+                if !old {
+                    break;
+                }
+                boundary = cursor;
             }
-            boundary = *cursor;
         }
         let mut pruned = prune_through(&mut db, boundary, "age")?;
 
