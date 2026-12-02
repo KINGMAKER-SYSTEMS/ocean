@@ -16,15 +16,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::BufReader;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use url::Url;
 
@@ -98,6 +99,10 @@ pub struct LspClient {
     /// Workspace root the server was initialized against.
     pub root: PathBuf,
     outbound: mpsc::UnboundedSender<String>,
+    child: Mutex<Option<Child>>,
+    stopped: AtomicBool,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
     next_id: AtomicU64,
     pending: Pending,
     diagnostics: DiagStore,
@@ -133,7 +138,7 @@ impl LspClient {
 
         // Writer task: sole owner of stdin. Serializes writes without callers
         // holding a lock across their response wait.
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = out_rx.recv().await {
                 if write_frame(&mut stdin, &line).await.is_err() {
@@ -144,19 +149,17 @@ impl LspClient {
 
         // Reader task: sole owner of stdout. Routes responses to waiters,
         // folds publishDiagnostics into the store, answers server→client
-        // requests, and tracks $/progress busy-ness. `_child` moves in so the
-        // process handle lives exactly as long as the reader (kill_on_drop
-        // fires when the reader ends and drops it).
-        {
+        // requests, and tracks $/progress busy-ness. The client owns the child
+        // and both tasks, including while initialize is in flight.
+        let reader_task = {
             let pending = pending.clone();
             let diagnostics = diagnostics.clone();
             let diag_notify = diag_notify.clone();
             let progress = progress.clone();
             let progress_notify = progress_notify.clone();
-            let outbound = out_tx.clone();
+            let outbound = out_tx.downgrade();
             let server_name = server.to_string();
             tokio::spawn(async move {
-                let _child = child;
                 let mut reader = BufReader::new(stdout);
                 loop {
                     match read_frame(&mut reader).await {
@@ -187,13 +190,17 @@ impl LspClient {
                 for (_, slot) in map.drain() {
                     let _ = slot.send(Err("language server exited".into()));
                 }
-            });
-        }
+            })
+        };
 
         let client = Self {
             server: server.to_string(),
             root: root.to_path_buf(),
             outbound: out_tx,
+            child: Mutex::new(Some(child)),
+            stopped: AtomicBool::new(false),
+            reader_task,
+            writer_task,
             next_id: AtomicU64::new(1),
             pending,
             diagnostics,
@@ -234,14 +241,63 @@ impl LspClient {
         Ok(client)
     }
 
+    /// Best-effort protocol shutdown for reload, with a bounded kill fallback.
+    /// Also stops clients still held by an in-flight tool call.
+    pub async fn shutdown(&self) {
+        const GRACE: Duration = Duration::from_secs(2);
+        let _ = timeout(GRACE, self.request("shutdown", Value::Null)).await;
+        let _ = self.notify("exit", Value::Null);
+        let _ = timeout(GRACE, async {
+            loop {
+                let exited = self
+                    .child
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                    .map(|child| child.try_wait());
+                if !matches!(exited, Some(Ok(None))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Drop the handle after signalling: Tokio then reaps the child even if
+        // an in-flight caller retains this client after reload.
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = child.start_kill();
+        }
+        self.reader_task.abort();
+        self.writer_task.abort();
+        // Aborting the reader skips its EOF cleanup; fail outstanding callers here.
+        for (_, slot) in self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+        {
+            let _ = slot.send(Err("language server stopped".into()));
+        }
+    }
+
     /// Send a request and await its response, bounded by [`REQUEST_TIMEOUT`].
     pub async fn request(&self, method: &str, params: Value) -> std::result::Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            // Check under the registry lock so stop() cannot drain just before
+            // a retained client registers a new waiter on the aborted reader.
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err("language server stopped".into());
+            }
+            pending.insert(id, tx);
+        }
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.outbound.send(frame.to_string()).is_err() {
             self.pending
@@ -269,6 +325,9 @@ impl LspClient {
 
     /// Send a notification (no response expected).
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(anyhow!("language server stopped"));
+        }
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         self.outbound
             .send(frame.to_string())
@@ -406,6 +465,12 @@ impl LspClient {
     }
 }
 
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Route one incoming message: a response to a waiter, a server→client
 /// request (answered so the server never stalls on us), or a notification.
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +482,7 @@ fn route_incoming(
     diag_notify: &Arc<Notify>,
     progress: &Arc<Mutex<Progress>>,
     progress_notify: &Arc<Notify>,
-    outbound: &mpsc::UnboundedSender<String>,
+    outbound: &mpsc::WeakUnboundedSender<String>,
 ) {
     // Response: has an id and result/error, no method.
     if msg.get("method").is_none() {
@@ -460,7 +525,9 @@ fn route_incoming(
             Value::Null
         };
         let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-        let _ = outbound.send(reply.to_string());
+        if let Some(outbound) = outbound.upgrade() {
+            let _ = outbound.send(reply.to_string());
+        }
         return;
     }
     // Notifications.
