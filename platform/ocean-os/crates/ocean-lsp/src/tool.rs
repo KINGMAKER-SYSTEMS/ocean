@@ -215,9 +215,7 @@ impl AgentTool for LspTool {
                 let removed: Vec<_> = keys.iter().filter_map(|key| map.remove(key)).collect();
                 drop(map);
                 let count = removed.len();
-                for client in removed {
-                    client.shutdown().await;
-                }
+                LspClient::shutdown_all(removed).await;
                 Ok(AgentToolResult::text(format!(
                     "dropped {count} client(s); they restart on next use"
                 )))
