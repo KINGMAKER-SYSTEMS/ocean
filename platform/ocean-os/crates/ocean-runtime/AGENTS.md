@@ -117,6 +117,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- `cargo test -p ocean-runtime --test round_retry --locked` — scripted availability
+  failures and actual mid-body socket drops: replay clean rounds only, never
+  duplicate visible partial text; each replay remains operator-visible.
+
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`
 - `cargo test -p ocean-runtime --features legacy-chromium lazy_browser_ -- --test-threads=1`

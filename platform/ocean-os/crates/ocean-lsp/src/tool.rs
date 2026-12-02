@@ -207,13 +207,19 @@ impl AgentTool for LspTool {
             }
             "reload" => {
                 let mut map = clients().lock().await;
-                let before = map.len();
-                map.retain(|(_, root), _| {
-                    !root.starts_with(&self.cwd) && !self.cwd.starts_with(root)
-                });
+                let keys: Vec<_> = map
+                    .keys()
+                    .filter(|(_, root)| root.starts_with(&self.cwd) || self.cwd.starts_with(root))
+                    .cloned()
+                    .collect();
+                let removed: Vec<_> = keys.iter().filter_map(|key| map.remove(key)).collect();
+                drop(map);
+                let count = removed.len();
+                for client in removed {
+                    client.shutdown().await;
+                }
                 Ok(AgentToolResult::text(format!(
-                    "dropped {} client(s); they restart on next use",
-                    before - map.len()
+                    "dropped {count} client(s); they restart on next use"
                 )))
             }
             "diagnostics" => {
