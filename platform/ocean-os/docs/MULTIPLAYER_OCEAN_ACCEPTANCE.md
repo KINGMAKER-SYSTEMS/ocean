@@ -11,10 +11,38 @@ factory placement and uncertain delivery, and the CI gate and a disposable Git
 remote with lease rejection. It does not start two daemons or prove real
 network identity, provisioning, a harness run, or a canary merge.
 
+## 2026-12-02 local and tailnet smoke
+
+On `smaths-mini`, two candidate daemons from this checkout ran concurrently
+with separate temporary config directories, room and title databases, loopback
+HTTP ports, and room listeners on the mini's Tailscale address. Both `/health`
+requests returned 200. Unenrolled local room requests returned 401; a direct
+room request from `smaths-air` over Tailscale also returned 401. The test
+stopped only its own two verified child processes. This proves startup and
+denial, not two identities, a shared room, replication, revocation, dispatch,
+or a harness run.
+
+`smaths-server` did not respond to Tailscale SSH. `smaths-air` was reachable
+with its previously verified SSH host key, but its writable data volume had
+about 111 MiB free; no separate source build or daemon was installed there.
+The mini's LocalAPI status succeeded through the Tailscale CLI. Its identity
+token endpoint returned HTTP 503, saying the service was not enabled for the
+tailnet. No token was returned. Remote room admission remains closed because
+the available WhoIs lookup cannot prove the TCP flow's node-key identity.
+
+A local disposable bare Git remote with a test hook requiring `build` advanced
+base `1813be5625f81b6e3cc5812f22121c8e7aa89109` to head
+`4fea0efe3e3cd511d32ba976851c2fb3802e1d15`; a stale expected-base lease and
+unchecked head `168efd7e35fd0c690522f18b7cbba2a50db362d7` were rejected.
+This is not a hosted-protection test or a factory job receipt. The GitHub
+runner currently refuses every merge until check provenance and the push
+credential's inability to forge required checks are proved.
+
 ## Two-node acceptance procedure
 
-A complete two-person run is **blocked** until replica room operations and
-submissions and authenticated cross-node factory execution are wired. Do not
+A complete two-person run is **blocked** until connection-bound peer identity,
+replica room operations and submissions, and authenticated cross-node factory
+execution are wired. Do not
 interpret a successful rehearsal or an imported transcript as acceptance. The
 actual run must use two independently controlled nodes, two enrolled people,
 and a throwaway canary repository; it must not use a reverse proxy or Tailscale
