@@ -38,6 +38,17 @@ This is not a hosted-protection test or a factory job receipt. The GitHub
 runner currently refuses every merge until check provenance and the push
 credential's inability to forge required checks are proved.
 
+Replica work delivery has fake-transport coverage for lost replies, rebinds,
+revocation after restart, forged receipts and closed-room retention. New
+durable records bind node key, Tailscale user ID and member; old records lacking
+that identity fail closed. The experimental ordering-node `/work` request now
+requires `expected_member` and `expected_user_id`; any external caller must be
+updated. Mixed pending message/work queues are held because their historical
+cross-type order cannot be reconstructed. Permanent rejection recovery and
+returning a completed job receipt on an exact retry are not implemented. File
+enrollment and factory policy changes also need a fence synchronized with the
+commit before immediate revocation can be claimed.
+
 ## Two-node acceptance procedure
 
 A complete two-person run is **blocked** until connection-bound peer identity,

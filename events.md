@@ -3173,3 +3173,13 @@ area: [backend]: Durable tailnet user identity
 
 Bound queued and ordering submissions to node key, Tailscale user ID and room member in transactional principal receipts. Raw queues are checked before roster filtering, including entries beyond the delivery page; legacy rows without a principal fail closed. Closed-room cut removes principal data with rollback coverage. Focused validation passed: store replication 6, atomic intake 2, retention 1, daemon replication 6 and factory route 2. Remote transport and client intake remain held; mixed queues, old receipt recovery and enrollment/policy commit fences remain open.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:56] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [handoff]: Phase 1 validation and remaining blockers
+area: [testing]: Final build, suites and acceptance report
+
+On implementation head 5f7d43d6, cargo build and full daemon/store/factory tests passed (1100/323/27), as did Surface, Cursor sidecar, docs-check and component rehearsal. A prior heavily loaded run failed eight deadline-bound daemon tests; each passed individually and the later full run passed. Two isolated mini daemons returned healthy and denied room requests, including a direct Air request. Phase 1 remains incomplete: connection-bound identity, immediate revocation, production execution, protected hosted canary and shared-room two-node acceptance are not proved. Updated PHASE1_REPORT.md and the acceptance guide. Devlog pass: root and docs AGENTS.md contracts and child indexes were unchanged because ownership and workflow boundaries did not change.
+_________________________________________________________________________________
