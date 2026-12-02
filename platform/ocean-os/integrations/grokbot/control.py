@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import sqlite3
 import stat
 import threading
@@ -183,7 +184,7 @@ class Store:
 
 
 class Controller:
-    def __init__(self, daemon, store, workspaces, agent=None, models=None):
+    def __init__(self, daemon, store, workspaces, agent=None, models=None, native_helper=None):
         if not isinstance(workspaces, dict) or not workspaces or len(workspaces) > 32:
             raise Refused('configure one to 32 explicit workspace grants')
         self.workspaces = {}
@@ -197,8 +198,49 @@ class Controller:
         self.daemon, self.store = daemon, store
         self.agent = text(agent, 100) if agent is not None else None
         self.allowed_models = set(models) if models is not None else None
+        self.native_helper = self._helper(native_helper) if native_helper is not None else None
         self.lock = threading.RLock()
         self.stopped = threading.Event()
+
+    @staticmethod
+    def _helper(value):
+        if not isinstance(value,str) or not Path(value).is_absolute():
+            raise Refused('native helper must be an explicit absolute executable')
+        path=Path(value)
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1 or info.st_mode & 0o022 or not os.access(path,os.X_OK):
+            raise Refused('unsafe native helper executable')
+        return str(path)
+
+    def native_submit(self,args):
+        if self.native_helper is None:
+            raise Refused('native helper is not enabled by operator')
+        helper=self._helper(self.native_helper)
+        engine=args.get('engine')
+        mode=args.get('mode','edit')
+        if engine not in ('grok-build','cursor') or mode not in ('ask','edit'):
+            raise Refused('unknown native engine or mode')
+        workspace=text(args.get('workspace'),48)
+        if workspace not in self.workspaces: raise Refused('workspace is not granted')
+        instruction=text(args.get('instruction'),8000)
+        if len(instruction.encode('utf-8'))>8000 or '\0' in instruction or instruction.lstrip().startswith('-'):
+            raise Refused('native instruction exceeds byte budget or is not a safe positional prompt')
+        timeout=args.get('timeout_seconds',120)
+        if type(timeout) is not int or not 5<=timeout<=240:
+            raise Refused('native timeout must be 5 through 240 seconds')
+        marker='OCEAN_NATIVE_INPUT_'+hashlib.sha256(instruction.encode()).hexdigest()
+        command=shlex.join([helper,'run','--engine',engine,'--cwd',self.workspaces[workspace],
+                            '--timeout-seconds',str(timeout),'--mode',mode])
+        prompt=('Invoke the installed native coding-engine adapter once using the existing Bash tool. '
+                'Do not execute the nested task yourself or retry an uncertain native invocation. '
+                'Allow the Bash call '+str(timeout+15)+' seconds. Native host trust/approval/auth remain native-owned; '
+                'do not add bypass flags or edit host configuration to get past a refusal. '
+                'Report the helper JSON facts and distinguish process exit from verified task completion.\n\n'
+                +command+" <<'"+marker+"'\n"+instruction+'\n'+marker)
+        # This is an ordinary Ocean turn, never direct native execution by MCP.
+        return self.submit({'workspace':workspace,'model':args.get('controller_model'),
+                            'instruction':prompt,'operation_key':args.get('operation_key'),
+                            'timeout_seconds':timeout+30})
 
     @staticmethod
     def public(job):
@@ -448,10 +490,11 @@ class Controller:
 
     def invoke(self,name,args):
         if not isinstance(args,dict): raise Refused('invalid arguments')
-        spec = next((item for item in tools() if item['name']==name),None)
+        spec = next((item for item in tools(native_enabled=self.native_helper is not None) if item['name']==name),None)
         if spec is None or set(args)-set(spec['inputSchema']['properties']) or not set(spec['inputSchema']['required']) <= set(args):
             raise Refused('invalid tool arguments')
         with self.lock:
+            if name=='ocean_native_task_start': return self.native_submit(args)
             if name=='ocean_models': return self.models()
             if name=='ocean_sessions': return self.sessions()
             if name=='ocean_session_attach': return self.attach(args)
@@ -479,7 +522,7 @@ class Controller:
                         continue
 
 
-def tools():
+def tools(native_enabled=False):
     definitions = [
         ('ocean_sessions','List existing session metadata only within explicit workspace grants.',{},[]),
         ('ocean_session_attach','Attach an authorized existing session for status, cancellation, steering and later continuation. Does not acquire original permission tokens.',{'workspace':{'type':'string'},'session_id':{'type':'string'}},['workspace','session_id']),
@@ -496,5 +539,13 @@ def tools():
          {'task_id':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'}},['task_id','instruction','operation_key']),
         ('ocean_task_permissions','List this task\'s pending permission metadata. No model-facing approval tool.',{'task_id':{'type':'string'}},['task_id']),
     ]
+    if native_enabled:
+        definitions.append(('ocean_native_task_start',
+            'Ask an ordinary Ocean controller turn to invoke Grok Build or Cursor through the installed bounded CLI helper. This accepts a controller turn, not proven native-worker admission; host authentication/trust gates remain native-owned.',
+            {'engine':{'type':'string','enum':['grok-build','cursor']},'workspace':{'type':'string'},
+             'controller_model':{'type':'string'},'instruction':{'type':'string'},
+             'operation_key':{'type':'string'},'mode':{'type':'string','enum':['ask','edit']},
+             'timeout_seconds':{'type':'integer','minimum':5,'maximum':240}},
+            ['engine','workspace','controller_model','instruction','operation_key']))
     return [{'name':name,'description':description,'inputSchema':{'type':'object','properties':properties,'required':required,'additionalProperties':False}}
             for name,description,properties,required in definitions]
