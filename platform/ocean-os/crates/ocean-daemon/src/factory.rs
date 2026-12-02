@@ -68,6 +68,7 @@ pub(crate) struct Submission {
     body: String,
     repo: String,
     harness: String,
+    expected_member: String,
 }
 pub(crate) async fn submit(
     State(state): State<AppState>,
@@ -75,6 +76,12 @@ pub(crate) async fn submit(
     Path(key): Path<String>,
     Json(req): Json<Submission>,
 ) -> (StatusCode, Json<Value>) {
+    if req.expected_member != peer.member_id {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"replicated_member_changed"})),
+        );
+    }
     if !id_ok(&req.event_id)
         || !id_ok(&req.job_id)
         || !repo_ok(&req.repo)
@@ -158,6 +165,7 @@ mod tests {
             body: "fix it".into(),
             repo: "owner/repo".into(),
             harness: "ocean".into(),
+            expected_member: "alice".into(),
         };
         assert_eq!(
             submit(
@@ -175,6 +183,26 @@ mod tests {
             "[[rules]]\nroom = 'shared'\nrepo = 'owner/repo'\nharness = 'ocean'\n",
         )
         .unwrap();
+        let mut rebound = body();
+        rebound.expected_member = "bob".into();
+        assert_eq!(
+            submit(
+                State(state.clone()),
+                Extension(peer.clone()),
+                Path("shared".into()),
+                Json(rebound)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(state
+            .rooms
+            .lock()
+            .unwrap()
+            .factory_job("job-1")
+            .unwrap()
+            .is_none());
         let first = submit(
             State(state.clone()),
             Extension(peer.clone()),

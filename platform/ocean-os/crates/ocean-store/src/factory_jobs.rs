@@ -173,6 +173,18 @@ impl SqliteRoomStore {
                     "conflicting factory submission replay".into(),
                 ));
             }
+            let original: Option<(String, Option<String>, Option<String>, Option<String>)> = tx.query_row(
+                "SELECT kind,job_id,repo,harness FROM room_replication_submission_types WHERE room_id=?1 AND event_id=?2",
+                params![room.as_str(),event_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            if original
+                .as_ref()
+                .map(|(kind, id, r, h)| (kind.as_str(), id.as_deref(), r.as_deref(), h.as_deref()))
+                != Some(("work", Some(job_id), Some(repo), Some(harness)))
+            {
+                return Err(RoomStoreError::Encode(
+                    "factory submission type unavailable or conflict".into(),
+                ));
+            }
             let message = tx
                 .query_row(
                     &format!(
@@ -223,6 +235,7 @@ impl SqliteRoomStore {
         let seq = i64::try_from(message.seq)
             .map_err(|_| RoomStoreError::Encode("sequence overflow".into()))?;
         tx.execute("INSERT INTO room_replication_submissions(room_id,event_id,source_node,author_id,body,seq) VALUES(?1,?2,?3,?4,?5,?6)",params![room.as_str(),event_id,source_node,member,body,seq])?;
+        tx.execute("INSERT INTO room_replication_submission_types(room_id,event_id,kind,job_id,repo,harness) VALUES(?1,?2,'work',?3,?4,?5)",params![room.as_str(),event_id,job_id,repo,harness])?;
         tx.execute("INSERT INTO factory_jobs(id,room_id,message_seq,requested_by,prompt,repo,harness,state) VALUES(?1,?2,?3,?4,?5,?6,?7,'queued')",params![job_id,room.as_str(),seq,member,body,repo,harness])?;
         append_board_event(
             &tx,

@@ -3601,7 +3601,8 @@ impl SqliteRoomStore {
     /// Cut one closed room's durable content, atomically.
     ///
     /// What goes: the transcript (`messages`), the attachment INDEX rows, both
-    /// read-cursor tables, and the room's `federated_events` dedup index. What
+    /// read-cursor tables, replica outboxes and completed receipts, and the
+    /// room's `federated_events` dedup index. What
     /// stays: the `rooms` row itself, the roster, the room's access projection,
     /// its artifacts, its agent bindings and every `room_agent_*` audit row.
     ///
@@ -3665,6 +3666,18 @@ impl SqliteRoomStore {
             "DELETE FROM messages WHERE room_id = ?1",
             params![key.as_str()],
         )?;
+        // Closed rooms cannot accept new writes; delete all content-bearing
+        // replica queues and receipts in the same retention transaction.
+        for table in [
+            "room_replication_outbox",
+            "room_replication_work_outbox",
+            "room_replication_outbox_done",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE room_id = ?1"),
+                params![key.as_str()],
+            )?;
+        }
         let attachment_rows_removed = tx.execute(
             "DELETE FROM room_attachments WHERE room_id = ?1",
             params![key.as_str()],
@@ -17878,14 +17891,58 @@ mod tests {
             )
             .unwrap();
 
+        s.conn.execute("INSERT INTO room_replication_outbox(room_id,event_id,source_node,author_id,body) VALUES(?1,'pending','node','alice','private-pending')",params![key.as_str()]).unwrap();
+        s.conn.execute("INSERT INTO room_replication_work_outbox(room_id,event_id,source_node,author_id,body,job_id,repo,harness) VALUES(?1,'pending-work','node','alice','private-work','job','owner/repo','ocean')",params![key.as_str()]).unwrap();
+        s.conn.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body) VALUES(?1,'done','message','node','alice','private-done')",params![key.as_str()]).unwrap();
+
         // An OPEN room is refused with nothing written.
         assert!(matches!(
             s.cut_closed_room(&key),
             Err(RoomStoreError::RoomNotClosed(_))
         ));
         assert!(!s.get(&key).unwrap().unwrap().transcript.is_empty());
+        for table in [
+            "room_replication_outbox",
+            "room_replication_work_outbox",
+            "room_replication_outbox_done",
+        ] {
+            let n: i64 = s
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE room_id=?1"),
+                    params![key.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "open-room refusal preserves {table}");
+        }
 
         s.close_with_marker(&key, RoomCloser::Member("alice"), now())
+            .unwrap();
+        s.conn.execute_batch("CREATE TRIGGER fail_replica_receipt_cut BEFORE DELETE ON room_replication_outbox_done BEGIN SELECT RAISE(ABORT, 'injected retention failure'); END;").unwrap();
+        assert!(s.cut_closed_room(&key).is_err());
+        assert!(!s
+            .transcript_page_including_closed(&key, None, None)
+            .unwrap()
+            .messages
+            .is_empty());
+        for table in [
+            "room_replication_outbox",
+            "room_replication_work_outbox",
+            "room_replication_outbox_done",
+        ] {
+            let n: i64 = s
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE room_id=?1"),
+                    params![key.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "failed cut rolls back {table}");
+        }
+        s.conn
+            .execute_batch("DROP TRIGGER fail_replica_receipt_cut")
             .unwrap();
         let cut = s.cut_closed_room(&key).unwrap();
         assert!(cut.messages_removed >= 4, "join, message, two markers");
@@ -17916,6 +17973,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "a dangling index row would fail ingest");
+        for table in [
+            "room_replication_outbox",
+            "room_replication_work_outbox",
+            "room_replication_outbox_done",
+        ] {
+            let n: i64 = s
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE room_id=?1"),
+                    params![key.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "cut clears {table}");
+        }
 
         // An absent room is still UnknownRoom, not a silent no-op cut.
         assert!(matches!(

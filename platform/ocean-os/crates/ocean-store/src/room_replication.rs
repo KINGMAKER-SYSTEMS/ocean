@@ -32,6 +32,13 @@ CREATE TABLE IF NOT EXISTS room_replication_work_outbox (
  position INTEGER PRIMARY KEY AUTOINCREMENT,
  UNIQUE(room_id,event_id)
 );
+CREATE TABLE IF NOT EXISTS room_replication_outbox_done (
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ event_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('message','work')),
+ source_node TEXT NOT NULL, author_id TEXT NOT NULL, body TEXT NOT NULL,
+ job_id TEXT, repo TEXT, harness TEXT,
+ PRIMARY KEY(room_id,event_id)
+);
 CREATE TABLE IF NOT EXISTS room_replication_submissions (
   room_id TEXT NOT NULL,
   event_id TEXT NOT NULL,
@@ -41,6 +48,15 @@ CREATE TABLE IF NOT EXISTS room_replication_submissions (
   seq INTEGER NOT NULL,
   PRIMARY KEY(room_id,event_id),
   FOREIGN KEY(room_id,seq) REFERENCES messages(room_id,seq) ON DELETE CASCADE
+);
+-- Immutable original intent. Old submissions have no such row and cannot be
+-- safely replayed; later job attachment cannot reveal their original type.
+CREATE TABLE IF NOT EXISTS room_replication_submission_types (
+ room_id TEXT NOT NULL, event_id TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('message','work')),
+ job_id TEXT, repo TEXT, harness TEXT,
+ PRIMARY KEY(room_id,event_id),
+ FOREIGN KEY(room_id,event_id) REFERENCES room_replication_submissions(room_id,event_id) ON DELETE CASCADE
 );
 "#;
 
@@ -344,14 +360,12 @@ impl SqliteRoomStore {
                     "conflicting replicated submission replay".into(),
                 ));
             }
-            let is_work: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM factory_jobs WHERE room_id=?1 AND message_seq=?2)",
-                params![room.as_str(), seq],
-                |r| r.get(0),
-            )?;
-            if is_work {
+            let kind: Option<String> = tx.query_row(
+                "SELECT kind FROM room_replication_submission_types WHERE room_id=?1 AND event_id=?2",
+                params![room.as_str(), event_id], |r| r.get(0)).optional()?;
+            if kind.as_deref() != Some("message") {
                 return Err(RoomStoreError::Encode(
-                    "replicated event type conflict".into(),
+                    "replicated event type unavailable or conflict".into(),
                 ));
             }
             let msg = tx
@@ -389,6 +403,7 @@ impl SqliteRoomStore {
             now,
         )?;
         tx.execute("INSERT INTO room_replication_submissions(room_id,event_id,source_node,author_id,body,seq) VALUES(?1,?2,?3,?4,?5,?6)",params![room.as_str(),event_id,source_node,member,body,i64::try_from(message.seq).map_err(|_| RoomStoreError::Encode("sequence overflow".into()))?])?;
+        tx.execute("INSERT INTO room_replication_submission_types(room_id,event_id,kind) VALUES(?1,?2,'message')",params![room.as_str(),event_id])?;
         Self::touch_on(&tx, room, now)?;
         tx.commit()?;
         Ok(message)
@@ -444,6 +459,20 @@ impl SqliteRoomStore {
             params![room.as_str(),event_id], |r| r.get(0))?;
         if work_exists {
             return Err(RoomStoreError::Encode("replica event type conflict".into()));
+        }
+        let done: Option<(String,String,String,String)> = tx.query_row(
+            "SELECT kind,source_node,author_id,body FROM room_replication_outbox_done WHERE room_id=?1 AND event_id=?2",
+            params![room.as_str(),event_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some((kind, node, id, text)) = done {
+            return if (kind.as_str(), node.as_str(), id.as_str(), text.as_str())
+                == ("message", source_node, author, body)
+            {
+                Ok(())
+            } else {
+                Err(RoomStoreError::Encode(
+                    "conflicting completed event replay".into(),
+                ))
+            };
         }
         let prior: Option<(String,String,String)> = tx.query_row("SELECT source_node,author_id,body FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         match prior {
@@ -504,6 +533,25 @@ impl SqliteRoomStore {
         if message_exists {
             return Err(RoomStoreError::Encode("replica event type conflict".into()));
         }
+        let done: Option<(String,String,String,String,Option<String>,Option<String>,Option<String>)> = tx.query_row(
+            "SELECT kind,source_node,author_id,body,job_id,repo,harness FROM room_replication_outbox_done WHERE room_id=?1 AND event_id=?2",
+            params![room.as_str(),item.event_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+        if let Some((kind, node, id, text, job, repo, harness)) = done {
+            return if kind == "work"
+                && node == item.source_node
+                && id == item.author_id
+                && text == item.body
+                && job.as_deref() == Some(item.job_id.as_str())
+                && repo.as_deref() == Some(item.repo.as_str())
+                && harness.as_deref() == Some(item.harness.as_str())
+            {
+                Ok(())
+            } else {
+                Err(RoomStoreError::Encode(
+                    "conflicting completed event replay".into(),
+                ))
+            };
+        }
         let prior = tx.query_row("SELECT event_id,source_node,author_id,body,job_id,repo,harness FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2", params![room.as_str(),item.event_id], |r| Ok(ReplicationWorkPending { event_id:r.get(0)?,source_node:r.get(1)?,author_id:r.get(2)?,body:r.get(3)?,job_id:r.get(4)?,repo:r.get(5)?,harness:r.get(6)? })).optional()?;
         match prior {
             Some(existing) if existing == *item => return Ok(()),
@@ -537,6 +585,30 @@ impl SqliteRoomStore {
         Ok(rows)
     }
 
+    /// The legacy outboxes have independent sequence counters. Their relative
+    /// order cannot be reconstructed, including for currently ineligible rows.
+    pub fn replica_outbox_has_mixed_types(&self, room: &RoomKey) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_outbox WHERE room_id=?1) AND EXISTS(SELECT 1 FROM room_replication_work_outbox WHERE room_id=?1)", [room.as_str()], |r| r.get(0))?)
+    }
+
+    pub fn pending_replica_batch(
+        &self,
+        room: &RoomKey,
+    ) -> Result<(Vec<ReplicationWorkPending>, Vec<ReplicationPending>)> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        if self.replica_outbox_has_mixed_types(room)? {
+            return Err(RoomStoreError::Encode(
+                "mixed replica outbox ordering requires recovery".into(),
+            ));
+        }
+        let batch = (
+            self.pending_replica_work(room)?,
+            self.pending_replica_messages(room)?,
+        );
+        tx.commit()?;
+        Ok(batch)
+    }
+
     /// Forget only an exact request whose human transcript row is durable.
     /// The caller first validates the authoritative factory receipt in full.
     pub fn confirm_replica_work(
@@ -557,6 +629,9 @@ impl SqliteRoomStore {
             ));
         }
         let removed = tx.execute("DELETE FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5 AND job_id=?6 AND repo=?7 AND harness=?8",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
+        if removed == 1 {
+            tx.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body,job_id,repo,harness) VALUES(?1,?2,'work',?3,?4,?5,?6,?7,?8)",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
+        }
         tx.commit()?;
         Ok(removed == 1)
     }
@@ -596,6 +671,9 @@ impl SqliteRoomStore {
             ));
         }
         let removed = tx.execute("DELETE FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5",params![room.as_str(),pending.event_id,pending.source_node,pending.author_id,pending.body])?;
+        if removed == 1 {
+            tx.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body) VALUES(?1,?2,'message',?3,?4,?5)",params![room.as_str(),pending.event_id,pending.source_node,pending.author_id,pending.body])?;
+        }
         tx.commit()?;
         Ok(removed == 1)
     }
@@ -722,6 +800,7 @@ mod tests {
         store
             .enqueue_replica_message(&room, "node-b", "bob", "other", "hi")
             .unwrap();
+        assert!(store.pending_replica_batch(&room).is_err());
         let mut conflict = conflict;
         conflict.event_id = "other".into();
         assert!(store.enqueue_replica_work(&room, &conflict).is_err());
@@ -773,6 +852,73 @@ mod tests {
         assert_eq!(next.seq, first.seq + 1);
         assert!(store
             .configure_room_replication(&room, "another-node", true)
+            .is_err());
+    }
+
+    #[test]
+    fn original_submission_type_cannot_be_inferred_from_later_job_or_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner.db");
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let mut s = SqliteRoomStore::open(&path).unwrap();
+        s.create(room.clone(), "Shared", None, now).unwrap();
+        s.add_participant(
+            &room,
+            RoomParticipant {
+                id: "bob".into(),
+                kind: RoomParticipantKind::Human,
+                display_name: "Bob".into(),
+            },
+            now,
+        )
+        .unwrap();
+        s.configure_room_replication(&room, "node-a", true).unwrap();
+        let msg = s
+            .submit_replicated_human_message(&room, "node-b", "bob", "event", "fix it", now)
+            .unwrap();
+        s.create_factory_job(&crate::NewFactoryJob {
+            id: "job".into(),
+            room_id: "shared".into(),
+            message_seq: msg.seq as i64,
+            repo: "owner/repo".into(),
+            harness: "ocean".into(),
+        })
+        .unwrap();
+        assert!(s
+            .submit_replicated_human_message(&room, "node-b", "bob", "event", "fix it", now)
+            .is_ok());
+        assert!(s
+            .submit_factory_message(
+                &room,
+                "node-b",
+                "bob",
+                "event",
+                "fix it",
+                "job",
+                "owner/repo",
+                "ocean",
+                now
+            )
+            .is_err());
+        s.conn.execute("DELETE FROM room_replication_submission_types WHERE room_id='shared' AND event_id='event'",[]).unwrap();
+        drop(s);
+        let mut s = SqliteRoomStore::open(&path).unwrap();
+        assert!(s
+            .submit_replicated_human_message(&room, "node-b", "bob", "event", "fix it", now)
+            .is_err());
+        assert!(s
+            .submit_factory_message(
+                &room,
+                "node-b",
+                "bob",
+                "event",
+                "fix it",
+                "job",
+                "owner/repo",
+                "ocean",
+                now
+            )
             .is_err());
     }
 

@@ -223,7 +223,7 @@ impl RoomAuth {
             }
         }
     }
-    async fn resolve(&self, remote: SocketAddr) -> Option<PeerIdentity> {
+    pub(crate) async fn resolve(&self, remote: SocketAddr) -> Option<PeerIdentity> {
         let peer = self.provider.identify(remote).await.ok()?;
         let enrollments = self.enrollment_snapshot()?;
         let mut matched = enrollments.iter().filter(|e| {

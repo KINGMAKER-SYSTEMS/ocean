@@ -3153,3 +3153,13 @@ area: [review]: Dispatch loop availability
 
 Classified oversized worker replies as uncertain before settlement, preserving the running claim while allowing later jobs to proceed. Actual store errors still stop the loop. Validation: 7 focused dispatch tests passed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:38] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica submission review repairs
+area: [backend]: Rebinding, replay and retention
+
+Bound queued member identity at sender and ordering handler, added transactional immutable event-type receipts and local deduplication tombstones, and refused ambiguous legacy replay and mixed message/work batches. Closed-room cuts now delete replica pending and completed records atomically, including rollback on injected failure. Focused validation passed: store replication 5, retention 1, daemon replication 6 and factory route 2. Mixed-batch recovery, post-confirmation receipt return and synchronized enrollment/policy revocation remain unresolved; remote access remains held closed.
+_________________________________________________________________________________
