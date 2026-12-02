@@ -250,111 +250,115 @@ pub(crate) async fn synchronize_once(
     ordering_node: &str,
     transport: &dyn OrderingTransport,
 ) -> anyhow::Result<()> {
-    let (work, pending) = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-        store.pending_replica_batch(room, local_node, local_member, local_user_id)
+    let pending = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+        store.pending_replica_ordered(room, local_node, local_member, local_user_id)
     })?;
     // Before considering any cached outbox or roster, require a fresh
     // ordering-node response that checks the authenticated member. This is a
     // fail-closed preflight, not a lease: each submission is independently
     // rechecked by the ordering node in its write transaction.
     transport.fetch(room.as_str(), None).await?;
-    for item in work {
-        if item.source_node != local_node
-            || item.author_id != local_member
-            || item.user_id != local_user_id
-        {
-            anyhow::bail!("work outbox node or member identity changed");
-        }
-        let (accepted, job) = transport.send_work(room.as_str(), &item).await?;
-        if accepted.author_id != item.author_id
-            || accepted.body != item.body
-            || accepted.author_kind != ocean_core::RoomParticipantKind::Human
-            || accepted.kind != ocean_core::RoomMessageKind::Message
-            || job.id != item.job_id
-            || job.room_id != room.as_str()
-            || u64::try_from(job.message_seq).ok() != Some(accepted.seq)
-            || job.requested_by != item.author_id
-            || job.prompt != item.body
-            || job.repo != item.repo
-            || job.harness != item.harness
-        {
-            anyhow::bail!("ordering node returned a different work submission");
-        }
-        for _ in 0..32 {
-            let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                store.room_latest_durable_seq(room)
-            })?;
-            if after.is_some_and(|seq| seq >= accepted.seq) {
-                break;
-            }
-            let page = transport.fetch(room.as_str(), after).await?;
-            crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                store.apply_replica_roster(room, ordering_node, &page.roster)
-            })?;
-            if page.messages.is_empty() {
-                break;
-            }
-            for message in page.messages {
-                crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                    store.ingest_replicated_room_message(room, ordering_node, &message)
-                })?;
-            }
-        }
-        if !crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-            store.confirm_replica_work(room, &item, accepted.seq)
-        })? {
-            anyhow::bail!("work outbox entry changed");
-        }
-    }
     for item in pending {
-        if item.source_node != local_node
-            || item.author_id != local_member
-            || item.user_id != local_user_id
-        {
-            anyhow::bail!("outbox node or member identity changed");
-        }
-        let accepted = transport
-            .send(
-                room.as_str(),
-                &item.event_id,
-                &item.body,
-                &item.author_id,
-                item.user_id,
-            )
-            .await?;
-        if accepted.author_id != item.author_id
-            || accepted.body != item.body
-            || accepted.author_kind != ocean_core::RoomParticipantKind::Human
-            || accepted.kind != ocean_core::RoomMessageKind::Message
-        {
-            anyhow::bail!("ordering node returned a different submission");
-        }
-        for _ in 0..32 {
-            let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                store.room_latest_durable_seq(room)
-            })?;
-            if after.is_some_and(|seq| seq >= accepted.seq) {
-                break;
+        match item {
+            ocean_store::ReplicationQueueItem::Work(item) => {
+                if item.source_node != local_node
+                    || item.author_id != local_member
+                    || item.user_id != local_user_id
+                {
+                    anyhow::bail!("work outbox node or member identity changed");
+                }
+                let (accepted, job) = transport.send_work(room.as_str(), &item).await?;
+                if accepted.author_id != item.author_id
+                    || accepted.body != item.body
+                    || accepted.author_kind != ocean_core::RoomParticipantKind::Human
+                    || accepted.kind != ocean_core::RoomMessageKind::Message
+                    || job.id != item.job_id
+                    || job.room_id != room.as_str()
+                    || u64::try_from(job.message_seq).ok() != Some(accepted.seq)
+                    || job.requested_by != item.author_id
+                    || job.prompt != item.body
+                    || job.repo != item.repo
+                    || job.harness != item.harness
+                {
+                    anyhow::bail!("ordering node returned a different work submission");
+                }
+                for _ in 0..32 {
+                    let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                        store.room_latest_durable_seq(room)
+                    })?;
+                    if after.is_some_and(|seq| seq >= accepted.seq) {
+                        break;
+                    }
+                    let page = transport.fetch(room.as_str(), after).await?;
+                    crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                        store.apply_replica_roster(room, ordering_node, &page.roster)
+                    })?;
+                    if page.messages.is_empty() {
+                        break;
+                    }
+                    for message in page.messages {
+                        crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                            store.ingest_replicated_room_message(room, ordering_node, &message)
+                        })?;
+                    }
+                }
+                if !crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                    store.confirm_replica_work(room, &item, accepted.seq, &job)
+                })? {
+                    anyhow::bail!("work outbox entry changed");
+                }
             }
-            let page = transport.fetch(room.as_str(), after).await?;
-            crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                store.apply_replica_roster(room, ordering_node, &page.roster)
-            })?;
-            let messages = page.messages;
-            if messages.is_empty() {
-                break;
-            }
-            for message in messages {
-                crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                    store.ingest_replicated_room_message(room, ordering_node, &message)
+            ocean_store::ReplicationQueueItem::Message(item) => {
+                if item.source_node != local_node
+                    || item.author_id != local_member
+                    || item.user_id != local_user_id
+                {
+                    anyhow::bail!("outbox node or member identity changed");
+                }
+                let accepted = transport
+                    .send(
+                        room.as_str(),
+                        &item.event_id,
+                        &item.body,
+                        &item.author_id,
+                        item.user_id,
+                    )
+                    .await?;
+                if accepted.author_id != item.author_id
+                    || accepted.body != item.body
+                    || accepted.author_kind != ocean_core::RoomParticipantKind::Human
+                    || accepted.kind != ocean_core::RoomMessageKind::Message
+                {
+                    anyhow::bail!("ordering node returned a different submission");
+                }
+                for _ in 0..32 {
+                    let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                        store.room_latest_durable_seq(room)
+                    })?;
+                    if after.is_some_and(|seq| seq >= accepted.seq) {
+                        break;
+                    }
+                    let page = transport.fetch(room.as_str(), after).await?;
+                    crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                        store.apply_replica_roster(room, ordering_node, &page.roster)
+                    })?;
+                    let messages = page.messages;
+                    if messages.is_empty() {
+                        break;
+                    }
+                    for message in messages {
+                        crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                            store.ingest_replicated_room_message(room, ordering_node, &message)
+                        })?;
+                    }
+                }
+                let confirmed = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+                    store.confirm_replica_message(room, &item, accepted.seq)
                 })?;
+                if !confirmed {
+                    anyhow::bail!("replica outbox entry changed");
+                }
             }
-        }
-        let confirmed = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-            store.confirm_replica_message(room, &item, accepted.seq)
-        })?;
-        if !confirmed {
-            anyhow::bail!("replica outbox entry changed");
         }
     }
     // Pull remote work even when this node did not submit anything.

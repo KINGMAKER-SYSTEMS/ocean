@@ -32,12 +32,34 @@ CREATE TABLE IF NOT EXISTS room_replication_work_outbox (
  position INTEGER PRIMARY KEY AUTOINCREMENT,
  UNIQUE(room_id,event_id)
 );
+-- A single monotonic sequence records the commit order of both kinds.
+CREATE TABLE IF NOT EXISTS room_replication_queue_order (
+ position INTEGER PRIMARY KEY AUTOINCREMENT,
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ event_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('message','work')),
+ UNIQUE(room_id,event_id)
+);
+CREATE TRIGGER IF NOT EXISTS replica_message_order AFTER INSERT ON room_replication_outbox
+BEGIN INSERT INTO room_replication_queue_order(room_id,event_id,kind) VALUES(NEW.room_id,NEW.event_id,'message'); END;
+CREATE TRIGGER IF NOT EXISTS replica_work_order AFTER INSERT ON room_replication_work_outbox
+BEGIN INSERT INTO room_replication_queue_order(room_id,event_id,kind) VALUES(NEW.room_id,NEW.event_id,'work'); END;
+CREATE TRIGGER IF NOT EXISTS replica_message_order_delete AFTER DELETE ON room_replication_outbox
+BEGIN DELETE FROM room_replication_queue_order WHERE room_id=OLD.room_id AND event_id=OLD.event_id AND kind='message'; END;
+CREATE TRIGGER IF NOT EXISTS replica_work_order_delete AFTER DELETE ON room_replication_work_outbox
+BEGIN DELETE FROM room_replication_queue_order WHERE room_id=OLD.room_id AND event_id=OLD.event_id AND kind='work'; END;
 CREATE TABLE IF NOT EXISTS room_replication_outbox_done (
  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
  event_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('message','work')),
  source_node TEXT NOT NULL, author_id TEXT NOT NULL, body TEXT NOT NULL,
  job_id TEXT, repo TEXT, harness TEXT,
  PRIMARY KEY(room_id,event_id)
+);
+-- Original authoritative receipts survive queue removal and job state changes.
+CREATE TABLE IF NOT EXISTS room_replication_receipts (
+ room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+ event_id TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('ordering','replica')),
+ seq INTEGER NOT NULL, job_json TEXT,
+ PRIMARY KEY(room_id,event_id,scope)
 );
 CREATE TABLE IF NOT EXISTS room_replication_principals (
  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -86,6 +108,12 @@ pub struct ReplicationWorkPending {
     pub job_id: String,
     pub repo: String,
     pub harness: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplicationQueueItem {
+    Message(ReplicationPending),
+    Work(ReplicationWorkPending),
 }
 
 pub(crate) fn check_replication_principal(
@@ -137,7 +165,13 @@ fn decode_replication_user(raw: String) -> rusqlite::Result<u64> {
 
 impl SqliteRoomStore {
     pub(crate) fn migrate_room_replication(&self) -> Result<()> {
-        self.conn.execute_batch(ROOM_REPLICATION_DDL)?;
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(ROOM_REPLICATION_DDL)?;
+        // Pre-sequence databases can be upgraded automatically only when a
+        // room has one kind of pending request; mixed history has no ordering
+        // evidence and stays blocked for explicit recovery.
+        tx.execute_batch("INSERT OR IGNORE INTO room_replication_queue_order(room_id,event_id,kind) SELECT o.room_id,o.event_id,'message' FROM room_replication_outbox o WHERE NOT EXISTS(SELECT 1 FROM room_replication_work_outbox w WHERE w.room_id=o.room_id) ORDER BY o.position; INSERT OR IGNORE INTO room_replication_queue_order(room_id,event_id,kind) SELECT o.room_id,o.event_id,'work' FROM room_replication_work_outbox o WHERE NOT EXISTS(SELECT 1 FROM room_replication_outbox m WHERE m.room_id=o.room_id) ORDER BY o.position;")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -673,9 +707,10 @@ impl SqliteRoomStore {
                 "replica outbox node or member identity changed".into(),
             ));
         }
-        if self.replica_outbox_has_mixed_types(room)? {
+        let missing: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_outbox o WHERE o.room_id=?1 AND NOT EXISTS(SELECT 1 FROM room_replication_queue_order q WHERE q.room_id=o.room_id AND q.event_id=o.event_id AND q.kind='message')) OR EXISTS(SELECT 1 FROM room_replication_work_outbox o WHERE o.room_id=?1 AND NOT EXISTS(SELECT 1 FROM room_replication_queue_order q WHERE q.room_id=o.room_id AND q.event_id=o.event_id AND q.kind='work'))", [room.as_str()], |r| r.get(0))?;
+        if missing {
             return Err(RoomStoreError::Encode(
-                "mixed replica outbox ordering requires recovery".into(),
+                "legacy replica outbox ordering requires recovery".into(),
             ));
         }
         let batch = (
@@ -686,6 +721,39 @@ impl SqliteRoomStore {
         Ok(batch)
     }
 
+    /// Preserve the committed interleaving. A stale roster may hide the head;
+    /// in that case hold the entire suffix rather than delivering out of order.
+    pub fn pending_replica_ordered(
+        &self,
+        room: &RoomKey,
+        node: &str,
+        member: &str,
+        user: u64,
+    ) -> Result<Vec<ReplicationQueueItem>> {
+        let (work, messages) = self.pending_replica_batch(room, node, member, user)?;
+        let mut stmt = self.conn.prepare("SELECT event_id,kind FROM room_replication_queue_order WHERE room_id=?1 ORDER BY position LIMIT 128")?;
+        let order = stmt
+            .query_map([room.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut result = Vec::new();
+        for (event, kind) in order {
+            match kind.as_str() {
+                "message" => match messages.iter().find(|item| item.event_id == event) {
+                    Some(item) => result.push(ReplicationQueueItem::Message(item.clone())),
+                    None => break,
+                },
+                "work" => match work.iter().find(|item| item.event_id == event) {
+                    Some(item) => result.push(ReplicationQueueItem::Work(item.clone())),
+                    None => break,
+                },
+                _ => return Err(RoomStoreError::Encode("invalid replica queue kind".into())),
+            }
+        }
+        Ok(result)
+    }
+
     /// Forget only an exact request whose human transcript row is durable.
     /// The caller first validates the authoritative factory receipt in full.
     pub fn confirm_replica_work(
@@ -693,7 +761,20 @@ impl SqliteRoomStore {
         room: &RoomKey,
         item: &ReplicationWorkPending,
         seq: u64,
+        job: &FactoryJob,
     ) -> Result<bool> {
+        if job.id != item.job_id
+            || job.room_id != room.as_str()
+            || u64::try_from(job.message_seq).ok() != Some(seq)
+            || job.requested_by != item.author_id
+            || job.prompt != item.body
+            || job.repo != item.repo
+            || job.harness != item.harness
+        {
+            return Err(RoomStoreError::Encode("work receipt mismatch".into()));
+        }
+        let job_json =
+            serde_json::to_string(job).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
         let seq = i64::try_from(seq)
             .map_err(|_| RoomStoreError::Encode("replica sequence overflow".into()))?;
         let tx = self
@@ -709,6 +790,7 @@ impl SqliteRoomStore {
         let removed = tx.execute("DELETE FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5 AND job_id=?6 AND repo=?7 AND harness=?8",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
         if removed == 1 {
             tx.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body,job_id,repo,harness) VALUES(?1,?2,'work',?3,?4,?5,?6,?7,?8)",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
+            tx.execute("INSERT INTO room_replication_receipts(room_id,event_id,scope,seq,job_json) VALUES(?1,?2,'replica',?3,?4)",params![room.as_str(),item.event_id,seq,job_json])?;
         }
         tx.commit()?;
         Ok(removed == 1)
@@ -728,6 +810,43 @@ impl SqliteRoomStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Return the immutable receipt for a previously confirmed exact event.
+    /// The caller must authenticate the principal and obtain fresh ordering
+    /// authorization, then call the matching enqueue method to check all
+    /// request fields before exposing this result.
+    pub fn replica_receipt(
+        &self,
+        room: &RoomKey,
+        event: &str,
+        node: &str,
+        member: &str,
+        user: u64,
+    ) -> Result<Option<(RoomMessage, Option<FactoryJob>)>> {
+        let row: Option<(i64, Option<String>, String)> = self.conn.query_row(
+            "SELECT x.seq,x.job_json,d.kind FROM room_replication_receipts x JOIN room_replication_outbox_done d ON d.room_id=x.room_id AND d.event_id=x.event_id JOIN room_replication_principals p ON p.room_id=x.room_id AND p.event_id=x.event_id AND p.scope='replica' JOIN participants m ON m.room_id=x.room_id AND m.id=d.author_id AND m.kind='human' JOIN rooms r ON r.id=x.room_id AND r.closed_at IS NULL WHERE x.room_id=?1 AND x.event_id=?2 AND x.scope='replica' AND d.source_node=?3 AND d.author_id=?4 AND p.user_id=?5",
+            params![room.as_str(),event,node,member,user.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((seq, json, kind)) = row else {
+            return Ok(None);
+        };
+        let message = self
+            .conn
+            .query_row(
+                &format!("SELECT {MESSAGE_ROW_COLUMNS} FROM messages WHERE room_id=?1 AND seq=?2"),
+                params![room.as_str(), seq],
+                RawMessageRow::read,
+            )?
+            .decode()?;
+        let job = match (kind.as_str(), json) {
+            ("message", None) => None,
+            ("work", Some(json)) => Some(
+                serde_json::from_str::<FactoryJob>(&json)
+                    .map_err(|e| RoomStoreError::Encode(e.to_string()))?,
+            ),
+            _ => return Err(RoomStoreError::Encode("invalid replica receipt".into())),
+        };
+        Ok(Some((message, job)))
     }
 
     /// Remove an outbox entry only after the exact acknowledged transcript row
@@ -760,6 +879,7 @@ impl SqliteRoomStore {
         let removed = tx.execute("DELETE FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5",params![room.as_str(),pending.event_id,pending.source_node,pending.author_id,pending.body])?;
         if removed == 1 {
             tx.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body) VALUES(?1,?2,'message',?3,?4,?5)",params![room.as_str(),pending.event_id,pending.source_node,pending.author_id,pending.body])?;
+            tx.execute("INSERT INTO room_replication_receipts(room_id,event_id,scope,seq) VALUES(?1,?2,'replica',?3)",params![room.as_str(),pending.event_id,seq])?;
         }
         tx.commit()?;
         Ok(removed == 1)
@@ -848,6 +968,69 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_receipts_survive_restart_and_enforce_exact_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "node-a", true)
+            .unwrap();
+        let mut replica = SqliteRoomStore::open(&path).unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "node-a", &[bob], now)
+            .unwrap();
+        let item = ReplicationWorkPending {
+            event_id: "work".into(),
+            source_node: "node-b".into(),
+            author_id: "bob".into(),
+            user_id: 2,
+            body: "fix".into(),
+            job_id: "job".into(),
+            repo: "org/repo".into(),
+            harness: "ocean".into(),
+        };
+        replica.enqueue_replica_work(&room, &item).unwrap();
+        let (message, job) = owner
+            .submit_factory_message(
+                &room, "node-b", "bob", 2, "work", "fix", "job", "org/repo", "ocean", now,
+            )
+            .unwrap();
+        for row in owner.transcript(&room, None).unwrap() {
+            replica
+                .ingest_replicated_room_message(&room, "node-a", &row)
+                .unwrap();
+        }
+        assert!(replica
+            .confirm_replica_work(&room, &item, message.seq, &job)
+            .unwrap());
+        drop(replica);
+        let mut replica = SqliteRoomStore::open(&path).unwrap();
+        replica.enqueue_replica_work(&room, &item).unwrap();
+        assert_eq!(
+            replica
+                .replica_receipt(&room, "work", "node-b", "bob", 2)
+                .unwrap(),
+            Some((message, Some(job)))
+        );
+        assert!(replica
+            .replica_receipt(&room, "work", "node-b", "bob", 3)
+            .unwrap()
+            .is_none());
+        let mut changed = item;
+        changed.body = "other".into();
+        assert!(replica.enqueue_replica_work(&room, &changed).is_err());
+    }
 
     #[test]
     fn replica_batch_fences_hidden_and_beyond_page_rebindings() {
@@ -953,15 +1136,49 @@ mod tests {
         assert!(store
             .enqueue_replica_message(&room, "node-b", "bob", 2, "event", "fix it")
             .is_err());
-        assert!(store.confirm_replica_work(&room, &item, 1).is_err());
+        let receipt = FactoryJob {
+            id: item.job_id.clone(),
+            room_id: room.as_str().into(),
+            message_seq: 1,
+            requested_by: item.author_id.clone(),
+            prompt: item.body.clone(),
+            repo: item.repo.clone(),
+            harness: item.harness.clone(),
+            state: "queued".into(),
+            assigned_node: None,
+            result: None,
+        };
+        assert!(store
+            .confirm_replica_work(&room, &item, 1, &receipt)
+            .is_err());
         drop(store);
         let mut store = SqliteRoomStore::open(&path).unwrap();
         assert_eq!(store.pending_replica_work(&room).unwrap(), vec![item]);
         store
             .enqueue_replica_message(&room, "node-b", "bob", 2, "other", "hi")
             .unwrap();
+        let ordered = store
+            .pending_replica_ordered(&room, "node-b", "bob", 2)
+            .unwrap();
+        assert!(matches!(
+            &ordered[..],
+            [
+                ReplicationQueueItem::Work(_),
+                ReplicationQueueItem::Message(_)
+            ]
+        ));
+        // Pre-upgrade mixed rows without cross-type order remain held.
+        store
+            .conn
+            .execute(
+                "DELETE FROM room_replication_queue_order WHERE room_id=?1",
+                [room.as_str()],
+            )
+            .unwrap();
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
         assert!(store
-            .pending_replica_batch(&room, "node-b", "bob", 2)
+            .pending_replica_ordered(&room, "node-b", "bob", 2)
             .is_err());
         let mut conflict = conflict;
         conflict.event_id = "other".into();

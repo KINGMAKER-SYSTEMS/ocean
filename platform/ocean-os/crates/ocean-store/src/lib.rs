@@ -110,7 +110,7 @@ pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
-pub use room_replication::ReplicationWorkPending;
+pub use room_replication::{ReplicationPending, ReplicationQueueItem, ReplicationWorkPending};
 pub use room_resources::{
     GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceAuditInput,
     RoomResourceAuditRow, RoomResourceGrant, SetResourceStatusInput,
@@ -3673,6 +3673,8 @@ impl SqliteRoomStore {
             "room_replication_work_outbox",
             "room_replication_principals",
             "room_replication_outbox_done",
+            "room_replication_receipts",
+            "room_replication_queue_order",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE room_id = ?1"),
@@ -17908,6 +17910,8 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
+            "room_replication_receipts",
+            "room_replication_queue_order",
             "room_replication_principals",
         ] {
             let n: i64 = s
@@ -17934,6 +17938,8 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
+            "room_replication_receipts",
+            "room_replication_queue_order",
             "room_replication_principals",
         ] {
             let n: i64 = s
@@ -17982,6 +17988,8 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
+            "room_replication_receipts",
+            "room_replication_queue_order",
             "room_replication_principals",
         ] {
             let n: i64 = s

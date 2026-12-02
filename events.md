@@ -3183,3 +3183,13 @@ area: [testing]: Final build, suites and acceptance report
 
 On implementation head 5f7d43d6, cargo build and full daemon/store/factory tests passed (1100/323/27), as did Surface, Cursor sidecar, docs-check and component rehearsal. A prior heavily loaded run failed eight deadline-bound daemon tests; each passed individually and the later full run passed. Two isolated mini daemons returned healthy and denied room requests, including a direct Air request. Phase 1 remains incomplete: connection-bound identity, immediate revocation, production execution, protected hosted canary and shared-room two-node acceptance are not proved. Updated PHASE1_REPORT.md and the acceptance guide. Devlog pass: root and docs AGENTS.md contracts and child indexes were unchanged because ownership and workflow boundaries did not change.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [18:25] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Ordered replica submissions and durable receipts
+area: [backend]: Replica recovery
+
+Added a transactional shared ordering sequence for new message and work submissions, retained original work receipts and replica confirmation receipts, and kept legacy mixed queues without order evidence closed for recovery. Focused store replication tests passed 7/7, factory receipt test 1/1, and daemon replication tests 6/6. Replica client admission and authoritative revocation remain closed. Updated the owning store and daemon devlogs; no child index changed.
+_________________________________________________________________________________

@@ -225,7 +225,26 @@ impl SqliteRoomStore {
                     "conflicting factory submission replay".into(),
                 ));
             }
-            return Ok((message, job));
+            let original_json: Option<String> = tx.query_row(
+                "SELECT job_json FROM room_replication_receipts WHERE room_id=?1 AND event_id=?2 AND scope='ordering' AND seq=?3",
+                params![room.as_str(), event_id, seq], |r| r.get(0)).optional()?.flatten();
+            let original: FactoryJob = serde_json::from_str(&original_json.ok_or_else(|| {
+                RoomStoreError::Encode("original work receipt unavailable".into())
+            })?)
+            .map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+            if original.id != job.id
+                || original.room_id != job.room_id
+                || original.message_seq != job.message_seq
+                || original.requested_by != job.requested_by
+                || original.prompt != job.prompt
+                || original.repo != job.repo
+                || original.harness != job.harness
+            {
+                return Err(RoomStoreError::Encode(
+                    "original work receipt mismatch".into(),
+                ));
+            }
+            return Ok((message, original));
         }
         let message = Self::insert_message_on(
             &tx,
@@ -257,6 +276,9 @@ impl SqliteRoomStore {
             now,
         )?;
         let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [job_id], read_job)?;
+        let receipt =
+            serde_json::to_string(&job).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+        tx.execute("INSERT INTO room_replication_receipts(room_id,event_id,scope,seq,job_json) VALUES(?1,?2,'ordering',?3,?4)", params![room.as_str(),event_id,seq,receipt])?;
         Self::touch_on(&tx, room, now)?;
         tx.commit()?;
         Ok((message, job))
@@ -622,6 +644,14 @@ mod tests {
         let repeated = submit(&mut db, "alice", "event-1", "job-1").unwrap();
         assert_eq!(repeated.0, message);
         assert_eq!(repeated.1, job);
+        db.conn
+            .execute(
+                "UPDATE factory_jobs SET state='running', assigned_node='node-b' WHERE id='job-1'",
+                [],
+            )
+            .unwrap();
+        let repeated_after_claim = submit(&mut db, "alice", "event-1", "job-1").unwrap();
+        assert_eq!(repeated_after_claim, (message.clone(), job.clone()));
         assert!(db
             .submit_factory_message(
                 &RoomKey::new("team"),
