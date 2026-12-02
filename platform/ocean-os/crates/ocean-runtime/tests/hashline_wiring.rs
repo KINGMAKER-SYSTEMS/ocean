@@ -297,3 +297,113 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every validation failure must happen before any section is written or its
+/// snapshot refreshed, including a late no-op guard failure.
+#[tokio::test]
+async fn hashline_preflight_failure_leaves_all_files_and_snapshots_unchanged() {
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::AgentTool;
+    use std::sync::Mutex;
+
+    for (case, expected) in [
+        ("stale", "stale hashline tag for second.txt"),
+        ("range", "apply second.txt:"),
+        ("read", "read missing.txt:"),
+        ("noop", "Stop re-issuing"),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-hl-preflight-{case}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = "alpha\nbeta\n";
+        std::fs::write(dir.join("first.txt"), original).unwrap();
+        std::fs::write(dir.join("second.txt"), original).unwrap();
+        let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
+        for path in ["first.txt", "second.txt"] {
+            snapshots.lock().unwrap().record(path, original, [(1, 2)]);
+        }
+        let edit = HashlineEditTool::new(
+            Some(dir.clone()),
+            snapshots.clone(),
+            Arc::new(Mutex::new(NoopLoopGuard::new(1))),
+        );
+        let hash = compute_file_hash(original);
+        let bad_section = match case {
+            "stale" => {
+                let wrong_hash = compute_file_hash("unrelated\n");
+                assert_ne!(hash, wrong_hash);
+                format!("[second.txt#{wrong_hash}]\nSWAP 1:\n+changed\n")
+            }
+            "range" => format!("[second.txt#{hash}]\nDEL 99\n"),
+            "read" => format!("[missing.txt#{hash}]\nDEL 1\n"),
+            "noop" => format!("[second.txt#{hash}]\nSWAP 1:\n+alpha\n"),
+            _ => unreachable!(),
+        };
+        let first_section = format!("[first.txt#{hash}]\nSWAP 1:\n+FIRST\n");
+        let err = edit
+            .execute(
+                "fail",
+                json!({"patch": format!("{first_section}{bad_section}")}),
+            )
+            .await
+            .expect_err("a late invalid section rejects the whole patch");
+        assert!(err.contains(expected), "{case}: {err}");
+        for path in ["first.txt", "second.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), original);
+            assert_eq!(snapshots.lock().unwrap().head(path).unwrap().text, original);
+        }
+        // The original tag remains valid: retrying needs no recovery.
+        let res = edit
+            .execute("retry", json!({"patch": first_section}))
+            .await
+            .unwrap();
+        assert!(!body(&res).contains("recovered"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("first.txt")).unwrap(),
+            "FIRST\nbeta\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hashline_preflight_commits_multiple_files_and_sequential_sections() {
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::AgentTool;
+    use std::sync::Mutex;
+
+    let dir = std::env::temp_dir().join(format!("ocean-hl-multi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = "alpha\nbeta\n";
+    for path in ["first.txt", "second.txt"] {
+        std::fs::write(dir.join(path), original).unwrap();
+    }
+    let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
+    let edit = HashlineEditTool::new(
+        Some(dir.clone()),
+        snapshots.clone(),
+        Arc::new(Mutex::new(NoopLoopGuard::default())),
+    );
+    let hash = compute_file_hash(original);
+    let next_hash = compute_file_hash("FIRST\nbeta\n");
+    // The second section must see the first section's staged contents, even
+    // through a different spelling of the same path.
+    let patch = format!(
+        "[first.txt#{hash}]\nSWAP 1:\n+FIRST\n\
+         [./first.txt#{next_hash}]\nSWAP 2:\n+BETA\n\
+         [second.txt#{hash}]\nSWAP 1:\n+SECOND\n"
+    );
+    let res = edit.execute("edit", json!({"patch": patch})).await.unwrap();
+    assert!(body(&res).contains("first.txt"));
+    assert!(body(&res).contains("second.txt"));
+    for (path, expected) in [
+        ("./first.txt", "FIRST\nBETA\n"),
+        ("second.txt", "SECOND\nbeta\n"),
+    ] {
+        assert_eq!(std::fs::read_to_string(dir.join(path)).unwrap(), expected);
+        assert_eq!(snapshots.lock().unwrap().head(path).unwrap().text, expected);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
