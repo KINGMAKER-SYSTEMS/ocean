@@ -96,6 +96,89 @@ async fn hashline_read_then_edit_roundtrip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The stale-tag rejection hint must reflect the session snapshot store: a tag
+/// the store minted (file drifted since the read) is told "the file changed
+/// since you read it", while a tag never minted is told it was never seen.
+/// The pure `apply_patch` path cannot know this — it always reports
+/// `hash_recognized: false` — so the tool must consult the store it holds.
+#[tokio::test]
+async fn stale_tag_rejection_hint_reflects_store_recognition() {
+    let dir = std::env::temp_dir().join(format!("ocean-hl-hint-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("f.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+    let path = file.to_string_lossy().to_string();
+
+    let provider = BuiltinProvider::new();
+    let ctx = SessionContext {
+        cwd: dir.clone(),
+        session_id: Some("s-hint".into()),
+        hashline: true,
+        artifacts: false,
+        code_intelligence: true,
+        command_output_minimization: false,
+    };
+
+    // Read mints a real tag and records the snapshot the store recognizes.
+    let read = tool_named(&provider, &ctx, "read")
+        .await
+        .expect("read tool");
+    let out = read
+        .execute("1", json!({ "path": path }))
+        .await
+        .expect("read ok");
+    let first = body(&out).lines().next().unwrap_or("").to_string();
+    let hash = first
+        .rsplit_once('#')
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .expect("hash in tag")
+        .to_string();
+
+    let edit = tool_named(&provider, &ctx, "hashline_edit")
+        .await
+        .expect("hashline_edit tool");
+
+    // Drift: an external write changes the very line the patch targets, so
+    // every zero-fuzz recovery strategy must decline (the edit range was
+    // touched) and the rejection falls through to the hard mismatch.
+    std::fs::write(&file, "alpha\nXX\ngamma\n").unwrap();
+    let drifted = format!("[{path}#{hash}]\nSWAP 2:\n+BETA\n");
+    let err = edit
+        .execute("2", json!({ "patch": drifted }))
+        .await
+        .expect_err("a stale tag must be rejected");
+    assert!(
+        err.contains("stale hashline tag"),
+        "stale rejection message, got: {err}"
+    );
+    assert!(
+        err.contains("the file changed since you read it"),
+        "a store-recognized tag must report drift, got: {err}"
+    );
+    assert!(
+        !err.contains("never seen"),
+        "drift must not be reported as a fabricated tag, got: {err}"
+    );
+
+    // A tag no read in this session ever minted: fabricated / carried over.
+    let fake = if hash == "0000" { "FFFF" } else { "0000" };
+    let invented = format!("[{path}#{fake}]\nSWAP 1:\n+X\n");
+    let err = edit
+        .execute("3", json!({ "patch": invented }))
+        .await
+        .expect_err("an unrecognized tag must be rejected");
+    assert!(
+        err.contains("that tag was never seen"),
+        "an unrecognized tag must say it was never seen, got: {err}"
+    );
+    assert!(
+        !err.contains("the file changed since you read it"),
+        "an unknown tag must not claim drift, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// No-op loop guard wiring: a `hashline_edit` whose patch applies cleanly but
 /// changes NOTHING (the file already matches the target content) is tolerated
 /// once, then the identical repeat trips the session guard to a hard error —
@@ -470,4 +553,58 @@ async fn hashline_recovered_preflight_failure_preserves_snapshot_history() {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A tag minted only by an earlier staged section is known, even when a later
+/// section changes its target so recovery must refuse the final operation.
+#[tokio::test]
+async fn staged_unrecoverable_tag_reports_drift_without_publishing_snapshots() {
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::AgentTool;
+    use std::sync::Mutex;
+
+    let dir = std::env::temp_dir().join(format!("ocean-hl-staged-hint-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let original = "alpha\nbeta\ngamma\n";
+    let file = dir.join("same.txt");
+    std::fs::write(&file, original).unwrap();
+    let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
+    snapshots
+        .lock()
+        .unwrap()
+        .record("same.txt", original, [(1, 3)]);
+    let edit = HashlineEditTool::new(
+        Some(dir.clone()),
+        snapshots.clone(),
+        Arc::new(Mutex::new(NoopLoopGuard::default())),
+    );
+    let original_hash = compute_file_hash(original);
+    let staged_hash = compute_file_hash("FIRST\nbeta\ngamma\n");
+    let changed_hash = compute_file_hash("FIRST\nBETA\ngamma\n");
+    assert_ne!(staged_hash, changed_hash);
+    assert_ne!(original_hash, staged_hash);
+    let patch = format!(
+        "[same.txt#{original_hash}]\nSWAP 1:\n+FIRST\n\
+         [same.txt#{staged_hash}]\nSWAP 2:\n+BETA\n\
+         [same.txt#{staged_hash}]\nSWAP 2:\n+DIFFERENT\n"
+    );
+    let error = edit
+        .execute("reject", json!({"patch": patch}))
+        .await
+        .expect_err("the stale target was changed by a staged section");
+    assert!(
+        error.contains("the file changed since you read it"),
+        "{error}"
+    );
+    assert!(!error.contains("never seen"), "{error}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    {
+        let store = snapshots.lock().unwrap();
+        assert_eq!(store.head("same.txt").unwrap().text, original);
+        assert!(store.recognizes("same.txt", &original_hash));
+        assert!(!store.recognizes("same.txt", &staged_hash));
+        assert!(!store.recognizes("same.txt", &changed_hash));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

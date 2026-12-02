@@ -116,6 +116,11 @@ impl AgentTool for HashlineEditTool {
                 Ok(t) => t,
                 Err(ApplyError::Mismatch(mm)) => {
                     // Stale tag → try zero-fuzz recovery against the snapshot.
+                    // Recognition and recovery must consult the same private history:
+                    // prior sections can mint tags that are not published yet.
+                    // The pure apply_patch mismatch has no snapshot provenance.
+                    let hash_recognized =
+                        staged_snapshots.recognizes(&section.path, &section.expected_hash);
                     let recovered = Recovery::try_recover(&staged_snapshots, section, &current);
                     match recovered {
                         Some((merged, warn)) => {
@@ -123,7 +128,7 @@ impl AgentTool for HashlineEditTool {
                             merged
                         }
                         None => {
-                            let hint = if mm.hash_recognized {
+                            let hint = if hash_recognized {
                                 "the file changed since you read it"
                             } else {
                                 "that tag was never seen — re-read the file, don't invent the tag"

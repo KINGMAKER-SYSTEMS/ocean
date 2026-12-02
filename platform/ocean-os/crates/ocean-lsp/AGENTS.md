@@ -23,7 +23,7 @@ the workspace's own language servers, registered through the same
 - Server→client requests MUST be answered (`workspace/configuration` gets one null per asked item) — rust-analyzer stalls its startup pipeline on an unanswered `window/workDoneProgress/create`.
 - File URIs use `url::Url` filesystem conversion: preserve Unicode, reserved characters and native path bytes, and decode percent escapes exactly once. All outgoing paths must be absolute. Regression coverage includes diagnostics lookup, location rendering and rename edits for encoded paths.
 - The diagnostics ledger is session-scoped: dedupe must never bleed across sessions.
-- `rename` with `apply:true` refuses overlapping edits and file create/rename/delete resource ops loudly rather than half-applying a workspace edit.
+- `rename` with `apply:true` reads and stages every file before writing any: overlapping edits, reversed ranges, out-of-range lines, unreadable files, and file create/rename/delete resource ops are refused without changing files. Commit-time I/O failures report the failed path and all already-written paths; writes are not rolled back.
 
 ## Work Guidance
 
