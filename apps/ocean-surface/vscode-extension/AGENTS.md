@@ -49,3 +49,14 @@ VS Code and Cursor ACP client, including editor-backed file operations and local
 - Tests cover lookup precedence, missing settings, absent PATH, retired layouts,
   and Windows executable names/path delimiters.
 - Validation: `npm test` (28 passed), `npm run lint`, `npm run package`.
+
+## Terminal tab lifecycle (#285)
+
+- `ManagedTerminal` retains the editor terminal and its write emitter with a
+  `released` flag. `appendOutput` skips `writeEmitter.fire` after release while
+  capture keeps appending; `disposeTerminal` closes the editor terminal and the
+  emitter, and both `releaseTerminal` and `dispose` invoke it so no agent
+  command leaves a terminal tab behind.
+- `tests/handlers.test.cjs` regresses release and full-dispose disposal of the
+  editor terminal and emitter, plus no post-release emitter fires.
+- Validation: `npm test` (22 passed), `npm run lint`, `npm run package`.

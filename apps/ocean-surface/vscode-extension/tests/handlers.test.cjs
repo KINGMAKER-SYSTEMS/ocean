@@ -27,7 +27,7 @@ class FileSystemError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 function editor(options = {}) {
-  const calls = { writes: [], edits: [], shown: [], terminalText: [] };
+  const calls = { writes: [], edits: [], shown: [], terminalText: [], terminals: [], emitters: 0, disposedEmitters: 0, firesAfterDispose: [] };
   const doc = {
     uri: { fsPath: '/file.txt' }, getText: () => 'original',
     lineCount: 1, lineAt: () => ({ text: 'original' }),
@@ -38,7 +38,15 @@ function editor(options = {}) {
     Uri: { file: (fsPath) => ({ fsPath }) },
     Range: class { constructor(...args) { this.args = args; } },
     WorkspaceEdit: class { replace(...args) { calls.edits.push(args); } },
-    EventEmitter: class { event() {} fire(text) { calls.terminalText.push(text); } },
+    EventEmitter: class {
+      constructor() { calls.emitters += 1; this.disposed = false; }
+      event() {}
+      fire(text) {
+        if (this.disposed) calls.firesAfterDispose.push(text);
+        calls.terminalText.push(text);
+      }
+      dispose() { this.disposed = true; calls.disposedEmitters += 1; }
+    },
     workspace: {
       textDocuments: options.open ? [doc] : [],
       applyEdit: async () => true,
@@ -48,7 +56,14 @@ function editor(options = {}) {
         writeFile: async (...args) => calls.writes.push(args),
       },
     },
-    window: { showTextDocument: async (...args) => calls.shown.push(args), createTerminal() {} },
+    window: {
+      showTextDocument: async (...args) => calls.shown.push(args),
+      createTerminal({ name }) {
+        const record = { name, disposed: false, emitters: 0, dispose() { record.disposed = true; } };
+        calls.terminals.push(record);
+        return record;
+      },
+    },
   };
   return { vscode, calls };
 }
@@ -209,4 +224,32 @@ test('chatty capture does not measure the retained buffer on each chunk', async 
   assert.equal(handler.snapshot(terminalId).output, 'a'.repeat(limit - 4096) + 'x'.repeat(4096));
   assert.equal(handler.snapshot(terminalId).truncated, true);
   handler.dispose();
+});
+
+test('releaseTerminal disposes the editor terminal and emitter', async () => {
+  const { child, handler, calls, ready } = mockTerminal();
+  const { terminalId } = await ready;
+  child.stdout.emit('data', Buffer.from('before release'));
+  await handler.releaseTerminal({ terminalId });
+  assert.equal(calls.terminals.length, 1);
+  assert.equal(calls.terminals[0].name, 'Ocean: fixture');
+  assert.equal(calls.terminals[0].disposed, true);
+  assert.equal(calls.emitters, 1);
+  assert.equal(calls.disposedEmitters, 1);
+  // The child is killed and the map entry dropped.
+  child.stdout.emit('data', Buffer.from('after release'));
+  await assert.rejects(handler.terminalOutput({ terminalId }), /Terminal not found/);
+  // Post-release bytes never fire the disposed emitter.
+  assert.deepEqual(calls.firesAfterDispose, []);
+});
+
+test('dispose disposes every managed editor terminal and emitter', async () => {
+  const { handler, calls } = mockTerminal();
+  const second = await handler.createTerminal({ command: 'second' });
+  assert.equal(calls.terminals.length, 2);
+  assert.equal(calls.emitters, 2);
+  handler.dispose();
+  assert.equal(calls.terminals.filter((entry) => entry.disposed).length, 2);
+  assert.equal(calls.disposedEmitters, 2);
+  await assert.rejects(handler.terminalOutput({ terminalId: second.terminalId }), /Terminal not found/);
 });
