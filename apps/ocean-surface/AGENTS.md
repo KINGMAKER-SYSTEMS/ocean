@@ -1583,6 +1583,10 @@ marker do not replace actual running-binary and served-WASM verification. Releas
 compatibility with the active original daemon remains a separate rollout gate.
 `OCEAN_SURFACE_OWNER_HOME` scopes non-live fixtures without changing real `HOME`;
 production defaults and owner-only auth custody remain unchanged.
+Build/deploy entry points prepend only the owner’s `.cargo/bin` for Rust tools,
+never a direct `.rustup/toolchains/` directory, so rustup honors the component’s
+`rust-toolchain.toml` compiler and WASM target pin. Verify this PATH contract with
+`node scripts/surface-scripts.test.mjs`.
 Run `node scripts/surface-auto-deploy.test.mjs` from Surface for the atomic
 promotion, rendered installer and both-layout deployment contracts. Its temporary Git fixtures
 exercise real worktree and promotion operations with fixture Rust/Trunk tools;

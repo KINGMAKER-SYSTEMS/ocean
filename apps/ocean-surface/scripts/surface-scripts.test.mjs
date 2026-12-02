@@ -115,4 +115,30 @@ assert.match(
   'gauntlet script exits nonzero when creation fails',
 );
 
-console.log('ALL PASS: smoke.sh + capture-gauntlet-cli.sh contract (14 assertions)');
+// --- build/deploy entry points: rustup must select rust-toolchain.toml -------
+
+for (const [path, home] of [
+  ['run-surface.sh', '$HOME'],
+  ['run-tauri.sh', '$HOME'],
+  ['finish.sh', '$HOME'],
+  ['ops/install-surface-proxy.sh', '$OWNER_HOME'],
+  ['deploy/ocean-surface-proxy.sh', '$OWNER_HOME'],
+  ['deploy/ocean-surface-auto-deploy.sh', '$OWNER_HOME'],
+  ['deploy/dev.risingtides.ocean-surface-auto-deploy.plist', '__OCEAN_HOME__'],
+]) {
+  const source = await readFile(join(here, '..', path), 'utf8');
+  assert.ok(
+    !source.includes('.rustup/toolchains/'),
+    `${path} must not bypass rustup with a direct toolchain directory`,
+  );
+  const searchPath = path.endsWith('.plist')
+    ? source.match(/<key>PATH<\/key>\s*<string>([^<]+)<\/string>/)?.[1]
+    : source.match(/^export PATH="([^"]+)"/m)?.[1];
+  assert.equal(
+    searchPath?.split(':')[0],
+    `${home}/.cargo/bin`,
+    `${path} must prefer rustup proxies over inherited/system tools`,
+  );
+}
+
+console.log('ALL PASS: Surface shell script contracts');
