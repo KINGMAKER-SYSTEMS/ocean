@@ -87,6 +87,13 @@ impl AgentTool for HashlineEditTool {
 
         // Validate the entire patch before touching disk or publishing snapshots.
         // Keep section order, including multiple sections targeting the same file.
+        // Recovery must see prior sections as in-session edits, without publishing
+        // their snapshots before the whole patch has passed validation.
+        let mut staged_snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| "snapshot store poisoned".to_string())?
+            .clone();
         let mut pending: Vec<(PathBuf, String, String)> = Vec::new();
         let mut applied: Vec<String> = Vec::new();
         for section in &patch.sections {
@@ -109,13 +116,7 @@ impl AgentTool for HashlineEditTool {
                 Ok(t) => t,
                 Err(ApplyError::Mismatch(mm)) => {
                     // Stale tag → try zero-fuzz recovery against the snapshot.
-                    let recovered = {
-                        let store = self
-                            .snapshots
-                            .lock()
-                            .map_err(|_| "snapshot store poisoned".to_string())?;
-                        Recovery::try_recover(&store, section, &current)
-                    };
+                    let recovered = Recovery::try_recover(&staged_snapshots, section, &current);
                     match recovered {
                         Some((merged, warn)) => {
                             applied.push(format!("{} (recovered: {warn})", section.path));
@@ -152,6 +153,8 @@ impl AgentTool for HashlineEditTool {
                 applied.push(format!("{} (no-op: file already matched)", section.path));
                 continue;
             }
+            let n = new_text.lines().count().max(1);
+            staged_snapshots.record(&section.path, &new_text, [(1, n)]);
             pending.push((resolved, section.path.clone(), new_text));
             if !applied.iter().any(|a| a.starts_with(&section.path)) {
                 applied.push(section.path.clone());

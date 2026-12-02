@@ -324,3 +324,150 @@ async fn hashline_preflight_commits_multiple_files_and_sequential_sections() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Every section may reuse a previously read tag, including an intermediate
+/// version produced earlier in this patch. Recovery sees private staged history.
+#[tokio::test]
+async fn hashline_preflight_recovers_original_and_intermediate_tags() {
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::AgentTool;
+    use std::sync::Mutex;
+
+    for mode in ["original", "intermediate", "undo"] {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-hl-history-{mode}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let original = "alpha\nbeta\ngamma\n";
+        std::fs::write(dir.as_path().join("same.txt"), original).unwrap();
+        let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
+        snapshots
+            .lock()
+            .unwrap()
+            .record("same.txt", original, [(1, 3)]);
+        let edit = HashlineEditTool::new(
+            Some(dir.as_path().to_path_buf()),
+            snapshots.clone(),
+            Arc::new(Mutex::new(NoopLoopGuard::default())),
+        );
+        let original_hash = compute_file_hash(original);
+        let first_hash = compute_file_hash("FIRST\nbeta\ngamma\n");
+        let second_tag = if mode == "intermediate" {
+            &first_hash
+        } else {
+            &original_hash
+        };
+        let patch = format!(
+            "[same.txt#{original_hash}]\nSWAP 1:\n+FIRST\n\
+             [same.txt#{second_tag}]\nSWAP 2:\n+BETA\n\
+             [same.txt#{first_hash}]\nSWAP 3:\n+GAMMA\n"
+        );
+        let patch = if mode == "undo" {
+            format!(
+                "[same.txt#{original_hash}]\nSWAP 1:\n+FIRST\n\
+                 [same.txt#{first_hash}]\nSWAP 1:\n+alpha\n\
+                 [same.txt#{first_hash}]\nSWAP 3:\n+GAMMA\n"
+            )
+        } else {
+            patch
+        };
+        let result = edit.execute("edit", json!({"patch": patch})).await.unwrap();
+        assert!(body(&result).contains("(recovered:"));
+        let expected = if mode == "undo" {
+            "alpha\nbeta\nGAMMA\n"
+        } else {
+            "FIRST\nBETA\nGAMMA\n"
+        };
+        assert_eq!(
+            std::fs::read_to_string(dir.as_path().join("same.txt")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            snapshots.lock().unwrap().head("same.txt").unwrap().text,
+            expected
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Private recovery history must be discarded if a later section is invalid,
+/// even after recovery succeeded and another file was staged.
+#[tokio::test]
+async fn hashline_recovered_preflight_failure_preserves_snapshot_history() {
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::AgentTool;
+    use std::sync::Mutex;
+
+    for (case, expected_error) in [
+        ("stale", "stale hashline tag"),
+        ("range", "apply other.txt:"),
+        ("read", "read missing.txt:"),
+        ("noop", "Stop re-issuing"),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-hl-discard-{case}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let original = "alpha\nbeta\n";
+        let snapshots = Arc::new(Mutex::new(SnapshotStore::new(2, 2)));
+        for path in ["same.txt", "other.txt"] {
+            std::fs::write(dir.as_path().join(path), original).unwrap();
+            snapshots.lock().unwrap().record(path, original, [(1, 2)]);
+        }
+        let edit = HashlineEditTool::new(
+            Some(dir.as_path().to_path_buf()),
+            snapshots.clone(),
+            Arc::new(Mutex::new(NoopLoopGuard::new(1))),
+        );
+        let hash = compute_file_hash(original);
+        let first_hash = compute_file_hash("FIRST\nbeta\n");
+        let final_hash = compute_file_hash("FIRST\nBETA\n");
+        let other_hash = compute_file_hash("OTHER\nbeta\n");
+        let wrong_hash = compute_file_hash("unrelated\n");
+        assert_ne!(wrong_hash, other_hash);
+        let bad = match case {
+            "stale" => format!("[other.txt#{wrong_hash}]\nSWAP 2:\n+bad\n"),
+            "range" => format!("[other.txt#{other_hash}]\nDEL 99\n"),
+            "read" => format!("[missing.txt#{hash}]\nDEL 1\n"),
+            "noop" => format!("[other.txt#{other_hash}]\nSWAP 1:\n+OTHER\n"),
+            _ => unreachable!(),
+        };
+        let first = format!(
+            "[same.txt#{hash}]\nSWAP 1:\n+FIRST\n\
+             [same.txt#{hash}]\nSWAP 2:\n+BETA\n\
+             [other.txt#{hash}]\nSWAP 1:\n+OTHER\n"
+        );
+        let error = edit
+            .execute("fail", json!({"patch": format!("{first}{bad}")}))
+            .await
+            .expect_err("late invalid section must reject the patch");
+        assert!(error.contains(expected_error), "{case}: {error}");
+        {
+            let store = snapshots.lock().unwrap();
+            for path in ["same.txt", "other.txt"] {
+                assert_eq!(
+                    std::fs::read_to_string(dir.as_path().join(path)).unwrap(),
+                    original
+                );
+                assert_eq!(store.head(path).unwrap().text, original);
+                assert!(store.by_hash(path, &hash).is_some());
+            }
+            assert!(store.by_hash("same.txt", &first_hash).is_none());
+            assert!(store.by_hash("same.txt", &final_hash).is_none());
+            assert!(store.by_hash("other.txt", &other_hash).is_none());
+        }
+        // The same original tags still work after failed speculative recovery.
+        edit.execute("retry", json!({"patch": first}))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.as_path().join("same.txt")).unwrap(),
+            "FIRST\nBETA\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.as_path().join("other.txt")).unwrap(),
+            "OTHER\nbeta\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

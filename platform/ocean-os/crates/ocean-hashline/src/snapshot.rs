@@ -84,6 +84,8 @@ fn merge_ranges(
 /// tag (read fusion); recording new content pushes a fresh version onto the
 /// front of the path history. Two distinct texts that collide on the short
 /// 4-hex tag are retained as separate versions.
+/// Cloning gives preflight callers an independent history and LRU view.
+#[derive(Clone)]
 pub struct SnapshotStore {
     max_paths: usize,
     max_versions_per_path: usize,
