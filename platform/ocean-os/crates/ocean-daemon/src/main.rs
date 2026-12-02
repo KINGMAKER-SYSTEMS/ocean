@@ -308,6 +308,8 @@ use yolo_settings::{yolo_env_enabled, PermissionPolicyInputs, YoloSetRequest};
 struct AppState {
     runtime: Arc<AgentRuntime>,
     events: EventBus,
+    /// Shared admission fence: dialing and live tasks both own their room.
+    call_sessions: Arc<Mutex<HashMap<String, CallSessionReservation>>>,
     /// Dedicated metadata-only extension lifecycle authority. It is separate
     /// from both client buses and every publication call is synchronous.
     extension_lifecycle: Arc<LifecycleDispatcher>,
@@ -1203,6 +1205,7 @@ async fn main() -> anyhow::Result<()> {
         runtime,
         roles: Arc::new(roles),
         events: EventBus::new(1024),
+        call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
         agent_events: agent_event_bus.clone(),
@@ -4178,6 +4181,8 @@ fn record_persist_drop_exhausted_labeled(
 #[derive(Clone)]
 struct BusSink {
     events: EventBus,
+    /// Live admission already published the start; persistence still needs it.
+    suppress_started: bool,
     /// When set, call events are mirrored into this durable room store under
     /// [`Self::room_key`]. `None` = bus-only (no persistence).
     rooms: Option<RoomStoreHandle>,
@@ -4202,6 +4207,7 @@ impl BusSink {
     fn bus_only(events: EventBus) -> Self {
         Self {
             events,
+            suppress_started: false,
             rooms: None,
             room_key: String::new(),
             persist_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4218,6 +4224,7 @@ impl BusSink {
     fn with_persistence(events: EventBus, rooms: RoomStoreHandle) -> Self {
         Self {
             events,
+            suppress_started: false,
             rooms: Some(rooms),
             room_key: String::new(),
             persist_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4235,6 +4242,7 @@ impl BusSink {
     ) -> Self {
         Self {
             events,
+            suppress_started: false,
             rooms: Some(rooms),
             room_key: String::new(),
             persist_failures,
@@ -4377,6 +4385,9 @@ impl ocean_call::EventSink for BusSink {
         // before emit means a subscriber that immediately reads back the transcript
         // sees the row that triggered its notification.
         self.persist(&event);
+        if self.suppress_started && matches!(event, ocean_core::OceanEvent::CallStarted { .. }) {
+            return;
+        }
         self.events.emit(ocean_core::EventEnvelope::new(event));
     }
 }
@@ -4483,6 +4494,101 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
     }
 }
 
+/// One generation of room ownership, including the no-tap lifecycle fallback.
+struct CallSessionReservation {
+    id: Uuid,
+    awaiting_room_finished: bool,
+    finished: bool,
+}
+
+/// Owns a room from admission (before an outbound dial awaits) through task
+/// teardown. Drop also releases failed dials, panicked, or cancelled tasks.
+struct CallSessionLease {
+    rooms: Arc<Mutex<HashMap<String, CallSessionReservation>>>,
+    room: String,
+    id: Uuid,
+    release_on_drop: bool,
+}
+
+impl Drop for CallSessionLease {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            let mut rooms = self.rooms.lock().unwrap();
+            if rooms
+                .get(&self.room)
+                .is_some_and(|entry| entry.id == self.id)
+            {
+                rooms.remove(&self.room);
+            }
+        }
+    }
+}
+
+impl CallSessionLease {
+    /// No tap owns teardown (feature/config unavailable). Keep the admission
+    /// fence until LiveKit ends the room rather than reopening it on redelivery.
+    fn await_room_finished(mut self) {
+        let mut rooms = self.rooms.lock().unwrap();
+        if let Some(entry) = rooms
+            .get_mut(&self.room)
+            .filter(|entry| entry.id == self.id)
+        {
+            if entry.finished {
+                // room_finished raced dial/setup; there will be no later signal.
+                rooms.remove(&self.room);
+            } else {
+                entry.awaiting_room_finished = true;
+            }
+        }
+        self.release_on_drop = false;
+    }
+}
+
+fn finish_call_session(state: &AppState, room: &str) {
+    let mut rooms = state.call_sessions.lock().unwrap();
+    // An in-flight dial or live tap still owns its lease. Do not admit a second
+    // tap until that owner actually exits, even if room_finished arrived first.
+    if let Some(entry) = rooms.get_mut(room) {
+        entry.finished = true;
+        if entry.awaiting_room_finished {
+            rooms.remove(room);
+        }
+    }
+}
+
+fn begin_call_session(
+    state: &AppState,
+    room: &str,
+    participants: Vec<String>,
+) -> Option<CallSessionLease> {
+    let mut rooms = state.call_sessions.lock().unwrap();
+    if rooms.contains_key(room) {
+        return None;
+    }
+    let id = Uuid::new_v4();
+    rooms.insert(
+        room.to_string(),
+        CallSessionReservation {
+            id,
+            awaiting_room_finished: false,
+            finished: false,
+        },
+    );
+    state.events.emit(ocean_core::EventEnvelope::new(
+        ocean_core::OceanEvent::CallStarted {
+            call_id: room.to_string(),
+            room_id: room.to_string(),
+            participants,
+        },
+    ));
+    Some(CallSessionLease {
+        rooms: state.call_sessions.clone(),
+        room: room.to_string(),
+        id,
+        release_on_drop: true,
+    })
+}
+
 /// Spawn the long-running per-call session task: audio tap → STT → orchestrator
 /// → (wake) agent turn → TTS, with every event forwarded onto the SSE rail via
 /// [`BusSink`] (so transcripts both stream and, once OCEAN-170 is in, persist).
@@ -4498,11 +4604,18 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
 /// (minted via the existing `ocean_call::token`) and `XAI_API_KEY` for STT; when
 /// those aren't set it logs and returns without spawning, exactly like the dial
 /// path returns 503 — the only thing between here and a live call is the creds.
-fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
+fn spawn_call_session(
+    state: &AppState,
+    room: &str,
+    participants: Vec<String>,
+    lease: CallSessionLease,
+) {
     let _ = participants; // used by the live arm below
     #[cfg(not(feature = "livekit-tap"))]
     {
         let _ = (state, room);
+        // No task will end this lifecycle; room_finished releases it instead.
+        lease.await_room_finished();
         tracing::info!(
             room = %room,
             "call-session task not spawned: live LiveKit tap requires the \
@@ -4528,6 +4641,7 @@ fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
                     missing = %missing,
                     "call-session task not spawned: LiveKit not configured"
                 );
+                lease.await_room_finished();
                 return;
             }
         };
@@ -4562,6 +4676,7 @@ fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
                 "call-session task not spawned: no STT key (set DEEPGRAM_API_KEY for \
                  streaming STT, or XAI_API_KEY for batch STT)"
             );
+            lease.await_room_finished();
             return;
         }
 
@@ -4587,6 +4702,7 @@ fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
             Ok(t) => t.token,
             Err(e) => {
                 tracing::warn!(room = %room, error = %e, "call-session token mint failed");
+                lease.await_room_finished();
                 return;
             }
         };
@@ -4600,11 +4716,14 @@ fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
         // this is safe whether or not the room was minted elsewhere first.
         // Counter-shared (OCEAN-255): any dropped transcript write folds into the
         // daemon-wide `persist_failures_total` reported at `GET /health`.
-        let sink = BusSink::with_persistence_counter(
+        let mut sink = BusSink::with_persistence_counter(
             state.events.clone(),
             state.rooms.clone(),
             state.persist_failures.clone(),
         );
+        // The admission path already announced the start. Still let persist()
+        // initialize the transcript from the orchestrator's start event.
+        sink.suppress_started = true;
         let runner = DaemonTurnRunner::new(state.clone(), room.to_string());
         // The active lane speaks via xAI TTS (silence fallback if no key / xai-tts
         // off). Both STT modes share this — TTS is independent of the STT provider.
@@ -4621,6 +4740,7 @@ fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
         let _ = &xai_key;
 
         tokio::spawn(async move {
+            let _lease = lease;
             let (source, lk_room) = match LiveKitFrameSource::connect(&url, &token).await {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -4869,20 +4989,15 @@ async fn call_place(
 
     // Mint a call room and emit CallStarted so subscribers see the attempt.
     let room = format!("call:{}", Uuid::new_v4());
-    state.events.emit(ocean_core::EventEnvelope::new(
-        ocean_core::OceanEvent::CallStarted {
-            call_id: room.clone(),
-            room_id: room.clone(),
-            participants: vec![format!("sip:{dialed}")],
-        },
-    ));
+    let lease = begin_call_session(&state, &room, vec![format!("sip:{dialed}")])
+        .expect("new outbound room is unique");
 
     match bridge.place_call(&dialed, &room).await {
         Ok(call) => {
             // Dial accepted — spawn the running call-session task so audio →
             // STT → orchestrator → TTS starts the moment the room has media.
             // (Inert without the `livekit-tap` feature / live creds; logs why.)
-            spawn_call_session(&state, &call.room, vec![format!("sip:{dialed}")]);
+            spawn_call_session(&state, &call.room, vec![format!("sip:{dialed}")], lease);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -4974,14 +5089,10 @@ async fn call_webhook(
                 ocean_call::WebhookAction::JoinCall { room } => room.clone(),
                 _ => unreachable!(),
             };
-            if let Some(event) = webhook_action_to_event(action) {
-                state.events.emit(ocean_core::EventEnvelope::new(event));
+            if let Some(lease) = begin_call_session(&state, &room, vec![]) {
+                tracing::info!(%room, "call room started");
+                spawn_call_session(&state, &room, vec![], lease);
             }
-            tracing::info!(%room, "inbound call room started");
-            // Inbound call: a real caller SIP-routed into this room. Spawn the
-            // running session task so Ocean joins, transcribes, and (on wake)
-            // answers. Inert without the `livekit-tap` feature / live creds.
-            spawn_call_session(&state, &room, vec![]);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "action": "join", "room": room })),
@@ -4995,6 +5106,7 @@ async fn call_webhook(
             if let Some(event) = webhook_action_to_event(action) {
                 state.events.emit(ocean_core::EventEnvelope::new(event));
             }
+            finish_call_session(&state, &room);
             tracing::info!(%room, "call room finished — emitting CallEnded");
             (
                 StatusCode::OK,
@@ -10166,6 +10278,184 @@ mod tests {
         );
     }
 
+    #[test]
+    fn call_session_outbound_reservation_deduplicates_concurrent_webhooks() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let mut events = state.events.subscribe();
+        let room = "call:outbound";
+        // Reserve before awaiting the dial: room_started may arrive before the
+        // dial returns, after it returns, or be redelivered concurrently.
+        let lease = begin_call_session(&state, room, vec!["sip:+17035551234".into()])
+            .expect("first admission");
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let state = &state;
+                scope.spawn(move || assert!(begin_call_session(state, room, vec![]).is_none()));
+            }
+        });
+        match events.try_recv().unwrap().event {
+            OceanEvent::CallStarted { participants, .. } => {
+                assert_eq!(participants, vec!["sip:+17035551234"]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(events.try_recv().is_err());
+        // Teardown (including dial/setup failure) permits a fresh session.
+        drop(lease);
+        assert!(begin_call_session(&state, room, vec![]).is_some());
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_session_inbound_redelivery_and_independent_rooms() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let first = begin_call_session(&state, "call_inbound", vec![]).unwrap();
+        assert!(begin_call_session(&state, "call_inbound", vec![]).is_none());
+        let second = begin_call_session(&state, "call_other", vec![]).unwrap();
+        drop(first);
+        assert!(begin_call_session(&state, "call_inbound", vec![]).is_some());
+        assert!(begin_call_session(&state, "call_other", vec![]).is_none());
+        drop(second);
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn call_session_cancelled_task_releases_its_room() {
+        let _env = process_env_guard_async().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let lease = begin_call_session(&state, "call:cancelled", vec![]).unwrap();
+        let task = tokio::spawn(async move {
+            let _lease = lease;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+        assert!(begin_call_session(&state, "call:cancelled", vec![]).is_some());
+    }
+
+    #[cfg(not(feature = "livekit-tap"))]
+    #[test]
+    fn call_session_without_tap_keeps_reservation_for_room_lifecycle() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let room = "call:no-tap";
+        let lease = begin_call_session(&state, room, vec![]).unwrap();
+        spawn_call_session(&state, room, vec![], lease);
+        assert!(begin_call_session(&state, room, vec![]).is_none());
+        assert!(begin_call_session(&state.clone(), room, vec![]).is_none());
+    }
+
+    #[cfg(feature = "livekit-tap")]
+    #[test]
+    fn call_session_missing_live_config_deduplicates_redelivery() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL", "LIVEKIT_URL"]);
+        std::env::remove_var("LIVEKIT_URL");
+        let state = permission_test_state();
+        let room = "call:missing-live-config";
+        let lease = begin_call_session(&state, room, vec![]).unwrap();
+        spawn_call_session(&state, room, vec![], lease);
+        assert!(begin_call_session(&state, room, vec![]).is_none());
+        finish_call_session(&state, room);
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_session_setup_unavailable_keeps_fence_until_room_finishes() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let room = "call:no-config";
+        let lease = begin_call_session(&state, room, vec![]).unwrap();
+        // Same ownership transfer as every feature/config/token setup refusal.
+        lease.await_room_finished();
+        assert!(begin_call_session(&state, room, vec![]).is_none());
+        finish_call_session(&state, room);
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+        assert!(begin_call_session(&state, room, vec![]).is_some());
+    }
+
+    #[test]
+    fn call_session_end_during_dial_or_tap_cannot_release_owned_room() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let room = "call:ending";
+        let lease = begin_call_session(&state, room, vec![]).unwrap();
+        finish_call_session(&state, room);
+        assert!(begin_call_session(&state, room, vec![]).is_none());
+        drop(lease);
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_session_end_before_no_tap_handoff_releases_room() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let room = "call:finished-during-setup";
+        let lease = begin_call_session(&state, room, vec![]).unwrap();
+        finish_call_session(&state, room);
+        assert!(begin_call_session(&state, room, vec![]).is_none());
+        lease.await_room_finished();
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_session_old_lease_cannot_remove_new_generation() {
+        let _env = process_env_guard();
+        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let room = "call:generation";
+        let old = begin_call_session(&state, room, vec![]).unwrap();
+        state.call_sessions.lock().unwrap().remove(room);
+        let new = begin_call_session(&state, room, vec![]).unwrap();
+        drop(old);
+        assert!(begin_call_session(&state, room, vec![]).is_none());
+        drop(new);
+        assert!(state.call_sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_session_sink_persists_start_without_republishing_it() {
+        use ocean_call::EventSink;
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        let rooms = Arc::new(Mutex::new(
+            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
+        ));
+        let mut sink = BusSink::with_persistence(events, rooms.clone());
+        sink.suppress_started = true;
+        sink.emit(OceanEvent::CallStarted {
+            call_id: "call:test".into(),
+            room_id: "call:test".into(),
+            participants: vec![],
+        });
+        assert_eq!(sink.room_key, "call:test");
+        assert!(rooms
+            .lock()
+            .unwrap()
+            .get(&RoomKey::new("call:test"))
+            .unwrap()
+            .is_some());
+        assert!(rx.try_recv().is_err());
+        sink.emit(OceanEvent::CallEnded {
+            call_id: "call:test".into(),
+            duration_ms: 0,
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap().event,
+            OceanEvent::CallEnded { .. }
+        ));
+    }
+
     /// Symmetry guard: a `room_started` on a call room maps to CallStarted, so
     /// the start/end pair stays balanced and correlated by the same `call_id`.
     #[test]
@@ -14799,6 +15089,7 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(64),
+            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(64),
@@ -17021,6 +17312,7 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(1024),
+            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(1024),
@@ -17698,6 +17990,7 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(1024),
+            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(1024),
@@ -19965,6 +20258,7 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(64),
+            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(64),
