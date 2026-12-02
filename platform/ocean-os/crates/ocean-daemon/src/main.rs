@@ -247,9 +247,11 @@ use recall_registry::{
     cast_recall_vote, new_recall_registry, remove_recall_tally, RecallRegistryHandle,
 };
 use request_control::{
-    attach_request_handle, cancel_permission_waiter, pending_permissions_snapshot,
-    register_running_request, requests_snapshot, update_request_finished,
-    update_request_permission_result, PermissionRegistry, PermissionWaiter, RequestRegistry,
+    attach_request_handle, attach_request_handle_if_current, cancel_permission_waiter,
+    pending_permissions_snapshot, register_running_request,
+    register_running_request_with_registration, requests_snapshot, update_request_finished,
+    update_request_finished_if_current, update_request_permission_result, PermissionRegistry,
+    PermissionWaiter, RequestRegistry,
 };
 use room_federation::FederationSupervisor;
 use slack_canvas_fulfillment::{
@@ -2161,7 +2163,7 @@ async fn prompt(
         AgentSessionId(req.session_id.expect("pinned session id")),
     );
 
-    let (request_id, cancel) = register_running_request(
+    let (request_id, cancel, registration) = register_running_request_with_registration(
         &state.requests,
         &mut req,
         "prompt running",
@@ -2169,7 +2171,8 @@ async fn prompt(
     )
     .await;
     // Arm before any further await, including advisory preparation.
-    let mut terminal_guard = LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id);
+    let mut terminal_guard =
+        LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
@@ -2233,7 +2236,7 @@ async fn prompt(
         (StatusCode::OK, run.await)
     };
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
-    record_prompt_result(&state, request_id, &res, None, None).await;
+    record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
     if let Some(session_id) = res.session_id {
         emit_session_changed(&state.agent_events, AgentSessionId(session_id));
@@ -2308,7 +2311,7 @@ async fn create_request(
         AgentSessionId(req.session_id.expect("pinned session id")),
     );
 
-    let (request_id, cancel) = register_running_request(
+    let (request_id, cancel, registration) = register_running_request_with_registration(
         &state.requests,
         &mut req,
         "request accepted; prompt running",
@@ -2316,7 +2319,8 @@ async fn create_request(
     )
     .await;
     // Arm before any further await, including advisory preparation.
-    let terminal_guard = LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id);
+    let terminal_guard =
+        LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
     let session_id = req.session_id;
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
     let permission_mode = resolve_request_permission_mode(req.yolo);
@@ -2357,13 +2361,21 @@ async fn create_request(
             None => task_state.runtime.prompt(req, control).await,
         };
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
-        record_prompt_result(&task_state, request_id, &res, None, None).await;
+        record_prompt_result_for_registration(
+            &task_state,
+            request_id,
+            &res,
+            None,
+            None,
+            registration,
+        )
+        .await;
         terminal_guard.disarm();
         if let Some(session_id) = res.session_id {
             emit_session_changed(&task_state.agent_events, AgentSessionId(session_id));
         }
     });
-    attach_request_handle(&state.requests, request_id, handle).await;
+    attach_request_handle_if_current(&state.requests, request_id, Some(registration), handle).await;
 
     Json(RequestCreateResponse {
         ok: true,
@@ -5743,6 +5755,7 @@ async fn record_prompt_result_with_lifecycle(
     origin: Option<&'static str>,
     agent_finished: Option<(AgentSessionId, AgentTurnEvent)>,
     lifecycle: Option<LifecycleTerminalContext>,
+    registration: Option<Uuid>,
 ) {
     let desired_state = if res.ok {
         RequestState::Completed
@@ -5767,9 +5780,10 @@ async fn record_prompt_result_with_lifecycle(
     // first, then the agent-bus `TurnFinished`. Only the *relative* order of the
     // registry transition and the agent-bus emit changed — they are now atomic
     // rather than registry-first — so legacy clients see the same sequence.
-    let final_state = update_request_finished(
+    let final_state = update_request_finished_if_current(
         &state.requests,
         request_id,
+        registration,
         res.session_id,
         desired_state,
         message,
@@ -5878,7 +5892,28 @@ async fn record_prompt_result(
     origin: Option<&'static str>,
     agent_finished: Option<(AgentSessionId, AgentTurnEvent)>,
 ) {
-    record_prompt_result_with_lifecycle(state, request_id, res, origin, agent_finished, None).await;
+    record_prompt_result_with_lifecycle(state, request_id, res, origin, agent_finished, None, None)
+        .await;
+}
+
+async fn record_prompt_result_for_registration(
+    state: &AppState,
+    request_id: RequestId,
+    res: &ocean_core::PromptResponse,
+    origin: Option<&'static str>,
+    agent_finished: Option<(AgentSessionId, AgentTurnEvent)>,
+    registration: Uuid,
+) {
+    record_prompt_result_with_lifecycle(
+        state,
+        request_id,
+        res,
+        origin,
+        agent_finished,
+        None,
+        Some(registration),
+    )
+    .await;
 }
 
 /// The clear, terminal error a turn carries when its task unwound (panicked) or
@@ -6025,18 +6060,22 @@ const LEGACY_ORPHANED_PROMPT_ERROR: &str = "legacy prompt dropped or panicked be
 /// Registry-only counterpart to `TurnTerminalGuard` for legacy prompt routes.
 /// These routes have no agent turn identity and must not fabricate agent-bus
 /// terminal frames. Arm immediately after registration and move into an async
-/// request's task before its first poll; disarm only after recording the result.
+/// request's task before its first poll. Registration identity fences every
+/// cleanup from a replacement reusing the caller's request ID. Disarm after
+/// checked result recording; a superseded result is intentionally ignored.
 struct LegacyPromptTerminalGuard {
     requests: RequestRegistry,
     request_id: RequestId,
+    registration: Uuid,
     armed: bool,
 }
 
 impl LegacyPromptTerminalGuard {
-    fn arm(requests: RequestRegistry, request_id: RequestId) -> Self {
+    fn arm(requests: RequestRegistry, request_id: RequestId, registration: Uuid) -> Self {
         Self {
             requests,
             request_id,
+            registration,
             armed: true,
         }
     }
@@ -6053,12 +6092,14 @@ impl Drop for LegacyPromptTerminalGuard {
         }
         let requests = self.requests.clone();
         let request_id = self.request_id;
+        let registration = self.registration;
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    update_request_finished(
+                    update_request_finished_if_current(
                         &requests,
                         request_id,
+                        Some(registration),
                         None,
                         RequestState::Errored,
                         LEGACY_ORPHANED_PROMPT_ERROR.to_owned(),
@@ -7494,6 +7535,7 @@ async fn agent_turn_admission(
             Some(ocean_core::EVENT_ORIGIN_AGENT),
             Some((session_id, turn_finished)),
             lifecycle_terminal,
+            None,
         )
         .await;
 
@@ -10233,6 +10275,7 @@ mod tests {
 
     fn status(request_id: RequestId, state: RequestState) -> RequestControl {
         RequestControl {
+            registration: Uuid::new_v4(),
             status: RequestStatus {
                 request_id,
                 session_id: None,
@@ -10274,6 +10317,7 @@ mod tests {
     /// age comparison (`terminal_at()` reads `finished_at` first) is deterministic.
     fn request_control_at(state: RequestState, finished_at: DateTime<Utc>) -> RequestControl {
         RequestControl {
+            registration: Uuid::new_v4(),
             status: RequestStatus {
                 request_id: RequestId::new_v4(),
                 session_id: None,
@@ -11637,6 +11681,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_prompt_terminal_guard_ignores_replaced_registration() {
+        let requests: RequestRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let request_id = RequestId::new_v4();
+        let mut first = control_prompt_request(Some(request_id), Some(SessionId::new_v4()), None);
+        register_running_request(&requests, &mut first, "first", RequestState::Running).await;
+        let guard = LegacyPromptTerminalGuard::arm(
+            requests.clone(),
+            request_id,
+            requests.read().await[&request_id].registration,
+        );
+        let replacement_session = SessionId::new_v4();
+        let mut replacement =
+            control_prompt_request(Some(request_id), Some(replacement_session), None);
+        let (_, replacement_cancel) = register_running_request(
+            &requests,
+            &mut replacement,
+            "replacement",
+            RequestState::Running,
+        )
+        .await;
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let abort = handle.abort_handle();
+        attach_request_handle(&requests, request_id, handle).await;
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&requests) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old guard cleanup must complete");
+        let registry = requests.read().await;
+        let current = &registry[&request_id];
+        assert_eq!(
+            current.status.state,
+            RequestState::Running,
+            "old guard must not terminalize its replacement"
+        );
+        assert_eq!(current.status.session_id, Some(replacement_session));
+        assert_eq!(current.status.message.as_deref(), Some("replacement"));
+        assert!(current.status.finished_at.is_none());
+        assert!(current
+            .handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished()));
+        assert!(!replacement_cancel.is_cancelled());
+        abort.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_terminal_completion_and_attachment_ignore_replacement() {
+        let requests: RequestRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let request_id = RequestId::new_v4();
+        let mut req = control_prompt_request(Some(request_id), Some(SessionId::new_v4()), None);
+        let (_, _, first_registration) = register_running_request_with_registration(
+            &requests,
+            &mut req,
+            "first",
+            RequestState::Running,
+        )
+        .await;
+        let mut guard =
+            LegacyPromptTerminalGuard::arm(requests.clone(), request_id, first_registration);
+        let (_, _, replacement_registration) = register_running_request_with_registration(
+            &requests,
+            &mut req,
+            "replacement",
+            RequestState::Running,
+        )
+        .await;
+        assert_ne!(first_registration, replacement_registration);
+        let replacement = tokio::spawn(std::future::pending::<()>());
+        let replacement_abort = replacement.abort_handle();
+        let replacement_id = replacement.id();
+        attach_request_handle_if_current(
+            &requests,
+            request_id,
+            Some(replacement_registration),
+            replacement,
+        )
+        .await;
+        let obsolete = tokio::spawn(std::future::pending::<()>());
+        let obsolete_abort = obsolete.abort_handle();
+        attach_request_handle_if_current(&requests, request_id, Some(first_registration), obsolete)
+            .await;
+        let result = update_request_finished_if_current(
+            &requests,
+            request_id,
+            Some(first_registration),
+            req.session_id,
+            RequestState::Completed,
+            "old result".into(),
+            |_| panic!("obsolete completion must not emit terminal events"),
+        )
+        .await;
+        assert_eq!(result, None);
+        // The old registration is finished or superseded; disarming must not
+        // require terminalizing the new registration.
+        guard.disarm();
+        drop(guard);
+        let registry = requests.read().await;
+        let current = &registry[&request_id];
+        assert_eq!(current.registration, replacement_registration);
+        assert_eq!(current.status.state, RequestState::Running);
+        assert_eq!(current.status.message.as_deref(), Some("replacement"));
+        assert!(current.status.finished_at.is_none());
+        assert_eq!(current.handle.as_ref().unwrap().id(), replacement_id);
+        assert!(!current.handle.as_ref().unwrap().is_finished());
+        obsolete_abort.abort();
+        replacement_abort.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_terminal_current_completion_preserves_cancellation() {
+        for initial in [RequestState::Running, RequestState::Cancelling] {
+            let requests: RequestRegistry = Arc::new(RwLock::new(HashMap::new()));
+            let request_id = RequestId::new_v4();
+            let mut req = control_prompt_request(Some(request_id), Some(SessionId::new_v4()), None);
+            let (_, _, registration) =
+                register_running_request_with_registration(&requests, &mut req, "current", initial)
+                    .await;
+            let mut guard =
+                LegacyPromptTerminalGuard::arm(requests.clone(), request_id, registration);
+            let expected = if initial == RequestState::Cancelling {
+                RequestState::Cancelled
+            } else {
+                RequestState::Completed
+            };
+            let mut emissions = 0;
+            assert_eq!(
+                update_request_finished_if_current(
+                    &requests,
+                    request_id,
+                    Some(registration),
+                    req.session_id,
+                    RequestState::Completed,
+                    "completed".into(),
+                    |state| {
+                        assert_eq!(state, expected);
+                        emissions += 1;
+                    },
+                )
+                .await,
+                Some(expected)
+            );
+            // A duplicate finalization does not emit again.
+            assert_eq!(
+                update_request_finished_if_current(
+                    &requests,
+                    request_id,
+                    Some(registration),
+                    req.session_id,
+                    RequestState::Errored,
+                    "late".into(),
+                    |_| panic!("terminal registration must not emit twice"),
+                )
+                .await,
+                Some(expected)
+            );
+            guard.disarm();
+            drop(guard);
+            assert_eq!(emissions, 1);
+            let registry = requests.read().await;
+            assert_eq!(registry[&request_id].status.state, expected);
+            assert!(registry[&request_id].status.finished_at.is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_prompt_terminal_guard_settles_panic_and_abort() {
         // Panic during execution, drop after polling (disconnected inline
         // handler), and abort before the async request task is ever polled.
@@ -11646,7 +11859,11 @@ mod tests {
             let mut entry = status(request_id, RequestState::Running);
             entry.status.session_id = Some(session_id);
             let requests = Arc::new(RwLock::new(HashMap::from([(request_id, entry)])));
-            let guard = LegacyPromptTerminalGuard::arm(requests.clone(), request_id);
+            let guard = LegacyPromptTerminalGuard::arm(
+                requests.clone(),
+                request_id,
+                requests.read().await[&request_id].registration,
+            );
             if exit == 1 {
                 let mut handler = Box::pin(async move {
                     let _guard = guard;
@@ -11672,7 +11889,10 @@ mod tests {
             let entry = &registry[&request_id];
             assert_eq!(entry.status.state, RequestState::Errored);
             assert_eq!(entry.status.session_id, Some(session_id));
-            assert_eq!(entry.status.message.as_deref(), Some(LEGACY_ORPHANED_PROMPT_ERROR));
+            assert_eq!(
+                entry.status.message.as_deref(),
+                Some(LEGACY_ORPHANED_PROMPT_ERROR)
+            );
             assert!(entry.status.finished_at.is_some());
             assert!(entry.is_terminal(), "orphan must be GC-eligible");
         }
@@ -11686,7 +11906,11 @@ mod tests {
                 request_id,
                 status(request_id, initial),
             )])));
-            drop(LegacyPromptTerminalGuard::arm(requests.clone(), request_id));
+            drop(LegacyPromptTerminalGuard::arm(
+                requests.clone(),
+                request_id,
+                requests.read().await[&request_id].registration,
+            ));
             // The cleanup owns the only other registry Arc. Await its release
             // even when the entry was already terminal before the guard dropped.
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -11713,7 +11937,11 @@ mod tests {
             request_id,
             status(request_id, RequestState::Running),
         )])));
-        let mut guard = LegacyPromptTerminalGuard::arm(requests.clone(), request_id);
+        let mut guard = LegacyPromptTerminalGuard::arm(
+            requests.clone(),
+            request_id,
+            requests.read().await[&request_id].registration,
+        );
         guard.disarm();
         drop(guard);
         assert_eq!(
@@ -11741,10 +11969,14 @@ mod tests {
                 .split_once(end)
                 .unwrap()
                 .0;
-            let register = section.find("register_running_request(").unwrap();
+            let register = section
+                .find("register_running_request_with_registration(")
+                .unwrap();
             let arm = section.find("LegacyPromptTerminalGuard::arm(").unwrap();
             let prep = section.find("let consult =").unwrap();
-            let record = section.find("record_prompt_result(").unwrap();
+            let record = section
+                .find("record_prompt_result_for_registration(")
+                .unwrap();
             let disarm = section.find("terminal_guard.disarm()").unwrap();
             assert!(register < arm && arm < prep && prep < record && record < disarm);
             if let Some(spawn) = section.find("tokio::spawn(async move") {
@@ -17630,8 +17862,8 @@ mod tests {
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
-        let app =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state.clone());
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
         let bucket = tmp.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&bucket).unwrap();
 
@@ -17719,8 +17951,8 @@ mod tests {
         let mut control = status(request_id, RequestState::Running);
         control.status.session_id = Some(core_sid(id));
         state.requests.write().await.insert(request_id, control);
-        let app =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state.clone());
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
 
         for suffix in ["", "?workspace=/fixture/project"] {
             let (status, raw) = session_config_http_request(
