@@ -24,6 +24,20 @@ pub trait CommandRunner: Send + Sync {
         Box::pin(async { Err("policy inspector is not supported by this runner".into()) })
     }
 
+    /// Independently establish that every required check comes from a trusted
+    /// source and that the pinned push credential cannot forge those checks.
+    /// A green rollup alone is not evidence of either property.
+    fn verify_check_authority<'a>(
+        &'a self,
+        _repo: &'a str,
+        _head: &'a str,
+        _required: &'a BTreeSet<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("required check provenance and push credential authority are unverified".into())
+        })
+    }
+
     /// The implementation must check ancestry and atomically compare the remote base.
     fn push_cas<'a>(
         &'a self,
@@ -327,6 +341,9 @@ impl<R: CommandRunner> GithubGate<R> {
         if let Some(reason) = check_rollup(&required, &pr_data["statusCheckRollup"]) {
             return Ok(GateResult::Waiting(reason));
         }
+        self.runner
+            .verify_check_authority(&self.repo, head, &required)
+            .await?;
         let current = self.runner.run(&args).await?;
         if !current.success {
             return Err("could not recheck PR head".into());
@@ -342,6 +359,9 @@ impl<R: CommandRunner> GithubGate<R> {
             return Ok(GateResult::Waiting(
                 "PR changed during gate evaluation".into(),
             ));
+        }
+        if let Some(reason) = check_rollup(&required, &current["statusCheckRollup"]) {
+            return Ok(GateResult::Waiting(reason));
         }
         // The exact tested object is pushed to the configured base, only if the
         // base is still the one observed and the update is a fast-forward.
@@ -605,7 +625,10 @@ fn check_rollup(required: &BTreeSet<String>, rollup: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
     struct Fake {
         pr: Value,
@@ -614,6 +637,9 @@ mod tests {
         merge_ok: bool,
         inspector_id: u64,
         permission_actor_id: u64,
+        checks_authorized: bool,
+        recheck_rollup: Option<Value>,
+        pr_reads: AtomicUsize,
         commands: Mutex<Vec<Vec<String>>>,
     }
     impl CommandRunner for Fake {
@@ -621,7 +647,15 @@ mod tests {
             Box::pin(async move {
                 self.commands.lock().unwrap().push(args.to_vec());
                 let (success, stdout, stderr) = match args[0].as_str() {
-                    "pr" if args[1] == "view" => (true, self.pr.to_string(), String::new()),
+                    "pr" if args[1] == "view" => {
+                        let mut pr = self.pr.clone();
+                        if self.pr_reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                            if let Some(rollup) = &self.recheck_rollup {
+                                pr["statusCheckRollup"] = rollup.clone();
+                            }
+                        }
+                        (true, pr.to_string(), String::new())
+                    },
                     "pr" if args[1] == "merge" => {
                         (self.merge_ok, String::new(), "head changed".into())
                     }
@@ -677,6 +711,20 @@ mod tests {
                 }
             })
         }
+        fn verify_check_authority<'a>(
+            &'a self,
+            _repo: &'a str,
+            _head: &'a str,
+            _required: &'a BTreeSet<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.checks_authorized {
+                    Ok(())
+                } else {
+                    Err("check authority not verified".into())
+                }
+            })
+        }
         fn push_cas<'a>(
             &'a self,
             repo: &'a str,
@@ -710,6 +758,9 @@ mod tests {
             merge_ok: true,
             inspector_id: 22,
             permission_actor_id: 11,
+            checks_authorized: true,
+            recheck_rollup: None,
+            pr_reads: AtomicUsize::new(0),
             commands: Mutex::new(vec![]),
         }
     }
@@ -879,6 +930,49 @@ mod tests {
                 .iter()
                 .any(|c| c[0] == "cas"));
         }
+    }
+    #[tokio::test]
+    async fn green_without_check_authority_and_regressed_recheck_never_push() {
+        let mut f = fake(green());
+        f.checks_authorized = false;
+        let g = gate(f);
+        assert!(g
+            .try_merge(42, &"a".repeat(40))
+            .await
+            .unwrap_err()
+            .contains("authority"));
+        assert!(!g
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c[0] == "cas"));
+
+        let mut f = fake(green());
+        f.recheck_rollup =
+            Some(json!([{ "name":"build", "status":"COMPLETED", "conclusion":"NEUTRAL" }]));
+        let g = gate(f);
+        assert!(matches!(
+            g.try_merge(42, &"a".repeat(40)).await.unwrap(),
+            GateResult::Waiting(_)
+        ));
+        assert!(!g
+            .runner
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c[0] == "cas"));
+        let runner = GhCommand::new("push".into(), "inspector".into()).unwrap();
+        assert!(runner
+            .verify_check_authority(
+                "owner/repo",
+                &"a".repeat(40),
+                &BTreeSet::from(["build".into()])
+            )
+            .await
+            .is_err());
     }
     #[tokio::test]
     async fn missing_pending_failed_and_absent_required_checks_block_merge() {

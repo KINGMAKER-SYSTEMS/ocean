@@ -3103,3 +3103,13 @@ area: [review]: Definitively unavailable workers
 
 Independent review found that a worker advertising capacity but returning unavailable could repeatedly starve later jobs. Added a five-second per-job cooldown for definitive unavailable results; uncertain running claims are never replayed. Clarified that the offline sandbox fixture's descriptor cleanup is not a production launcher. Validation: 6 dispatch tests and 1 sandbox test passed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:18] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Canary check authority
+area: [review]: Required status provenance
+
+Independent review found that an unbound status context could be forged by a write-capable actor and that check state could change between PR reads. The production GitHub runner now refuses merges without a verifier proving check source and push-credential authority, and the gate rechecks strict success on the second PR read. Validation: 11 focused gate tests passed. Production merging remains disabled until check provenance and strict success at push can be verified.
+_________________________________________________________________________________
