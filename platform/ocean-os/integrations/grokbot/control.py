@@ -246,7 +246,7 @@ class Controller:
             rows = session.get('transcript',[])
             if not isinstance(rows,list): return None
             newest_user = next((r for r in reversed(rows) if isinstance(r,dict) and r.get('role')=='user'),None)
-            if not job.get('prompt_hash') or not newest_user or not isinstance(newest_user.get('text'),str) or hashlib.sha256(newest_user['text'].encode()).hexdigest()!=job['prompt_hash']:
+            if not job.get('prompt_hash') or not newest_user or not isinstance(newest_user.get('text'),str) or hashlib.sha256(newest_user['text'].encode()).hexdigest()!=job['prompt_hash'] or type(newest_user.get('timestamp_ms')) is not int or newest_user['timestamp_ms']<int(job['started']*1000):
                 return None
             for row in reversed(rows):
                 if not isinstance(row,dict): continue
@@ -265,7 +265,7 @@ class Controller:
                 if job['output'] is None and job['session_id']:
                     self.store.update(job['id'],output=self._output(job))
                 return self.public(self.store.job(key))
-            if job['status'] in {'dispatching','unresolved'}:
+            if job['status'] in {'dispatching','unresolved'} and not job['request_id']:
                 return self.public(job)
             rows = self.daemon.request('GET','/v1/requests').get('requests')
             if not isinstance(rows,list) or not all(isinstance(r,dict) for r in rows):
@@ -312,7 +312,7 @@ class Controller:
             if type(timeout) is not int or not 30 <= timeout <= 1800:
                 raise Refused('timeout must be 30 through 1800 seconds')
             for other in self.store.jobs():
-                if other['status'] in ACTIVE and other['status'] not in {'unresolved','dispatching'}:
+                if other['status'] in ACTIVE and (other['status'] not in {'unresolved','dispatching'} or other['request_id']):
                     try: self.refresh(other['id'])
                     except Refused: pass
             active = [j for j in self.store.jobs() if j['status'] in ACTIVE]
@@ -395,6 +395,7 @@ class Controller:
     def permissions(self,key):
         with self.lock:
             job = self.store.job(key)
+            self._scope_session(job)
             rows = self.daemon.request('GET','/v1/permissions').get('permissions')
             if not isinstance(rows,list): raise Refused('invalid permission registry')
             return {'task_id':job['id'],'permissions':[{'permission_id':r.get('permission_id'),'tool':r.get('tool')}
@@ -469,7 +470,7 @@ class Controller:
         while not self.stopped.wait(2):
             with self.lock:
                 for job in self.store.jobs():
-                    if job['status'] not in ACTIVE or job['status'] in {'dispatching','unresolved'}: continue
+                    if job['status'] not in ACTIVE or (job['status'] in {'dispatching','unresolved'} and not job['request_id']): continue
                     try:
                         if time.time()>=job['deadline']: self.cancel(job['id'])
                         else: self.refresh(job['id'])

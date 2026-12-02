@@ -33,7 +33,7 @@ class FakeDaemon:
             sid = body.get('session_id') or str(uuid.uuid4())
             rid = str(uuid.uuid4())
             self.requests.append({'request_id':rid,'session_id':sid,'state':'running'})
-            self.sessions[sid]={'cwd':body['cwd'],'transcript':[{'role':'user','text':body['prompt']}]}
+            self.sessions[sid]={'cwd':body['cwd'],'transcript':[{'role':'user','text':body['prompt'],'timestamp_ms':int(time.time()*1000)}]}
             return {'ok':True,'turn_id':rid,'session_id':sid}
         if path=='/v1/requests': return {'requests':{} if self.malformed_registry else self.requests}
         if path.startswith('/v1/sessions/'):
@@ -241,6 +241,22 @@ class ControlTests(unittest.TestCase):
         with patch.object(self.c.stopped,'wait',side_effect=[False,True]):
             self.c.watchdog()
         self.assertEqual(self.store.job(result['task_id'])['status'],'cancelling')
+
+    def test_ack_persisted_before_receipt_failure_can_be_reobserved(self):
+        import sqlite3
+        from unittest.mock import patch
+        with patch.object(self.store,'finish_operation',side_effect=sqlite3.OperationalError('synthetic disk error')):
+            result=self.start()
+        self.assertEqual(result['status'],'unresolved')
+        self.assertTrue(self.store.job(result['task_id'])['request_id'])
+        self.assertEqual(self.c.refresh(result['task_id'])['status'],'running')
+        self.assertEqual(len(self.daemon.requests),1)
+
+    def test_identical_old_prompt_cannot_supply_failed_new_turn_output(self):
+        result=self.start()
+        self.daemon.sessions[result['session_id']]['transcript']=[{'role':'user','text':'Fix a fixture, not production','timestamp_ms':0},{'role':'assistant','text':'old result'}]
+        self.daemon.requests[0]['state']='errored'
+        self.assertIsNone(self.c.refresh(result['task_id'])['output'])
 
     def test_foreign_followup_output_not_misattributed(self):
         result=self.start()
