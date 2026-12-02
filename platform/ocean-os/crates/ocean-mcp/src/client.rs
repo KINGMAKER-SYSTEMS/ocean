@@ -106,6 +106,7 @@ type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
 /// response slot, so it leaves `ack` empty).
 struct Outgoing {
     line: String,
+    timeout: Duration,
     ack: Option<oneshot::Sender<Result<()>>>,
 }
 
@@ -277,7 +278,15 @@ impl McpClient {
 
         // Hand the line to the I/O task to write. If the channel is closed the
         // I/O task is gone (server exited / transport dropped).
-        if self.outbound.send(Outgoing { line, ack: None }).is_err() {
+        if self
+            .outbound
+            .send(Outgoing {
+                line,
+                timeout: self.request_timeout,
+                ack: None,
+            })
+            .is_err()
+        {
             self.pending.lock().await.remove(&id);
             return Err(anyhow!("MCP request `{method}` failed: connection closed"));
         }
@@ -302,7 +311,7 @@ impl McpClient {
 
     /// Fire a notification (no id, no response expected). Still routed through
     /// the I/O task so it can't interleave with a concurrent request's write;
-    /// awaits the write ack so a transport error still surfaces.
+    /// awaits the write ack (HTTP acknowledges background POST submission).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
         let note = Notification::new(method, params);
         let line = serde_json::to_string(&note)?;
@@ -310,6 +319,7 @@ impl McpClient {
         self.outbound
             .send(Outgoing {
                 line,
+                timeout: self.request_timeout,
                 ack: Some(ack_tx),
             })
             .map_err(|_| anyhow!("MCP notify `{method}` failed: connection closed"))?;
@@ -340,7 +350,7 @@ fn spawn_io_task(
                         let _ = transport.close().await;
                         break;
                     };
-                    let res = transport.send(&out.line).await;
+                    let res = transport.send_with_timeout(&out.line, out.timeout).await;
                     match out.ack {
                         Some(ack) => {
                             let _ = ack.send(res);
