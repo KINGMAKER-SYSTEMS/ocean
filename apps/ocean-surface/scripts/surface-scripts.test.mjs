@@ -9,13 +9,15 @@
 //     (the daemon's AgentSessionCreateRequest has no alias for
 //     `workspace_path`) and must exit when no session id comes back.
 //
-// These scripts are live-network utilities, so this test checks their source
-// statically — the daemon/proxy fixtures they need are not startable here.
+// Source checks cover gauntlet contracts; disposable command shims below execute
+// the real smoke script without live-network or provider traffic.
 //
 // Run:  node scripts/surface-scripts.test.mjs
 
 import assert from 'node:assert';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -27,7 +29,7 @@ const gauntlet = await readFile(
   'utf8',
 );
 
-const args = '"${AUTH_ARGS[@]}"';
+const args = '${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}';
 
 // --- smoke.sh: proxy credentials -------------------------------------------
 
@@ -116,3 +118,83 @@ assert.match(
 );
 
 console.log('ALL PASS: smoke.sh + capture-gauntlet-cli.sh contract (14 assertions)');
+
+// Execute the real script using disposable commands and synthetic credentials.
+const fixture = await mkdtemp(join(tmpdir(), 'ocean-smoke-auth-'));
+try {
+  const bin = join(fixture, 'bin');
+  await mkdir(bin);
+  const record = join(fixture, 'requests.jsonl');
+  const curl = '#!' + process.execPath + '\n' + [
+    "const fs = require('node:fs');",
+    "const args = process.argv.slice(2);",
+    "const url = args.find(arg => arg.startsWith('http://'));",
+    "if (!url || !url.startsWith('http://fixture.invalid/')) process.exit(99);",
+    "fs.appendFileSync(process.env.SMOKE_REQUEST_LOG, JSON.stringify(args) + '\\n');",
+    "const route = new URL(url).pathname;",
+    "switch (route) {",
+    "case '/health': console.log('{\"ok\":true}'); break;",
+    "case '/api/config': console.log('{\"daemon_url\":\"http://fixture.invalid\",\"has_auth\":true}'); break;",
+    "case '/v1/agent/events': fs.writeSync(1, 'data: {\"type\":\"assistant_text_delta\",\"delta\":\"smoke ok\"}\\ndata: {\"type\":\"turn_finished\"}\\n'); fs.writeFileSync(process.env.SMOKE_SSE_READY, 'ready'); break;",
+    "case '/v1/agent/turns': console.log('{\"ok\":true}'); break;",
+    "case '/api/tts': fs.writeFileSync(args[args.indexOf('-o') + 1], Buffer.alloc(601)); process.stdout.write('200'); break;",
+    "case '/api/stt': console.log('{\"ok\":true}'); break;",
+    "default: process.exit(98);",
+    "}",
+  ].join('\n');
+  await writeFile(join(bin, 'curl'), curl, { mode: 0o755 });
+  await writeFile(join(bin, 'mktemp'), '#!' + process.execPath + '\n' +
+    "const fs = require('node:fs'); const p = require('node:path'); console.log(p.join(fs.mkdtempSync(p.join(process.env.SMOKE_FIXTURE_DIR, 'tmp-')), 'artifact'));\n", { mode: 0o755 });
+  // Synchronize on the background fixture's completed write, not wall time.
+  await writeFile(join(bin, 'sleep'), '#!' + process.execPath + '\n' +
+    "const fs = require('node:fs'); const deadline = Date.now() + 5000; while (!fs.existsSync(process.env.SMOKE_SSE_READY)) { if (Date.now() >= deadline) process.exit(1); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }\n",
+    { mode: 0o755 });
+  await writeFile(join(bin, 'ffmpeg'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const cases = [
+    ['unset', {}],
+    ['empty', { OCEAN_SURFACE_USER: '', OCEAN_SURFACE_PASS: '' }],
+    ['user only', { OCEAN_SURFACE_USER: 'fixture user' }],
+    ['password only', { OCEAN_SURFACE_PASS: 'fixture password' }],
+    ['configured', { OCEAN_SURFACE_USER: 'fixture user', OCEAN_SURFACE_PASS: 'fixture : $pass *' }],
+  ];
+  for (const [name, credentials] of cases) {
+    await writeFile(record, '');
+    await rm(join(fixture, 'sse-ready'), { force: true });
+    const result = spawnSync('/bin/bash', [join(here, '..', 'smoke.sh')], {
+      encoding: 'utf8', timeout: 10000,
+      env: {
+        PATH: bin + ':/usr/bin:/bin',
+        HOME: fixture, TMPDIR: fixture, XDG_CONFIG_HOME: fixture,
+        OCEAN_AUTH_FILE: join(fixture, 'unused-auth.json'),
+        OCEAN_CODEX_AUTH_FILE: join(fixture, 'unused-codex-auth.json'),
+        PROXY: 'http://fixture.invalid', DAEMON: 'http://fixture.invalid',
+        SMOKE_REQUEST_LOG: record, SMOKE_FIXTURE_DIR: fixture,
+        SMOKE_SSE_READY: join(fixture, 'sse-ready'), ...credentials,
+      },
+    });
+    assert.equal(result.error, undefined, name + ': smoke process starts');
+    assert.equal(result.status, 0, name + ': ' + result.stdout + '\n' + result.stderr);
+    assert.doesNotMatch(result.stderr, /unbound variable/, name);
+    const calls = (await readFile(record, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(calls.length, 6, name + ': all expected requests execute');
+    for (const route of ['/health', '/api/config', '/api/tts', '/api/stt']) {
+      const matching = calls.filter(args => args.includes('http://fixture.invalid' + route));
+      assert.equal(matching.length, 1, name + ': ' + route + ' runs once');
+      const args = matching[0], authIndex = args.indexOf('-u');
+      if (name === 'configured') {
+        assert.ok(authIndex >= 0, route + ': credentials present');
+        assert.equal(args[authIndex + 1], credentials.OCEAN_SURFACE_USER + ':' + credentials.OCEAN_SURFACE_PASS,
+          route + ': credential whitespace and metacharacters stay in one argument');
+      } else {
+        assert.equal(authIndex, -1, name + ': ' + route + ' has no partial auth');
+        assert.ok(!args.includes(''), name + ': no empty optional argument');
+      }
+    }
+    for (const args of calls.filter(args => args.some(arg => arg.startsWith('http://fixture.invalid/v1/')))) {
+      assert.ok(!args.includes('-u'), name + ': proxy credentials never sent to daemon');
+    }
+  }
+  console.log('PASS: actual smoke script, five synthetic credential configurations');
+} finally {
+  await rm(fixture, { recursive: true, force: true });
+}
