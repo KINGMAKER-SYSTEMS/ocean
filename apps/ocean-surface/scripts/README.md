@@ -44,6 +44,9 @@ and [`run-tauri.sh`](../run-tauri.sh).
   and cleanup using mocked Tauri APIs.
 - [`sw-wasm-magic.test.mjs`](sw-wasm-magic.test.mjs) —
   `node scripts/sw-wasm-magic.test.mjs` tests service-worker WASM integrity checks.
+- [`surface-scripts.test.mjs`](surface-scripts.test.mjs) —
+  `node scripts/surface-scripts.test.mjs` checks smoke/gauntlet contracts and
+  rustup-proxy PATH precedence in build/deploy scripts and the launchd template.
 - [`surface-auto-deploy.test.mjs`](surface-auto-deploy.test.mjs) —
   `node scripts/surface-auto-deploy.test.mjs` tests deployment and installer
   contracts with temporary Git fixtures and fixture build tools.
