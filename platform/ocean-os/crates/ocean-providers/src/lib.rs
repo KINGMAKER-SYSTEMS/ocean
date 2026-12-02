@@ -871,6 +871,8 @@ pub fn known_models() -> Vec<KnownModel> {
     };
     vec![
         // Safe local CLI discovery; no inference/entitlement claim.
+        m("grok-4.7", "grok", "Grok 4.7 (CLI)"),
+        m("grok-4.7-build-fast", "grok", "Grok 4.7 Build Fast (CLI)"),
         m("grok-4.6", "grok", "Grok 4.6 (CLI)"),
         m("grok-4.5", "grok", "Grok 4.5 (CLI)"),
         m("auto", "cursor", "Cursor (CLI default)"),
@@ -987,7 +989,10 @@ pub struct ReadyModel {
 /// sends no effort parameter gets an empty list, which clients render as no
 /// effort control. `off` appears only where the encoder can turn thinking off.
 pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
-    if matches!(id, "auto" | "grok-4.6" | "grok-4.5") {
+    if matches!(
+        id,
+        "auto" | "grok-4.7" | "grok-4.7-build-fast" | "grok-4.6" | "grok-4.5"
+    ) {
         return &[];
     }
     if matches!(
@@ -1115,7 +1120,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
                 .iter()
                 .map(|s| (*s).into())
                 .collect(),
-            aliases: if model.provider == "grok" && model.id == "grok-4.6" {
+            aliases: if model.provider == "grok" && model.id == "grok-4.7" {
                 vec!["grok".into(), "grok-auto".into(), model.id.clone()]
             } else if model.provider == "cursor" {
                 vec!["cursor".into(), "cursor-auto".into(), model.id.clone()]
@@ -1757,7 +1762,21 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             1_000_000,
             8_192,
         )),
-        "grok" | "grok-auto" | "grok-4.6" => Ok(model_selection(
+        "grok" | "grok-auto" | "grok-4.7" => Ok(model_selection(
+            ProviderId::Grok,
+            "grok-4.7",
+            "native-cli://grok",
+            200_000,
+            16_384,
+        )),
+        "grok-4.7-build-fast" => Ok(model_selection(
+            ProviderId::Grok,
+            "grok-4.7-build-fast",
+            "native-cli://grok",
+            200_000,
+            16_384,
+        )),
+        "grok-4.6" => Ok(model_selection(
             ProviderId::Grok,
             "grok-4.6",
             "native-cli://grok",
@@ -3165,6 +3184,8 @@ mod tests {
         // arm is added to resolve_model_selection, add it here AND to
         // known_models() — this test is the tripwire that forces that.
         let routable_production_ids = [
+            "grok-4.7",
+            "grok-4.7-build-fast",
             "grok-4.6",
             "grok-4.5",
             "auto", // native CLI routes
@@ -3923,7 +3944,13 @@ mod tests {
     #[test]
     fn native_cli_models_route_without_ocean_credentials() {
         for (spec, provider, model) in [
-            ("grok", ProviderId::Grok, "grok-4.6"),
+            ("grok", ProviderId::Grok, "grok-4.7"),
+            (
+                "grok/grok-4.7-build-fast",
+                ProviderId::Grok,
+                "grok-4.7-build-fast",
+            ),
+            ("grok/grok-4.6", ProviderId::Grok, "grok-4.6"),
             ("grok/grok-4.5", ProviderId::Grok, "grok-4.5"),
             ("cursor", ProviderId::Cursor, "auto"),
             ("cursor/auto", ProviderId::Cursor, "auto"),
@@ -3942,10 +3969,16 @@ mod tests {
     #[test]
     fn native_cli_catalog_is_qualified_and_model_accurate() {
         let routes = model_routes();
-        for id in ["grok/grok-4.6", "grok/grok-4.5", "cursor/auto"] {
+        for id in [
+            "grok/grok-4.7",
+            "grok/grok-4.7-build-fast",
+            "grok/grok-4.6",
+            "grok/grok-4.5",
+            "cursor/auto",
+        ] {
             assert!(routes.iter().any(|route| route.id == id), "missing {id}");
         }
-        assert_eq!(catalog_model("grok").unwrap().id, "grok-4.6");
+        assert_eq!(catalog_model("grok").unwrap().id, "grok-4.7");
         assert_eq!(catalog_model("cursor").unwrap().id, "auto");
         let models = known_models();
         assert!(models.iter().any(|m| m.provider == "grok"));

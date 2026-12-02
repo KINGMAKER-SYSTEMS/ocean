@@ -57,7 +57,6 @@ fn args(provider: &str, model: &str, cwd: &Path, prompt: &str) -> Result<Vec<Str
         "grok" => [
             "--output-format",
             "streaming-json",
-            "--include-partial-messages",
             "--cwd",
             cwd,
             "--always-approve",
@@ -99,6 +98,12 @@ struct Parser {
     partial: bool,
     cursor: bool,
     tools: std::collections::BTreeMap<String, String>,
+    /// Authoritative final text when the CLI's terminal summary disagrees with
+    /// the streamed chunks (e.g. a cursor snapshot after partial deltas).
+    final_text: Option<String>,
+    /// A native tool ran since the last text chunk; the next text starts a new
+    /// paragraph instead of gluing onto the pre-tool preamble.
+    after_tool: bool,
     done: bool,
     usage: Usage,
 }
@@ -129,6 +134,26 @@ impl Parser {
             });
         }
         Ok(())
+    }
+    fn read_usage(&mut self, usage: &Value) {
+        let n = |k: &str, alt: &str| usage[k].as_u64().or(usage[alt].as_u64()).unwrap_or(0);
+        self.usage.input = n("input_tokens", "inputTokens");
+        self.usage.output = n("output_tokens", "outputTokens");
+        self.usage.cache_read = n("cache_read_input_tokens", "cacheReadTokens");
+        self.usage.cache_write = n("cache_creation_input_tokens", "cacheWriteTokens");
+        self.usage.reasoning = n("reasoning_tokens", "reasoningTokens");
+        self.usage.total_tokens = match n("total_tokens", "totalTokens") {
+            0 => {
+                self.usage.input
+                    + self.usage.output
+                    + self.usage.cache_read
+                    + self.usage.cache_write
+            }
+            t => t,
+        };
+    }
+    fn final_text(&self) -> String {
+        self.final_text.clone().unwrap_or_else(|| self.text.clone())
     }
     fn line(&mut self, line: &str) -> Result<Vec<AssistantMessageEvent>> {
         let v: Value = serde_json::from_str(line)
@@ -175,6 +200,62 @@ impl Parser {
                     }
                 }
             }
+            // Grok Build streaming-json (verified live against grok 1.0.97):
+            // {"type":"text","data":".."} chunks, {"type":"thought",..} reasoning,
+            // {"type":"tool_call","toolCallId",..,"toolName","rawInput"},
+            // {"type":"tool_call_update","toolCallId","status":"completed"|"failed"|null},
+            // per-round {"type":"usage"}, then {"type":"end","stopReason","sessionId","usage"}.
+            "text" if v["data"].is_string() => {
+                let data = v["data"].as_str().unwrap_or("");
+                if std::mem::take(&mut self.after_tool)
+                    && !data.is_empty()
+                    && !self.text.is_empty()
+                    && !self.text.ends_with('\n')
+                {
+                    self.text("\n\n", &mut out)?;
+                }
+                self.text(data, &mut out)?;
+            }
+            "thought" | "usage" | "available_commands" => {}
+            "tool_call" if v["toolCallId"].is_string() => {
+                self.after_tool = true;
+                let id = v["toolCallId"].as_str().unwrap_or("native").to_owned();
+                let name = v["toolName"]
+                    .as_str()
+                    .or(v["title"].as_str())
+                    .unwrap_or("tool")
+                    .to_owned();
+                if self.tools.insert(id.clone(), name.clone()).is_none() {
+                    out.push(AssistantMessageEvent::NativeToolStart {
+                        id,
+                        name,
+                        arguments: v["rawInput"].clone(),
+                    });
+                }
+            }
+            "tool_call_update" => {
+                let status = v["status"].as_str().unwrap_or("");
+                if matches!(status, "completed" | "failed" | "error" | "cancelled") {
+                    let id = v["toolCallId"].as_str().unwrap_or("").to_owned();
+                    if let Some(name) = self.tools.remove(&id) {
+                        out.push(AssistantMessageEvent::NativeToolEnd {
+                            id,
+                            name,
+                            is_error: status != "completed",
+                        });
+                    }
+                }
+            }
+            "end" => {
+                let stop = v["stopReason"].as_str().unwrap_or("end_turn");
+                if matches!(stop, "error" | "refusal") {
+                    return Err(Error::Other(
+                        "native CLI turn failed (check CLI login/status)".into(),
+                    ));
+                }
+                self.read_usage(&v["usage"]);
+                self.done = true;
+            }
             "tool_call" => {
                 let id = v["call_id"]
                     .as_str()
@@ -202,7 +283,13 @@ impl Parser {
                     out.push(AssistantMessageEvent::NativeToolEnd {
                         id,
                         name,
-                        is_error: v["is_error"].as_bool().unwrap_or(false),
+                        is_error: v["is_error"].as_bool().unwrap_or(false)
+                            || call
+                                .as_object()
+                                .and_then(|o| o.values().next())
+                                .is_some_and(|c| {
+                                    !c.pointer("/result/error").unwrap_or(&Value::Null).is_null()
+                                }),
                     });
                 }
             }
@@ -217,15 +304,15 @@ impl Parser {
                         "native CLI turn failed (check CLI login/status)".into(),
                     ));
                 }
+                let result = v["result"].as_str().unwrap_or("");
                 if self.text.is_empty() {
-                    self.text(v["result"].as_str().unwrap_or(""), &mut out)?;
+                    self.text(result, &mut out)?;
+                } else if !result.is_empty() && result.trim() != self.text.trim() {
+                    // Streamed chunks and the terminal summary disagree (snapshot
+                    // repeats or missed deltas): keep the CLI's summary as final.
+                    self.final_text = Some(result.to_owned());
                 }
-                let usage = &v["usage"];
-                self.usage.input = usage["input_tokens"].as_u64().unwrap_or(0);
-                self.usage.output = usage["output_tokens"].as_u64().unwrap_or(0);
-                self.usage.cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-                self.usage.cache_write = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                self.usage.total_tokens = usage["total_tokens"].as_u64().unwrap_or(0);
+                self.read_usage(&v["usage"]);
                 self.done = true;
             }
             "error" => {
@@ -280,7 +367,11 @@ pub async fn stream(
         "instruction": "Continue this Ocean conversation. Use your native tools as needed."
     }))?;
     // NamedTempFile is create-new, mode 0600, and removes its owned file on drop.
-    let mut prompt_file = tempfile::NamedTempFile::new()?;
+    // grok parses `*.json` prompt files as ACP content blocks; force plain text.
+    let mut prompt_file = tempfile::Builder::new()
+        .prefix("ocean-native-")
+        .suffix(".txt")
+        .tempfile()?;
     if model.provider == "grok" {
         use std::io::Write;
         prompt_file.write_all(prompt.as_bytes())?;
@@ -356,7 +447,7 @@ pub async fn stream(
         if !status.success() { Err(Error::Other("native CLI exited unsuccessfully (check CLI login/status)".into()))?; }
         if !parser.done { Err(Error::InvalidResponse("native CLI ended without a result".into()))?; }
         yield AssistantMessageEvent::NativeToolEnd { id: "native-cli".into(), name: "delegation".into(), is_error: false };
-        let message = AssistantMessage { content: vec![Content::text(parser.text)], api: model.api,
+        let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
             provider: model.provider, model: model.id, usage: parser.usage, stop_reason: StopReason::Stop,
             error_message: None, timestamp: now_ms() };
         yield AssistantMessageEvent::Done { reason: StopReason::Stop, message };
@@ -387,18 +478,144 @@ mod tests {
             assert!(a.windows(2).any(|a| a == ["--model", "test-model"]));
         }
     }
+    /// Real `grok -p .. --output-format streaming-json --always-approve` output
+    /// (grok 1.0.97, grok-4.7-build) for a list_dir + read_file turn.
+    const GROK_FIXTURE: &str = include_str!("../../tests/fixtures/grok_streaming_json.jsonl");
+
     #[test]
-    fn grok_partial_and_snapshot_are_not_duplicated() {
+    fn grok_real_stream_yields_text_tools_and_usage() {
         let mut p = Parser::default();
-        p.line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}}"#).unwrap();
+        let mut events = vec![];
+        for line in GROK_FIXTURE.lines().filter(|l| !l.trim().is_empty()) {
+            events.extend(p.line(line).unwrap());
+        }
+        assert!(p.done, "grok `end` event must complete the turn");
+        assert_eq!(
+            p.final_text(),
+            "I'll list the directory and read `a.txt`.\n\nhello"
+        );
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AssistantMessageEvent::NativeToolStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, ["list_dir", "read_file"]);
+        let ends = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    AssistantMessageEvent::NativeToolEnd {
+                        is_error: false,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            ends, 2,
+            "each tool closes exactly once on its completed update"
+        );
+        assert!(p.tools.is_empty());
+        assert_eq!(p.usage.input, 28652);
+        assert_eq!(p.usage.output, 399);
+        assert_eq!(p.usage.cache_read, 31488);
+        assert_eq!(p.usage.reasoning, 326);
+        assert_eq!(p.usage.total_tokens, 60539);
+    }
+
+    #[test]
+    fn grok_thoughts_are_not_assistant_text() {
+        let mut p = Parser::default();
         assert!(p
-            .line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#)
+            .line(r#"{"type":"thought","data":"private reasoning"}"#)
             .unwrap()
             .is_empty());
-        p.line(r#"{"type":"result","result":"hello","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}"#).unwrap();
-        assert_eq!(p.text, "hello");
-        assert!(p.done);
-        assert_eq!(p.usage.total_tokens, 12);
+        p.line(r#"{"type":"text","data":"OK"}"#).unwrap();
+        p.line(r#"{"type":"end","stopReason":"end_turn","sessionId":"s","usage":{"input_tokens":3,"output_tokens":1}}"#).unwrap();
+        assert_eq!(p.final_text(), "OK");
+        assert_eq!(p.usage.total_tokens, 4);
+    }
+
+    #[test]
+    fn grok_failed_tool_update_is_an_error_end() {
+        let mut p = Parser::default();
+        p.line(r#"{"type":"tool_call","toolCallId":"c1","toolName":"run_terminal_command","rawInput":{"command":"false"},"status":"pending"}"#).unwrap();
+        let end = p
+            .line(r#"{"type":"tool_call_update","toolCallId":"c1","status":"failed"}"#)
+            .unwrap();
+        assert!(matches!(
+            &end[0],
+            AssistantMessageEvent::NativeToolEnd { is_error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn grok_error_event_does_not_echo_provider_body() {
+        let e = Parser::default()
+            .line(r#"{"type":"error","message":"Couldn't set model 'synthetic-secret'","cwd":"/tmp"}"#)
+            .unwrap_err();
+        assert!(!e.to_string().contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn grok_prompt_file_is_plain_text_and_flags_are_real() {
+        let a = args(
+            "grok",
+            "grok-4.7",
+            Path::new("/tmp"),
+            "/tmp/ocean-native-x.txt",
+        )
+        .unwrap();
+        assert!(!a.contains(&"--include-partial-messages".into()));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["--output-format", "streaming-json"]));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["--prompt-file", "/tmp/ocean-native-x.txt"]));
+    }
+
+    #[test]
+    fn cursor_snapshot_after_deltas_prefers_terminal_result() {
+        let mut p = Parser {
+            cursor: true,
+            ..Default::default()
+        };
+        for text in ["hel", "lo", "hello"] {
+            p.line(&serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":text}]}}).to_string()).unwrap();
+        }
+        p.line(r#"{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"x"}"#).unwrap();
+        assert_eq!(p.final_text(), "hello");
+    }
+
+    #[test]
+    fn cursor_tool_result_error_marks_end_as_error() {
+        let mut p = Parser {
+            cursor: true,
+            ..Default::default()
+        };
+        let end = p.line(r#"{"type":"tool_call","subtype":"completed","call_id":"1","tool_call":{"shellToolCall":{"args":{},"result":{"error":{"message":"x"}}}}}"#).unwrap();
+        assert!(matches!(
+            &end[0],
+            AssistantMessageEvent::NativeToolEnd { is_error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn cursor_init_and_user_lines_are_ignored() {
+        let mut p = Parser {
+            cursor: true,
+            ..Default::default()
+        };
+        assert!(p
+            .line(r#"{"type":"system","subtype":"init","session_id":"x","model":"auto"}"#)
+            .unwrap()
+            .is_empty());
+        assert!(p.line(r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#).unwrap().is_empty());
+        assert!(p.text.is_empty());
     }
     #[test]
     fn cursor_tool_activity_is_observational() {

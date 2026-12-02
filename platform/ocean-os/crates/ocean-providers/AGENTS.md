@@ -33,7 +33,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Ocean credential. Discover `grok` / `cursor-agent` on PATH, then selected-home
   `.local/bin`. Readiness may run only bounded, output-capped `grok models` or
   `cursor-agent status`; never read their credential files or send a prompt.
-  Grok's verified catalog is `grok-4.6` (default) and `grok-4.5`; Cursor uses
+  Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
+  `grok-4.6` and `grok-4.5`; Cursor uses
   its CLI-owned `auto` model until its safe status surface reports model ids.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
