@@ -65,8 +65,15 @@ impl Diagnostic {
 
 type ResponseSlot = oneshot::Sender<std::result::Result<Value, String>>;
 type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
-/// path → (doc version at publish time if known, diagnostics)
-type DiagStore = Arc<Mutex<HashMap<PathBuf, Vec<Diagnostic>>>>;
+/// Keep the last publish for timeout fallback, but invalidate its freshness
+/// before each document sync.
+#[derive(Default)]
+struct PublishedDiagnostics {
+    diagnostics: Vec<Diagnostic>,
+    fresh_since_sync: bool,
+}
+
+type DiagStore = Arc<Mutex<HashMap<PathBuf, PublishedDiagnostics>>>;
 
 /// Server busy-ness derived from `$/progress` begin/end notifications. Real
 /// servers (rust-analyzer especially) answer `null` to queries that arrive
@@ -277,6 +284,13 @@ impl LspClient {
             .with_context(|| format!("read {}", path.display()))?;
         let mut docs = self.open_docs.lock().unwrap_or_else(|p| p.into_inner());
         let uri = uri_for(path);
+        // Hold the store lock through queueing the sync so a fast publish cannot
+        // race with invalidation. Keep the old value only as a timeout fallback.
+        let mut store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+        store
+            .entry(path.to_path_buf())
+            .or_default()
+            .fresh_since_sync = false;
         match docs.get_mut(&path.to_path_buf()) {
             None => {
                 docs.insert(path.to_path_buf(), 1);
@@ -363,27 +377,29 @@ impl LspClient {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(path)
-            .cloned()
+            .map(|entry| entry.diagnostics.clone())
             .unwrap_or_default()
     }
 
-    /// Wait up to `wait` for a diagnostics publish for `path`, then return
-    /// whatever is known. Never errors — no publish within the window just
-    /// means "no (new) diagnostics yet", which is itself an answer.
+    /// Wait up to `wait` for a publish since the latest document sync for
+    /// `path`. Only on timeout fall back to the last cached diagnostics.
     pub async fn wait_for_diagnostics(&self, path: &Path, wait: Duration) -> Vec<Diagnostic> {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let notified = self.diag_notify.notified();
+            tokio::pin!(notified);
+            // Register before checking the store: notify_waiters does not save
+            // a permit for a future that has not yet been polled or enabled.
+            notified.as_mut().enable();
             {
                 let store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
-                if store.contains_key(path) {
-                    return store.get(path).cloned().unwrap_or_default();
+                if let Some(entry) = store.get(path) {
+                    if entry.fresh_since_sync {
+                        return entry.diagnostics.clone();
+                    }
                 }
             }
-            if timeout(deadline - tokio::time::Instant::now(), notified)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return self.diagnostics_for(path);
             }
         }
@@ -468,7 +484,13 @@ fn route_incoming(
             diagnostics
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(path, diags);
+                .insert(
+                    path,
+                    PublishedDiagnostics {
+                        diagnostics: diags,
+                        fresh_since_sync: true,
+                    },
+                );
             diag_notify.notify_waiters();
         }
         // rust-analyzer's direct readiness signal (requires the
