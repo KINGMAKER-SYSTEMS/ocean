@@ -117,6 +117,11 @@ transcripts by session id.
   its historical relative `.ocean-rs` fallback.
 - `AgentRuntime::config_dir()` is the read-only daemon authority captured at construction; daemon-owned adapters must use it instead of re-reading process-global config environment during requests.
 - Do not add new instruction sources without tests proving ancestor/nested cwd behavior.
+- Project index mutations in `src/project.rs` hold the stable
+  `.projects.json.lock` file lock across fresh read, mutation and durable
+  publication. Independently opened handles serialize both threads and processes;
+  never unlink the lock file. Publish through unique create-new temp siblings,
+  and keep lock-free readers on complete atomic snapshots.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
@@ -322,6 +327,8 @@ transcripts by session id.
   distinction, symlink and legacy layouts, and duplicate selection/preservation.
 - `cargo test -p ocean-agent save_preserves_success_when_duplicate_discovery_fails --locked`
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
+- `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
+  mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test -p ocean-agent project_prompt_loads_ocean_agents_md_from_ancestor`
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes
