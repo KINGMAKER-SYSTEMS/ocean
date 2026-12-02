@@ -1098,13 +1098,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
+    let shutdown = CancellationToken::new();
     let agent_event_bus = AgentEventBus::new(1024);
     let observatory_boot_id = Uuid::new_v4().to_string();
     let observatory_auth =
         observatory_auth::ObservatoryAuthState::load(&config_dir, observatory_boot_id.clone())
             .context("initializing Observatory authentication")?;
     let observatory_services =
-        observatory::ObservatoryServices::load(&config_dir, observatory_boot_id);
+        observatory::ObservatoryServices::load(&config_dir, observatory_boot_id, shutdown.clone());
     let observatory_adapter = Arc::new(observatory_adapter::ObservatoryAdapter::new(
         observatory_services.observatory_id().to_owned(),
         observatory_services.daemon_instance_id().to_owned(),
@@ -1152,7 +1153,6 @@ async fn main() -> anyhow::Result<()> {
     let room_wakes = RoomWakeBus::default();
     let room_access_wakes = RoomAccessWakeBus::default();
     let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
-    let shutdown = CancellationToken::new();
 
     // Observatory retention (G3): the Gate 0 7-day / 1-GiB bounds were dead
     // code with no production caller. Run a pass shortly after boot and then
@@ -1928,8 +1928,8 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// once shutdown has begun the stream reports `Poll::Ready(None)` (completed)
 /// and stops yielding, regardless of the inner stream still being live.
 ///
-/// Why this exists: the two live SSE rails (`/v1/events`, `/v1/agent/events`)
-/// run over a `BroadcastStream` that never completes on its own, so their HTTP
+/// Why this exists: live SSE rails (events, room events, Observatory, and
+/// browser screencast) do not complete on their own, so their HTTP
 /// connections stay open forever. While such a connection is open,
 /// `axum::serve(...).with_graceful_shutdown(...)` blocks indefinitely waiting
 /// for it to close, and the in-flight turn drain (`drain_request_tasks`) never
@@ -13278,8 +13278,8 @@ mod tests {
 
     /// OCEAN-300 end-to-end: prove the LIVE INCIDENT is fixed against real axum.
     /// A real `axum::serve(...).with_graceful_shutdown(...)` over a real socket,
-    /// with a real client holding the `/v1/agent/events` SSE connection OPEN,
-    /// must still complete graceful shutdown the moment the shutdown token fires.
+    /// with real clients holding event, Observatory, and browser SSE connections
+    /// OPEN, must still complete graceful shutdown when the shutdown token fires.
     /// Before the fix, the never-ending broadcast stream kept the connection (and
     /// thus `serve`) alive forever; `serve().await` would never return. We assert
     /// it returns within a tight bound after cancelling the token.
@@ -13294,11 +13294,33 @@ mod tests {
         };
         let shutdown = state.shutdown.clone();
 
-        // A minimal router carrying the two REAL infinite SSE handlers, wired to
-        // a real AppState — the same handlers `main` mounts at these paths.
+        // Mount all affected real handlers, including an authenticated Observatory
+        // tail backed by a disposable durable store. The browser route resolves
+        // to the stub or legacy implementation according to the build feature.
+        let observatory_dir = tempfile::tempdir().expect("observatory tempdir");
+        let observatory_auth = observatory_auth::ObservatoryAuthState::load(
+            observatory_dir.path(),
+            "shutdown-test".to_owned(),
+        )
+        .expect("observatory auth");
+        let observer_token =
+            std::fs::read_to_string(observatory_dir.path().join("observatory-token"))
+                .expect("observer token");
+        let observatory_services = observatory::ObservatoryServices::load(
+            observatory_dir.path(),
+            "shutdown-test".to_owned(),
+            shutdown.clone(),
+        );
         let app = Router::new()
             .route("/v1/agent/events", get(agent_events))
             .route("/v1/events", get(events))
+            .route("/v1/observatory/events", get(observatory::events))
+            .route(
+                "/v1/browser/screencast",
+                get(browser_stream::screencast_stream),
+            )
+            .layer(axum::Extension(observatory_auth))
+            .layer(axum::Extension(observatory_services))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -13319,42 +13341,56 @@ mod tests {
                 .await
         });
 
-        // Open a real client connection and start the never-ending SSE stream.
-        let mut sock = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("client connect");
-        let req = format!(
-            "GET /v1/agent/events?all=1 HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
-        );
-        {
-            use tokio::io::AsyncWriteExt;
-            sock.write_all(req.as_bytes()).await.expect("write request");
-            sock.flush().await.expect("flush");
-        }
-
-        // Read until we have the response head — proves the SSE connection is
-        // open and the handler is streaming (the connection axum must now drain).
-        {
-            use tokio::io::AsyncReadExt;
-            let mut buf = [0u8; 1024];
-            let mut seen = Vec::new();
-            loop {
-                let read =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
-                        .await
-                        .expect("timed out reading SSE response head")
-                        .expect("read SSE response");
-                assert!(read > 0, "server closed before sending response head");
-                seen.extend_from_slice(&buf[..read]);
-                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break; // got status line + headers
-                }
-            }
-            let head = String::from_utf8_lossy(&seen);
-            assert!(
-                head.starts_with("HTTP/1.1 200"),
-                "expected 200 SSE response, got: {head:?}"
+        // Keep every connection alive across shutdown, not just the last one.
+        let mut sockets = Vec::new();
+        for path in [
+            "/v1/agent/events?all=1",
+            "/v1/events",
+            "/v1/observatory/events",
+            "/v1/browser/screencast",
+        ] {
+            let mut sock = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("client connect");
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\
+                 Accept: text/event-stream\r\nAuthorization: Bearer {}\r\n\r\n",
+                observer_token.trim()
             );
+            {
+                use tokio::io::AsyncWriteExt;
+                sock.write_all(req.as_bytes()).await.expect("write request");
+                sock.flush().await.expect("flush");
+            }
+
+            // Read until we have the response head — proves the SSE connection is
+            // open and the handler is streaming (the connection axum must now drain).
+            {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 1024];
+                let mut seen = Vec::new();
+                loop {
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sock.read(&mut buf),
+                    )
+                    .await
+                    .expect("timed out reading SSE response head")
+                    .expect("read SSE response");
+                    assert!(read > 0, "server closed before sending response head");
+                    seen.extend_from_slice(&buf[..read]);
+                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break; // got status line + headers
+                    }
+                }
+                let head = String::from_utf8_lossy(&seen);
+                assert!(
+                    head.starts_with("HTTP/1.1 200"),
+                    "expected 200 SSE response for {path}, got: {head:?}"
+                );
+            }
+
+            sockets.push(sock);
         }
 
         // The connection is open and held by our client. Fire shutdown. With the
@@ -13373,7 +13409,7 @@ mod tests {
 
         // Keep the client socket alive until after shutdown so the connection was
         // genuinely open across the drain (not closed early by a dropped client).
-        drop(sock);
+        drop(sockets);
     }
 
     // ---- OCEAN-301: shutdown watchdog + second-signal force-exit -------------
