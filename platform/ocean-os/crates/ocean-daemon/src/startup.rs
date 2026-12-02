@@ -34,6 +34,7 @@ use ocean_longhouse::LonghouseMode;
 const DEFAULT_BIND: &str = "127.0.0.1:4780";
 
 /// Validated startup configuration resolved by [`validate_startup_config`].
+#[derive(Debug)]
 pub struct StartupConfig {
     /// The exact address the daemon binds: `OCEAN_BIND` trimmed and parsed,
     /// defaulting to the loopback when unset/empty. `main` listens on this
@@ -552,11 +553,9 @@ pub fn probe_launchd_job(label: &str) -> LaunchdJob {
 mod tests {
     use super::*;
 
-    // The process environment is global, so these tests must not run
-    // concurrently against overlapping vars. A shared mutex serializes them and
-    // each test clears the vars it touches on the way in and out.
-    use std::sync::Mutex;
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    // Share the daemon-wide environment lock with route and configuration tests.
+    // Capture restoration after the guard so every original value is restored
+    // before another test can acquire the process environment.
 
     /// All env vars the validator inspects — cleared before each test so a stray
     /// value from the real environment (or a previous test) can't leak in.
@@ -593,7 +592,7 @@ mod tests {
 
     #[test]
     fn allowed_hosts_accepts_urls_and_host_ports_but_fails_boot_on_garbage() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var(
@@ -616,16 +615,19 @@ mod tests {
 
     #[test]
     fn empty_env_boots_clean() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
-        // No optional feature configured → must still validate Ok.
-        assert!(validate_startup_config().is_ok());
+        // No optional feature configured → default to the loopback listener.
+        let config = validate_startup_config().unwrap();
+        assert_eq!(config.bind, "127.0.0.1:4780".parse::<SocketAddr>().unwrap());
         clear_all();
     }
 
     #[test]
     fn malformed_retry_max_attempts_is_fatal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_RETRY_MAX_ATTEMPTS", "lots");
         let err = validate_startup_config().unwrap_err().to_string();
@@ -635,7 +637,8 @@ mod tests {
 
     #[test]
     fn non_e164_caller_number_is_fatal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_CALL_CALLER_NUMBER", "not-a-number");
         let err = validate_startup_config().unwrap_err().to_string();
@@ -645,7 +648,8 @@ mod tests {
 
     #[test]
     fn valid_e164_caller_number_is_ok() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_CALL_CALLER_NUMBER", "+17035081859");
         // Caller number alone is a partial-telephony WARN, never a hard error.
@@ -655,7 +659,8 @@ mod tests {
 
     #[test]
     fn bad_livekit_url_is_fatal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("LIVEKIT_URL", "ftp://nope");
         let err = validate_startup_config().unwrap_err().to_string();
@@ -665,7 +670,8 @@ mod tests {
 
     #[test]
     fn wss_livekit_url_is_ok() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("LIVEKIT_URL", "wss://my-project.livekit.cloud");
         assert!(validate_startup_config().is_ok());
@@ -674,7 +680,8 @@ mod tests {
 
     #[test]
     fn bad_bind_is_fatal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_BIND", "not-a-socket");
         let err = validate_startup_config().unwrap_err().to_string();
@@ -684,7 +691,7 @@ mod tests {
 
     #[test]
     fn empty_bind_resolves_to_default_and_boots() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         // Set-but-empty (common in service templates) previously passed
@@ -694,58 +701,64 @@ mod tests {
         let config = validate_startup_config().expect("empty OCEAN_BIND boots");
         assert_eq!(
             config.bind,
-            DEFAULT_BIND.parse::<SocketAddr>().expect("default is valid")
+            DEFAULT_BIND
+                .parse::<SocketAddr>()
+                .expect("default is valid")
         );
         clear_all();
     }
 
     #[test]
     fn whitespace_bind_resolves_to_default_and_boots() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
-        env::set_var("OCEAN_BIND", "   ");
-        let config = validate_startup_config().expect("whitespace OCEAN_BIND boots");
-        assert_eq!(
-            config.bind,
-            DEFAULT_BIND.parse::<SocketAddr>().expect("default is valid")
-        );
+        for value in ["   ", "\t\n", "\u{2003}"] {
+            env::set_var("OCEAN_BIND", value);
+            let config = validate_startup_config().expect("whitespace OCEAN_BIND validates");
+            assert_eq!(config.bind, "127.0.0.1:4780".parse::<SocketAddr>().unwrap());
+        }
         clear_all();
     }
 
     #[test]
     fn padded_bind_resolves_trimmed_and_boots() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         // Surrounding whitespace previously validated trimmed but failed
         // untrimmed in `main`. One resolution path now serves both.
-        env::set_var("OCEAN_BIND", "  127.0.0.1:4791  ");
-        let config = validate_startup_config().expect("padded OCEAN_BIND boots");
-        assert_eq!(
-            config.bind,
-            "127.0.0.1:4791".parse::<SocketAddr>().expect("literal is valid")
-        );
+        for (value, expected) in [
+            ("  127.0.0.1:4791  ", "127.0.0.1:4791"),
+            ("\t[::1]:4792\n", "[::1]:4792"),
+        ] {
+            env::set_var("OCEAN_BIND", value);
+            let config = validate_startup_config().expect("padded OCEAN_BIND validates");
+            assert_eq!(config.bind, expected.parse::<SocketAddr>().unwrap());
+        }
         clear_all();
     }
 
     #[test]
     fn explicit_bind_round_trips_the_exact_address() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_BIND", "0.0.0.0:4780");
         let config = validate_startup_config().expect("explicit OCEAN_BIND boots");
         assert_eq!(
             config.bind,
-            "0.0.0.0:4780".parse::<SocketAddr>().expect("literal is valid")
+            "0.0.0.0:4780"
+                .parse::<SocketAddr>()
+                .expect("literal is valid")
         );
         clear_all();
     }
 
     #[test]
     fn bad_longhouse_mode_is_fatal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_LONGHOUSE_MODE", "sideways");
         let err = validate_startup_config().unwrap_err().to_string();
@@ -755,7 +768,8 @@ mod tests {
 
     #[test]
     fn valid_longhouse_mode_is_ok() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_LONGHOUSE_MODE", "local");
         assert!(validate_startup_config().is_ok());
@@ -764,7 +778,8 @@ mod tests {
 
     #[test]
     fn partial_livekit_is_warn_not_fatal() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         // Key without secret: a partial-feature WARN, never a hard error.
         env::set_var("LIVEKIT_API_KEY", "lk_key");
@@ -774,7 +789,8 @@ mod tests {
 
     #[test]
     fn aggregated_errors_name_every_bad_var() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
         env::set_var("OCEAN_BIND", "bad");
         env::set_var("OCEAN_RETRY_MAX_ATTEMPTS", "nan");
