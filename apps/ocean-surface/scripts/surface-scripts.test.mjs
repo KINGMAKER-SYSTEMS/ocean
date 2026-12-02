@@ -164,7 +164,7 @@ try {
       encoding: 'utf8', timeout: 10000,
       env: {
         PATH: bin + ':/usr/bin:/bin',
-        HOME: fixture, TMPDIR: fixture, XDG_CONFIG_HOME: fixture,
+        HOME: process.env.HOME, TMPDIR: fixture, XDG_CONFIG_HOME: fixture,
         OCEAN_AUTH_FILE: join(fixture, 'unused-auth.json'),
         OCEAN_CODEX_AUTH_FILE: join(fixture, 'unused-codex-auth.json'),
         PROXY: 'http://fixture.invalid', DAEMON: 'http://fixture.invalid',
