@@ -159,3 +159,54 @@ test('truncated final code point is flushed once at stream end', async () => {
   child.stdout.emit('end'); child.stderr.emit('end'); child.emit('close', 0, null);
   assert.equal((await handler.terminalOutput({ terminalId })).output, '\ufffd');
 });
+
+for (const limit of [0, 1, 2, 3, 4, 5, 9, 32]) {
+  test(`streaming capture keeps the whole-code-point suffix at byte limit ${limit}`, async () => {
+    const { child, handler, calls, ready } = mockTerminal(limit);
+    const { terminalId } = await ready;
+    let expected = '';
+    let truncated = false;
+    const chunks = ['abc', 'é漢', '😀', '', 'x', '漢😀é'.repeat(20), 'z', '12', 'é', 'final'];
+    for (let i = 0; i < chunks.length; i++) {
+      const text = chunks[i];
+      expected += text;
+      const points = Array.from(expected);
+      while (Buffer.byteLength(points.join('')) > limit) {
+        points.shift();
+        truncated = true;
+      }
+      expected = points.join('');
+      child[i % 2 ? 'stderr' : 'stdout'].emit('data', Buffer.from(text));
+      const snapshot = handler.snapshot(terminalId);
+      assert.equal(snapshot.output, expected);
+      assert.equal(snapshot.truncated, truncated);
+      assert.deepEqual(await handler.terminalOutput({ terminalId }), snapshot);
+    }
+    child.stdout.emit('end'); child.stderr.emit('end'); child.emit('close', 0, null);
+    assert.equal(handler.snapshot(terminalId).output, expected);
+    assert.equal(calls.terminalText.join(''), chunks.join(''));
+    handler.dispose();
+  });
+}
+
+test('chatty capture does not measure the retained buffer on each chunk', async () => {
+  const limit = 1024 * 1024;
+  const { child, handler, ready } = mockTerminal(limit);
+  const { terminalId } = await ready;
+  child.stdout.emit('data', Buffer.alloc(limit, 'a'));
+  const byteLength = Buffer.byteLength;
+  let measuredBytes = 0;
+  Buffer.byteLength = function (value, ...args) {
+    measuredBytes += value.length;
+    return byteLength.call(this, value, ...args);
+  };
+  try {
+    for (let i = 0; i < 4096; i++) child.stdout.emit('data', Buffer.from('x'));
+  } finally {
+    Buffer.byteLength = byteLength;
+  }
+  assert.ok(measuredBytes <= 4096 * 4, `scanned ${measuredBytes} bytes for 4096 incoming bytes`);
+  assert.equal(handler.snapshot(terminalId).output, 'a'.repeat(limit - 4096) + 'x'.repeat(4096));
+  assert.equal(handler.snapshot(terminalId).truncated, true);
+  handler.dispose();
+});
