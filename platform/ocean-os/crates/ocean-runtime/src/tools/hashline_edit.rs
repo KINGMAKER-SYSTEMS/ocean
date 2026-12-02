@@ -109,12 +109,18 @@ impl AgentTool for HashlineEditTool {
                 Ok(t) => t,
                 Err(ApplyError::Mismatch(mm)) => {
                     // Stale tag → try zero-fuzz recovery against the snapshot.
-                    let recovered = {
+                    // While the store lock is held, also ask the store whether
+                    // it ever minted this tag: the pure `apply_patch` path has
+                    // no snapshot store and always reports
+                    // `hash_recognized: false`, which would misreport a genuine
+                    // external change as a fabricated tag.
+                    let (recovered, hash_recognized) = {
                         let store = self
                             .snapshots
                             .lock()
                             .map_err(|_| "snapshot store poisoned".to_string())?;
-                        Recovery::try_recover(&store, section, &current)
+                        let recognized = store.recognizes(&section.path, &section.expected_hash);
+                        (Recovery::try_recover(&store, section, &current), recognized)
                     };
                     match recovered {
                         Some((merged, warn)) => {
@@ -122,7 +128,7 @@ impl AgentTool for HashlineEditTool {
                             merged
                         }
                         None => {
-                            let hint = if mm.hash_recognized {
+                            let hint = if hash_recognized {
                                 "the file changed since you read it"
                             } else {
                                 "that tag was never seen — re-read the file, don't invent the tag"

@@ -276,6 +276,83 @@ fn store_seen_lines_ranges() {
     assert!(!snap.has_seen(5));
 }
 
+#[test]
+fn store_byte_cap_evicts_oldest_versions_of_least_recent_path() {
+    let mut store = SnapshotStore::with_byte_limit(30, 4, 10);
+    store.record("a.rs", "aaaa", []);
+    store.record("a.rs", "bbbb", []);
+    store.record("b.rs", "cc", []);
+    assert_eq!(store.total_bytes(), 10);
+    store.record("c.rs", "ddd", []);
+    assert!(store.by_content("a.rs", "aaaa").is_none());
+    assert_eq!(store.head("a.rs").unwrap().text, "bbbb");
+    assert_eq!(store.total_bytes(), 9);
+    store.record("c.rs", "eeeeee", []);
+    assert!(store.head("a.rs").is_none());
+    assert!(store.head("b.rs").is_none());
+    assert_eq!(store.total_bytes(), 9);
+}
+
+#[test]
+fn store_byte_cap_dedup_refreshes_recency_and_fuses_provenance() {
+    let mut store = SnapshotStore::with_byte_limit(30, 4, 8);
+    store.record("a.rs", "aaaa", [(1, 1)]);
+    store.record("b.rs", "bbbb", []);
+    store.record("a.rs", "aaaa", [(2, 2)]);
+    assert_eq!(store.total_bytes(), 8);
+    assert!(store.head("a.rs").unwrap().has_seen_range(1, 2));
+    store.record("c.rs", "cccc", []);
+    assert!(store.head("b.rs").is_none());
+    assert!(store.head("a.rs").is_some());
+    assert_eq!(store.total_bytes(), 8);
+}
+
+#[test]
+fn store_byte_accounting_tracks_all_removal_paths() {
+    let mut store = SnapshotStore::with_byte_limit(2, 2, 100);
+    for text in ["a", "bb", "ccc"] {
+        store.record("a.rs", text, []);
+    }
+    assert_eq!(store.total_bytes(), 5); // version truncation
+    store.record("b.rs", "dddd", []);
+    store.record("c.rs", "eeeee", []);
+    assert_eq!(store.total_bytes(), 9); // path eviction
+    store.invalidate("b.rs");
+    assert_eq!(store.total_bytes(), 5);
+    store.clear();
+    assert_eq!(store.total_bytes(), 0);
+    assert_eq!(store.tracked_paths(), 0);
+}
+
+#[test]
+fn store_byte_cap_rejects_oversize_and_counts_utf8_bytes() {
+    let mut store = SnapshotStore::with_byte_limit(30, 4, 4);
+    store.record("a.rs", "éé", []);
+    assert_eq!(store.total_bytes(), 4);
+    let text = "ééé";
+    assert_eq!(store.record("a.rs", text, []), compute_file_hash(text));
+    assert!(store.by_content("a.rs", text).is_none());
+    assert_eq!(store.head("a.rs").unwrap().text, "éé");
+    assert_eq!(store.total_bytes(), 4);
+    let mut zero = SnapshotStore::with_byte_limit(30, 4, 0);
+    zero.record("a.rs", "a", []);
+    assert_eq!(zero.total_bytes(), 0);
+    assert_eq!(zero.tracked_paths(), 0);
+}
+
+#[test]
+fn store_default_retains_at_most_64_mib() {
+    let mut store = SnapshotStore::default();
+    let text = "x".repeat(8 * 1024 * 1024);
+    for i in 0..10 {
+        store.record(&format!("cap-{i}.rs"), &text, []);
+    }
+    assert_eq!(store.total_bytes(), 64 * 1024 * 1024);
+    assert_eq!(store.tracked_paths(), 8);
+    assert!(store.head("cap-0.rs").is_none());
+    assert!(store.head("cap-9.rs").is_some());
+}
+
 // ── Parse rejection / validation ────────────────────────────────────────────
 
 #[test]

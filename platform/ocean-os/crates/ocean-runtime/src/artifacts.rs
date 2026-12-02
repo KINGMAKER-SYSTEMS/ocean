@@ -9,7 +9,8 @@
 //!
 //! The store lives on `BuiltinProvider`, keyed by session id, exactly like the
 //! hashline `SnapshotStore` — a `read` in one turn and a spill in another share
-//! one store for the life of the runtime.
+//! one store until idle-session LRU eviction or daemon restart. Active tool
+//! handles pin the session bundle against eviction.
 //!
 //! Bounds: the store is capped by total bytes (`MAX_TOTAL_BYTES`, ~8 MiB) and by
 //! entry count (`MAX_ENTRIES`, 64). When either is exceeded the oldest artifact
@@ -25,6 +26,7 @@
 //! eviction. Pins never outlive the in-memory store and are never persisted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Total bytes retained across all artifacts in one session before the oldest
@@ -64,9 +66,10 @@ pub struct ArtifactStore {
     order: VecDeque<String>,
     /// Random namespace prevents stale references from aliasing a fresh store.
     nonce: uuid::Uuid,
-    /// Monotonic id/order counter. Never reused, so ids stay stable even as
-    /// older entries are evicted.
+    /// Store-local creation/order counter; also supplies standalone ID suffixes.
     seq: u64,
+    /// Provider-wide IDs survive session cache eviction without retaining bodies.
+    id_counter: Option<Arc<AtomicU64>>,
     /// Running sum of `text.len()` across live entries.
     total_bytes: usize,
     max_total_bytes: usize,
@@ -90,10 +93,20 @@ impl ArtifactStore {
             order: VecDeque::new(),
             nonce: uuid::Uuid::new_v4(),
             seq: 0,
+            id_counter: None,
             total_bytes: 0,
             max_total_bytes,
             max_entries,
             pinned: HashSet::new(),
+        }
+    }
+
+    /// Use provider-wide artifact IDs so recreating an evicted session cannot
+    /// alias a URI retained in that session's transcript to unrelated new output.
+    pub(crate) fn with_id_counter(id_counter: Arc<AtomicU64>) -> Self {
+        Self {
+            id_counter: Some(id_counter),
+            ..Self::default()
         }
     }
 
@@ -105,7 +118,10 @@ impl ArtifactStore {
 
     fn insert(&mut self, tool: String, text: String, pin: bool) -> String {
         self.seq += 1;
-        let id = format!("a{}-{}", self.nonce.simple(), self.seq);
+        let id_seq = self.id_counter.as_ref().map_or(self.seq, |counter| {
+            counter.fetch_add(1, Ordering::Relaxed) + 1
+        });
+        let id = format!("a{}-{id_seq}", self.nonce.simple());
         let bytes = text.len();
         let artifact = Artifact {
             id: id.clone(),
@@ -366,6 +382,34 @@ mod tests {
         }
         for id in old_ids.iter().map(String::as_str).chain(["a1", "a2", "a3"]) {
             assert!(fresh.get(id).is_none(), "stale id must not alias: {id}");
+        }
+    }
+
+    #[test]
+    fn provider_counter_and_restart_namespaces_preserve_local_order() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut first = ArtifactStore::with_id_counter(counter.clone());
+        let first_id = first.put("tool", "first");
+        let mut second = ArtifactStore::with_id_counter(counter.clone());
+        let second_id = second.put("tool", "second");
+        assert_eq!(first_id, format!("a{}-1", first.nonce.simple()));
+        assert_eq!(second_id, format!("a{}-2", second.nonce.simple()));
+        assert_eq!(second.get(&second_id).unwrap().created_seq, 1);
+
+        drop(first); // An idle session evicts; the provider counter survives.
+        let mut recreated = ArtifactStore::with_id_counter(counter);
+        let recreated_id = recreated.put("tool", "recreated");
+        assert_eq!(recreated_id, format!("a{}-3", recreated.nonce.simple()));
+        assert!(recreated.get(&first_id).is_none());
+        assert_eq!(recreated.get(&recreated_id).unwrap().created_seq, 1);
+
+        // A fresh provider resets its counter, but not the opaque namespace.
+        let mut restarted = ArtifactStore::with_id_counter(Arc::new(AtomicU64::new(0)));
+        let restarted_id = restarted.put("tool", "restarted");
+        assert_eq!(restarted_id, format!("a{}-1", restarted.nonce.simple()));
+        assert_ne!(restarted_id, first_id);
+        for stale in [&first_id, &second_id, &recreated_id] {
+            assert!(restarted.get(stale).is_none());
         }
     }
 
