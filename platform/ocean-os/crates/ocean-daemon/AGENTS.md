@@ -124,6 +124,14 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   (`await_pending_outbox_row` in `main.rs` tests), or poll the row with a
   deadline as the `p2c_` fixtures do. Never read the row right after the
   registry poll, and never fix this with a sleep.
+- Call-room admission reserves a generation-tagged lease before outbound dialing
+  or inbound tap setup. Concurrent/redelivered `room_started` events cannot
+  publish another `CallStarted` or attach another tap. Task teardown releases
+  only its own generation; unavailable feature/config paths retain ownership
+  until `room_finished`. The live sink persists the orchestrator's start without
+  republishing the already-announced lifecycle event. Verify with
+  `cargo test --locked -p ocean-daemon call_session -- --test-threads=1` and the
+  same command with `--features livekit-tap` before the test filter.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
 - `POST /v1/voice/stt` remains the credential-owning batch transcription seam
