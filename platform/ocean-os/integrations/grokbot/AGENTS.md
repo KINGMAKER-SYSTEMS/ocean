@@ -10,7 +10,9 @@ agent runtime, core scheduler, or replacement for the subagent plugin.
 
 ## Contracts
 
-- All execution uses existing `/v1/agent/turns`. Never call providers, copy their
+- All execution uses existing `/v1/agent/turns`. Optional native handoff submits
+  an ordinary controller turn that invokes the installed CLI helper via Bash;
+  MCP never starts native processes directly. Native gates remain native-owned. Never call providers, copy their
   credentials, or mutate existing plugin state. Native CLI workers are not
   advertised as available Ocean model routes.
 - Operator decision: inherit the daemon's permission policy, including an

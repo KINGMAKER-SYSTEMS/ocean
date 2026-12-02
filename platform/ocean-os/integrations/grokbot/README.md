@@ -17,8 +17,11 @@ create a second worker runtime.
 - Inherit current daemon permission policy, including operator-selected
   `skip_all`. It never changes global policy or silently adds another ceiling.
 
-Native Grok Build/Cursor CLI dispatch is a different adapter contract. Those
-CLIs are **not** misrepresented as native model routes here.
+Native Grok Build/Cursor CLI handoff uses the optional
+[`coding-engines`](../coding-engines/README.md) adapter through an ordinary Ocean
+controller turn. Set private `native_helper` to its explicit installed absolute
+path to advertise `ocean_native_task_start`. These CLIs are **not** native model
+routes; native authentication/trust and actual invocation remain separate gates.
 
 ## Local preparation
 

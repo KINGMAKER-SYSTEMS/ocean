@@ -37,7 +37,7 @@ def write_new(path, body):
 def config(root):
     from transport import unique, reject_constant
     result=json.loads(private_read(root/'config.json'),object_pairs_hook=unique,parse_constant=reject_constant)
-    if not isinstance(result,dict) or set(result)-{'schema_version','daemon','workspaces','agent','models','port'} or result.get('schema_version')!=1:
+    if not isinstance(result,dict) or set(result)-{'schema_version','daemon','workspaces','agent','models','port','native_helper'} or result.get('schema_version')!=1:
         raise Refused('invalid gateway configuration')
     if type(result.get('port')) is not int or not 1024<=result['port']<=65535:
         raise Refused('invalid gateway port')
@@ -47,18 +47,19 @@ def config(root):
     return result,token
 
 
-def initialize(root,workspace_args,port,daemon):
+def initialize(root,workspace_args,port,daemon,native_helper=None):
     workspaces={}
     for raw in workspace_args:
         name,sep,value=raw.partition('=')
         if not sep or name in workspaces: raise Refused('invalid workspace argument')
         workspaces[name]=value
     # Validate with no network, no state writes and no provider access.
-    Controller(Daemon(daemon),None,workspaces)
+    Controller(Daemon(daemon),None,workspaces,native_helper=native_helper)
     with custody(root):
         if (root/'config.json').exists() or (root/'connector.token').exists():
             raise Refused('existing gateway configuration preserved')
         body={'schema_version':1,'daemon':daemon,'workspaces':workspaces,'agent':None,'models':None,'port':port}
+        if native_helper is not None: body['native_helper']=native_helper
         write_new(root/'connector.token',(secrets.token_urlsafe(48)+'\n').encode())
         write_new(root/'config.json',(json.dumps(body,indent=2)+'\n').encode())
     print('Gateway configuration prepared privately. No public listener, provider calls or permission-policy changes.')
@@ -92,9 +93,9 @@ def serve(root):
     settings,token=config(root)
     with custody(root) as path:
         store=Store(path)
-        controller=Controller(Daemon(settings['daemon']),store,settings['workspaces'],settings.get('agent'),settings.get('models'))
+        controller=Controller(Daemon(settings['daemon']),store,settings['workspaces'],settings.get('agent'),settings.get('models'),settings.get('native_helper'))
         from control import tools
-        server=make_server('127.0.0.1',settings['port'],token,tools(),controller.invoke)
+        server=make_server('127.0.0.1',settings['port'],token,tools(native_enabled=controller.native_helper is not None),controller.invoke)
         worker=threading.Thread(target=controller.watchdog,daemon=False)
         worker.start()
         def stop(*_):
@@ -118,6 +119,7 @@ def main(argv=None):
     sub=p.add_subparsers(dest='action',required=True)
     init=sub.add_parser('init')
     init.add_argument('--workspace',action='append',required=True,help='name=/absolute/workspace')
+    init.add_argument('--native-helper',help='Explicit installed native CLI adapter; opt-in')
     init.add_argument('--port',type=int,default=4792)
     init.add_argument('--daemon',default='http://127.0.0.1:4780')
     sub.add_parser('serve');sub.add_parser('check')
@@ -130,12 +132,12 @@ def main(argv=None):
     root=args.state_root.absolute()
     if args.action=='init':
         if not 1024<=args.port<=65535: raise Refused('invalid gateway port')
-        initialize(root,args.workspace,args.port,args.daemon)
+        initialize(root,args.workspace,args.port,args.daemon,args.native_helper)
     elif args.action=='serve': serve(root)
     elif args.action=='approve': approve(root,args)
     else:
         settings,_=config(root)
-        controller=Controller(Daemon(settings['daemon']),None,settings['workspaces'],settings.get('agent'),settings.get('models'))
+        controller=Controller(Daemon(settings['daemon']),None,settings['workspaces'],settings.get('agent'),settings.get('models'),settings.get('native_helper'))
         health=controller.daemon.request('GET','/health')
         if health.get('ok') is not True: raise Refused('daemon unhealthy')
         print(json.dumps({'ok':True,'ready_models':len(controller.models()['models']),'granted_workspaces':list(controller.workspaces),'permission_policy':'inherited','transport':'loopback; HTTPS proxy and Grok Bot pairing are separate'}))

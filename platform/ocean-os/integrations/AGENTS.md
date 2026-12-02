@@ -30,6 +30,7 @@ Ocean OS; they do not become alternate agent runtimes.
 
 | Path | Host surface | Entry point | Narrow validation |
 |---|---|---|---|
+| `coding-engines/` | Bounded foreground native CLI handoff through existing Ocean Bash | `worker.py`, `SKILL.md` | `python3 -m unittest discover -s integrations/coding-engines -p 'test_*.py'` |
 | `coding-hosts/` | Grok Build, Cursor, Claude Code and Codex shared Ocean MCP context | `connect.py` | `python3 -m unittest discover -s integrations/coding-hosts -p 'test_*.py'` |
 | `grokbot/` | Authenticated Grok Bot control over existing Ocean turns | `run.py` | `python3 -m unittest discover -s integrations/grokbot -p 'test_*.py'` |
 | `herdr/` | Herdr workflow plugin and managed Ocean pane | `herdr-plugin.toml`, `start.py`, `run-ocean.sh` | `python3 -m unittest integrations/herdr/test_start.py && sh -n integrations/herdr/run-ocean.sh` |
@@ -38,6 +39,8 @@ Ocean OS; they do not become alternate agent runtimes.
 | `ocean-imessage/` | Operator-managed local macOS iMessage reader/sender for an enrolled team roster, each member on their own session under their role's named agent; metadata-only extension package pending a separately ratified privileged-service boundary | `Package.swift`, `Sources/OceanIMessage/OceanIMessageMain.swift` | `swift test --package-path integrations/ocean-imessage && swift build --package-path integrations/ocean-imessage` |
 
 ## Child Devlog Index
+
+- `coding-engines/` — bounded Grok Build/Cursor CLI handoff, native approvals retained → `coding-engines/AGENTS.md`
 
 - `grokbot/` — scoped MCP session/model control inheriting operator daemon policy → `grokbot/AGENTS.md`
 
