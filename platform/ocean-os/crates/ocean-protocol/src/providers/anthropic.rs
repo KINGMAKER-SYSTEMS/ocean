@@ -925,6 +925,10 @@ impl Provider for AnthropicProvider {
             let mut blocks: std::collections::HashMap<usize, BlockState> = std::collections::HashMap::new();
             let mut order: Vec<usize> = Vec::new();
             let mut stop = StopReason::Stop;
+            // The protocol's terminal marker. A stream that ends without it was
+            // cut off by the transport, not completed by the API — see
+            // `unterminated_stream_error`.
+            let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
 
@@ -1063,8 +1067,11 @@ impl Provider for AnthropicProvider {
                         if let Some(reason) = delta.stop_reason {
                             stop = map_stop_reason(reason.as_str());
                         }
+                        saw_terminal = true;
                     }
-                    SseEvent::MessageStop => {}
+                    SseEvent::MessageStop => {
+                        saw_terminal = true;
+                    }
                     SseEvent::Error { error } => {
                         let status = transient_sse_status(&error.kind);
                         let err_msg = format!("{}: {}", error.kind, error.message);
@@ -1100,6 +1107,16 @@ impl Provider for AnthropicProvider {
             // provider-reported total (OpenAI/Gemini: cached_tokens ⊆
             // prompt/total; Codex: cached ⊆ input ⊆ total).
             usage.total_tokens = total_tokens(&usage);
+
+            // The stream ended without `message_stop` (or a `message_delta`
+            // stop_reason): the API never finished the message. Report a
+            // transport-class error rather than a clean completion — truncated
+            // text must not be persisted as a finished assistant turn.
+            if !saw_terminal {
+                yield Err(super::unterminated_stream_error("Anthropic", "message_stop"));
+                return;
+            }
+
             let mut out_content = Vec::with_capacity(order.len());
             for idx in &order {
                 if let Some(st) = blocks.get(idx) {
