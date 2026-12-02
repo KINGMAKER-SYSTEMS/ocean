@@ -64,6 +64,7 @@ const REPLAY_MAX_LIMIT: usize = 10_000;
 #[derive(Clone)]
 pub(crate) struct ObservatoryServices {
     store: Option<Arc<ObservatoryStore>>,
+    shutdown: tokio_util::sync::CancellationToken,
     observatory_id: String,
     daemon_instance_id: String,
 }
@@ -83,7 +84,11 @@ impl ObservatoryServices {
     /// Load route services at startup. Never fails: store errors degrade to
     /// `None` and are logged; the stable observatory id falls back to the
     /// boot id when its file is unreadable/unwritable.
-    pub(crate) fn load(config_dir: &Path, daemon_instance_id: String) -> Self {
+    pub(crate) fn load(
+        config_dir: &Path,
+        daemon_instance_id: String,
+        shutdown: tokio_util::sync::CancellationToken,
+    ) -> Self {
         let store_path = config_dir.join("observatory.db");
         let store = match ObservatoryStore::open(&store_path, RetentionPolicy::default()) {
             Ok(store) => Some(Arc::new(store)),
@@ -97,6 +102,7 @@ impl ObservatoryServices {
             }
         };
         Self {
+            shutdown,
             store,
             observatory_id: load_or_create_observatory_id(config_dir, &daemon_instance_id),
             daemon_instance_id,
@@ -125,6 +131,7 @@ impl ObservatoryServices {
     ) -> Self {
         Self {
             store: Some(store),
+            shutdown: tokio_util::sync::CancellationToken::new(),
             observatory_id: observatory_id.to_owned(),
             daemon_instance_id: daemon_instance_id.to_owned(),
         }
@@ -654,7 +661,8 @@ pub(crate) async fn events(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
     );
-    let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(
+    let stream = crate::sse_until_shutdown(ReceiverStream::new(rx), services.shutdown.clone());
+    let sse = Sse::new(stream).keep_alive(
         axum::response::sse::KeepAlive::new()
             .interval(SSE_KEEPALIVE_INTERVAL)
             .text("heartbeat"),
