@@ -21,6 +21,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Keep provider-specific behavior isolated behind protocol abstractions.
 - Do not leak provider quirks into shared `ocean-core` types unless the shared contract intentionally changes.
 - Treat streaming event shape changes as compatibility-sensitive.
+- SSE transport read failures remain `Error::Http` for availability/retry
+  classification on all four collectors; UTF-8/parser errors remain
+  `InvalidResponse`. Local-socket coverage lives in `tests/sse_errors.rs`.
 - Chat Completions promotes assembled structured tool calls to `ToolUse` for
   explicit `stop` or legacy `function_call` finishes only. Missing/unknown
   reasons, length caps and content filtering are not promoted. The local
@@ -172,6 +175,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Coordinate model-routing assumptions with `ocean-providers` when relevant.
 
 ## Verification
+
+- `cargo test -p ocean-protocol --test sse_errors --locked`
 
 - `cargo test -p ocean-protocol api_responses --locked`
 
