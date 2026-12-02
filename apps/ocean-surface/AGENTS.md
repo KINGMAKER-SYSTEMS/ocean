@@ -1656,7 +1656,7 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
   Documents only in-tree utilities; native installation and live diagnostics remain
   explicit operator actions, not offline verification.
 
-- `vscode-extension/` — editor ACP filesystem/terminal behavior and handler verification →
+- `vscode-extension/` — editor ACP bridge discovery, filesystem/terminal behavior and regression verification →
   `vscode-extension/AGENTS.md`. Shared Surface UI direction remains owned by this parent.
 - `packaging/` — native desktop candidates, bundled daemon/MCP bridge and legal payload →
   `packaging/AGENTS.md`. Existing proxy deployment remains owned by this parent.
