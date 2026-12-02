@@ -2963,3 +2963,12 @@ area: [runtime tools]
 
 Covered EditTool rejection guards in crates/ocean-runtime/tests/tools_smoke.rs with tempfile tests: identical old/new strings (with and without replace_all=true) return the identical-strings diagnostic, a missing old_string returns the not-found diagnostic, and a repeated old_string without replace_all returns the occurs-N-times diagnostic — each leaving file bytes unchanged. replace_all=true replaces every repeated occurrence and reports the correct replacement count.
 validation: cargo test -p ocean-runtime --test tools_smoke edit_ — 5 passed, 0 failed (targeted command from the issue). cargo test -p ocean-runtime — full crate suite passed. rustfmt --check clean for tests/tools_smoke.rs; pre-existing fmt drift in agent_loop.rs left untouched.
+_________________________________________________________________________________
+time: [02:34] [02-12-26]
+agent: [Ocean ocean-glm]
+worktree: [factory/256-call-lane-tts-has-no-timeout-a-s-5eac08]
+type: [bug fix]
+area: [call lane]
+
+Bounded the call-lane TTS step (#256): XaiTtsSynth::with_voice (crates/ocean-call/src/tts_xai.rs) now builds its reqwest client with connect_timeout(10s) + timeout(60s), mirroring the batch STT client, so a stalled xAI TTS POST can no longer park send()/bytes() forever; and run_answer (crates/ocean-call/src/session_task.rs) races Voice::speak against a new SPEAK_TIMEOUT (default 90s, env OCEAN_CALL_SPEAK_TIMEOUT_MS via turn_timeout, non-disabling fallback preserved) so a wedged synth or playback is logged and skipped — CallAgentSpoke still fires and the cooldown still starts, so the call loop always reaches CallEnded. On expiry the reply is skipped like a failed synth.
+validation: cargo test -p ocean-call — 157 passed, 0 failed (was 156; new regression hung_tts_speak_times_out_and_call_still_ends uses a HangingVoice whose speak sleeps 60s and asserts the call still brackets cleanly under an outer 5s guard). cargo check -p ocean-call --features xai-tts and --tests --features xai-tts compile clean. cargo fmt --check -p ocean-call clean.
