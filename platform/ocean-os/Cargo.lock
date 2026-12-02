@@ -3363,6 +3363,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "fs2",
  "futures",
  "ocean-context",
  "ocean-core",
@@ -3639,6 +3640,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

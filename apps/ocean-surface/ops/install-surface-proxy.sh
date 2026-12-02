@@ -42,7 +42,7 @@ for arg in "$@"; do
   esac
 done
 
-export PATH="$OWNER_HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$OWNER_HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+export PATH="$OWNER_HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 
 # --- auth-env preflight (prod contract) ----------------------------------------
 # Creds live in a 0600 env file sourced by deploy/ocean-surface-proxy.sh — never
