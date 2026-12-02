@@ -23,6 +23,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
   encoder has a distinct off shape. Never fold Off into "unset".
+- Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Fresh stores (including daemon restarts) must reject stale and legacy IDs rather than resolve them to new output; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
