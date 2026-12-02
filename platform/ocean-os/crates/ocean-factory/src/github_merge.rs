@@ -4,6 +4,9 @@ use std::{collections::BTreeSet, future::Future, pin::Pin, process::Stdio};
 
 use serde_json::Value;
 
+#[path = "check_evidence.rs"]
+pub mod check_evidence;
+
 pub type CommandFuture<'a> =
     Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + 'a>>;
 

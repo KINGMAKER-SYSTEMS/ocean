@@ -3123,3 +3123,13 @@ area: [testing]: Candidate daemons and tailnet denial
 
 Two candidate daemons on the mini used isolated configurations and databases and both returned 200 for health. Unenrolled room requests returned 401 locally and from smaths-air over its verified SSH connection. Only the two owned test processes were stopped. The server was offline; the Air had about 111 MiB free and could not support a separate build. The smoke does not prove shared-room or two-node acceptance. cargo build passed; daemon/store/factory tests passed 1098/319/20, then latest factory passed 23; Surface tests passed; docs-check and Cursor sidecar tests/typecheck passed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:23] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Exact-head CI evidence
+area: [testing]: Required check provenance
+
+Added a standalone verifier for complete bounded check-suite and run inventories on the exact observed commit, requiring successful app-bound contexts. Validation: 13 focused merge-gate tests passed. The helper is not a live GitHub adapter or proof of push credential authority; production merging remains held closed.
+_________________________________________________________________________________
