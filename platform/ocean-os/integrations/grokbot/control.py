@@ -1,0 +1,500 @@
+"""Scoped, durable client of ordinary Ocean turns. No provider or worker runtime."""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+MAX_REPLY = 1024 * 1024
+ACTIVE = {'dispatching', 'unresolved', 'queued', 'running', 'waiting_for_permission', 'cancelling'}
+STATE_MAP = {'completed': 'completed', 'errored': 'failed', 'cancelled': 'cancelled',
+             'queued': 'queued', 'running': 'running', 'waiting_for_permission': 'waiting_for_permission', 'cancelling': 'cancelling'}
+
+
+class Refused(Exception):
+    """Controlled diagnostic: never include an upstream body or secret."""
+
+
+def text(value, maximum=12000):
+    if not isinstance(value, str) or not value.strip() or len(value.encode()) > maximum:
+        raise Refused('invalid or oversized text')
+    return value.strip()
+
+
+def identifier(value):
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise Refused('invalid identifier') from None
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+class Daemon:
+    def __init__(self, origin='http://127.0.0.1:4780'):
+        u = urllib.parse.urlsplit(origin)
+        if (u.scheme != 'http' or u.hostname not in ('127.0.0.1', '::1') or
+                u.username is not None or u.password is not None or u.path not in ('', '/') or u.query or u.fragment):
+            raise Refused('daemon must be a numeric loopback HTTP origin')
+        if u.port is not None and not 1 <= u.port <= 65535:
+            raise Refused('invalid daemon port')
+        self.origin = origin.rstrip('/')
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def request(self, method, path, body=None):
+        if not path.startswith('/v1/') and path != '/health':
+            raise Refused('unsupported daemon route')
+        data = canonical(body).encode() if body is not None else None
+        req = urllib.request.Request(self.origin + path, data=data, method=method,
+                                     headers={'Accept': 'application/json', 'Content-Type': 'application/json'})
+        try:
+            with self.opener.open(req, timeout=12) as response:
+                raw = response.read(MAX_REPLY + 1)
+            if len(raw) > MAX_REPLY:
+                raise Refused('daemon response exceeds limit')
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise Refused('invalid daemon response')
+            return result
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+            raise Refused('daemon request failed; outcome may be unknown') from None
+
+
+@contextmanager
+def custody(root):
+    """One gateway writer on a separate private local state root, never plugin state."""
+    root = Path(root).absolute()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lock = None
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Refused('state root must be an owned private directory')
+        lock = os.open('.gateway.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Refused('unsafe gateway lock')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('another gateway owns this state root') from None
+        path = root / 'control.sqlite3'
+        try:
+            fd = os.open('control.sqlite3', os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            os.close(fd)
+        except FileExistsError:
+            pass
+        fd = os.open('control.sqlite3', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+                raise Refused('unsafe gateway database')
+        finally:
+            os.close(fd)
+        yield path
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(directory)
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA journal_mode=DELETE')
+        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('PRAGMA max_page_count=4096')
+        self.db.executescript('''
+          CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, workspace TEXT NOT NULL, model TEXT NOT NULL,
+            session_id TEXT, request_id TEXT, token TEXT NOT NULL,
+            status TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL,
+            output TEXT, last_error TEXT, prompt_hash TEXT);
+          CREATE TABLE IF NOT EXISTS operations (
+            key TEXT PRIMARY KEY, digest TEXT NOT NULL, job_id TEXT NOT NULL,
+            state TEXT NOT NULL, reply TEXT);
+        ''')
+        # A previous process could have died after dispatch but before its ACK.
+        with self.db:
+            self.db.execute("UPDATE jobs SET status='unresolved' WHERE status='dispatching'")
+
+    def job(self, key):
+        row = self.db.execute('SELECT * FROM jobs WHERE id=?', (identifier(key),)).fetchone()
+        if row is None:
+            raise Refused('task is not owned by this gateway')
+        return dict(row)
+
+    def jobs(self):
+        return [dict(row) for row in self.db.execute('SELECT * FROM jobs ORDER BY started DESC')]
+
+    def update(self, key, **values):
+        allowed = {'status', 'session_id', 'request_id', 'token', 'model', 'started', 'deadline', 'output', 'last_error'}
+        if not values or not set(values) <= allowed:
+            raise Refused('invalid state update')
+        with self.db:
+            self.db.execute('UPDATE jobs SET ' + ','.join(k+'=?' for k in values) + ' WHERE id=?', (*values.values(), key))
+
+    def replay(self, key, digest):
+        row = self.db.execute('SELECT * FROM operations WHERE key=?', (key,)).fetchone()
+        if row is None:
+            return None
+        if row['digest'] != digest:
+            raise Refused('operation key was already used for different arguments')
+        if row['reply']:
+            return json.loads(row['reply'])
+        return {'task_id': row['job_id'], 'status': 'unresolved', 'retry_dispatch': False}
+
+    def reserve(self, key, digest, job, new):
+        if self.db.execute('SELECT count(*) FROM operations').fetchone()[0] >= 2000:
+            raise Refused('operation retention limit reached; operator maintenance required')
+        with self.db:
+            if new:
+                if self.db.execute('SELECT count(*) FROM jobs').fetchone()[0] >= 200:
+                    raise Refused('task retention limit reached; operator maintenance required')
+                self.db.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', tuple(job[k] for k in
+                                ('id','workspace','model','session_id','request_id','token','status','started','deadline','output','last_error','prompt_hash')))
+            else:
+                self.db.execute("UPDATE jobs SET status='dispatching', request_id=NULL, token=?, model=?, started=?, deadline=?, prompt_hash=?, output=NULL, last_error=NULL WHERE id=?",
+                                (job['token'],job['model'],job['started'],job['deadline'],job['prompt_hash'],job['id']))
+            self.db.execute('INSERT INTO operations VALUES (?,?,?,?,NULL)', (key,digest,job['id'],'attempting'))
+
+    def finish_operation(self, key, reply):
+        with self.db:
+            self.db.execute("UPDATE operations SET state='recorded',reply=? WHERE key=?", (canonical(reply),key))
+
+
+class Controller:
+    def __init__(self, daemon, store, workspaces, agent=None, models=None):
+        if not isinstance(workspaces, dict) or not workspaces or len(workspaces) > 32:
+            raise Refused('configure one to 32 explicit workspace grants')
+        self.workspaces = {}
+        for name, value in workspaces.items():
+            if not re.fullmatch(r'[a-z][a-z0-9_-]{0,47}', name) or not isinstance(value, str) or not Path(value).is_absolute():
+                raise Refused('invalid workspace grant')
+            path = Path(value).resolve(strict=True)
+            if not path.is_dir():
+                raise Refused('workspace grant must be a directory')
+            self.workspaces[name] = str(path)
+        self.daemon, self.store = daemon, store
+        self.agent = text(agent, 100) if agent is not None else None
+        self.allowed_models = set(models) if models is not None else None
+        self.lock = threading.RLock()
+        self.stopped = threading.Event()
+
+    @staticmethod
+    def public(job):
+        result = {k: job[k] for k in ('workspace','model','session_id','request_id','status','started','deadline','output','last_error')}
+        result['task_id'] = job['id']
+        return result
+
+    def models(self):
+        catalog = self.daemon.request('GET','/v1/models')
+        # Qualified routes preserve provider/subscription selection. An empty
+        # authoritative route catalog must never fall back to legacy aliases.
+        rows = catalog['routes'] if 'routes' in catalog else catalog.get('models')
+        if not isinstance(rows, list) or len(rows) > 512:
+            raise Refused('invalid model catalog')
+        result = []
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get('id'), str) and row.get('ready') is True:
+                if self.allowed_models is None or row['id'] in self.allowed_models:
+                    result.append({k: row[k] for k in ('id','provider','label','ready') if k in row})
+        return {'models': result}
+
+    def _model(self, model):
+        model = text(model, 200)
+        if model not in {row['id'] for row in self.models()['models']}:
+            raise Refused('model is not an available granted Ocean route')
+        return model
+
+    def _operation(self, args):
+        key = text(args.get('operation_key'), 128)
+        if not re.fullmatch(r'[A-Za-z0-9_.:-]+', key):
+            raise Refused('invalid operation key')
+        return key, hashlib.sha256(canonical(args).encode()).hexdigest()
+
+    def _scope_session(self,job):
+        response=self.daemon.request('GET','/v1/agent/sessions/'+identifier(job['session_id']))
+        session=response.get('session')
+        if response.get('ok') is not True or not isinstance(session,dict) or session.get('id')!=job['session_id'] or session.get('cwd')!=self.workspaces.get(job['workspace']):
+            raise Refused('session is no longer in its granted workspace')
+
+    def _output(self, job):
+        try:
+            data = self.daemon.request('GET','/v1/sessions/'+identifier(job['session_id'])+'?cwd='+urllib.parse.quote(self.workspaces[job['workspace']],safe=''))
+            session = data.get('session',{})
+            if not isinstance(session,dict): return None
+            rows = session.get('transcript',[])
+            if not isinstance(rows,list): return None
+            newest_user = next((r for r in reversed(rows) if isinstance(r,dict) and r.get('role')=='user'),None)
+            if not job.get('prompt_hash') or not newest_user or not isinstance(newest_user.get('text'),str) or hashlib.sha256(newest_user['text'].encode()).hexdigest()!=job['prompt_hash'] or type(newest_user.get('timestamp_ms')) is not int or newest_user['timestamp_ms']<int(job['started']*1000):
+                return None
+            for row in reversed(rows):
+                if not isinstance(row,dict): continue
+                if row.get('role') == 'user': return None
+                if row.get('role') == 'assistant' and isinstance(row.get('text'),str) and row['text'].strip():
+                    raw = row['text'].strip().encode()
+                    return raw[:12000].decode(errors='ignore') + ('\n[output truncated]' if len(raw)>12000 else '')
+        except (Refused, ValueError, TypeError):
+            return None
+        return None
+
+    def refresh(self, key):
+        with self.lock:
+            job = self.store.job(key)
+            if job['status'] not in ACTIVE:
+                if job['output'] is None and job['session_id']:
+                    self.store.update(job['id'],output=self._output(job))
+                return self.public(self.store.job(key))
+            if job['status'] in {'dispatching','unresolved'} and not job['request_id']:
+                return self.public(job)
+            rows = self.daemon.request('GET','/v1/requests').get('requests')
+            if not isinstance(rows,list) or not all(isinstance(r,dict) for r in rows):
+                raise Refused('invalid daemon request registry')
+            row = next((r for r in rows if r.get('request_id')==job['request_id']),None)
+            if row is None:
+                if time.time()-job['started'] < 10:
+                    return self.public(job)
+                self.store.update(job['id'],status='lost',output=self._output(job),last_error='daemon no longer tracks this exact request; no retry dispatched')
+            else:
+                if row.get('session_id') != job['session_id'] or row.get('state') not in STATE_MAP:
+                    raise Refused('daemon request identity or state mismatch')
+                state = STATE_MAP[row['state']]
+                fields = {'status':state}
+                if state not in ACTIVE:
+                    fields['output'] = self._output(job)
+                self.store.update(job['id'],**fields)
+            return self.public(self.store.job(key))
+
+    def submit(self, args, followup=False):
+        with self.lock:
+            key,digest = self._operation(args)
+            # Include operation kind: an identical key cannot cross tool boundaries.
+            digest = hashlib.sha256((str(followup)+digest).encode()).hexdigest()
+            replay = self.store.replay(key,digest)
+            if replay is not None: return replay
+            instruction = text(args.get('instruction'))
+            if followup:
+                current = self.store.job(args.get('task_id'))
+                self.refresh(current['id'])
+                current = self.store.job(current['id'])
+                if current['status'] in ACTIVE or not current['session_id']:
+                    raise Refused('task is still active or its dispatch is unresolved')
+                self._scope_session(current)
+                workspace = current['workspace']
+                model = self._model(args.get('model') or current['model'])
+            else:
+                workspace = text(args.get('workspace'),48)
+                current = None
+                model = self._model(args.get('model'))
+            if workspace not in self.workspaces:
+                raise Refused('workspace is not granted')
+            timeout = args.get('timeout_seconds',600)
+            if type(timeout) is not int or not 30 <= timeout <= 1800:
+                raise Refused('timeout must be 30 through 1800 seconds')
+            for other in self.store.jobs():
+                if other['status'] in ACTIVE and (other['status'] not in {'unresolved','dispatching'} or other['request_id']):
+                    try: self.refresh(other['id'])
+                    except Refused: pass
+            active = [j for j in self.store.jobs() if j['status'] in ACTIVE]
+            if len(active)>=4 or any(self.workspaces.get(j['workspace'])==self.workspaces[workspace] for j in active):
+                raise Refused('gateway capacity or workspace already occupied')
+            if self.agent:
+                response = self.daemon.request('GET','/v1/agents/'+urllib.parse.quote(self.agent,safe=''))
+                if response.get('ok') is not True or not isinstance(response.get('agent'),dict):
+                    raise Refused('configured controller agent does not resolve')
+            now = time.time()
+            job = {'id':current['id'] if current else str(uuid.uuid4()),'workspace':workspace,'model':model,
+                   'session_id':current['session_id'] if current else None,'request_id':None,'token':secrets.token_urlsafe(48),
+                   'status':'dispatching','started':now,'deadline':now+timeout,'output':None,'last_error':None,'prompt_hash':hashlib.sha256(instruction.encode()).hexdigest()}
+            self.store.reserve(key,digest,job,not followup)
+            payload = {'prompt':instruction,'cwd':self.workspaces[workspace],'model_id':model,
+                       'client_type':'grokbot','decision_token':job['token'],'advisor':{'enabled':False}}
+            if current: payload['session_id']=current['session_id']
+            if self.agent: payload['agent']=self.agent
+            try:
+                response = self.daemon.request('POST','/v1/agent/turns',payload)
+                if response.get('ok') is not True:
+                    raise Refused('dispatch not acknowledged')
+                turn = identifier(response.get('turn_id'))
+                session = identifier(response.get('session_id'))
+                if current and session != current['session_id']:
+                    raise Refused('dispatch session mismatch')
+                self.store.update(job['id'],status='running',request_id=turn,session_id=session)
+                result = self.public(self.store.job(job['id']))
+                self.store.finish_operation(key,result)
+                return result
+            except (Refused, OSError, sqlite3.Error):
+                self.store.update(job['id'],status='unresolved',last_error='dispatch outcome unknown; do not retry with a new operation key')
+                return {'task_id':job['id'],'status':'unresolved','retry_dispatch':False}
+
+    def cancel(self, key):
+        with self.lock:
+            self.refresh(key)
+            job = self.store.job(key)
+            if job['status'] == 'cancelling' or job['status'] not in ACTIVE:
+                return self.public(job)
+            if not job['request_id'] or job['status'] in {'unresolved','dispatching'}:
+                raise Refused('cannot cancel an unidentified dispatch; operator reconciliation required')
+            self._scope_session(job)
+            reply = self.daemon.request('POST','/v1/requests/'+identifier(job['request_id'])+'/cancel',{})
+            if reply.get('ok') is True and reply.get('request_id')==job['request_id'] and reply.get('state')=='cancelling':
+                self.store.update(job['id'],status='cancelling')
+            elif reply.get('ok') is False:
+                self.refresh(key)
+            else:
+                raise Refused('cancellation not acknowledged; state unchanged')
+            return self.public(self.store.job(key))
+
+    def steer(self,args):
+        with self.lock:
+            key,digest = self._operation(args)
+            digest = hashlib.sha256(('steer'+digest).encode()).hexdigest()
+            replay = self.store.replay(key,digest)
+            if replay is not None: return replay
+            job = self.store.job(args.get('task_id'))
+            self.refresh(job['id'])
+            job = self.store.job(job['id'])
+            if job['status'] not in {'running','waiting_for_permission','queued'}:
+                raise Refused('no tracked running turn to steer')
+            self._scope_session(job)
+            message = text(args.get('instruction'),12000)
+            with self.store.db:
+                if self.store.db.execute('SELECT count(*) FROM operations').fetchone()[0]>=2000:
+                    raise Refused('operation retention limit reached')
+                self.store.db.execute('INSERT INTO operations VALUES (?,?,?,?,NULL)',(key,digest,job['id'],'attempting'))
+            try:
+                reply = self.daemon.request('POST','/v1/agent/sessions/'+identifier(job['session_id'])+'/steer',{'text':message})
+                if reply.get('ok') is not True or not isinstance(reply.get('steer_id'),str):
+                    raise Refused('steering not acknowledged')
+                result = {'task_id':job['id'],'status':'steering_accepted','consumed':False}
+                self.store.finish_operation(key,result)
+                return result
+            except Refused:
+                return {'task_id':job['id'],'status':'steering_outcome_unknown','retry_dispatch':False}
+
+    def permissions(self,key):
+        with self.lock:
+            job = self.store.job(key)
+            self._scope_session(job)
+            rows = self.daemon.request('GET','/v1/permissions').get('permissions')
+            if not isinstance(rows,list): raise Refused('invalid permission registry')
+            return {'task_id':job['id'],'permissions':[{'permission_id':r.get('permission_id'),'tool':r.get('tool')}
+                    for r in rows if isinstance(r,dict) and r.get('request_id')==job['request_id'] and r.get('session_id')==job['session_id']],
+                    'approval':'operator only; use local approve command, not a model tool'}
+
+    def sessions(self):
+        rows = self.daemon.request('GET','/v1/agent/sessions').get('sessions')
+        if not isinstance(rows,list) or len(rows)>10000:
+            raise Refused('invalid session catalog')
+        result=[]
+        for row in rows:
+            if not isinstance(row,dict) or not isinstance(row.get('cwd'),str): continue
+            matches=[name for name,path in self.workspaces.items() if row['cwd']==path]
+            if matches:
+                try: sid=identifier(row.get('id'))
+                except Refused: continue
+                result.append({'session_id':sid,'workspace':matches[0],'title':str(row.get('title',''))[:200]})
+                if len(result)>=200: break
+        return {'sessions':result,'limit':200}
+
+    def attach(self,args):
+        with self.lock:
+            sid=identifier(args.get('session_id'))
+            workspace=text(args.get('workspace'),48)
+            if workspace not in self.workspaces: raise Refused('workspace is not granted')
+            if not any(r['session_id']==sid and r['workspace']==workspace for r in self.sessions()['sessions']):
+                raise Refused('session is outside granted workspace catalog')
+            for job in self.store.jobs():
+                if job['session_id']==sid: return self.public(job)
+            rows=self.daemon.request('GET','/v1/requests').get('requests')
+            if not isinstance(rows,list) or not all(isinstance(r,dict) for r in rows):
+                raise Refused('invalid request registry')
+            live=[r for r in rows if r.get('session_id')==sid and STATE_MAP.get(r.get('state')) in ACTIVE]
+            if len(live)>1: raise Refused('ambiguous live session requests')
+            active=[j for j in self.store.jobs() if j['status'] in ACTIVE]
+            if live and (len(active)>=4 or any(self.workspaces[j['workspace']]==self.workspaces[workspace] for j in active)):
+                raise Refused('gateway capacity or workspace occupied')
+            now=time.time()
+            job={'id':str(uuid.uuid4()),'workspace':workspace,'model':'unselected',
+                 'session_id':sid,'request_id':identifier(live[0]['request_id']) if live else None,
+                 'token':'','status':STATE_MAP[live[0]['state']] if live else 'completed',
+                 'started':now,'deadline':now+1800,'output':None,
+                 'last_error':'attached session; original permission token is not owned by gateway','prompt_hash':None}
+            op='attach-'+job['id']
+            self.store.reserve(op,hashlib.sha256(op.encode()).hexdigest(),job,True)
+            reply=self.public(job)
+            self.store.finish_operation(op,reply)
+            return reply
+
+    def invoke(self,name,args):
+        if not isinstance(args,dict): raise Refused('invalid arguments')
+        spec = next((item for item in tools() if item['name']==name),None)
+        if spec is None or set(args)-set(spec['inputSchema']['properties']) or not set(spec['inputSchema']['required']) <= set(args):
+            raise Refused('invalid tool arguments')
+        with self.lock:
+            if name=='ocean_models': return self.models()
+            if name=='ocean_sessions': return self.sessions()
+            if name=='ocean_session_attach': return self.attach(args)
+            if name=='ocean_workspaces': return {'workspaces':list(self.workspaces)}
+            if name=='ocean_task_start': return self.submit(args)
+            if name=='ocean_task_continue': return self.submit(args,True)
+            if name=='ocean_task_status': return self.refresh(args.get('task_id'))
+            if name=='ocean_task_cancel': return self.cancel(args.get('task_id'))
+            if name=='ocean_task_steer': return self.steer(args)
+            if name=='ocean_task_permissions': return self.permissions(args.get('task_id'))
+            if name=='ocean_tasks':
+                return {'tasks':[{k:v for k,v in self.public(j).items() if k!='output'} for j in self.store.jobs()]}
+        raise Refused('unknown control tool')
+
+    def watchdog(self):
+        while not self.stopped.wait(2):
+            with self.lock:
+                for job in self.store.jobs():
+                    if job['status'] not in ACTIVE or (job['status'] in {'dispatching','unresolved'} and not job['request_id']): continue
+                    try:
+                        if time.time()>=job['deadline']: self.cancel(job['id'])
+                        else: self.refresh(job['id'])
+                    except (Refused,sqlite3.Error,OSError):
+                        # Observation failure never releases a slot or re-dispatches.
+                        continue
+
+
+def tools():
+    definitions = [
+        ('ocean_sessions','List existing session metadata only within explicit workspace grants.',{},[]),
+        ('ocean_session_attach','Attach an authorized existing session for status, cancellation, steering and later continuation. Does not acquire original permission tokens.',{'workspace':{'type':'string'},'session_id':{'type':'string'}},['workspace','session_id']),
+        ('ocean_models','List ready Ocean model routes; native CLI workers are not model routes.',{},[]),
+        ('ocean_workspaces','List operator-granted workspace names.',{},[]),
+        ('ocean_tasks','List this gateway operator\'s managed tasks.',{},[]),
+        ('ocean_task_start','Start an ordinary Ocean session. Inherits Ocean tools and permission policy. Use its subagent tools to delegate further.',
+         {'workspace':{'type':'string'},'model':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'},'timeout_seconds':{'type':'integer','minimum':30,'maximum':1800}},['workspace','model','instruction','operation_key']),
+        ('ocean_task_continue','Continue a terminal managed session, optionally with another Ocean model.',
+         {'task_id':{'type':'string'},'model':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'},'timeout_seconds':{'type':'integer','minimum':30,'maximum':1800}},['task_id','instruction','operation_key']),
+        ('ocean_task_status','Read daemon-backed task state and bounded latest-turn output.',{'task_id':{'type':'string'}},['task_id']),
+        ('ocean_task_cancel','Request cancellation; cancelling is not terminal confirmation.',{'task_id':{'type':'string'}},['task_id']),
+        ('ocean_task_steer','Queue steering for the tracked running session; accepted does not mean consumed.',
+         {'task_id':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'}},['task_id','instruction','operation_key']),
+        ('ocean_task_permissions','List this task\'s pending permission metadata. No model-facing approval tool.',{'task_id':{'type':'string'}},['task_id']),
+    ]
+    return [{'name':name,'description':description,'inputSchema':{'type':'object','properties':properties,'required':required,'additionalProperties':False}}
+            for name,description,properties,required in definitions]
