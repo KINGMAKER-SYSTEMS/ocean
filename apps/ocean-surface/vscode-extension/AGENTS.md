@@ -49,3 +49,18 @@ VS Code and Cursor ACP client, including editor-backed file operations and local
 - Tests cover lookup precedence, missing settings, absent PATH, retired layouts,
   and Windows executable names/path delimiters.
 - Validation: `npm test` (28 passed), `npm run lint`, `npm run package`.
+
+## Missing ocean-acp spawn failures (#283)
+
+- `OceanConnection.connect()` (src/connection.ts) handles the child process
+  `error` event (ENOENT and other spawn failures): `this.process` is cleared,
+  connection state is torn down, the in-flight connect rejects with the
+  build/settings hint, and a `cargo build -p ocean-acp --release` message with
+  a copy action is shown. The ACP initialize handshake races the spawn failure
+  so ENOENT fails fast instead of hanging until the protocol timeout. Process
+  exit and error cleanup share the `teardownConnection()` helper.
+- `tests/connection.test.cjs` runs the transpiled production connection with
+  vscode/child-process seams and covers ENOENT rejection with the cleared
+  process handle, non-ENOENT raw rejection, a healthy connect, exit teardown,
+  and the resolver not-found error failing connect before any spawn.
+- Validation: `npm test` (33 passed), `npm run lint`, `npm run package`.
