@@ -44,11 +44,16 @@ pub async fn dispatch_one(
         .lock()
         .map_err(|_| anyhow!("factory store poisoned"))?
         .queued_factory_jobs()?;
-    let Some(job) = jobs.into_iter().next() else {
+    if jobs.is_empty() {
         return Ok(DispatchOutcome::Idle);
-    };
+    }
     let nodes = transport.advertisements().await?;
-    let Some(node) = select_node(&nodes, &job.harness, minimum_free_gb) else {
+    // An unavailable harness must not block later jobs for which there is
+    // capacity. Preserve FIFO order among jobs that can actually be placed.
+    let Some((job, node)) = jobs
+        .into_iter()
+        .find_map(|job| select_node(&nodes, &job.harness, minimum_free_gb).map(|node| (job, node)))
+    else {
         return Ok(DispatchOutcome::NoCapacity);
     };
     if !store
@@ -80,6 +85,37 @@ pub async fn dispatch_one(
         return Err(anyhow!("factory claim changed before settlement"));
     }
     Ok(DispatchOutcome::Settled(job.id))
+}
+
+/// Serial host loop. The caller owns exactly one loop for a store and must
+/// supply an authenticated transport and a confined worker implementation.
+/// Cancelling while a run is in flight leaves its durable claim untouched:
+/// the remote may have started, so a restart must not replay that work.
+/// Store/transport setup errors stop the loop; the host must surface them.
+pub async fn dispatch_loop(
+    store: &Mutex<SqliteRoomStore>,
+    transport: &dyn Transport,
+    minimum_free_gb: u64,
+    poll_interval: std::time::Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    if poll_interval.is_zero() {
+        return Err(anyhow!("factory poll interval must be positive"));
+    }
+    let mut ticks = tokio::time::interval(poll_interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+            _ = ticks.tick() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+            result = dispatch_one(store, transport, minimum_free_gb) => { result?; }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +211,102 @@ mod tests {
                 .unwrap()
                 .state,
             "running"
+        );
+    }
+    #[tokio::test]
+    async fn missing_harness_capacity_does_not_starve_later_jobs() {
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let room = RoomKey::new("room");
+        store
+            .create(room.clone(), "room", None, Utc::now())
+            .unwrap();
+        for (id, harness) in [("blocked", "cursor"), ("runnable", "ocean")] {
+            let message = store
+                .append_message(
+                    &room,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    "fix test",
+                    Utc::now(),
+                )
+                .unwrap();
+            store
+                .create_factory_job(&NewFactoryJob {
+                    id: id.into(),
+                    room_id: "room".into(),
+                    message_seq: message.seq as i64,
+                    repo: "org/repo".into(),
+                    harness: harness.into(),
+                })
+                .unwrap();
+        }
+        let db = Mutex::new(store);
+        assert_eq!(
+            dispatch_one(&db, &Peer { fail: false }, 10).await.unwrap(),
+            DispatchOutcome::Settled("runnable".into())
+        );
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .factory_job("blocked")
+                .unwrap()
+                .unwrap()
+                .state,
+            "queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_host_with_inflight_work_preserves_claim() {
+        use std::sync::Arc;
+        struct SlowPeer(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl Transport for SlowPeer {
+            async fn advertisements(&self) -> Result<Vec<NodeAdvertisement>> {
+                Peer { fail: false }.advertisements().await
+            }
+            async fn run(&self, _node: &NodeAdvertisement, _job: &FactoryJob) -> Result<RunResult> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+        let db = Arc::new(store());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let db_for_loop = Arc::clone(&db);
+        let peer = SlowPeer(Arc::clone(&started));
+        let host = tokio::spawn(async move {
+            dispatch_loop(
+                &db_for_loop,
+                &peer,
+                10,
+                std::time::Duration::from_millis(10),
+                shutdown,
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        stop.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), host)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.lock()
+                .unwrap()
+                .factory_job("job")
+                .unwrap()
+                .unwrap()
+                .state,
+            "running"
+        );
+        assert_eq!(
+            dispatch_one(&db, &Peer { fail: false }, 10).await.unwrap(),
+            DispatchOutcome::Idle
         );
     }
 }

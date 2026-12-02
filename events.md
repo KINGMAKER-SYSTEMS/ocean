@@ -3073,3 +3073,13 @@ area: [backend]: Connection identity and macOS LocalAPI
 
 Held remote room admission and replication closed because LocalAPI WhoIs resolves the current network map rather than proving a TCP flow's node key. Outbound requests now connect before checking the peer and refuse to send without a provider that proves connection binding. Added macOS Tailscale CLI LocalAPI discovery. On this tailnet the signed identity-token endpoint returned HTTP 503, not enabled for tailnet. Validation: daemon tailnet tests 6 passed; room replication tests 4 passed; macOS LocalAPI status succeeded.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:14] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Factory dispatch and confinement foundations
+area: [backend]: Queue fairness and uncertain work
+
+Added an unhosted serial dispatcher that skips jobs lacking eligible capacity and retains an in-flight claim on cancellation. Added an offline macOS Seatbelt profile and adversarial fixture; it is not a production runner. Validation: 4 dispatch tests and 1 sandbox test passed, including path, inherited descriptor, TCP and Unix socket denials. Authenticated execution and credential custody remain unimplemented.
+_________________________________________________________________________________
