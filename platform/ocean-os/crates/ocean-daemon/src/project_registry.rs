@@ -117,39 +117,7 @@ pub(super) async fn projects_list(
         .list_projects_page(q.cursor.as_deref(), q.limit)
     {
         Ok(page) => {
-            // Enrich concurrently under a small bound so one slow checkout does
-            // not serialize the whole page behind it. Handles are awaited in
-            // spawn order, so the response preserves the page's newest-first
-            // ordering and page size even if a task is lost.
-            let semaphore =
-                std::sync::Arc::new(tokio::sync::Semaphore::new(PROJECT_ENRICHMENT_CONCURRENCY));
-            let mut handles = Vec::with_capacity(page.items.len());
-            for p in &page.items {
-                let permit = semaphore.clone().acquire_owned();
-                let project = p.clone();
-                handles.push(tokio::spawn(async move {
-                    let _permit = permit.await;
-                    enriched_project_json(&project).await
-                }));
-            }
-            let mut projects_json: Vec<serde_json::Value> =
-                Vec::with_capacity(page.items.len());
-            for (project, handle) in page.items.iter().zip(handles) {
-                match handle.await {
-                    Ok(value) => projects_json.push(value),
-                    Err(error) => {
-                        // Enrichment is best-effort additive chrome: degrade to
-                        // the bare project record instead of failing the page.
-                        tracing::warn!(
-                            reason = "project_enrichment_task_lost",
-                            error = %error,
-                            "project git enrichment degraded to the bare project record"
-                        );
-                        projects_json
-                            .push(serde_json::to_value(project).unwrap_or(json!({})));
-                    }
-                }
-            }
+            let projects_json = enrich_projects(&page.items).await;
             (
                 StatusCode::OK,
                 Json(json!({
@@ -171,6 +139,44 @@ pub(super) async fn projects_list(
             })),
         ),
     }
+}
+
+async fn enrich_projects(projects: &[Project]) -> Vec<serde_json::Value> {
+    // Enrich concurrently under a small bound so one slow checkout does
+    // not serialize the whole page behind it. Handles are awaited in
+    // spawn order, so the response preserves the page's newest-first
+    // ordering and page size even if a task is lost. Abort-on-drop handles
+    // keep running and semaphore-waiting tasks owned by this request.
+    let semaphore =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(PROJECT_ENRICHMENT_CONCURRENCY));
+    let mut handles = Vec::with_capacity(projects.len());
+    for p in projects {
+        let permit = semaphore.clone().acquire_owned();
+        let project = p.clone();
+        handles.push(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            async move {
+                let _permit = permit.await;
+                enriched_project_json(&project).await
+            },
+        )));
+    }
+    let mut projects_json: Vec<serde_json::Value> = Vec::with_capacity(projects.len());
+    for (project, handle) in projects.iter().zip(handles) {
+        match handle.await {
+            Ok(value) => projects_json.push(value),
+            Err(error) => {
+                // Enrichment is best-effort additive chrome: degrade to
+                // the bare project record instead of failing the page.
+                tracing::warn!(
+                    reason = "project_enrichment_task_lost",
+                    error = %error,
+                    "project git enrichment degraded to the bare project record"
+                );
+                projects_json.push(serde_json::to_value(project).unwrap_or(json!({})));
+            }
+        }
+    }
+    projects_json
 }
 
 /// `POST /v1/projects` — create a project bound to a directory.
@@ -350,10 +356,7 @@ where
         .spawn()
         .map_err(|e| format!("git command failed to start: {e}"))?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .expect("git stdout is piped above");
+    let mut stdout = child.stdout.take().expect("git stdout is piped above");
     let mut out_bytes = Vec::with_capacity(256);
     let mut buffer = [0_u8; 512];
     loop {
@@ -627,5 +630,206 @@ pub(super) async fn project_delete(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
         ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod enrichment_tests {
+    use super::*;
+    use std::{path::PathBuf, time::Duration};
+
+    struct GitFixture {
+        root: tempfile::TempDir,
+        roots: Vec<PathBuf>,
+    }
+
+    impl GitFixture {
+        fn new(modes: &[&str]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let script = root.path().join("git");
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
+printf '%s %s\n' "$$" "$1" >> started || exit 1
+IFS= read -r mode < mode
+case "$mode" in
+hang) exec /bin/sleep 30 ;;
+large) exec /usr/bin/yes x ;;
+exact) printf 1234; exit 0 ;;
+esac
+case "$1" in
+status) printf ' M tracked\n' ;;
+worktree) printf 'worktree %s\n\n' "$PWD" ;;
+rev-parse) printf '%s/.git\n' "$PWD" ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let roots = modes
+                .iter()
+                .enumerate()
+                .map(|(index, mode)| {
+                    let dir = root.path().join(format!("project-{index}"));
+                    std::fs::create_dir_all(dir.join(".git")).unwrap();
+                    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+                    std::fs::write(dir.join("mode"), format!("{mode}\n")).unwrap();
+                    dir
+                })
+                .collect();
+            Self { root, roots }
+        }
+
+        fn projects(&self) -> Vec<Project> {
+            self.roots
+                .iter()
+                .enumerate()
+                .map(|(index, root)| Project {
+                    id: uuid::Uuid::new_v4(),
+                    name: format!("project-{index}"),
+                    workspace_root: root.to_string_lossy().into_owned(),
+                    config: ProjectConfig::default(),
+                    created_ms: index as i64,
+                    updated_ms: index as i64,
+                })
+                .collect()
+        }
+
+        fn started(&self) -> Vec<u32> {
+            self.roots
+                .iter()
+                .flat_map(|root| {
+                    std::fs::read_to_string(root.join("started"))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+                        .collect::<Vec<u32>>()
+                })
+                .collect()
+        }
+    }
+
+    fn alive(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    impl Drop for GitFixture {
+        fn drop(&mut self) {
+            for pid in self.started() {
+                if alive(pid) {
+                    let _ = std::process::Command::new("/bin/kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+    }
+
+    async fn await_condition(mut condition: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn listing_cancellation_stops_running_and_queued_enrichment() {
+        let _guard = crate::tests::process_env_guard_async().await;
+        let fixture = GitFixture::new(&["hang"; 8]);
+        let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
+        std::env::set_var("PATH", fixture.root.path());
+        let projects = fixture.projects();
+        let task = tokio::spawn(async move { enrich_projects(&projects).await });
+        assert!(await_condition(|| fixture.started().len() == 4).await);
+        assert!(fixture.roots[4..]
+            .iter()
+            .all(|root| !root.join("started").exists()));
+        task.abort();
+        let _ = task.await;
+        let stopped = await_condition(|| fixture.started().iter().all(|pid| !alive(*pid))).await;
+        assert!(
+            stopped,
+            "dropping listing left running git enrichment alive"
+        );
+        assert_eq!(
+            fixture.started().len(),
+            4,
+            "queued projects launched after cancellation"
+        );
+        assert!(fixture.roots[4..]
+            .iter()
+            .all(|root| !root.join("started").exists()));
+    }
+
+    #[tokio::test]
+    async fn listing_keeps_project_order_and_additive_git_fields() {
+        let _guard = crate::tests::process_env_guard_async().await;
+        let fixture = GitFixture::new(&["normal"; 8]);
+        let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
+        std::env::set_var("PATH", fixture.root.path());
+        let projects = fixture.projects();
+        let output = enrich_projects(&projects).await;
+        assert_eq!(output.len(), projects.len());
+        for (value, project) in output.iter().zip(projects) {
+            assert_eq!(value["id"], project.id.to_string());
+            assert_eq!(value["git_branch"], "main");
+            assert_eq!(value["git_dirty"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn git_timeouts_kill_children_for_every_lookup() {
+        let _guard = crate::tests::process_env_guard_async().await;
+        let fixture = GitFixture::new(&["hang"]);
+        let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
+        std::env::set_var("PATH", fixture.root.path());
+        let root = &fixture.roots[0];
+        assert!(tokio::time::timeout(
+            GIT_ENRICHMENT_TIMEOUT,
+            bounded_git_output(["status", "--porcelain"], root, GIT_DIRTY_MAX_BYTES)
+        )
+        .await
+        .is_err());
+        assert!(discover_project_worktrees(root.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .contains("timed out"));
+        assert!(canonical_git_common_dir(root)
+            .await
+            .unwrap_err()
+            .contains("timed out"));
+        assert_eq!(fixture.started().len(), 3);
+        assert!(await_condition(|| fixture.started().iter().all(|pid| !alive(*pid))).await);
+    }
+
+    #[tokio::test]
+    async fn git_output_cap_rejects_overflow_and_accepts_exact_limit() {
+        let _guard = crate::tests::process_env_guard_async().await;
+        let fixture = GitFixture::new(&["large", "exact"]);
+        let _restore = crate::tests::TestEnvRestore::capture(&["PATH"]);
+        std::env::set_var("PATH", fixture.root.path());
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            bounded_git_output(["status"], &fixture.roots[0], 4),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("ceiling"));
+        assert!(await_condition(|| fixture.started().iter().all(|pid| !alive(*pid))).await);
+        let exact = bounded_git_output(["status"], &fixture.roots[1], 4)
+            .await
+            .unwrap();
+        assert!(exact.status.success());
+        assert_eq!(exact.stdout, b"1234");
     }
 }
