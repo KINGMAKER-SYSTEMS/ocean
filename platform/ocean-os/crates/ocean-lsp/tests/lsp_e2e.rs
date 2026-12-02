@@ -220,4 +220,155 @@ async fn real_rust_analyzer_smoke() {
         found.contains("missing_fn") || found.contains("cannot find"),
         "diagnostics should flag the unresolved call, got: {found}"
     );
+    let reload = tool
+        .execute("5", json!({ "action": "reload" }))
+        .await
+        .unwrap();
+    assert!(reload.content[0]
+        .as_text()
+        .unwrap()
+        .contains("dropped 1 client(s)"));
+    let status = tool
+        .execute("6", json!({ "action": "status" }))
+        .await
+        .unwrap();
+    assert!(status.content[0].as_text().unwrap().contains("available"));
+    let hover = tool
+        .execute(
+            "7",
+            json!({
+                "action": "hover", "file": "src/lib.rs", "line": 1, "symbol": "add"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(hover.content[0].as_text().unwrap().contains("fn add"));
+    tool.execute("8", json!({ "action": "reload" }))
+        .await
+        .unwrap();
+}
+
+// Process assertions use kill -0 without sending a signal. Keep these fixtures
+// Unix-only rather than depending on a platform-specific process library.
+#[cfg(unix)]
+mod lifecycle {
+    use super::*;
+
+    async fn assert_stopped(receipt: &std::path::Path) {
+        let log = std::fs::read_to_string(receipt).unwrap();
+        let pid = log.lines().next().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", pid])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("language server must exit and be reaped");
+    }
+
+    async fn start(mode: &str, tag: &str) -> (anyhow::Result<LspClient>, PathBuf) {
+        let root = scratch(tag);
+        let receipt = root.join("lifecycle");
+        let result = LspClient::start(
+            "fake-lsp",
+            env!("CARGO_BIN_EXE_fake_lsp"),
+            &[mode.into(), receipt.to_str().unwrap().into()],
+            &root,
+        )
+        .await;
+        (result, receipt)
+    }
+
+    #[tokio::test]
+    async fn drop_kills_server() {
+        let (client, receipt) = start("normal", "drop").await;
+        drop(client.unwrap());
+        assert_stopped(&receipt).await;
+    }
+
+    #[tokio::test]
+    async fn failed_initialize_kills_server() {
+        let (result, receipt) = start("reject", "reject").await;
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("initialize rejected"));
+        assert_stopped(&receipt).await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_initialize_kills_server() {
+        let (result, receipt) = start("hang", "timeout").await;
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("did not answer initialize"));
+        assert_stopped(&receipt).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_initialize_kills_server() {
+        let root = scratch("cancel");
+        let receipt = root.join("lifecycle");
+        let task_root = root.clone();
+        let task_receipt = receipt.clone();
+        let task = tokio::spawn(async move {
+            LspClient::start(
+                "fake-lsp",
+                env!("CARGO_BIN_EXE_fake_lsp"),
+                &["hang".into(), task_receipt.to_str().unwrap().into()],
+                &task_root,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !receipt.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert_stopped(&receipt).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_protocol_sequence_even_with_shared_client() {
+        let (client, receipt) = start("normal", "shutdown").await;
+        let client = std::sync::Arc::new(client.unwrap());
+        let retained = client.clone();
+        client.shutdown().await;
+        assert_stopped(&receipt).await;
+        let log = std::fs::read_to_string(receipt).unwrap();
+        assert!(log.ends_with("shutdown\nexit\n"), "{log}");
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            retained.request("textDocument/hover", json!({}))
+        )
+        .await
+        .expect("stopped clients reject requests immediately")
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_unresponsive_server() {
+        let (client, receipt) = start("stubborn", "stubborn").await;
+        let client = client.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .unwrap();
+        assert_stopped(&receipt).await;
+    }
 }
