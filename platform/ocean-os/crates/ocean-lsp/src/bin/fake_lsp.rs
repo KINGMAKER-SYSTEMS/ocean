@@ -17,6 +17,13 @@ use std::io::{BufRead, BufReader, Write};
 use serde_json::{json, Value};
 
 fn main() {
+    // Optional lifecycle fixture controls; normal protocol tests need no args.
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("");
+    let receipt = args.get(2).map(std::path::Path::new);
+    if let Some(path) = receipt {
+        std::fs::write(path, format!("{}\n", std::process::id())).unwrap();
+    }
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -30,6 +37,15 @@ fn main() {
         let id = v.get("id").cloned();
         match method {
             "initialize" => {
+                if mode == "hang" {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
+                }
+                if mode == "reject" {
+                    respond_err(&mut out, id.unwrap(), -32603, "initialize rejected");
+                    continue;
+                }
                 respond(
                     &mut out,
                     id,
@@ -117,8 +133,25 @@ fn main() {
                     ]}}),
                 );
             }
-            "shutdown" => respond(&mut out, id, Value::Null),
-            "exit" => return,
+            "shutdown" => {
+                if mode == "stubborn" {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
+                }
+                if let Some(path) = receipt {
+                    let mut log = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                    writeln!(log, "shutdown").unwrap();
+                }
+                respond(&mut out, id, Value::Null);
+            }
+            "exit" => {
+                if let Some(path) = receipt {
+                    let mut log = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                    writeln!(log, "exit").unwrap();
+                }
+                return;
+            }
             _ => {
                 if let Some(id) = id {
                     respond_err(&mut out, id, -32601, "method not found");
