@@ -23,6 +23,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
   encoder has a distinct off shape. Never fold Off into "unset".
+- Spilled artifact IDs include a random per-store namespace plus the creation sequence. Fresh stores (including daemon restarts) must reject stale and legacy IDs rather than resolve them to new output; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
@@ -124,3 +125,5 @@ No child boundaries defined within `ocean-runtime/` at this time.
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
 - EditTool guards are pinned by tempfile tests in `tests/tools_smoke.rs`: identical old/new (with and without `replace_all=true`), absent match, and ambiguous repeated match all reject with their exact diagnostic and leave file bytes unchanged; `replace_all=true` replaces every occurrence and reports the correct count.
 - Web-fetch cap regression (`oversized_body_is_capped_not_buffered_whole`) checks the exact 16-KiB prefix and excludes an over-cap sentinel with an excerpt budget above the cap. A synchronized incomplete response must finish within a two-second outer deadline, before the five-second fetch timeout; fixture futures are canceled together on failure. Validation: `cargo test -p ocean-runtime tools::web_fetch::tests` (3 passed); continuing reads after the cap was temporarily injected and correctly rejected. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol), issue #233. Canonical ledger append deferred under the factory's working-copy-only restriction; this note retains the receipt for worktree `factory/233-make-the-web-fetch-cap-test-prov-03339c`.
+
+- Issue #274: added per-store UUID artifact namespaces and stale-link restart regressions; existing spill/minimization tests now use opaque returned IDs. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol). Validation: `cargo test -p ocean-runtime` (passed). Canonical ledger append deferred under the factory working-copy-only restriction; this receipt is retained for worktree `factory/274-spilled-artifact-ids-restart-at-cfb352`, 2026-12-01 22:47.
