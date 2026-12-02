@@ -50,8 +50,8 @@ fn text_delta(s: &str) -> AssistantMessageEvent {
     }
 }
 
-/// A transport-shaped transient error, as the protocol layer surfaces a
-/// mid-stream drop (5xx here; `Http` variants require a live reqwest error).
+/// A scripted upstream availability failure. Real transport drops are covered
+/// by the local-socket tests below.
 fn transient_err() -> ProtocolError {
     ProtocolError::ProviderError {
         status: 529,
@@ -254,4 +254,96 @@ async fn persistent_transient_failure_exhausts_budget_and_fails() {
         3,
         "exactly MAX_ROUND_ATTEMPTS provider calls, then give up"
     );
+}
+
+/// Exercise the actual HTTP/SSE collector rather than substituting a 5xx for
+/// reqwest's body error. Once text is visible, the same drop must not replay.
+async fn socket_drop_round(partial: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = calls.clone();
+    let server = async move {
+        for attempt in 0..if partial { 1 } else { 2 } {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            server_calls.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let body = if attempt > 0 {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            } else if partial {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+            } else {
+                ": keepalive\n\n"
+            };
+            // First response closes before the declared body is complete. This
+            // produces EventStreamError::Transport, not a clean SSE EOF.
+            let length = body.len() + if attempt == 0 { 100 } else { 0 };
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            ).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    };
+    let mut model = Model::openai_gpt_4o_mini();
+    model.base_url = format!("http://{address}");
+    let mut cfg = AgentConfig::new(model, "test");
+    cfg.stream_options.api_key = Some("synthetic-key".into());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let probe = async {
+        let result = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)).await;
+        if partial {
+            assert!(result.is_err(), "visible text forbids replay");
+        } else {
+            result.expect("a clean transport drop must be retried");
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(server, probe);
+    })
+    .await
+    .expect("local round retry fixture timed out");
+    assert_eq!(calls.load(Ordering::SeqCst), if partial { 1 } else { 2 });
+    let mut text = String::new();
+    let mut retries = 0;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AgentEvent::TextDelta { delta, .. } => text.push_str(&delta),
+            AgentEvent::ProviderRetrying { .. } => retries += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(text, if partial { "partial" } else { "recovered" });
+    assert_eq!(retries, if partial { 0 } else { 1 });
+}
+
+#[tokio::test]
+async fn clean_round_socket_drop_is_retried() {
+    socket_drop_round(false).await;
+}
+
+#[tokio::test]
+async fn partially_streamed_socket_drop_is_not_retried() {
+    socket_drop_round(true).await;
 }
