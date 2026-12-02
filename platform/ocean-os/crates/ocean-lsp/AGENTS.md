@@ -21,6 +21,7 @@ the workspace's own language servers, registered through the same
 - Positions are addressed by `file + line + symbol substring`, never by character column; an unmatched symbol is an ERROR ("re-read the file"), never a guess.
 - A fresh server must be settled via `wait_quiescent` before its first real query — rust-analyzer answers `null` mid-indexing. Trust `experimental/serverStatus quiescent:true` when offered; otherwise require the `$/progress` active count to hold at zero for the settle window.
 - Server→client requests MUST be answered (`workspace/configuration` gets one null per asked item) — rust-analyzer stalls its startup pipeline on an unanswered `window/workDoneProgress/create`.
+- File URIs use `url::Url` filesystem conversion: preserve Unicode, reserved characters and native path bytes, and decode percent escapes exactly once. All outgoing paths must be absolute. Regression coverage includes diagnostics lookup, location rendering and rename edits for encoded paths.
 - The diagnostics ledger is session-scoped: dedupe must never bleed across sessions.
 - `rename` with `apply:true` refuses overlapping edits and file create/rename/delete resource ops loudly rather than half-applying a workspace edit.
 

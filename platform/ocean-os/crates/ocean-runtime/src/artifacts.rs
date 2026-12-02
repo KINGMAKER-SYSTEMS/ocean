@@ -388,11 +388,7 @@ mod tests {
         let inserted: Vec<_> = (0..5).map(|i| s.put("t", format!("v{i}"))).collect();
         assert_eq!(s.len(), 3, "count capped at 3");
         let ids: Vec<_> = s.list().iter().map(|a| a.id.clone()).collect();
-        assert_eq!(
-            ids,
-            inserted[2..],
-            "oldest two evicted, order preserved"
-        );
+        assert_eq!(ids, inserted[2..], "oldest two evicted, order preserved");
     }
 
     #[test]
@@ -435,10 +431,7 @@ mod tests {
         }
         drop(lease);
         let s = store.lock().unwrap();
-        assert!(
-            s.get(&id).is_none(),
-            "unpin reapplies eviction immediately"
-        );
+        assert!(s.get(&id).is_none(), "unpin reapplies eviction immediately");
         assert_eq!(s.pinned_len(), 0);
         assert_eq!(budget.usage(), (0, 0));
     }

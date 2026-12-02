@@ -587,6 +587,11 @@ mod tests {
         let links = json!([{ "targetUri": "file:///w/b.rs", "targetSelectionRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } } }]);
         assert_eq!(render_locations(&links), "/w/b.rs:1");
         assert_eq!(render_locations(&Value::Null), "(no results)");
+
+        let path = std::env::temp_dir().join("café #100%20?.rs");
+        let encoded =
+            json!({ "uri": uri_for(&path), "range": { "start": { "line": 0, "character": 0 } } });
+        assert_eq!(render_locations(&encoded), format!("{}:1", path.display()));
     }
 
     #[test]
@@ -613,11 +618,19 @@ mod tests {
     async fn apply_edits_rewrites_disk_last_first() {
         let dir = std::env::temp_dir().join(format!("ocean-lsp-apply-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("a.rs");
+        let file = dir.join("café #100%20?.rs");
         std::fs::write(&file, "fn foo() {}\nfoo();\n").unwrap();
-        // Rename both `foo`s → `bar`: two edits on different lines.
-        let edits: Vec<Edit> = vec![(0, 3, 0, 6, "bar".into()), (1, 0, 1, 3, "bar".into())];
-        apply_edits_to_file(&file, &edits).await.unwrap();
+        // Rename both `foo`s → `bar` through a server WorkspaceEdit URI.
+        let uri = uri_for(&file);
+        let changes = json!({ "changes": { uri: [
+            { "range": { "start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6} }, "newText": "bar" },
+            { "range": { "start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3} }, "newText": "bar" }
+        ]}});
+        let per_file = collect_workspace_edit(&changes).unwrap();
+        assert_eq!(per_file[0].0, file);
+        apply_edits_to_file(&per_file[0].0, &per_file[0].1)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "fn bar() {}\nbar();\n"

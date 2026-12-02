@@ -266,7 +266,10 @@ async fn artifact_read_bypasses_respill() {
     let read = ocean_runtime::tools::read::ReadTool::for_cwd(std::env::temp_dir())
         .with_artifacts(store.clone());
     let out = SpillingTool::new(Arc::new(read), store.clone())
-        .execute("r", json!({ "path": format!("artifact://{id}"), "limit": 100000 }))
+        .execute(
+            "r",
+            json!({ "path": format!("artifact://{id}"), "limit": 100000 }),
+        )
         .await
         .expect("artifact read");
     assert!(

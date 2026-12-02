@@ -26,6 +26,7 @@ use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::timeout;
+use url::Url;
 
 use crate::framing::{read_frame, write_frame};
 
@@ -515,17 +516,16 @@ fn route_incoming(
     }
 }
 
-/// `file://` URI for a path.
+/// `file://` URI for an absolute filesystem path.
 pub fn uri_for(path: &Path) -> String {
-    // Percent-encode the minimal set that breaks URIs in practice (spaces).
-    let s = path.to_string_lossy().replace(' ', "%20");
-    format!("file://{s}")
+    Url::from_file_path(path)
+        .expect("LSP file paths must be absolute")
+        .into()
 }
 
-/// Path from a `file://` URI.
+/// Local filesystem path from a `file://` URI, percent-decoded exactly once.
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let raw = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(raw.replace("%20", " ")))
+    Url::parse(uri).ok()?.to_file_path().ok()
 }
 
 /// LSP languageId from the file extension.
@@ -599,7 +599,56 @@ mod tests {
 
     #[test]
     fn uri_round_trip() {
-        let p = Path::new("/tmp/my project/main.rs");
-        assert_eq!(path_from_uri(&uri_for(p)).unwrap(), p);
+        let root = std::env::temp_dir();
+        for name in [
+            "main.rs",
+            "my project.rs",
+            "café 中文 😀.rs",
+            "a#b%c?d.rs",
+            "%20.rs",
+        ] {
+            let path = root.join(name);
+            assert_eq!(path_from_uri(&uri_for(&path)).unwrap(), path);
+        }
+    }
+
+    #[test]
+    fn uri_encodes_unicode_and_reserved_characters() {
+        let path = std::env::temp_dir().join("café #100%? %20.rs");
+        let uri = uri_for(&path);
+        assert!(
+            uri.ends_with("/caf%C3%A9%20%23100%25%3F%20%2520.rs"),
+            "{uri}"
+        );
+        assert_eq!(path_from_uri(&uri).unwrap(), path);
+    }
+
+    #[test]
+    fn decodes_server_uri_including_lowercase_escapes() {
+        let root = uri_for(&std::env::temp_dir());
+        let uri = format!(
+            "{}/caf%c3%a9%20%23%25%3f%2520.rs",
+            root.trim_end_matches('/')
+        );
+        assert_eq!(
+            path_from_uri(&uri).unwrap(),
+            std::env::temp_dir().join("café #%?%20.rs")
+        );
+    }
+
+    #[test]
+    fn rejects_non_file_uris() {
+        for uri in ["https://example.com/a.rs", "untitled:main.rs", "not a uri"] {
+            assert_eq!(path_from_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = std::env::temp_dir().join(std::ffi::OsStr::from_bytes(b"file-\xff.rs"));
+        assert_eq!(path_from_uri(&uri_for(&path)).unwrap(), path);
     }
 }
