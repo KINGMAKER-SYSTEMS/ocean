@@ -19,6 +19,7 @@ pub(crate) struct Submission {
     event_id: String,
     body: String,
     expected_member: String,
+    expected_user_id: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +33,7 @@ pub(crate) async fn submit(
     Path(key): Path<String>,
     Json(req): Json<Submission>,
 ) -> (StatusCode, Json<Value>) {
-    if req.expected_member != peer.member_id {
+    if req.expected_member != peer.member_id || req.expected_user_id != peer.user_id {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"ok":false,"error":"replicated_member_changed"})),
@@ -44,6 +45,7 @@ pub(crate) async fn submit(
             &room,
             &peer.node_key,
             &peer.member_id,
+            peer.user_id,
             &req.event_id,
             &req.body,
             chrono::Utc::now(),
@@ -126,6 +128,7 @@ mod tests {
             event_id: "event-1".into(),
             body: "do work".into(),
             expected_member: "bob".into(),
+            expected_user_id: 2,
         };
         let mut wrong = make();
         wrong.expected_member = "alice".into();
@@ -135,6 +138,19 @@ mod tests {
                 Extension(bob.clone()),
                 Path("shared".into()),
                 Json(wrong)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let mut wrong_user = make();
+        wrong_user.expected_user_id = 3;
+        assert_eq!(
+            submit(
+                State(state.clone()),
+                Extension(bob.clone()),
+                Path("shared".into()),
+                Json(wrong_user)
             )
             .await
             .0,
@@ -205,6 +221,7 @@ pub(crate) trait OrderingTransport: Send + Sync {
         event_id: &str,
         body: &str,
         expected_member: &str,
+        expected_user_id: u64,
     ) -> anyhow::Result<ocean_core::RoomMessage>;
     async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage>;
     async fn send_work(
@@ -229,11 +246,12 @@ pub(crate) async fn synchronize_once(
     room: &RoomKey,
     local_node: &str,
     local_member: &str,
+    local_user_id: u64,
     ordering_node: &str,
     transport: &dyn OrderingTransport,
 ) -> anyhow::Result<()> {
     let (work, pending) = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-        store.pending_replica_batch(room)
+        store.pending_replica_batch(room, local_node, local_member, local_user_id)
     })?;
     // Before considering any cached outbox or roster, require a fresh
     // ordering-node response that checks the authenticated member. This is a
@@ -241,7 +259,10 @@ pub(crate) async fn synchronize_once(
     // rechecked by the ordering node in its write transaction.
     transport.fetch(room.as_str(), None).await?;
     for item in work {
-        if item.source_node != local_node || item.author_id != local_member {
+        if item.source_node != local_node
+            || item.author_id != local_member
+            || item.user_id != local_user_id
+        {
             anyhow::bail!("work outbox node or member identity changed");
         }
         let (accepted, job) = transport.send_work(room.as_str(), &item).await?;
@@ -286,11 +307,20 @@ pub(crate) async fn synchronize_once(
         }
     }
     for item in pending {
-        if item.source_node != local_node || item.author_id != local_member {
+        if item.source_node != local_node
+            || item.author_id != local_member
+            || item.user_id != local_user_id
+        {
             anyhow::bail!("outbox node or member identity changed");
         }
         let accepted = transport
-            .send(room.as_str(), &item.event_id, &item.body, &item.author_id)
+            .send(
+                room.as_str(),
+                &item.event_id,
+                &item.body,
+                &item.author_id,
+                item.user_id,
+            )
             .await?;
         if accepted.author_id != item.author_id
             || accepted.body != item.body
@@ -489,7 +519,7 @@ impl OrderingTransport for TailnetHttpTransport {
             .clear()
             .extend(["v1", "rooms", "persistent", room, "work"]);
         let body = serde_json::to_vec(&json!({"event_id":item.event_id,"job_id":item.job_id,
-            "body":item.body,"repo":item.repo,"harness":item.harness,"expected_member":item.author_id}))?;
+            "body":item.body,"repo":item.repo,"harness":item.harness,"expected_member":item.author_id,"expected_user_id":item.user_id}))?;
         let reply: Reply = self.request(hyper::Method::POST, url, body).await?;
         if !reply.ok {
             anyhow::bail!("ordering node rejected work");
@@ -502,6 +532,7 @@ impl OrderingTransport for TailnetHttpTransport {
         event_id: &str,
         body: &str,
         expected_member: &str,
+        expected_user_id: u64,
     ) -> anyhow::Result<ocean_core::RoomMessage> {
         #[derive(Deserialize)]
         struct Reply {
@@ -514,7 +545,7 @@ impl OrderingTransport for TailnetHttpTransport {
                 hyper::Method::POST,
                 url,
                 serde_json::to_vec(
-                    &json!({"event_id":event_id,"body":body,"expected_member":expected_member}),
+                    &json!({"event_id":event_id,"body":body,"expected_member":expected_member,"expected_user_id":expected_user_id}),
                 )?,
             )
             .await?;
@@ -677,6 +708,7 @@ pub(crate) fn start_replica_sync(
                         &room,
                         &local.node_key,
                         &local.member_id,
+                        local.user_id,
                         &target.ordering_node,
                         &transport,
                     )
@@ -774,11 +806,15 @@ mod sync_tests {
             room: &str,
             item: &ocean_store::ReplicationWorkPending,
         ) -> anyhow::Result<(RoomMessage, ocean_store::FactoryJob)> {
-            anyhow::ensure!(item.author_id == self.member, "member changed");
+            anyhow::ensure!(
+                item.author_id == self.member && item.user_id == 2,
+                "principal changed"
+            );
             let mut result = self.owner.lock().unwrap().submit_factory_message(
                 &RoomKey::new(room),
                 "node-b",
                 &self.member,
+                item.user_id,
                 &item.event_id,
                 &item.body,
                 &item.job_id,
@@ -800,12 +836,17 @@ mod sync_tests {
             event_id: &str,
             body: &str,
             expected_member: &str,
+            expected_user_id: u64,
         ) -> anyhow::Result<RoomMessage> {
-            anyhow::ensure!(expected_member == self.member, "member changed");
+            anyhow::ensure!(
+                expected_member == self.member && expected_user_id == 2,
+                "principal changed"
+            );
             let msg = self.owner.lock().unwrap().submit_replicated_human_message(
                 &RoomKey::new(room),
                 "node-b",
                 &self.member,
+                expected_user_id,
                 event_id,
                 body,
                 chrono::Utc::now(),
@@ -852,6 +893,7 @@ mod sync_tests {
             event_id: "event-1".into(),
             source_node: "node-b".into(),
             author_id: "bob".into(),
+            user_id: 2,
             body: "fix it".into(),
             job_id: "job-1".into(),
             repo: "owner/repo".into(),
@@ -867,7 +909,7 @@ mod sync_tests {
         };
         let replica = Arc::new(Mutex::new(replica));
         assert!(
-            synchronize_once(&replica, &room, "node-b", "alice", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "alice", 2, "node-a", &transport)
                 .await
                 .is_err()
         );
@@ -878,7 +920,7 @@ mod sync_tests {
             .unwrap()
             .is_none());
         assert!(
-            synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
                 .await
                 .is_err()
         );
@@ -897,7 +939,7 @@ mod sync_tests {
             ocean_store::SqliteRoomStore::open(&path).unwrap(),
         ));
         assert!(
-            synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
                 .await
                 .is_err()
         );
@@ -912,7 +954,7 @@ mod sync_tests {
             .unwrap();
         transport.corrupt_work_receipt.store(true, Ordering::SeqCst);
         assert!(
-            synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
                 .await
                 .is_err()
         );
@@ -928,7 +970,7 @@ mod sync_tests {
         transport
             .corrupt_work_receipt
             .store(false, Ordering::SeqCst);
-        synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+        synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
             .await
             .unwrap();
         assert!(replica
@@ -944,7 +986,7 @@ mod sync_tests {
             changed.repo = "owner/other".into();
             assert!(store.enqueue_replica_work(&room, &changed).is_err());
             assert!(store
-                .enqueue_replica_message(&room, "node-b", "bob", "event-1", "fix it")
+                .enqueue_replica_message(&room, "node-b", "bob", 2, "event-1", "fix it")
                 .is_err());
             assert!(store.pending_replica_work(&room).unwrap().is_empty());
         }
@@ -955,7 +997,7 @@ mod sync_tests {
         assert!(owner
             .lock()
             .unwrap()
-            .submit_replicated_human_message(&room, "node-b", "bob", "event-1", "fix it", now)
+            .submit_replicated_human_message(&room, "node-b", "bob", 2, "event-1", "fix it", now)
             .is_err());
         drop(replica);
         let mut reopened = ocean_store::SqliteRoomStore::open(&path).unwrap();
@@ -1000,6 +1042,7 @@ mod sync_tests {
                             event_id: "event".into(),
                             source_node: "node-b".into(),
                             author_id: "bob".into(),
+                            user_id: 2,
                             body: "do work".into(),
                             job_id: "job".into(),
                             repo: "owner/repo".into(),
@@ -1009,13 +1052,30 @@ mod sync_tests {
                     .unwrap();
             } else {
                 replica
-                    .enqueue_replica_message(&room, "node-b", "bob", "event", "do work")
+                    .enqueue_replica_message(&room, "node-b", "bob", 2, "event", "do work")
                     .unwrap();
             }
             drop(replica);
             let replica = Arc::new(Mutex::new(
                 ocean_store::SqliteRoomStore::open(&path).unwrap(),
             ));
+            assert!(replica
+                .lock()
+                .unwrap()
+                .pending_replica_batch(&room, "node-b", "bob", 3)
+                .is_err());
+            // A refreshed local roster hides Bob from the ordinary pending
+            // projections. The raw queue must still fence Alice's rebind.
+            replica
+                .lock()
+                .unwrap()
+                .apply_replica_roster(&room, "node-a", &[roster[1].clone()])
+                .unwrap();
+            assert!(replica
+                .lock()
+                .unwrap()
+                .pending_replica_batch(&room, "node-b", "alice", 2)
+                .is_err());
             let before = owner.transcript(&room, None).unwrap();
             let owner = Arc::new(Mutex::new(owner));
             let transport = FakeTransport {
@@ -1025,7 +1085,12 @@ mod sync_tests {
                 member: "alice".into(),
             };
             assert!(
-                synchronize_once(&replica, &room, "node-b", "alice", "node-a", &transport)
+                synchronize_once(&replica, &room, "node-b", "bob", 3, "node-a", &transport)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                synchronize_once(&replica, &room, "node-b", "alice", 2, "node-a", &transport)
                     .await
                     .is_err()
             );
@@ -1108,7 +1173,7 @@ mod sync_tests {
             .provision_room_replica(&room, "Shared", "node-a", &roster, now)
             .unwrap();
         replica
-            .enqueue_replica_message(&room, "node-b", "bob", "e1", "work")
+            .enqueue_replica_message(&room, "node-b", "bob", 2, "e1", "work")
             .unwrap();
         let replica = Arc::new(Mutex::new(replica));
         let owner = Arc::new(Mutex::new(owner));
@@ -1119,7 +1184,7 @@ mod sync_tests {
             member: "bob".into(),
         };
         assert!(
-            synchronize_once(&replica, &room, "node-b", "alice", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "alice", 2, "node-a", &transport)
                 .await
                 .is_err()
         );
@@ -1128,7 +1193,7 @@ mod sync_tests {
             1
         );
         assert!(
-            synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
                 .await
                 .is_err()
         );
@@ -1141,7 +1206,7 @@ mod sync_tests {
                 .len(),
             1
         );
-        synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+        synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
             .await
             .unwrap();
         assert!(replica
@@ -1153,10 +1218,10 @@ mod sync_tests {
         {
             let mut store = replica.lock().unwrap();
             store
-                .enqueue_replica_message(&room, "node-b", "bob", "e1", "work")
+                .enqueue_replica_message(&room, "node-b", "bob", 2, "e1", "work")
                 .unwrap();
             assert!(store
-                .enqueue_replica_message(&room, "node-b", "bob", "e1", "changed")
+                .enqueue_replica_message(&room, "node-b", "bob", 2, "e1", "changed")
                 .is_err());
             assert!(store.pending_replica_messages(&room).unwrap().is_empty());
         }
@@ -1178,7 +1243,7 @@ mod sync_tests {
             .unwrap()
             .add_participant(&room, alice, now)
             .unwrap();
-        synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+        synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
             .await
             .unwrap();
         assert_eq!(
@@ -1195,7 +1260,7 @@ mod sync_tests {
             .unwrap()
             .remove_participant(&room, "alice", now)
             .unwrap();
-        synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+        synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
             .await
             .unwrap();
         assert_eq!(
@@ -1208,7 +1273,7 @@ mod sync_tests {
             .remove_participant(&room, "bob", now)
             .unwrap();
         assert!(
-            synchronize_once(&replica, &room, "node-b", "bob", "node-a", &transport)
+            synchronize_once(&replica, &room, "node-b", "bob", 2, "node-a", &transport)
                 .await
                 .is_err()
         );

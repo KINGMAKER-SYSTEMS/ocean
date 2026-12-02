@@ -3671,6 +3671,7 @@ impl SqliteRoomStore {
         for table in [
             "room_replication_outbox",
             "room_replication_work_outbox",
+            "room_replication_principals",
             "room_replication_outbox_done",
         ] {
             tx.execute(
@@ -17895,6 +17896,8 @@ mod tests {
         s.conn.execute("INSERT INTO room_replication_work_outbox(room_id,event_id,source_node,author_id,body,job_id,repo,harness) VALUES(?1,'pending-work','node','alice','private-work','job','owner/repo','ocean')",params![key.as_str()]).unwrap();
         s.conn.execute("INSERT INTO room_replication_outbox_done(room_id,event_id,kind,source_node,author_id,body) VALUES(?1,'done','message','node','alice','private-done')",params![key.as_str()]).unwrap();
 
+        s.conn.execute("INSERT INTO room_replication_principals(room_id,event_id,scope,user_id) VALUES(?1,'done','replica','1')",params![key.as_str()]).unwrap();
+
         // An OPEN room is refused with nothing written.
         assert!(matches!(
             s.cut_closed_room(&key),
@@ -17905,6 +17908,7 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
+            "room_replication_principals",
         ] {
             let n: i64 = s
                 .conn
@@ -17930,6 +17934,7 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
+            "room_replication_principals",
         ] {
             let n: i64 = s
                 .conn
@@ -17977,6 +17982,7 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
+            "room_replication_principals",
         ] {
             let n: i64 = s
                 .conn

@@ -69,6 +69,7 @@ pub(crate) struct Submission {
     repo: String,
     harness: String,
     expected_member: String,
+    expected_user_id: u64,
 }
 pub(crate) async fn submit(
     State(state): State<AppState>,
@@ -76,7 +77,7 @@ pub(crate) async fn submit(
     Path(key): Path<String>,
     Json(req): Json<Submission>,
 ) -> (StatusCode, Json<Value>) {
-    if req.expected_member != peer.member_id {
+    if req.expected_member != peer.member_id || req.expected_user_id != peer.user_id {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"ok":false,"error":"replicated_member_changed"})),
@@ -102,6 +103,7 @@ pub(crate) async fn submit(
             &room,
             &peer.node_key,
             &peer.member_id,
+            peer.user_id,
             &req.event_id,
             &req.body,
             &req.job_id,
@@ -166,6 +168,7 @@ mod tests {
             repo: "owner/repo".into(),
             harness: "ocean".into(),
             expected_member: "alice".into(),
+            expected_user_id: 1,
         };
         assert_eq!(
             submit(
@@ -203,6 +206,19 @@ mod tests {
             .factory_job("job-1")
             .unwrap()
             .is_none());
+        let mut rebound_user = body();
+        rebound_user.expected_user_id = 2;
+        assert_eq!(
+            submit(
+                State(state.clone()),
+                Extension(peer.clone()),
+                Path("shared".into()),
+                Json(rebound_user)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         let first = submit(
             State(state.clone()),
             Extension(peer.clone()),

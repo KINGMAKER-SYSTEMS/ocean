@@ -3163,3 +3163,13 @@ area: [backend]: Rebinding, replay and retention
 
 Bound queued member identity at sender and ordering handler, added transactional immutable event-type receipts and local deduplication tombstones, and refused ambiguous legacy replay and mixed message/work batches. Closed-room cuts now delete replica pending and completed records atomically, including rollback on injected failure. Focused validation passed: store replication 5, retention 1, daemon replication 6 and factory route 2. Mixed-batch recovery, post-confirmation receipt return and synchronized enrollment/policy revocation remain unresolved; remote access remains held closed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:51] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica principal rebinding
+area: [backend]: Durable tailnet user identity
+
+Bound queued and ordering submissions to node key, Tailscale user ID and room member in transactional principal receipts. Raw queues are checked before roster filtering, including entries beyond the delivery page; legacy rows without a principal fail closed. Closed-room cut removes principal data with rollback coverage. Focused validation passed: store replication 6, atomic intake 2, retention 1, daemon replication 6 and factory route 2. Remote transport and client intake remain held; mixed queues, old receipt recovery and enrollment/policy commit fences remain open.
+_________________________________________________________________________________

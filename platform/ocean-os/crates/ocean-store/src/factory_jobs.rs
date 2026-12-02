@@ -123,6 +123,7 @@ impl SqliteRoomStore {
         room: &RoomKey,
         source_node: &str,
         member: &str,
+        user_id: u64,
         event_id: &str,
         body: &str,
         job_id: &str,
@@ -167,6 +168,14 @@ impl SqliteRoomStore {
             ));
         }
         let prior: Option<(String,String,String,i64)> = tx.query_row("SELECT source_node,author_id,body,seq FROM room_replication_submissions WHERE room_id=?1 AND event_id=?2",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        super::room_replication::check_replication_principal(
+            &tx,
+            room,
+            event_id,
+            "ordering",
+            user_id,
+            prior.is_none(),
+        )?;
         if let Some((node, author, old_body, seq)) = prior {
             if node != source_node || author != member || old_body != body {
                 return Err(RoomStoreError::Encode(
@@ -593,6 +602,7 @@ mod tests {
             &RoomKey::new("team"),
             "node-a",
             actor,
+            2,
             event,
             "work",
             id,
@@ -612,6 +622,22 @@ mod tests {
         let repeated = submit(&mut db, "alice", "event-1", "job-1").unwrap();
         assert_eq!(repeated.0, message);
         assert_eq!(repeated.1, job);
+        assert!(db
+            .submit_factory_message(
+                &RoomKey::new("team"),
+                "node-a",
+                "alice",
+                3,
+                "event-1",
+                "work",
+                "job-1",
+                "org/repo",
+                "ocean",
+                Utc::now()
+            )
+            .is_err());
+        db.conn.execute("DELETE FROM room_replication_principals WHERE room_id='team' AND event_id='event-1' AND scope='ordering'",[]).unwrap();
+        assert!(submit(&mut db, "alice", "event-1", "job-1").is_err());
         assert!(submit(&mut db, "alice", "event-1", "job-other").is_err());
         assert!(submit(&mut db, "alice", "event-2", "job-1").is_err());
         let count: i64 = db
