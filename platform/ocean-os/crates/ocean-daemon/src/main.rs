@@ -934,7 +934,11 @@ async fn main() -> anyhow::Result<()> {
     // one-time readiness summary. Returning here aborts boot with a clear error
     // instead of letting a typo surface at first call/turn. Optional features are
     // never *required* — a daemon with no telephony/provider creds still boots.
-    startup::validate_startup_config()?;
+    // The returned config carries the resolved-and-parsed `OCEAN_BIND` address:
+    // validation and listen-time binding share one resolution (OCEAN-259), so a
+    // set-but-empty or padded value can no longer pass validation here and then
+    // abort a fully built daemon at the listener.
+    let startup_config = startup::validate_startup_config()?;
 
     // The daemon is workspace-agnostic: turns carry their own cwd/project and
     // sessions bind to it. But unbound/legacy fallback paths still reach for the
@@ -1001,7 +1005,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let bind = env::var("OCEAN_BIND").unwrap_or_else(|_| "127.0.0.1:4780".to_string());
+    // OCEAN-259: `startup::validate_startup_config` resolved this once —
+    // trimmed, defaulted, parsed — before any runtime/DB work. Listen on that
+    // exact address instead of re-reading the raw variable here (the old
+    // disagreement let `OCEAN_BIND=`/padded values validate and then abort).
+    let addr = startup_config.bind;
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1320,7 +1328,6 @@ async fn main() -> anyhow::Result<()> {
     if !extra_origins.is_empty() {
         tracing::info!(origins = ?extra_origins, "OCEAN_ALLOWED_ORIGINS: extra CORS origins");
     }
-    let addr: SocketAddr = bind.parse().context("invalid OCEAN_BIND")?;
     // Startup already rejected malformed entries; retain every configured host.
     let extra_hosts = host_guard::allowed_host_entries(
         &env::var(host_guard::ALLOWED_HOSTS_ENV).unwrap_or_default(),
