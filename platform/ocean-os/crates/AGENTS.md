@@ -116,6 +116,7 @@ The workspace currently contains 30 Rust packages.
 
 ## Work Guidance
 
+- `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including the prompt permission bridge, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
 - Prefer small, explicit package boundaries.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
 - Session/history changes usually cross `ocean-agent`, `ocean-core`, and `ocean-daemon`; coordinate explicitly.
