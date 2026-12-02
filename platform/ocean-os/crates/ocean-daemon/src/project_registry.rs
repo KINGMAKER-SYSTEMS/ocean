@@ -12,6 +12,17 @@ use ocean_core::{Project, ProjectConfig, ProjectId, ProjectResponse};
 use serde_json::json;
 use std::collections::HashSet;
 
+/// Per-command wall-clock budget for every git subprocess spawned while
+/// enriching a project listing. On expiry the child is killed and reaped, so
+/// one slow checkout (large repo, cold cache, network filesystem) degrades to
+/// absent git fields instead of stalling the route or leaking a git process.
+const GIT_ENRICHMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Upper bound on git subprocesses a single `GET /v1/projects` page runs at
+/// once. Pages are capped at `ocean_agent::MAX_LIST_LIMIT`, so this bound —
+/// not the page size — is the worst-case number of simultaneous git children.
+const PROJECT_ENRICHMENT_CONCURRENCY: usize = 4;
+
 /// Publish the committed registered-project snapshot synchronously before a
 /// create/delete response returns. Lifecycle publication thereafter performs no
 /// project-registry or filesystem I/O.
@@ -106,9 +117,38 @@ pub(super) async fn projects_list(
         .list_projects_page(q.cursor.as_deref(), q.limit)
     {
         Ok(page) => {
-            let mut projects_json: Vec<serde_json::Value> = Vec::with_capacity(page.items.len());
+            // Enrich concurrently under a small bound so one slow checkout does
+            // not serialize the whole page behind it. Handles are awaited in
+            // spawn order, so the response preserves the page's newest-first
+            // ordering and page size even if a task is lost.
+            let semaphore =
+                std::sync::Arc::new(tokio::sync::Semaphore::new(PROJECT_ENRICHMENT_CONCURRENCY));
+            let mut handles = Vec::with_capacity(page.items.len());
             for p in &page.items {
-                projects_json.push(enriched_project_json(p).await);
+                let permit = semaphore.clone().acquire_owned();
+                let project = p.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit.await;
+                    enriched_project_json(&project).await
+                }));
+            }
+            let mut projects_json: Vec<serde_json::Value> =
+                Vec::with_capacity(page.items.len());
+            for (project, handle) in page.items.iter().zip(handles) {
+                match handle.await {
+                    Ok(value) => projects_json.push(value),
+                    Err(error) => {
+                        // Enrichment is best-effort additive chrome: degrade to
+                        // the bare project record instead of failing the page.
+                        tracing::warn!(
+                            reason = "project_enrichment_task_lost",
+                            error = %error,
+                            "project git enrichment degraded to the bare project record"
+                        );
+                        projects_json
+                            .push(serde_json::to_value(project).unwrap_or(json!({})));
+                    }
+                }
             }
             (
                 StatusCode::OK,
@@ -227,16 +267,11 @@ async fn enriched_project_json(project: &Project) -> serde_json::Value {
     };
     j["git_branch"] = json!(git_branch);
 
-    // -- git_dirty (subprocess, ~1.5s timeout) ---------------------------
+    // -- git_dirty (subprocess, bounded + reaped) ------------------------
     let git_dirty: Option<bool> = if is_repo && !proj_root.is_empty() {
         let result = tokio::time::timeout(
-            std::time::Duration::from_millis(1500),
-            tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(proj_root)
-                .arg("status")
-                .arg("--porcelain")
-                .output(),
+            GIT_ENRICHMENT_TIMEOUT,
+            bounded_git_output(["status", "--porcelain"], root_path, GIT_DIRTY_MAX_BYTES),
         )
         .await;
         match result {
@@ -268,18 +303,109 @@ async fn enriched_project_json(project: &Project) -> serde_json::Value {
     j
 }
 
+/// Ceiling on `git status --porcelain` stdout we are willing to buffer. Dirty
+/// state is a single bool, so a page only needs to know whether any bytes
+/// arrive; anything pathological is treated like a failed command.
+const GIT_DIRTY_MAX_BYTES: usize = 256 * 1024;
+
+/// Ceiling on `git worktree list --porcelain` stdout. A registered project
+/// cannot legitimately list worktrees on the order of megabytes.
+const GIT_WORKTREE_LIST_MAX_BYTES: usize = 256 * 1024;
+
+/// Ceiling on `git rev-parse --git-common-dir` stdout (one absolute path).
+const GIT_COMMON_DIR_MAX_BYTES: usize = 64 * 1024;
+
+/// Ceiling on collected git stderr; diagnostics are discarded by every caller
+/// here, this only bounds buffer growth.
+const GIT_STDERR_MAX_BYTES: usize = 64 * 1024;
+
+/// Run one read-only git invocation and collect its stdout under a byte
+/// ceiling.
+///
+/// The child is `kill_on_drop(true)` with piped stdout and null stdin/stderr,
+/// so a timeout (or a dropped future) kills the git process instead of leaving
+/// it running after the route returns. Output is read incrementally to EOF
+/// with the ceiling checked as bytes arrive, mirroring `github.rs`: a full
+/// pipe must not deadlock a valid bounded child, a runaway producer is killed
+/// instead of growing memory without bound, and process success stays
+/// authoritative. Over-ceiling output is an error so callers degrade to their
+/// failure fallback instead of trusting partial bytes.
+async fn bounded_git_output<I, S>(
+    args: I,
+    cwd: &std::path::Path,
+    max_bytes: usize,
+) -> Result<std::process::Output, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut child = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("git command failed to start: {e}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .expect("git stdout is piped above");
+    let mut out_bytes = Vec::with_capacity(256);
+    let mut buffer = [0_u8; 512];
+    loop {
+        // Read at most one byte past the ceiling so the over-ceiling check
+        // below always fires for a runaway producer.
+        let remaining = (max_bytes + 1).saturating_sub(out_bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let read_capacity = remaining.min(buffer.len());
+        let read = tokio::io::AsyncReadExt::read(&mut stdout, &mut buffer[..read_capacity])
+            .await
+            .map_err(|e| format!("git stdout read failed: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        out_bytes.extend_from_slice(&buffer[..read]);
+        if out_bytes.len() > max_bytes {
+            // An oversized producer is a failed invocation, never trusted
+            // output; kill and reap it rather than buffering more.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("git output exceeded the bounded collection ceiling".into());
+        }
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("git command wait failed: {e}"))?;
+    Ok(std::process::Output {
+        status,
+        stdout: out_bytes,
+        stderr: Vec::new(),
+    })
+}
+
 pub(super) async fn discover_project_worktrees(
     project_root: &str,
 ) -> Result<Vec<DiscoveredWorktree>, String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .arg("worktree")
-        .arg("list")
-        .arg("--porcelain")
-        .output()
-        .await
-        .map_err(|e| format!("git worktree discovery failed: {e}"))?;
+    let out = match tokio::time::timeout(
+        GIT_ENRICHMENT_TIMEOUT,
+        bounded_git_output(
+            ["worktree", "list", "--porcelain"],
+            std::path::Path::new(project_root),
+            GIT_WORKTREE_LIST_MAX_BYTES,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => return Err("git worktree discovery timed out".into()),
+    };
     if !out.status.success() {
         return Err("git worktree discovery failed".into());
     }
@@ -293,13 +419,19 @@ pub(super) async fn discover_project_worktrees(
 pub(super) async fn canonical_git_common_dir(
     path: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .await
-        .map_err(|e| format!("git common-dir lookup failed: {e}"))?;
+    let out = match tokio::time::timeout(
+        GIT_ENRICHMENT_TIMEOUT,
+        bounded_git_output(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            path,
+            GIT_COMMON_DIR_MAX_BYTES,
+        ),
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => return Err("git common-dir lookup timed out".into()),
+    };
     if !out.status.success() {
         return Err("workspace_root is not a live Git checkout".into());
     }
