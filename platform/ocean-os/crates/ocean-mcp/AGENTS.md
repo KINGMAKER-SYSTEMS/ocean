@@ -28,6 +28,10 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   the newest messages. Preserve thread/session links and room/session cursors.
 - Bound stdio frames, HTTP replies and tool output; an oversized page is an error,
   never silently truncated JSON. Only allowed metadata crosses projections.
+- External HTTP transport replies share the 16 MiB stdio message ceiling:
+  reject oversized Content-Length and enforce a running byte cap for JSON,
+  errors and SSE before parsing. SSE framing/comments count toward the total
+  reply cap, bounding unfinished events and the per-response inbound queue.
 - Direct prompt execution is unavailable through MCP: omit `ocean_prompt` from
   discovery and refuse direct calls before any daemon request. Reintroducing it
   requires bounded submitter-owned permission decisions, cancellation and outcome

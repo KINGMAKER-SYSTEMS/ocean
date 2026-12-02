@@ -48,13 +48,35 @@ impl std::fmt::Display for McpTransportError {
 
 impl std::error::Error for McpTransportError {}
 
-/// Hard ceiling on a single MCP message (one JSON line). MCP messages are
+/// Hard ceiling on a single MCP message or HTTP reply (including SSE framing).
+/// MCP messages are
 /// small — a tool result is the largest, and the agent loop caps those at 32 KB
 /// downstream anyway. Without this bound, a buggy or hostile server (these are
 /// third-party `npx` processes) could emit one newline-less multi-gigabyte line
 /// and OOM the whole daemon, which is shared across every session. A message
 /// past this cap fails the read, which folds into the non-fatal provider path.
 const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Check before retaining a chunk, including before the SSE parser can buffer it.
+fn check_response_size(size: u64) -> Result<()> {
+    if size > MAX_MESSAGE_BYTES {
+        bail!("MCP HTTP response exceeds {MAX_MESSAGE_BYTES} bytes");
+    }
+    Ok(())
+}
+
+async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("reading MCP HTTP response body")?
+    {
+        check_response_size(bytes.len() as u64 + chunk.len() as u64)?;
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 /// A bidirectional line-delimited JSON channel to an MCP server.
 #[async_trait]
@@ -312,8 +334,11 @@ impl HttpTransport {
         if status == reqwest::StatusCode::NOT_FOUND {
             bail!("MCP HTTP session was terminated by the server (404); connection closed");
         }
+        if let Some(length) = resp.content_length() {
+            check_response_size(length)?;
+        }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_http_body(resp).await?;
             bail!("MCP HTTP request failed with status {status}: {body}");
         }
 
@@ -343,17 +368,31 @@ impl HttpTransport {
             .to_lowercase();
 
         if content_type.contains("text/event-stream") {
-            // SSE: each `data:` event is one JSON-RPC message. Stream them onto
-            // the inbound queue as they arrive. The stream ends when the server
-            // closes it (it does so once it has sent the response to our
-            // request, per spec).
-            let mut events = resp.bytes_stream().eventsource();
+            // SSE: each `data:` event is one JSON-RPC message. The stream ends
+            // when the server closes it after sending the request's response.
+            // Bound the entire reply, not just completed events: the parser
+            // buffers partial lines/events internally, and the inbound queue
+            // retains all messages until this POST completes.
+            let mut received = 0u64;
+            let bounded = resp.bytes_stream().map(move |chunk| {
+                let chunk = chunk.context("reading MCP SSE response body")?;
+                received += chunk.len() as u64;
+                check_response_size(received)?;
+                Ok::<_, anyhow::Error>(chunk)
+            });
+            let mut events = bounded.eventsource();
+            // Commit only a complete, bounded reply. A late size/parse failure
+            // must not leave earlier events available as a partial response.
+            let mut messages = Vec::new();
             while let Some(event) = events.next().await {
                 let event = event.context("reading MCP SSE event")?;
                 let data = event.data;
                 if data.trim().is_empty() {
                     continue;
                 }
+                messages.push(data);
+            }
+            for data in messages {
                 // Drop only if the client (and its inbound queue) is gone.
                 if self.inbound_tx.send(data).is_err() {
                     break;
@@ -361,10 +400,7 @@ impl HttpTransport {
             }
         } else {
             // Single JSON body (the common case for a stateless server).
-            let body = resp
-                .text()
-                .await
-                .context("reading MCP HTTP response body")?;
+            let body = read_http_body(resp).await?;
             if !body.trim().is_empty() {
                 let _ = self.inbound_tx.send(body);
             }
@@ -459,6 +495,136 @@ mod tests {
                 assert_eq!(endpoint, "npx");
             }
         }
+    }
+
+    /// Serve one response, deliberately splitting streamed bodies across reads.
+    async fn response_transport(headers: String, body: Vec<u8>) -> HttpTransport {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let chunked = headers.contains("Transfer-Encoding: chunked");
+            if socket.write_all(headers.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in body.chunks(64 * 1024) {
+                if chunked
+                    && socket
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if socket.write_all(chunk).await.is_err() {
+                    return;
+                }
+                if chunked && socket.write_all(b"\r\n").await.is_err() {
+                    return;
+                }
+            }
+            if chunked {
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_rejects_oversized_content_length_without_reading_body() {
+        for status in ["200 OK", "500 Internal Server Error"] {
+            for content_type in ["application/json", "text/event-stream"] {
+                let mut transport = response_transport(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_MESSAGE_BYTES + 1
+                    ),
+                    Vec::new(),
+                ).await;
+                let err = transport.send("{}").await.unwrap_err();
+                assert!(err.to_string().contains("exceeds"), "{err:#}");
+                assert!(transport.inbound_rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_bounds_chunked_and_unknown_length_json_and_errors() {
+        for status in ["200 OK", "500 Internal Server Error"] {
+            for framing in ["", "Transfer-Encoding: chunked\r\n"] {
+                let mut transport = response_transport(
+                    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{framing}Connection: close\r\n\r\n"),
+                    vec![b'x'; MAX_MESSAGE_BYTES as usize + 1],
+                ).await;
+                let err = transport.send("{}").await.unwrap_err();
+                assert!(err.to_string().contains("exceeds"), "{err:#}");
+                assert!(transport.inbound_rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_accepts_json_at_limit_and_preserves_small_error_body() {
+        let mut body = vec![b'x'; MAX_MESSAGE_BYTES as usize];
+        body[0] = b'"';
+        *body.last_mut().unwrap() = b'"';
+        let mut transport = response_transport(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()),
+            body.clone(),
+        ).await;
+        transport.send("{}").await.unwrap();
+        assert_eq!(transport.recv().await.unwrap().unwrap().as_bytes(), body);
+
+        let mut transport = response_transport(
+            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n".into(),
+            b"diagnostic".to_vec(),
+        )
+        .await;
+        let err = transport.send("{}").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("500 Internal Server Error: diagnostic"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_bounds_sse_before_parser_buffers_oversized_events_or_comments() {
+        for prefix in ["data: ", ": "] {
+            // Many data lines without a blank line form one unfinished event.
+            // Comments never yield events, but must still count toward the cap.
+            let line = format!("{prefix}{}\n", "x".repeat(1024));
+            let mut body = line
+                .repeat(MAX_MESSAGE_BYTES as usize / line.len() + 1)
+                .into_bytes();
+            body.truncate(MAX_MESSAGE_BYTES as usize + 1);
+            // A completed early event must not escape a subsequently rejected
+            // reply, even though it was individually below the message limit.
+            body.splice(..0, b"data: {\"id\":1}\n\n".iter().copied());
+            let mut transport = response_transport(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".into(),
+                body,
+            ).await;
+            let err = transport.send("{}").await.unwrap_err();
+            assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+            assert!(transport.inbound_rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn http_preserves_multiple_sse_events_and_multiline_data() {
+        let mut transport = response_transport(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".into(),
+            b"data: {\n data ignored\ndata: \"id\":1}\n\ndata: {\"id\":2}\n\n".to_vec(),
+        ).await;
+        transport.send("{}").await.unwrap();
+        assert_eq!(transport.recv().await.unwrap().unwrap(), "{\n\"id\":1}");
+        assert_eq!(transport.recv().await.unwrap().unwrap(), "{\"id\":2}");
+        assert!(transport.inbound_rx.try_recv().is_err());
     }
 
     /// A minimal one-request-per-connection HTTP MCP server for tests. It reads
