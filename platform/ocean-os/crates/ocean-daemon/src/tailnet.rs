@@ -241,6 +241,20 @@ impl RoomAuth {
             member_id: item.member_id.clone(),
         })
     }
+    /// Resolve only a certificate obtained from the accepted TLS stream.
+    /// This lookup alone is not an authorization decision: the generation and
+    /// roster must be rechecked in the operation's transaction or delivery.
+    fn resolve_bound_certificate(
+        &self,
+        certificate: &crate::room_tls::CertificatePin,
+    ) -> Option<ocean_store::AuthorityEnrollment> {
+        self.rooms
+            .lock()
+            .ok()?
+            .authority_lookup(certificate.as_bytes())
+            .ok()
+            .flatten()
+    }
     // A replica's persisted roster is only a bootstrap snapshot until the
     // ordering node supplies authoritative roster sync and freshness checks.
     // Never use it to authorize a request, including read/list requests.
@@ -317,13 +331,34 @@ pub(crate) async fn authorize(
     else {
         return denied(StatusCode::UNAUTHORIZED);
     };
+    let tls_connection = request
+        .extensions()
+        .get::<ConnectInfo<crate::room_tls::RoomConnectionInfo>>();
+    let bound = tls_connection
+        .and_then(|info| info.0.certificate.as_ref())
+        .and_then(|certificate| auth.resolve_bound_certificate(certificate));
+    if tls_connection.is_some() && bound.is_none() {
+        return denied(StatusCode::UNAUTHORIZED);
+    }
     if remote.ip().is_loopback() && !auth.allow_local_clients {
         return denied(StatusCode::UNAUTHORIZED);
     }
     if !remote.ip().is_loopback() && !auth.provider.verifies_connection_binding() {
         return denied(StatusCode::UNAUTHORIZED);
     }
-    let Some(peer) = auth.resolve(remote).await else {
+    // For TLS, the principal comes from the certificate that authenticated
+    // this exact connection, never from a later address mapping. The production
+    // remote path stays denied until every handler and stream checks the
+    // enrollment generation at delivery or commit.
+    let peer = if let Some(enrollment) = &bound {
+        PeerIdentity {
+            node_key: enrollment.node_key.clone(),
+            user_id: enrollment.user_id,
+            member_id: enrollment.member_id.clone(),
+        }
+    } else if let Some(peer) = auth.resolve(remote).await {
+        peer
+    } else {
         return denied(StatusCode::UNAUTHORIZED);
     };
     let matched = request
@@ -372,12 +407,16 @@ pub(crate) async fn authorize(
         return denied(StatusCode::FORBIDDEN);
     }
     request.extensions_mut().insert(peer);
+    if let Some(enrollment) = bound {
+        request.extensions_mut().insert(enrollment);
+    }
     next.run(request).await
 }
 
 pub(crate) async fn post_message(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
     axum::Extension(peer): axum::Extension<PeerIdentity>,
+    enrollment: Option<axum::Extension<ocean_store::AuthorityEnrollment>>,
     Path(key): Path<String>,
     Json(req): Json<crate::persistent_rooms::RoomMessageRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -387,11 +426,12 @@ pub(crate) async fn post_message(
             Json(json!({"ok":false,"error":"human_author_required"})),
         );
     }
-    crate::persistent_rooms::room_post_message_as(
+    crate::persistent_rooms::room_post_message_bound(
         axum::extract::State(state),
         Path(key),
         Json(req),
         Some(&peer.member_id),
+        enrollment.as_ref().map(|axum::Extension(item)| item),
     )
     .await
 }
@@ -628,6 +668,54 @@ mod tests {
         assert_eq!(check(app.clone()).await, StatusCode::UNAUTHORIZED);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(check(app).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn tls_certificate_lookup_uses_durable_enrollment_and_observes_revocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let pin = crate::room_tls::CertificatePin::parse(&"ab".repeat(32)).unwrap();
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_enroll(*pin.as_bytes(), "nodekey:cert", 7, "charlie")
+            .unwrap();
+        let auth = RoomAuth::new(Arc::new(Fake), vec![], state.rooms.clone());
+        let app = crate::app_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state.clone())
+        .layer(axum::Extension(auth));
+        let tls_request = || {
+            let mut req = request(Method::GET, "/v1/me", 1001, "");
+            req.extensions_mut()
+                .insert(ConnectInfo(crate::room_tls::RoomConnectionInfo {
+                    remote: SocketAddr::from(([127, 0, 0, 1], 1001)),
+                    certificate: Some(pin.clone()),
+                }));
+            req
+        };
+        let response = app.clone().oneshot(tls_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["participant_id"],
+            "charlie"
+        );
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(pin.as_bytes())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(tls_request()).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     struct FixedPeer;

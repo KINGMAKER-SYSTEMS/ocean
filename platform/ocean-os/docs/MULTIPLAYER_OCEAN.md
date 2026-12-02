@@ -101,11 +101,11 @@ Tailscale is how Ocean authenticates, finds nodes, syncs rooms, and places jobs.
 
 Phase 1 changes room-route auth. Definition of done item 3.1 is the bug.
 
-`crates/ocean-daemon/src/tailnet.rs` (new) asks the local Tailscale API who the peer is. The proof is the Tailscale node key and the tailnet user on that connection. Gate 0 Decision 2 asked for an Ocean device key plus the observed peer. This direction uses the Tailscale node key as that credential so phase 1 does not mint a second key. A tailnet IP or MagicDNS name alone is not the proof. WhoIs of the source is.
+LocalAPI WhoIs identifies the current address mapping, not the node key that authenticated an already established TCP connection. Phase 1 therefore uses mutual TLS on the direct tailnet listener: an operator enrolls a certificate fingerprint together with its Tailscale node key, user and room member. The peer proves possession of the certificate key on that connection; the fingerprint-to-node binding is explicit enrollment, not an assertion derived from WhoIs. This adds a certificate credential to the original design. A tailnet address or a pre-connect WhoIs lookup alone cannot authorize access. No proxy, Tailscale Serve or Funnel sits in front of the room listener.
 
 A room handler runs only when both are true:
 
-1. the connection's node key matches an enrolled node;
+1. the connection proves an enrolled certificate bound to the node and user;
 2. that node is bound to a human member of this room, or it is the local node acting for its own enrolled user.
 
 `GET /v1/me` for that request is that member, not a single owner shared by every caller. `member.toml` remains the local display name. It stops being something a caller can lean on. `GET /v1/identity` stays a config projection and is not the gate.
@@ -233,13 +233,13 @@ Out:
 
 - folder write tools and leases (phase 2)
 - Cursor cloud push (phase 3)
-- cross-tailnet rooms, SSH job hosts, Telegram, a second device-key format
+- cross-tailnet rooms, SSH job hosts, Telegram
 - moving Bedrock knowledge, search, or ledger
 - scheduling inside `ocean-runtime` or `plugins/ocean-subagents/`
 
 ## 12. Contract this direction changes
 
-When phase 1 is implemented, the root and `crates/AGENTS.md` sentences that forbid a core fleet scheduler gain one exception: `ocean-factory`, hosted by the daemon, owns this queue. `ocean-runtime` still does not spawn workers. Gate 0's tailnet boundary stays; its separate Ocean device key is satisfied by the Tailscale node key. The private job-spine proposal in the factory repo is superseded: the daemon does hold the job, and a federated Bedrock row is not how work is confirmed.
+When phase 1 is implemented, the root and `crates/AGENTS.md` sentences that forbid a core fleet scheduler gain one exception: `ocean-factory`, hosted by the daemon, owns this queue. `ocean-runtime` still does not spawn workers. Gate 0's tailnet boundary stays; the enrolled mTLS certificate provides the additional connection-bound credential described in §6.1. The private job-spine proposal in the factory repo is superseded: the daemon does hold the job, and a federated Bedrock row is not how work is confirmed.
 
 ## 13. Breakage this is aimed at
 

@@ -100,12 +100,14 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 pub mod room_creation;
 
 mod factory_jobs;
+mod room_authority;
 mod room_connection;
 mod room_profile;
 mod room_replication;
 mod room_resources;
 mod room_retirement;
 pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RESULT_BYTES};
+pub use room_authority::AuthorityEnrollment;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
@@ -2361,6 +2363,7 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
+        self.conn.execute_batch(room_authority::ROOM_AUTHORITY_DDL)?;
         self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
         self.migrate_room_replication()?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
@@ -17910,8 +17913,6 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
-            "room_replication_receipts",
-            "room_replication_queue_order",
             "room_replication_principals",
         ] {
             let n: i64 = s
@@ -17938,8 +17939,6 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
-            "room_replication_receipts",
-            "room_replication_queue_order",
             "room_replication_principals",
         ] {
             let n: i64 = s
@@ -17988,8 +17987,6 @@ mod tests {
             "room_replication_outbox",
             "room_replication_work_outbox",
             "room_replication_outbox_done",
-            "room_replication_receipts",
-            "room_replication_queue_order",
             "room_replication_principals",
         ] {
             let n: i64 = s

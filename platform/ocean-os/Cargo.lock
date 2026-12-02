@@ -3541,12 +3541,14 @@ dependencies = [
  "ocean-store",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "toml 0.8.23",
@@ -3556,6 +3558,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

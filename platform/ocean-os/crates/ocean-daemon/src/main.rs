@@ -173,6 +173,7 @@ mod room_agent_runs;
 mod room_attachments;
 /// Operator-owned first team-service selection (GET/PUT /v1/rooms/connection).
 mod room_connection;
+mod room_enrollment;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
 /// Retention sweeps and orphan cleanup for closed rooms.
@@ -185,6 +186,7 @@ mod room_resources;
 mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
+mod room_tls;
 mod room_tools;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
@@ -884,6 +886,11 @@ fn validate_room_bind_status(
     Ok(RoomListenerSources(ips))
 }
 
+enum RoomTransportListener {
+    Plain(tokio::net::TcpListener),
+    MutualTls(room_tls::RoomTlsListener),
+}
+
 async fn room_listener_sources(addr: SocketAddr) -> anyhow::Result<RoomListenerSources> {
     #[cfg(unix)]
     {
@@ -977,6 +984,10 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
         .route("/v1/requests/{id}/cancel", post(cancel_request))
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
+        .route(
+            "/v1/multiplayer/enrollments",
+            axum::routing::put(room_enrollment::enroll).delete(room_enrollment::revoke),
+        )
         .merge(room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize)))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
@@ -1539,7 +1550,20 @@ async fn main() -> anyhow::Result<()> {
                 .with_state(state.clone())
                 .layer(axum::Extension(room_auth.clone()))
                 .layer(axum::Extension(sources));
-            tracing::info!(%room_addr, "room-only listener ready");
+            let listener = if let Some(dir) = env::var_os("OCEAN_ROOM_TLS_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                let tls = room_tls::RoomTls::load(
+                    &dir.join("ca.pem"),
+                    &dir.join("node.pem"),
+                    &dir.join("node.key"),
+                )
+                .context("loading room mTLS configuration")?;
+                tracing::info!(%room_addr, "room-only mTLS listener ready; remote authorization remains closed");
+                RoomTransportListener::MutualTls(room_tls::RoomTlsListener::new(listener, tls))
+            } else {
+                tracing::info!(%room_addr, "room-only listener ready; remote authorization remains closed");
+                RoomTransportListener::Plain(listener)
+            };
             Some((listener, router))
         }
         _ => None,
@@ -1618,12 +1642,27 @@ async fn main() -> anyhow::Result<()> {
     };
     let room_server = async {
         if let Some((listener, router)) = room_service {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
-            .await?;
+            match listener {
+                RoomTransportListener::Plain(listener) => {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+                    .await?;
+                }
+                RoomTransportListener::MutualTls(listener) => {
+                    let router =
+                        router.layer(axum::middleware::from_fn(room_tls::attach_socket_info));
+                    axum::serve(
+                        listener,
+                        router
+                            .into_make_service_with_connect_info::<room_tls::RoomConnectionInfo>(),
+                    )
+                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+                    .await?;
+                }
+            }
         } else {
             shutdown_token.cancelled().await;
         }
@@ -1895,6 +1934,8 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/requests/{id}/cancel",
         "GET /v1/permissions",
         "POST /v1/permissions/{id}/decision",
+        "PUT /v1/multiplayer/enrollments",
+        "DELETE /v1/multiplayer/enrollments",
         "POST /v1/rooms/{room_id}/livekit-token",
         "GET /v1/me",
         "PUT /v1/me",
@@ -27459,7 +27500,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            154,
+            156,
             "route baseline changed; review the manifest"
         );
 

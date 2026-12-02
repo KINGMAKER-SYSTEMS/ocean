@@ -2731,6 +2731,18 @@ pub(super) async fn room_post_message_as(
     Json(req): Json<RoomMessageRequest>,
     caller: Option<&str>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    room_post_message_bound(State(state), Path(key), Json(req), caller, None).await
+}
+
+/// Post on behalf of a TLS principal whose enrollment is checked again in
+/// the same store transaction as roster validation and the message append.
+pub(super) async fn room_post_message_bound(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(req): Json<RoomMessageRequest>,
+    caller: Option<&str>,
+    enrollment: Option<&ocean_store::AuthorityEnrollment>,
+) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let (owner_member_id, default_owner_name) = owner_seed(&state);
     // Classification and the Local append share one store guard. Credential
@@ -2786,7 +2798,16 @@ pub(super) async fn room_post_message_as(
             Some(parent_seq) => thread_root_author(reg, &key, parent_seq)?,
             None => None,
         };
-        let result = if caller.is_some() {
+        let result = if let Some(enrollment) = enrollment {
+            reg.append_certificate_human_message(
+                &key,
+                canonical_author_id,
+                &req.body,
+                Utc::now(),
+                req.thread_parent_seq,
+                enrollment,
+            )
+        } else if caller.is_some() {
             reg.append_authenticated_human_message(
                 &key,
                 canonical_author_id,

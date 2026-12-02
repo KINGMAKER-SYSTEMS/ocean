@@ -13,9 +13,44 @@ impl SqliteRoomStore {
         now: DateTime<Utc>,
         parent: Option<u64>,
     ) -> std::result::Result<Option<RoomMessage>, ThreadAppendError> {
+        self.append_human_message_checked(key, author, body, now, parent, None)
+    }
+
+    /// Bind the certificate enrollment and generation to the same SQLite
+    /// transaction that verifies the human roster and appends the message.
+    /// A revoked or re-enrolled certificate does not authorize an old request.
+    pub fn append_certificate_human_message(
+        &mut self,
+        key: &RoomKey,
+        author: &str,
+        body: &str,
+        now: DateTime<Utc>,
+        parent: Option<u64>,
+        enrollment: &AuthorityEnrollment,
+    ) -> std::result::Result<Option<RoomMessage>, ThreadAppendError> {
+        self.append_human_message_checked(key, author, body, now, parent, Some(enrollment))
+    }
+
+    fn append_human_message_checked(
+        &mut self,
+        key: &RoomKey,
+        author: &str,
+        body: &str,
+        now: DateTime<Utc>,
+        parent: Option<u64>,
+        enrollment: Option<&AuthorityEnrollment>,
+    ) -> std::result::Result<Option<RoomMessage>, ThreadAppendError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = enrollment {
+            if expected.member_id != author
+                || room_authority::lookup_on(&tx, &expected.certificate_sha256)?.as_ref()
+                    != Some(expected)
+            {
+                return Ok(None);
+            }
+        }
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
         }
@@ -161,6 +196,69 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn certificate_message_rechecks_enrollment_generation_on_another_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rooms.db");
+        let mut writer = SqliteRoomStore::open(&path).unwrap();
+        let mut operator = SqliteRoomStore::open(&path).unwrap();
+        let key = RoomKey::new("shared");
+        writer
+            .create_with_human(
+                key.clone(),
+                "Shared",
+                None,
+                None,
+                RoomParticipant {
+                    id: "alice".into(),
+                    display_name: "Alice".into(),
+                    kind: RoomParticipantKind::Human,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        let pin = [7; 32];
+        let original = operator
+            .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .unwrap();
+        assert!(writer
+            .append_certificate_human_message(&key, "alice", "first", Utc::now(), None, &original)
+            .unwrap()
+            .is_some());
+        operator.authority_revoke(&pin).unwrap();
+        assert!(writer
+            .append_certificate_human_message(&key, "alice", "revoked", Utc::now(), None, &original)
+            .unwrap()
+            .is_none());
+        let replacement = operator
+            .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .unwrap();
+        assert!(writer
+            .append_certificate_human_message(&key, "alice", "stale", Utc::now(), None, &original)
+            .unwrap()
+            .is_none());
+        assert!(writer
+            .append_certificate_human_message(&key, "bob", "forged", Utc::now(), None, &replacement)
+            .unwrap()
+            .is_none());
+        assert!(writer
+            .append_certificate_human_message(
+                &key,
+                "alice",
+                "readmitted",
+                Utc::now(),
+                None,
+                &replacement
+            )
+            .unwrap()
+            .is_some());
+        assert!(!writer
+            .transcript(&key, None)
+            .unwrap()
+            .iter()
+            .any(|m| ["revoked", "stale", "forged"].contains(&m.body.as_str())));
+    }
+
     #[test]
     fn authenticated_message_rechecks_roster_on_a_second_connection() {
         let directory = tempfile::tempdir().unwrap();

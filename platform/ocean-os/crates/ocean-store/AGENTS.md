@@ -21,6 +21,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 
 ## Local Contracts
 
+- `room_authority.rs` stores explicit certificate-pin to node/user/member enrollments in `rooms.db`. A certificate and node each have at most one live binding; exact enrollment retries are idempotent, conflicting bindings fail, and re-enrollment receives a never-reused generation. `append_certificate_human_message` rechecks the exact binding, generation and human roster in the same IMMEDIATE transaction as the message append. The table is not itself connection authentication: daemon callers must establish the pin from the live TLS handshake, and all other reads, mutations, streaming and recovery still need their own fresh authority checks.
 - `room_creation.rs` atomically creates a room with its human creator, admits a human only for a current human actor, and rechecks authenticated human message authors within the message-append transaction.
 
 ### Schema (private; consumers use APIs, never SQL)

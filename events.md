@@ -3193,3 +3193,13 @@ area: [backend]: Replica recovery
 
 Added a transactional shared ordering sequence for new message and work submissions, retained original work receipts and replica confirmation receipts, and kept legacy mixed queues without order evidence closed for recovery. Focused store replication tests passed 7/7, factory receipt test 1/1, and daemon replication tests 6/6. Replica client admission and authoritative revocation remain closed. Updated the owning store and daemon devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [18:31] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Connection-bound certificate enrollment
+area: [backend]: Room authority
+
+Added direct mutual TLS handshake and exact certificate pinning, durable operator-managed certificate enrollment with non-reused generations, and a generation and roster check in the human-message append transaction. The mTLS listener, tailnet lookup, store authority and enrollment handler focused tests passed. Remote access remains denied while other reads, mutations, SSE and replica freshness lack the same fence. Updated the design and owning devlogs; no child index changed.
+_________________________________________________________________________________
