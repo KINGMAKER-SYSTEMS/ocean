@@ -1,14 +1,11 @@
-//! Streaming markdown renderer with **prefix-freeze** — the W2 "TUI streaming
-//! lock-in" from docs/specs/2026-07-03-omp-port-map.md, adapted from oh-my-pi's
-//! `markdown.ts`.
+//! Streaming Markdown with a byte-aligned settled prefix. A complete blank
+//! line outside a code fence seals a block. Appending only parses the suffix
+//! after that boundary. An unchanged document reuses its entire render, even
+//! when its last block ends at EOF.
 //!
-//! The trick: the source is split into blank-line-bounded **blocks** (fence
-//! aware — a blank line inside an open ```code fence is *not* a boundary). Every
-//! block *before* the still-growing tail is FROZEN: rendered once to owned
-//! `Line`s and cached by content hash. As a streaming reply grows, only the tail
-//! block re-renders each frame; the settled head is served from cache. The
-//! invariant we protect is `render("A\n\nB")` then `render("A\n\nBC")` never
-//! re-renders block `A` — see [`CacheStats`] and the unit tests.
+//! The prefix-freeze pattern is documented in docs/specs/2026-07-03-omp-port-map.md
+//! (Oh My Pi, `markdown.ts`, MIT, audited revision
+//! `03c48d073bd4849726cc14750b5aecfa310bdf26`; see Ocean OS NOTICE.md).
 //!
 //! Per-block rendering: ATX headings (blue bold), fenced code blocks
 //! syntax-highlighted via [`super::highlight::Highlighter`] on the dark bed
@@ -20,10 +17,6 @@
 
 use std::ops::Deref;
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -32,13 +25,11 @@ use ratatui::{
 use super::highlight::{Highlighter, StyledLine};
 use super::theme::{self, g};
 
-/// Cache-hit accounting, exposed for tests to assert prefix stability.
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
-    /// Frozen blocks served from cache (no re-render).
-    pub hits: usize,
-    /// Frozen blocks rendered fresh (cache miss → cache fill).
-    pub misses: usize,
+    pub scanned_bytes: usize,
+    pub rendered_blocks: usize,
 }
 
 /// One rendered Markdown link, addressed by its line/span in [`MarkdownRender`].
@@ -63,6 +54,7 @@ pub(crate) const INLINE_IMAGE_ROWS: u16 = 8;
 
 /// Styled Markdown plus interaction metadata. Keeping metadata beside the
 /// rendered spans lets clients add links and graphics without changing source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MarkdownRender {
     pub lines: Vec<Line<'static>>,
     pub links: Vec<MarkdownLink>,
@@ -86,20 +78,28 @@ impl<'a> IntoIterator for &'a MarkdownRender {
     }
 }
 
-#[derive(Clone)]
-struct RenderedBlock {
-    lines: Vec<Line<'static>>,
-    links: Vec<MarkdownLink>,
-    images: Vec<MarkdownImage>,
+#[derive(Default)]
+struct SettledPrefix {
+    bytes: usize,
+    lines: usize,
+    links: usize,
+    images: usize,
 }
 
-/// Streaming markdown renderer. Owns a lazily-constructed [`Highlighter`] (the
-/// syntect load is expensive — build once, share across every code fence) and a
-/// content-addressed cache of rendered frozen blocks.
+#[derive(Default)]
+struct CachedDocument {
+    source: String,
+    settled: SettledPrefix,
+    render: MarkdownRender,
+}
+
+/// Each transcript Markdown entry (or the editor preview) has one cache slot.
+/// Wrapping, link resolution and image placement happen after this cache.
 #[derive(Default)]
 pub struct Markdown {
     hl: Option<Highlighter>,
-    cache: HashMap<u64, RenderedBlock>,
+    documents: Vec<CachedDocument>,
+    #[cfg(test)]
     stats: CacheStats,
 }
 
@@ -109,59 +109,75 @@ impl Markdown {
         Self::default()
     }
 
-    /// Cache-hit accounting since construction / last [`clear`](Self::clear).
     #[cfg(test)]
     pub fn stats(&self) -> CacheStats {
         self.stats
     }
 
-    /// Drop the block cache (on `/clear` or a history swap) so it can't grow
-    /// unbounded across sessions.
     pub fn clear(&mut self) {
-        self.cache.clear();
-        self.stats = CacheStats::default();
+        self.retain_documents(0);
+        #[cfg(test)]
+        {
+            self.stats = CacheStats::default();
+        }
     }
 
-    /// Render `src` to styled lines. Frozen (pre-tail) blocks are cached by
-    /// content hash and reused; the tail block re-renders every call.
-    pub fn render(&mut self, src: &str) -> MarkdownRender {
-        let hl = self.hl.get_or_insert_with(Highlighter::new);
-        let (frozen, tail) = split_blocks(src);
+    pub fn retain_documents(&mut self, count: usize) {
+        self.documents.truncate(count);
+    }
 
-        let mut rendered = MarkdownRender {
-            lines: Vec::new(),
-            links: Vec::new(),
-            images: Vec::new(),
+    pub fn render(&mut self, src: &str) -> MarkdownRender {
+        self.render_at(0, src)
+    }
+
+    /// Callers visit consecutive slots in display order. Always check source
+    /// text so a replacement or a shifted slot cannot return stale content.
+    pub fn render_at(&mut self, slot: usize, src: &str) -> MarkdownRender {
+        if slot == self.documents.len() {
+            self.documents.push(CachedDocument::default());
+        }
+        let doc = &mut self.documents[slot];
+        if doc.source == src {
+            return doc.render.clone();
+        }
+
+        if !src.starts_with(&doc.source[..doc.settled.bytes]) {
+            doc.settled = SettledPrefix::default();
+        }
+        doc.render.lines.truncate(doc.settled.lines);
+        doc.render.links.truncate(doc.settled.links);
+        doc.render.images.truncate(doc.settled.images);
+        let suffix = &src[doc.settled.bytes..];
+        let (blocks, tail, settled_bytes) = split_blocks(suffix);
+        let hl = self.hl.get_or_insert_with(Highlighter::new);
+        #[cfg(test)]
+        {
+            self.stats.scanned_bytes += suffix.len();
+            self.stats.rendered_blocks += blocks.len() + usize::from(!tail.is_empty());
+        }
+
+        doc.source.truncate(doc.settled.bytes);
+        doc.source.push_str(suffix);
+        for block in blocks {
+            append_block(&mut doc.render, render_block(block, hl));
+        }
+        doc.settled = SettledPrefix {
+            bytes: doc.settled.bytes + settled_bytes,
+            lines: doc.render.lines.len(),
+            links: doc.render.links.len(),
+            images: doc.render.images.len(),
         };
-        let mut first = true;
-        for block in &frozen {
-            if !first {
-                rendered.lines.push(Line::from(""));
-            }
-            first = false;
-            let key = hash_block(block);
-            let block = if let Some(cached) = self.cache.get(&key) {
-                self.stats.hits += 1;
-                cached.clone()
-            } else {
-                self.stats.misses += 1;
-                let block = render_block(block, hl);
-                self.cache.insert(key, block.clone());
-                block
-            };
-            append_block(&mut rendered, block);
+        if !tail.is_empty() {
+            append_block(&mut doc.render, render_block(tail, hl));
         }
-        if !tail.trim().is_empty() {
-            if !first {
-                rendered.lines.push(Line::from(""));
-            }
-            append_block(&mut rendered, render_block(&tail, hl));
-        }
-        rendered
+        doc.render.clone()
     }
 }
 
-fn append_block(rendered: &mut MarkdownRender, mut block: RenderedBlock) {
+fn append_block(rendered: &mut MarkdownRender, mut block: MarkdownRender) {
+    if !rendered.lines.is_empty() {
+        rendered.lines.push(Line::from(""));
+    }
     let line_base = rendered.lines.len();
     for link in &mut block.links {
         link.line += line_base;
@@ -174,39 +190,61 @@ fn append_block(rendered: &mut MarkdownRender, mut block: RenderedBlock) {
     rendered.images.append(&mut block.images);
 }
 
-fn hash_block(s: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+/// Borrow the settled blocks and live tail from the source. Only a newline
+/// completing a blank line can settle a block. EOF can grow into a table
+/// delimiter or a new row, even when the current chunk ends in whitespace.
+fn split_blocks(src: &str) -> (Vec<&str>, &str, usize) {
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    let mut offset = 0usize;
+    let mut tail_end = src.len();
+    let mut fence = None;
+
+    for raw in src.split_inclusive('\n') {
+        let next = offset + raw.len();
+        if let Some(open) = fence {
+            if closes_fence(raw, open) {
+                fence = None;
+            }
+        } else if raw.trim().is_empty() {
+            // Leave the newline before a blank separator out of the block.
+            let end = offset.saturating_sub(1).max(start);
+            if raw.ends_with('\n') {
+                if start < end {
+                    blocks.push(&src[start..end]);
+                }
+                start = next;
+            } else {
+                tail_end = end;
+            }
+        } else if let Some((width, _)) = fence_marker_parts(raw) {
+            fence = Some(width);
+        }
+        offset = next;
+    }
+
+    let tail = &src[start..tail_end];
+    let tail = if fence.is_none() {
+        tail.strip_suffix('\n').unwrap_or(tail)
+    } else {
+        tail
+    };
+    (blocks, tail, start)
 }
 
-/// Split `src` into frozen block sources + the still-growing tail. A block
-/// boundary is a blank line that is NOT inside an open code fence; every group
-/// except the last is frozen. When `src` ends on a blank line the last real
-/// group is frozen too and the tail is empty (the "settled head" ratchet).
-fn split_blocks(src: &str) -> (Vec<String>, String) {
-    let mut frozen: Vec<String> = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
-    let mut in_fence = false;
+fn fence_marker_parts(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.trim_start_matches('`');
+    let width = trimmed.len() - rest.len();
+    (width >= 3).then_some((width, rest.trim()))
+}
 
-    for line in src.split('\n') {
-        if !in_fence && line.trim().is_empty() {
-            if !cur.is_empty() {
-                frozen.push(cur.join("\n"));
-                cur.clear();
-            }
-            continue;
-        }
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-        }
-        cur.push(line);
-    }
-    (frozen, cur.join("\n"))
+fn closes_fence(line: &str, open: usize) -> bool {
+    fence_marker_parts(line).is_some_and(|(width, info)| width >= open && info.is_empty())
 }
 
 /// Render one block (no interior blank lines except inside a fence) to lines.
-fn render_block(src: &str, hl: &Highlighter) -> RenderedBlock {
+fn render_block(src: &str, hl: &Highlighter) -> MarkdownRender {
     let lines: Vec<&str> = src.split('\n').collect();
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut images: Vec<MarkdownImage> = Vec::new();
@@ -217,15 +255,14 @@ fn render_block(src: &str, hl: &Highlighter) -> RenderedBlock {
 
         // Fenced code block — highlight the interior on the dark bed. Tolerates
         // an unclosed fence mid-stream (renders to end, no closing marker).
-        if trimmed.starts_with("```") {
-            let lang = trimmed.trim_start_matches('`').trim();
+        if let Some((width, lang)) = fence_marker_parts(line) {
             let ext = lang_ext(lang);
             out.push(fence_marker(line));
             i += 1;
             let mut code = String::new();
             let mut closed = false;
             while i < lines.len() {
-                if lines[i].trim_start().starts_with("```") {
+                if closes_fence(lines[i], width) {
                     closed = true;
                     break;
                 }
@@ -325,7 +362,7 @@ fn render_block(src: &str, hl: &Highlighter) -> RenderedBlock {
             });
         }
     }
-    RenderedBlock {
+    MarkdownRender {
         lines: out,
         links,
         images,
@@ -886,55 +923,90 @@ mod tests {
     }
 
     #[test]
-    fn prefix_freeze_reuses_frozen_block() {
+    fn prefix_freeze_only_scans_and_renders_the_changed_suffix() {
         let mut md = Markdown::new();
         md.render("A\n\nB");
-        assert_eq!(md.stats().misses, 1, "block A rendered once");
-        assert_eq!(md.stats().hits, 0);
-
+        let before = md.stats();
         md.render("A\n\nBC");
-        assert_eq!(
-            md.stats().misses,
-            1,
-            "growing the tail must not re-render block A"
-        );
-        assert_eq!(md.stats().hits, 1, "block A served from cache");
+        assert_eq!(md.stats().scanned_bytes - before.scanned_bytes, 2);
+        assert_eq!(md.stats().rendered_blocks - before.rendered_blocks, 1);
+
+        md.render("A\n\nBC\n\nD");
+        let before = md.stats();
+        md.render("A\n\nBC\n\nDE");
+        assert_eq!(md.stats().scanned_bytes - before.scanned_bytes, 2);
+        assert_eq!(md.stats().rendered_blocks - before.rendered_blocks, 1);
     }
 
     #[test]
-    fn appending_a_new_block_freezes_the_previous_tail() {
+    fn complete_blank_lines_alone_settle_blocks() {
+        assert_eq!(split_blocks("A\n\nB"), (vec!["A"], "B", 3));
+        assert_eq!(split_blocks("A\n"), (vec![], "A", 0));
+        assert_eq!(split_blocks("A\n  "), (vec![], "A", 0));
+        assert_eq!(split_blocks("A\n  \n"), (vec!["A"], "", 5));
+    }
+
+    #[test]
+    fn fences_require_a_matching_closer_before_settling() {
+        let fence = "````md\n```\n\n# inside\n````";
+        let open = "intro\n\n````md\n```\n\n# inside";
+        assert_eq!(split_blocks(open), (vec!["intro"], &open[7..], 7));
+
+        let src = format!("{fence}\n\nnext");
+        assert_eq!(split_blocks(&src), (vec![fence], "next", fence.len() + 2));
+        let rendered = Markdown::new().render(&src);
+        assert!(rendered.iter().any(|line| {
+            plain(line).contains("# inside")
+                && line
+                    .spans
+                    .iter()
+                    .any(|span| span.style.bg == Some(theme::BG_DARK))
+        }));
+    }
+
+    #[test]
+    fn every_utf8_chunk_boundary_matches_a_fresh_render() {
+        let src = concat!(
+            "[guide](docs/guide.md)\n\n",
+            "- café\n- e\u{301} 👩‍💻\n1. 東京\n\n",
+            "````md\n```\n\n# inside\n````\n\n",
+            "| Item | Label |\n|---|---|\n  | `雪` | **wide** |\n\n",
+            "![diagram](./d.png)\n\n",
+            "[last](docs/last.md)",
+        );
+        let mut streaming = Markdown::new();
+        let mut fresh = Markdown::new();
+        for (offset, ch) in src.char_indices() {
+            let end = offset + ch.len_utf8();
+            fresh.retain_documents(0);
+            assert_eq!(
+                streaming.render(&src[..end]),
+                fresh.render(&src[..end]),
+                "streaming output changed at byte {end}",
+            );
+        }
+        let before = streaming.stats();
+        let rendered = streaming.render(src);
+        assert_eq!(streaming.stats(), before);
+        assert_eq!(rendered.links.len(), 2);
+        assert_eq!(rendered.images.len(), 1);
+        assert!(rendered.iter().any(|line| plain(line).contains("┼")));
+    }
+
+    #[test]
+    fn replaced_slots_check_the_exact_source_and_clear_old_metadata() {
         let mut md = Markdown::new();
-        md.render("A\n\nB"); // A frozen (miss), B is tail
-        md.render("A\n\nB\n\nC"); // now B freezes too
-                                  // A hit again, B newly frozen (miss). Total misses: A + B = 2.
-        assert_eq!(md.stats().misses, 2);
-        assert!(md.stats().hits >= 1);
-    }
-
-    #[test]
-    fn split_frozen_and_tail() {
-        let (frozen, tail) = split_blocks("A\n\nB");
-        assert_eq!(frozen, vec!["A".to_string()]);
-        assert_eq!(tail, "B");
-    }
-
-    #[test]
-    fn trailing_blank_freezes_last_block() {
-        let (frozen, tail) = split_blocks("```\ncode\n```\n\n");
-        assert_eq!(frozen.len(), 1, "closed fence + blank line freezes");
-        assert!(tail.is_empty());
-    }
-
-    #[test]
-    fn unclosed_fence_keeps_blank_line_in_tail() {
-        // A blank line INSIDE an open fence is not a block boundary.
-        let (frozen, tail) = split_blocks("intro\n\n```rust\nlet x = 1;\n\nlet y = 2;");
-        assert_eq!(frozen, vec!["intro".to_string()]);
-        assert!(tail.starts_with("```rust"));
-        assert!(
-            tail.contains("let y = 2;"),
-            "blank line inside the fence stays in the tail block"
+        md.render_at(0, "[old](one.md)\n\nold");
+        md.render_at(1, "![old](a.png)");
+        let replacement = "[new](two.md)\n\nnew";
+        assert_eq!(
+            md.render_at(0, replacement),
+            Markdown::new().render(replacement),
         );
+        md.retain_documents(1);
+        let before = md.stats();
+        md.render_at(1, "![old](a.png)");
+        assert_eq!(md.stats().rendered_blocks - before.rendered_blocks, 1);
     }
 
     #[test]
@@ -1029,10 +1101,14 @@ mod tests {
     fn clear_resets_cache_and_stats() {
         let mut md = Markdown::new();
         md.render("A\n\nB");
-        assert_eq!(md.stats().misses, 1);
+        assert_eq!(md.stats().rendered_blocks, 2);
         md.clear();
         assert_eq!(md.stats(), CacheStats::default());
         md.render("A\n\nB");
-        assert_eq!(md.stats().misses, 1, "block re-rendered after clear");
+        assert_eq!(
+            md.stats().rendered_blocks,
+            2,
+            "both blocks re-rendered after clear"
+        );
     }
 }
