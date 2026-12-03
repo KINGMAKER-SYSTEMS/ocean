@@ -3160,3 +3160,61 @@ Known scoped limitation, separately tracked in issue #358: a temporary exact-out
 Validation (builder, Mac mini, Rust 1.97.0, CARGO_BUILD_JOBS=1): cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests: 4 passed; tools::walk_control::tests: 3 passed (owner drop, async timeout, exhausted budget); tools::grep::tests: 1 passed; rustfmt --edition 2021 --check and git diff --check passed. Both new regression fixtures fail on the baseline with no matches.
 
 Validation (this repair, PR #359 review fix): re-ran cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests — 4 passed; git diff --check passed; events.md is append-only (earlier bytes unchanged, verified by hash). Docs/ledger-only change; no runtime code changed.
+time: [22:57] [01-12-26] America/New_York
+agent: [Codex] [issue343_builder]
+worktree: [codex/issue343-finish-preflight]
+type: [bug fix]
+area: [surface] [testing]
+
+Issue #343 follows PR #333, externally merged at 2026-12-02 03:50:56 UTC as
+4ed561720540a4cb661134a623ecc1949996a25e with the credential-preflight finding
+in review 6144330699 still present. The follow-up has a separate factory-owned
+Mac mini worktree and factory:skip to prevent duplicate dispatcher work.
+
+finish.sh now uses the launcher's defaulted, whitespace-stripped credential
+copies before building. It preserves original credentials for launch. Unset,
+empty, partial and whitespace-only credentials fail with the actionable message;
+auth-off remains restricted to IPv4/IPv6 loopback binds.
+
+Validation uses the actual unchanged script text with disposable Bash command
+functions shadowing curl/trunk and a sibling launcher stub. HOME is preserved,
+credentials are synthetic, config/auth paths are disposable, and no network,
+real build or live launcher runs. Eleven executable cases cover unset, empty,
+partial, spaces, tab/newline-only and valid credentials, both loopback bind
+families and refused nonloopback auth-off. Existing seven PATH checks and
+smoke/gauntlet assertions remain unchanged.
+
+Baseline on Bash 3.2.57: two failures, tab/newline-only credentials reached
+build/launch. Its unset/partial cases already displayed the intended message.
+Baseline on installed Bash 5.3.20: five failures, additionally unset/user-only/
+password-only cases aborted with nounset instead of that message. Repaired
+fixtures passed all eleven cases on both installed shells. Both shell syntax
+checks and git diff --check passed. This narrow shell verification ran without
+Rust builds while the host was busy. Surface AGENTS.md and the existing scripts
+index now document the preflight fixtures; no child index structure changed.
+
+Pending factory history recorded with this substantive repair: PR #336 merged
+externally as 9219f4cad9d8f0dd3f5daa8504a3b71b2017d11a at 03:10:45 UTC and
+PR #338 as d3e2a902cb257b11f68073e7b91f1b7ec4a92580 at 03:20:08 UTC, with
+required source builds passing but no root approval or deployment claim.
+Independent PR #339 review 6144408484 confirmed its known targeted-test failure
+despite Build Ocean passing; that implementation remains with its external owner.
+
+This commit is local implementation and validation only. Root retains release
+ownership after handoff; independent final-head review, required builds and
+issue #54 approval remain separate gates. No merge, deployment or live
+acceptance is claimed. Existing event files and legacy events.md are untouched.
+
+PR #344 review correction (Ocean ocean-glm, Ocean glm/glm-5.4, factory run
+ocean-344-d26273, attempt 1): moved the receipt introduced by this PR from
+events/2026-12-02-0357-issue343-finish-preflight.md into this canonical root
+ledger, as required by root AGENTS.md. Removed only the PR-added dated file;
+existing ledger bytes, historical dated events, and locks are unchanged. The
+receipt above keeps the original builder's time and agent; only its area tag
+was corrected from [testing] [backend] to [surface] [testing]. No runtime code
+or fixture changed for this correction.
+validation: from apps/ocean-surface, node scripts/surface-scripts.test.mjs on
+/bin/bash 3.2.57 and again with OCEAN_TEST_BASH=/opt/homebrew/bin/bash 5.3.20
+(all cases passed on both shells); ledger invariant checks (earlier bytes
+unchanged, append-only against canonical main, receipt present with required
+metadata, no newly added dated event files); git diff --check passed.
