@@ -561,9 +561,13 @@ mod tests {
         let _ = fs::create_dir_all(&dir).await;
         // Literal files whose names are URI-shaped relative paths. If an
         // unknown scheme were treated as a path, these reads would succeed.
-        fs::write(dir.join("skill://x"), "leaked").await.unwrap();
-        fs::write(dir.join("https://x"), "leaked").await.unwrap();
-        fs::write(dir.join("rule://name"), "leaked").await.unwrap();
+        // On Unix `dir.join("skill://x")` is `dir/skill:/x`, so the `scheme:`
+        // parent directory has to exist before the fixture file is written.
+        for raw in ["skill://x", "https://x", "rule://name"] {
+            let file = dir.join(raw);
+            fs::create_dir_all(file.parent().unwrap()).await.unwrap();
+            fs::write(&file, "leaked").await.unwrap();
+        }
 
         let store = crate::artifacts::new_shared();
         let bound = ReadTool::for_cwd(dir.clone()).with_artifacts(store);

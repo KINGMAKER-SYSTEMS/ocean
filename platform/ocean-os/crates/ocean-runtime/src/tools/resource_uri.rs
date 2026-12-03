@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn registry_resolves_registered_kind_and_refuses_write() {
-        let mut registry = ResourceRegistry::new();
+        let registry = ResourceRegistry::new();
         assert!(!registry.has(ResourceKind::Artifact));
         assert_eq!(
             registry.resolve(
