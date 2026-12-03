@@ -2633,6 +2633,11 @@ mod tests {
     use base64::Engine;
     use tower::ServiceExt; // for `oneshot`
 
+    // Cross-layer SSE resume through the real proxy app over a real socket
+    // (MP15): replay, reset-required propagation, split UTF-8, streaming
+    // backpressure, disconnect cleanup and auth non-forwarding.
+    mod sse_resume;
+
     // Room attachments through the wildcard forwarder (the raw-bytes upload
     // lane and the header-preserving download lane): its own file too.
     mod room_attachments_route;
