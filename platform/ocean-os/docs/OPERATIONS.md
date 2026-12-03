@@ -86,6 +86,37 @@ The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
 to make an automation stop prompting.
 
+## Project instructions
+
+Ocean loads native `AGENTS.md` from the turn directory up to the nearest Git
+checkout root. A nested repository or linked worktree has its own root. For a
+directory outside Git, the turn directory is the root. An `.ocean/AGENTS.md`
+file applies when the turn runs within that `.ocean/` subtree.
+
+Automatic ancestor imports of `CLAUDE.md` and `.pi/instructions.md` have
+ended. Move shared instructions into the appropriate `AGENTS.md`, or enable a
+named fallback in the operator's daemon `<config_dir>/ocean.toml`.
+
+```toml
+[[project_compatibility]]
+root = "/absolute/canonical/path/to/worktree"
+sources = ["claude"] # eligible fallback is CLAUDE.md
+```
+
+Use the physical checkout path from `pwd -P` at the workspace root on Unix.
+On Windows, use the canonical extended path (for example
+`'\\?\C:\src\worktree'` as a TOML literal string). Give each worktree its own
+entry and list each source once. The `codex` source enables
+`AGENTS.override.md`. A directory's `AGENTS.md` takes precedence over both.
+If both enabled fallbacks exist in a directory without `AGENTS.md`, Ocean
+skips that directory's imports and logs the two source names. Pi guidance
+can be migrated to native `AGENTS.md`.
+
+Remove a source or its entire entry to revoke it for subsequent turns,
+including resumed sessions. Invalid daemon configuration disables
+compatibility imports while native guidance remains available. Project-local
+settings and project registration do not grant compatibility trust.
+
 ## macOS supervised daemon
 
 The supported service is `dev.risingtides.ocean-daemon`.

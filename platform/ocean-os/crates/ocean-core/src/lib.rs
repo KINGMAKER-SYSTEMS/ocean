@@ -887,8 +887,13 @@ pub enum RoomTriggerEvent {
     /// constructs this yet; the variant and its evaluation branch document
     /// the intended semantics for whoever wires a component-event source.
     ComponentEvent { component_id: String },
-    /// A scheduled tick fired (cron-driven). Carries no payload here. No
-    /// scheduler constructs this yet; same status as [`Self::ComponentEvent`].
+    /// A scheduled tick fired (cron-driven). Carries no payload here. The
+    /// daemon's room-agent scheduler (`room_agent_schedule.rs`) is the
+    /// production producer: it wakes each binding whose per-room settings
+    /// carry a [`RoomAgentSchedule`] on that cadence (#501/#502). A schedule
+    /// is one owner's instruction about one agent, so it is admitted by its
+    /// own `AdmissionTrigger::Schedule` and is not evaluated against the
+    /// room-wide [`RoomTriggerPolicy::on_schedule`] flag.
     Schedule,
     /// A workspace build failed. Carries no participant: the policy convenes
     /// the room's agents, not one named target.
@@ -1254,6 +1259,28 @@ pub struct RoomAgentSettings {
     /// agent's own model when unresolvable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A scheduled-tick wake for this agent in this room. `None` (the
+    /// default) means the agent is never woken by a schedule and can only be
+    /// convened by a mention, a thread reply or an explicit invoke (#501/#502).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<RoomAgentSchedule>,
+}
+
+/// When a room agent is woken by the scheduler, and how often it may post on
+/// its own. Set by the room owner per (room, agent); off unless configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomAgentSchedule {
+    /// Minutes between scheduled wakes. The daemon refuses a value outside
+    /// `1..=10080` (one minute to one week) rather than storing a cadence it
+    /// would not honor.
+    pub every_minutes: u32,
+    /// Most top-level posts this agent may start per UTC day on a schedule.
+    /// A scheduled turn whose single output would exceed the cap is not
+    /// posted, so the room never fills with agent-authored posts. The daemon
+    /// refuses `0` and anything above `1440`: a stored schedule always allows
+    /// at least its first post.
+    pub daily_cap: u32,
 }
 
 /// Per-room viewer preferences on the owning daemon (team-platform P6).
@@ -2311,6 +2338,45 @@ mod tests {
                 "empty policy must not convene on {event:?}"
             );
             assert!(decision.target_participant.is_none());
+        }
+    }
+
+    #[test]
+    fn agent_schedule_is_absent_by_default_and_strict_on_the_wire() {
+        // An agent with no schedule never wakes by itself: the field is absent,
+        // not null, so a stored schedule the Surface does not know about cannot
+        // be confused with an explicit "no schedule" (#501/#502).
+        let settings = RoomAgentSettings::default();
+        assert!(settings.schedule.is_none());
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            serde_json::json!({})
+        );
+        let wire = serde_json::json!({
+            "instructions": "Report briefly.",
+            "schedule": { "every_minutes": 60, "daily_cap": 24 }
+        });
+        let settings: RoomAgentSettings = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            settings.schedule,
+            Some(RoomAgentSchedule {
+                every_minutes: 60,
+                daily_cap: 24,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["schedule"],
+            serde_json::json!({ "every_minutes": 60, "daily_cap": 24 }),
+            "the round trip drops nothing"
+        );
+        // The schedule shape is closed: a field the daemon does not understand
+        // is refused rather than silently ignored.
+        for unknown in [
+            serde_json::json!({ "every_minutes": 60, "daily_cap": 24, "cron": "0 9 * * *" }),
+            serde_json::json!({ "every_minutes": 60 }),
+            serde_json::json!({ "daily_cap": 24 }),
+        ] {
+            assert!(serde_json::from_value::<RoomAgentSchedule>(unknown).is_err());
         }
     }
 

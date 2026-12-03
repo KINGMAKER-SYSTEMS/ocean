@@ -2,7 +2,8 @@
 
 ## Getting help
 
-- **Bugs and feature requests** — open a [GitHub Issue](../../issues).
+- **Bugs and feature requests** — open a
+  [GitHub Issue](https://github.com/KINGMAKER-SYSTEMS/ocean/issues).
 - **Security vulnerabilities** — see [SECURITY.md](SECURITY.md). Do not use
   public issues for security reports.
 - **Code questions** — review the nearest `AGENTS.md` for ownership and
