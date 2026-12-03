@@ -1,0 +1,8 @@
+name = "@NAME@"
+version = "0.1.0"
+entry = "@ENTRY@"
+
+[[tool]]
+name = "echo"
+description = "Return the provided message."
+input_schema = { type = "object", properties = { message = { type = "string" } }, required = ["message"] }

@@ -430,6 +430,10 @@ as a separate W2 architecture gap.
   before the runtime's hard context-window trim. The richer OMP tiers remain absent.
 - The original W7 core destination is invalid. General orchestration must ship through extensions
   over generic permission-gated execution, cancellation, capability, and event/tool seams.
+- DX01 adds local `ocean-rs extension init` and `validate` to the existing
+  [`plugin.toml` and stdio authoring flow](../PLUGINS.md). The generated tool goes
+  through Ocean's existing permission-gated provider. Privileged service
+  lifecycle and package management remain governed by Stage A.
 - MP07 extends Ocean's existing operator steering inbox. The daemon accepts
   an optional `expected_turn_id` and compares it against the registered inbox
   while enqueueing. The same turn identity feeds the delivered/dropped ledger.

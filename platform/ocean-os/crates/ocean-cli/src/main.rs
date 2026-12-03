@@ -5,6 +5,9 @@ use ocean_core::{
     PromptRequest, PromptResponse, SessionId, SessionResponse,
 };
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+
+mod extension_author;
 
 /// How the CLI answers a daemon `PermissionRequest` when it is NOT attached to
 /// an interactive terminal (piped / CI). In a TTY the operator is prompted
@@ -101,9 +104,22 @@ enum AgentsCmd {
     },
 }
 
-/// Read-only extension state commands. Package mutation remains a later phase.
+/// Local subprocess plugin authoring and read-only daemon diagnostics.
 #[derive(Debug, Subcommand)]
 enum ExtensionCmd {
+    /// Scaffold a stdio tool plugin in a new directory without running a build.
+    Init {
+        /// Plugin name (lowercase letters, digits and hyphens, starting with a letter).
+        name: String,
+        /// New project directory (defaults to NAME).
+        path: Option<PathBuf>,
+    },
+    /// Check a local plugin.toml and its entry without running project code.
+    Validate {
+        /// Plugin directory containing plugin.toml.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Inspect installed/trusted/enabled state without executing package code.
     Inspect {
         id: String,
@@ -160,7 +176,7 @@ enum Cmd {
     Session {
         id: SessionId,
     },
-    /// Inspect daemon-owned extension state without mutating it.
+    /// Author subprocess tool plugins or inspect daemon-owned extension state.
     Extension {
         #[command(subcommand)]
         subcmd: ExtensionCmd,
@@ -662,6 +678,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Extension { subcmd } => {
             let (id, project_id, action) = match subcmd {
+                ExtensionCmd::Init { name, path } => return extension_author::init(&name, path),
+                ExtensionCmd::Validate { path } => return extension_author::validate(&path),
                 ExtensionCmd::Inspect { id, project_id } => (id, project_id, "inspect"),
                 ExtensionCmd::Doctor { id, project_id } => (id, project_id, "doctor"),
             };
