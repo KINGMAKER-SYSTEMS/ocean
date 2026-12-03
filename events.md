@@ -3443,3 +3443,13 @@ area: [backend]: Room client transport
 
 Extended the direct mTLS client with room-open and exact-body explicit cancellation. Full ocean-cli suite passed 17/17, including real TLS route and cancellation-field checks. No automatic replay, installed binary or proxy was added. Updated the CLI devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:03] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Bound factory instruction capture
+area: [backend]: Execution isolation prerequisite
+
+Added descriptor-relative, no-follow capture of only checkout-root AGENTS.md and CLAUDE.md, with owner/link, inode, content and size checks. Focused adversarial tests passed 2/2 for ancestor exclusion, symlink, hardlink, FIFO, invalid UTF-8 and size failures. This is not an executor or checkout lease: it requires a verified immutable checkout, including absence checks, and remains unhosted. Updated the agent devlog; no child index changed.
+_________________________________________________________________________________

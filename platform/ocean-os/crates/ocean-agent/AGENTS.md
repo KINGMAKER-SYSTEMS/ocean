@@ -19,6 +19,8 @@ transcripts by session id.
 
 ## Local Contracts
 
+- `factory_prompt.rs` captures only checkout-root `AGENTS.md` and `CLAUDE.md` from a caller-verified directory descriptor, with no-follow/nonblocking opens, effective-owner and single-link regular-file checks, inode/change rechecks, and 64 KiB per-file / 96 KiB combined limits. Async callers must use a blocking worker and keep the checkout immutable. Unsupported platforms fail closed. This helper does not validate the lease or provide a restricted executor. Verify `cargo test -p ocean-agent factory_prompt`.
+
 - Persist the latest terminal turn outcome under the same session operation lease. Store the failure classification without retaining raw provider error text.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
 - OCEAN_AGENT_MAX_TURNS supplies the default round count. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.

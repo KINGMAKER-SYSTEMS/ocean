@@ -40,6 +40,7 @@ pub use config::{DaemonConfig, McpSection, OffshoreSection};
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
+pub mod factory_prompt;
 mod durable;
 mod memory_tools;
 pub use memory_tools::{
