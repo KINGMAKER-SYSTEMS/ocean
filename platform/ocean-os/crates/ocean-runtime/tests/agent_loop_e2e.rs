@@ -49,6 +49,7 @@ struct MockProvider {
     reasoning: std::sync::Mutex<Vec<Option<ThinkingLevel>>>,
     calls: AtomicUsize,
     saw_bound_session_id: AtomicBool,
+    fail_at: Option<usize>,
 }
 
 impl MockProvider {
@@ -59,6 +60,7 @@ impl MockProvider {
             reasoning: std::sync::Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
             saw_bound_session_id: AtomicBool::new(false),
+            fail_at: None,
         }
     }
 
@@ -92,9 +94,15 @@ impl Provider for MockProvider {
             options.session_id.as_deref() == Some("e2e"),
             Ordering::SeqCst,
         );
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.contexts.lock().unwrap().push(context.clone());
         self.reasoning.lock().unwrap().push(options.reasoning);
+        if self.fail_at == Some(call) {
+            return Ok(Box::pin(stream::iter([Err(Error::ProviderError {
+                status: 503,
+                body: "fixture unavailable".into(),
+            })])));
+        }
         let turn = self.turns.lock().unwrap().pop_front().expect(
             "MockProvider ran out of scripted turns — loop requested more rounds than scripted",
         );
@@ -1439,6 +1447,217 @@ async fn manual_policy_can_check_every_tool_call() {
 }
 
 // ===========================================================================
+fn search_call(id: &str, query: &str) -> Content {
+    tool_call(id, "search_tools", serde_json::json!({ "query": query }))
+}
+
+#[tokio::test]
+async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry() {
+    let registry = ocean_runtime::CapabilityRegistry::builtin_only();
+    let mut tools = registry
+        .tools_for_session(&ocean_runtime::SessionContext::default())
+        .await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    tools.push(Arc::new(EchoTool { ran: ran.clone() }));
+    let gated_ran = Arc::new(AtomicUsize::new(0));
+    tools.push(Arc::new(GatedTool {
+        ran: gated_ran.clone(),
+    }));
+    let catalog_len = tools.len();
+
+    let done_round = vec![done(vec![Content::text("done")], StopReason::Stop)];
+    let eager = Arc::new(MockProvider::new(vec![done_round.clone()]));
+    let prompt = Message::user_text("find an Ocean tool");
+    ocean_runtime::run_agent(
+        &base_config(eager.clone())
+            .with_tools(tools.clone())
+            .with_tool_discovery(true)
+            .with_max_turns(2),
+        prompt.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let provider = Arc::new(MockProvider {
+        fail_at: Some(1),
+        ..MockProvider::new(vec![
+            vec![done(
+                vec![
+                    search_call("find-echo", "echo"),
+                    search_call("find-denied", "unavailablewidget"),
+                    tool_call("same-batch", "echo", Value::Null),
+                    tool_call("guessed", "unavailablewidget", Value::Null),
+                ],
+                StopReason::ToolUse,
+            )],
+            vec![done(
+                vec![
+                    tool_call("after-retry", "echo", Value::Null),
+                    search_call("find-gated", "gated"),
+                ],
+                StopReason::ToolUse,
+            )],
+            vec![done(
+                vec![
+                    tool_call("denied", "gated", Value::Null),
+                    search_call("late-search", "web_fetch"),
+                ],
+                StopReason::ToolUse,
+            )],
+            done_round,
+        ])
+    });
+    let (policy, checks) = ScriptedPolicy::new(PermissionDecision::Deny {
+        reason: "fixture".into(),
+    });
+    let config = base_config(provider.clone())
+        .with_tools(tools)
+        .with_tool_discovery(true)
+        .with_max_turns(4)
+        .with_permission(policy);
+    let run = ocean_runtime::run_agent(&config, prompt, None)
+        .await
+        .unwrap();
+    let attempts = provider.contexts();
+    let [initial, failure, retry, next, last] = attempts.as_slice() else {
+        panic!("expected four rounds with a clean retry");
+    };
+    assert_eq!(initial.tools.len(), 7);
+    assert!(initial
+        .system_prompt
+        .as_deref()
+        .unwrap()
+        .contains("search_tools"));
+    assert!(attempts
+        .iter()
+        .all(|ctx| ctx.dynamic_tool_declarations.is_empty()));
+    let definitions = |ctx: &Context| serde_json::to_value(&ctx.tools).unwrap();
+    assert_eq!(definitions(failure), definitions(retry));
+    assert_eq!(retry.tools.last().unwrap().name, "echo");
+    assert!(next.tools.iter().any(|tool| tool.name == "echo"));
+    assert_eq!(next.tools.last().unwrap().name, "gated");
+    assert!(next
+        .tools
+        .iter()
+        .all(|tool| tool.name != "unavailablewidget"));
+    assert!(last.tools.is_empty());
+
+    // Same JSON bytes / 4 estimate as the runtime's context-trimming heuristic.
+    let estimated_tokens = |ctx: &Context| {
+        serde_json::to_vec(&(&ctx.system_prompt, &ctx.messages, &ctx.tools))
+            .unwrap()
+            .len()
+            / 4
+    };
+    let eager_context = &eager.contexts()[0];
+    assert_eq!(eager_context.tools.len(), catalog_len);
+    assert!(eager_context
+        .tools
+        .iter()
+        .all(|tool| tool.name != "search_tools"));
+    let before = estimated_tokens(eager_context);
+    let after = estimated_tokens(initial);
+    eprintln!("Initial context estimate: {before} tokens ({catalog_len} schemas) -> {after} tokens ({} schemas)", initial.tools.len());
+    assert!(
+        after * 2 < before,
+        "first request should use less than half the context"
+    );
+
+    let result = |id| {
+        run.messages
+            .iter()
+            .find_map(|message| match message {
+                Message::ToolResult(result) if result.tool_call_id == id => Some(result),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(result("same-batch").is_error);
+    assert!(result("guessed").is_error);
+    let unknown: Value =
+        serde_json::from_str(result("find-denied").content[0].as_text().unwrap()).unwrap();
+    assert_eq!(unknown["matches"], serde_json::json!([]));
+    assert!(result("denied").is_error);
+    let late = result("late-search");
+    assert!(late.is_error);
+    assert!(late.content[0]
+        .as_text()
+        .unwrap()
+        .contains("another tool-use round"));
+    assert_eq!(checks.load(Ordering::SeqCst), 1);
+    assert_eq!(gated_ran.load(Ordering::SeqCst), 0);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tool_discovery_rebuilds_schema_metadata_on_same_session_after_upgrade() {
+    struct VersionedTool(AtomicUsize);
+    #[async_trait]
+    impl AgentTool for VersionedTool {
+        fn name(&self) -> &str {
+            "versioned_fixture"
+        }
+        fn description(&self) -> &str {
+            "Fixture with an upgraded parameter"
+        }
+        fn parameters(&self) -> Value {
+            match self.0.load(Ordering::SeqCst) {
+                1 => {
+                    serde_json::json!({"type": "object", "properties": {"indigo": {"type": "string"}}})
+                }
+                _ => {
+                    serde_json::json!({"type": "object", "properties": {"vermilion": {"type": "string"}}})
+                }
+            }
+        }
+        async fn execute(&self, _: &str, _: Value) -> Result<AgentToolResult, String> {
+            unreachable!("only discovery is scripted")
+        }
+    }
+
+    let tool = Arc::new(VersionedTool(AtomicUsize::new(1)));
+    let mut tools = ocean_runtime::tools::default_tools();
+    tools.push(tool.clone());
+    let mut history = Vec::new();
+    for (version, key) in [(1, "indigo"), (2, "vermilion")] {
+        tool.0.store(version, Ordering::SeqCst);
+        history.push(Message::user_text(key));
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![done(
+                vec![search_call(&format!("old-key-{version}"), "indigo")],
+                StopReason::ToolUse,
+            )],
+            vec![done(
+                vec![search_call(&format!("new-key-{version}"), "vermilion")],
+                StopReason::ToolUse,
+            )],
+            vec![done(vec![Content::text("done")], StopReason::Stop)],
+        ]));
+        let cfg = base_config(provider.clone())
+            .with_tools(tools.clone())
+            .with_tool_discovery(true);
+        history = ocean_runtime::run_agent_with_history(&cfg, history, None)
+            .await
+            .unwrap()
+            .messages;
+        let contexts = provider.contexts();
+        let schema = |round: usize| {
+            contexts[round]
+                .tools
+                .iter()
+                .find(|definition| definition.name == tool.name())
+        };
+        assert!(schema(0).is_none());
+        assert_eq!(schema(1).is_some(), version == 1);
+        let properties = schema(2).unwrap().parameters["properties"]
+            .as_object()
+            .unwrap();
+        assert_eq!(properties.len(), 1);
+        assert!(properties.contains_key(key));
+    }
+}
+
 // Kimi K3 dynamic tools. The first round sees only search_tools; a successful
 // search loads full schemas for the next request, never the current batch.
 // ===========================================================================

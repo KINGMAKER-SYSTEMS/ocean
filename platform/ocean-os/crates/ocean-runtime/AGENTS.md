@@ -70,14 +70,28 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - A tool-call batch runs through the concurrency scheduler (`agent_loop.rs`): consecutive `Concurrency::Shared` (read-only) tools run in one concurrent segment; a `Concurrency::Exclusive` tool (the default) is a full barrier. A new tool defaults to `Exclusive` — only override `concurrency()` to `Shared` when the tool is genuinely side-effect-free. Live `ToolExecutionEnd` + side-effect events must emit in completion order as each segment member finishes; persisted `ToolResult`s must remain in original batch order for provider pairing.
 - Blocking await boundaries in the agent loop (provider stream read, tool execution, retry backoff) must race the cancel token pre-yield via a biased `tokio::select!` on `cancelled(config)`. At a tool cancellation boundary, checkpoint the entire assistant tool-call batch with ordered real or conservative results, including not-yet-started barrier calls; completed side effects must never disappear into replayable history.
 - Every provider round in a bound agent session must copy `AgentConfig::session_id` into `StreamOptions::session_id`; providers use that stable identity for cross-round prompt caching and request correlation.
+- Standard model routes can use bounded `search_tools` when Agent enables
+  discovery, the permitted catalog has 9–4,096 definitions, and the turn has
+  a budget of at least three rounds. Keep permitted
+  `read`, `bash`, `edit`, `write`, `glob`, and `grep` visible, and rank
+  deferred tools by name, description, and top-level argument keys. Search
+  metadata is cached only for the run's schema snapshot. Activation appends
+  definitions in selection order, takes effect in the following round, and
+  persists through clean round retries. The next turn builds a fresh catalog.
+  The exact offered set gates calls before the normal permission check.
+  Each search returns up to eight matches and shares the schema budgets below.
+  A search requires one more tool-use round before final synthesis.
 - Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
   the synthetic permission-free `search_tools` globally and return at most eight
   deterministic matches per search. Durable search results persist names only;
-  every run reconstructs up to sixteen loaded definitions / 512 KiB from session
-  transcript truth, retaining each search epoch as a separate declaration after
-  its result and before later calls. If compaction removed the result, anchor the
-  recovered tool immediately before its first surviving call (or at transcript
-  end when none survives). `search_tools` is reserved and collisions fail closed.
+  every run starts by reconstructing up to sixteen loaded definitions / 512 KiB
+  from session transcript truth and then pins activations for that run. Retain
+  each search epoch as a separate declaration after its result and before later
+  calls. Pair search results with their own assistant batch. If compaction
+  removed the search result, recover a tool from a surviving
+  call paired with a successful result and declare it before its first
+  surviving call (or at transcript end when none survives). `search_tools`
+  is reserved on this route and collisions fail closed.
   A real call must have been offered in that exact provider round before ordinary
   permission, cancellation, and execution handling may dispatch it; same-batch
   search results never grant execution authority. Final synthesis retains all
@@ -120,6 +134,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- `cargo test --locked -p ocean-runtime --test agent_loop_e2e` and
+  `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,
+  offered-set enforcement, retry, request context cost, schema upgrades and Kimi
+  declarations.
 - `cargo test -p ocean-runtime --test round_retry --locked` — scripted availability
   failures and actual mid-body socket drops: replay clean rounds only, never
   duplicate visible partial text; each replay remains operator-visible.
