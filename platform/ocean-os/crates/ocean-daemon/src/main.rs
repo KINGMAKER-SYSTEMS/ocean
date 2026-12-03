@@ -1370,7 +1370,11 @@ async fn main() -> anyhow::Result<()> {
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
     let github_service = github::GitHubService::new()?;
-    let app = app_router(BrowserOrigins::new(extra_origins), allowed_hosts, longhouse_enabled);
+    let app = app_router(
+        BrowserOrigins::new(extra_origins),
+        allowed_hosts,
+        longhouse_enabled,
+    );
 
     // Drain the registry of in-flight turn tasks AFTER axum finishes draining
     // open connections (OCEAN-184). `with_graceful_shutdown` only waits for live
@@ -1984,12 +1988,16 @@ async fn root(
     State(state): State<AppState>,
     Extension(longhouse_enabled): Extension<bool>,
 ) -> Json<serde_json::Value> {
+    // Issue #313: say whether Longhouse is mounted, and list only the routes
+    // this daemon actually serves. Both fields read the SAME resolved gate the
+    // router mounted `longhouse_routes()` with, so discovery can never disagree
+    // with what answers. `state.longhouse_enabled` alone would describe the
+    // fixture, not the router under test.
+    let _ = &state;
     Json(json!({
         "ok": true,
         "service": "ocean-daemon",
-        // Issue #313: say whether Longhouse is mounted, and list only the
-        // routes this daemon actually serves.
-        "longhouse": state.longhouse_enabled,
+        "longhouse": longhouse_enabled,
         "routes": banner_routes_for(longhouse_enabled),
     }))
 }
@@ -15858,8 +15866,14 @@ mod tests {
         let top = body
             .as_object()
             .expect("model list response must be an object");
-        assert_eq!(top.len(), 5, "legacy keys plus auth routes and native status");
-        let native = top["native_cli_status"].as_object().expect("native status metadata");
+        assert_eq!(
+            top.len(),
+            5,
+            "legacy keys plus auth routes and native status"
+        );
+        let native = top["native_cli_status"]
+            .as_object()
+            .expect("native status metadata");
         assert!(native.contains_key("grok") && native.contains_key("cursor"));
         assert_eq!(top.get("ok"), Some(&json!(true)));
         assert_eq!(
@@ -18942,7 +18956,8 @@ mod tests {
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
         let known = ocean_agent::known_models()
             .into_iter()
             .next()
@@ -21291,7 +21306,9 @@ mod tests {
         );
         assert_eq!(startup.matches("LonghouseRegistry::new()").count(), 1);
         assert!(startup.contains(".with_extensions(longhouse_enabled.then(|| longhouse.clone()))"));
-        assert!(startup.contains("let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;"));
+        assert!(startup.contains(
+            "let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;"
+        ));
         let state_start = production_main.find("let state = AppState {").unwrap();
         let state_assembly = &production_main[state_start..state_start + 2_000];
         assert!(state_assembly.contains("\n        longhouse,"));
@@ -22999,7 +23016,9 @@ mod tests {
         );
         assert_eq!(startup.matches("LonghouseRegistry::new()").count(), 1);
         assert!(startup.contains(".with_extensions(longhouse_enabled.then(|| longhouse.clone()))"));
-        assert!(startup.contains("let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;"));
+        assert!(startup.contains(
+            "let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;"
+        ));
         let state_start = production_main.find("let state = AppState {").unwrap();
         let state_assembly = &production_main[state_start..state_start + 2_000];
         assert!(state_assembly.contains("\n        longhouse,"));
@@ -26359,20 +26378,23 @@ mod tests {
     // only, never a gate/exec), fail-open (empty/error → no brief, never a block),
     // and the env gate's default-off posture.
 
-    /// Dedicated lock serializing the `OCEAN_LONGHOUSE_PREPARE` env mutation in the
-    /// tests below (process env is global; parallel test threads would race it),
-    /// mirroring `PROCESS_ENV_LOCK` (tokio mutex: async-holdable, non-poisoning).
-    static LONGHOUSE_PREPARE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
+    /// The `OCEAN_LONGHOUSE_PREPARE` / `OCEAN_LONGHOUSE_MODE` env mutations in
+    /// the tests below share the ONE process-env lock, `PROCESS_ENV_LOCK`
+    /// (`process_env_guard[_async]()`, historical alias `AUTO_CONVENE_ENV_LOCK`).
+    /// `startup::tests` clears and sets those same two variables under that
+    /// lock; a second, independent mutex here would let a startup test erase the
+    /// mode between a test setting it and the gate reading it (issue #313).
+    /// Never take both names in one test (a tokio mutex is not reentrant).
+    ///
     /// Blocking flavor for non-async `#[test]`s (no runtime to stall).
     fn longhouse_prepare_env_guard() -> tokio::sync::MutexGuard<'static, ()> {
-        LONGHOUSE_PREPARE_ENV_LOCK.blocking_lock()
+        process_env_guard()
     }
 
     /// Awaiting flavor for `#[tokio::test]`s — `blocking_lock` panics inside a
     /// tokio runtime.
     async fn longhouse_prepare_env_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
-        LONGHOUSE_PREPARE_ENV_LOCK.lock().await
+        process_env_guard_async().await
     }
 
     /// Build a non-empty `TurnPrep` with the given (name, description) skills and
@@ -26752,8 +26774,8 @@ mod tests {
     #[test]
     fn longhouse_prepare_enabled_defaults_on_and_opts_out_explicitly() {
         let _guard = longhouse_prepare_env_guard();
-        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
-        let prior_mode = env::var("OCEAN_LONGHOUSE_MODE").ok();
+        let _restore =
+            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_MODE"]);
         // Issue #313: the mode is folded into this gate; pin it to a neutral
         // value so this test still measures only the OCEAN_LONGHOUSE_PREPARE axis.
         env::remove_var("OCEAN_LONGHOUSE_MODE");
@@ -26793,15 +26815,6 @@ mod tests {
                 "OCEAN_LONGHOUSE_PREPARE={on:?} must leave the consult on (default-on)"
             );
         }
-
-        match prior {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
-        }
-        match prior_mode {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
-        }
     }
 
     /// Issue #313: `OCEAN_LONGHOUSE_MODE=disabled` turns the pre-turn consult off
@@ -26812,8 +26825,8 @@ mod tests {
     #[test]
     fn longhouse_mode_disabled_turns_the_pre_turn_consult_off() {
         let _guard = longhouse_prepare_env_guard();
-        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
-        let prior_mode = env::var("OCEAN_LONGHOUSE_MODE").ok();
+        let _restore =
+            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_MODE"]);
 
         for disabled in ["disabled", " DISABLED ", "off", "false", "0"] {
             env::set_var("OCEAN_LONGHOUSE_MODE", disabled);
@@ -26842,15 +26855,6 @@ mod tests {
             !longhouse_prepare_enabled(),
             "embedded must honour an explicit PREPARE=0"
         );
-
-        match prior {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
-        }
-        match prior_mode {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
-        }
     }
 
     /// Issue #313, end to end at the injection seam: with the daemon disabled a
@@ -26858,8 +26862,12 @@ mod tests {
     #[tokio::test]
     async fn longhouse_mode_disabled_injects_no_brief_into_the_turn() {
         let _guard = longhouse_prepare_env_guard_async().await;
-        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
-        let prior_mode = env::var("OCEAN_LONGHOUSE_MODE").ok();
+        let _restore =
+            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_MODE"]);
+        // TTL=0 so the control half always cold-loads its planted skill, never a
+        // stale cache entry another test left behind.
+        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
+        ocean_longhouse::clear_index_cache();
         env::remove_var("OCEAN_LONGHOUSE_PREPARE");
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path();
@@ -26890,25 +26898,20 @@ mod tests {
         )
         .await;
         assert!(
-            enabled.is_some_and(|prep| prep.skills.iter().any(|s| s.name == "Zorptastic Widget")),
+            enabled
+                .as_ref()
+                .is_some_and(|prep| prep.skills.iter().any(|s| s.name == "Zorptastic Widget")),
             "control: embedded mode must still consult, got {enabled:?}"
         );
-
-        match prior {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
-        }
-        match prior_mode {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
-        }
+        ocean_longhouse::clear_index_cache();
+        std::env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS");
     }
 
     #[tokio::test]
     async fn longhouse_prep_for_turn_on_by_default_injects_relevant_brief() {
         let _guard = longhouse_prepare_env_guard_async().await;
-        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
-        let prior_ttl = env::var("OCEAN_LONGHOUSE_SKILL_TTL_SECS").ok();
+        let _restore =
+            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
         // TTL=0 so this test always cold-loads its planted skill, never a stale
         // cache entry from another test in the same process.
         env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
@@ -26937,21 +26940,12 @@ mod tests {
             "the planted skill must surface under the default-on consult, got {:?}",
             prep.skills.iter().map(|s| &s.name).collect::<Vec<_>>()
         );
-
-        match prior {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
-        }
-        match prior_ttl {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS"),
-        }
     }
 
     #[tokio::test]
     async fn longhouse_prep_for_turn_opted_out_injects_nothing() {
         let _guard = longhouse_prepare_env_guard_async().await;
-        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
+        let _restore = TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE"]);
 
         // A planted, on-topic repo skill that WOULD match — proving the `None` is
         // the opt-OUT's doing, not an absent library.
@@ -26975,18 +26969,13 @@ mod tests {
             prep.is_none(),
             "an explicit opt-out must consult nothing even when a skill would match"
         );
-
-        match prior {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
-        }
     }
 
     #[tokio::test]
     async fn longhouse_prep_for_turn_consults_when_enabled_and_is_fail_open() {
         let _guard = longhouse_prepare_env_guard_async().await;
-        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
-        let prior_ttl = env::var("OCEAN_LONGHOUSE_SKILL_TTL_SECS").ok();
+        let _restore =
+            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
         env::set_var("OCEAN_LONGHOUSE_PREPARE", "1");
         // TTL=0 → each call cold-loads its own tempdir, never a stale cache entry.
         env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
@@ -27039,15 +27028,6 @@ mod tests {
                     .is_none(),
                 "an empty prompt can rank nothing and must inject nothing"
             );
-        }
-
-        match prior {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
-        }
-        match prior_ttl {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS"),
         }
     }
 
@@ -28271,7 +28251,8 @@ mod tests {
             .await
             .unwrap();
 
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
         let found = app
             .clone()
             .oneshot(
@@ -28608,7 +28589,11 @@ mod tests {
                 let target = line.trim().strip_prefix(".merge(")?.strip_suffix(')')?;
                 // Issue #313: the Longhouse group is gated on the startup mode,
                 // so its merge carries an argument; the group name is the target.
-                Some(target.strip_prefix("longhouse_routes(").map_or(target, |_| "longhouse_routes()"))
+                Some(
+                    target
+                        .strip_prefix("longhouse_routes(")
+                        .map_or(target, |_| "longhouse_routes()"),
+                )
             })
             .collect();
         assert_eq!(
@@ -29410,7 +29395,8 @@ mod tests {
             "the probe must run against a configured operator key so a missing header \
              is the 503 refusal rather than operator_identity_unavailable"
         );
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
 
         let table = contract_room_route_table_with_auth();
         assert_eq!(
