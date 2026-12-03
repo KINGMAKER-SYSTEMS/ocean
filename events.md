@@ -3523,3 +3523,13 @@ area: [backend]: Factory merge protection
 
 Added an unhosted no-PR branch gate using exact app-bound check evidence, repeated policy/ref observations and the existing expected-old-base fast-forward CAS, with a durable per-job uncertain reservation before push and ref readback before confirmation. Factory gate tests passed 15/15 and store receipt tests 2/2, including restart and no replay. The real GitHub runner remains closed without non-bypass credential/check-authority proof; protection races require server enforcement. No hosted canary or factory job was run. Updated factory/store devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:52] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Durable worker execution journal
+area: [backend]: Factory dispatch prerequisite
+
+Added an unhosted worker journal with file-backed durable single-use reservation, exact attempt/request digest and principal binding, bounded result and restart-safe receipt lookup. Focused store tests passed 3/3, including no replay, conflicts, revocation and redacted debug output. No worker endpoint, live assignment proof, isolated launcher or hosted dispatch is claimed. Updated the store devlog; no child index changed.
+_________________________________________________________________________________

@@ -101,6 +101,7 @@ pub mod room_creation;
 
 mod factory_canary;
 mod factory_jobs;
+mod factory_worker;
 mod room_authority;
 mod room_client_status;
 mod room_connection;
@@ -114,6 +115,9 @@ pub use room_replication::ReplicationMessageRejection;
 mod room_resources;
 mod room_retirement;
 pub use factory_canary::FactoryCanaryReceipt;
+pub use factory_worker::{
+    FactoryWorkerReceipt, FactoryWorkerRequest, FactoryWorkerReservation, FactoryWorkerStatus,
+};
 pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RESULT_BYTES};
 pub use room_authority::AuthorityEnrollment;
 pub use room_client_status::{ReplicaClientReceipt, ReplicaClientStatus};
@@ -2450,6 +2454,7 @@ impl SqliteRoomStore {
         self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
         self.conn
             .execute_batch(factory_canary::FACTORY_CANARY_DDL)?;
+        self.conn.execute_batch(factory_worker::FACTORY_WORKER_DDL)?;
         self.migrate_room_replication()?;
         self.conn.execute_batch(room_delivery::ROOM_DELIVERY_DDL)?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
