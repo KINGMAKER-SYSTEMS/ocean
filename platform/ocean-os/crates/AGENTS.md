@@ -116,6 +116,8 @@ The workspace currently contains 30 Rust packages.
 
 ## Work Guidance
 
+- Plugin stdio payloads are capped at 16 MiB by bounded reads and defensive checks before extracting buffered or EOF-delimited frames. The LF delimiter is excluded from the byte cap. Validate with `cargo test --locked -p ocean-plugin`.
+
 - `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including the prompt permission bridge, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
 - `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its wake regression uses a local HTTP fixture to verify completed/failed exit codes without provider access.
 - Prefer small, explicit package boundaries.
