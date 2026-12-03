@@ -44,10 +44,17 @@ For TH01, the essential/deferred tool split and model-triggered activation
 follow [`search-tool-bm25.ts` at `1dba122c534302dd3e13a0195086f8feeee7578f`](https://github.com/can1357/oh-my-pi/blob/1dba122c534302dd3e13a0195086f8feeee7578f/packages/coding-agent/src/tools/search-tool-bm25.ts)
 under the MIT notice above. The implementation is Ocean-authored Rust extending
 the existing keyword ranking and runtime dispatch.
+
 QA01 draws on the isolated-worktree mechanism in
 [`packages/coding-agent/src/task/worktree.ts` at the principal audited revision](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/task/worktree.ts).
 Ocean's evaluator uses Git's detached worktrees in a private repository pinned
 to committed fixture inputs. Its runner and fixtures are Ocean-authored.
+
+CT01 adapts the explicit-ID memory edit actions from
+[`memory-edit.ts` at `057a8f77f268f31a49b7f6f262ee05b106dd969f`](https://github.com/can1357/oh-my-pi/blob/057a8f77f268f31a49b7f6f262ee05b106dd969f/packages/coding-agent/src/tools/memory-edit.ts).
+That MIT revision also credits © 2026 Stencil Labs, Inc. Ocean implements the
+actions in Rust over its own partition and revision checks.
+
 Narrow donor paths and exclusions are recorded in source headers and
 crate-local notices where available, especially under `ocean-minimizer`,
 `ocean-walker`, and `ocean-search`.

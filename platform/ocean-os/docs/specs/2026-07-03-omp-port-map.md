@@ -37,7 +37,7 @@ live. New features then attach to a profile in one line.
 | `ocean-iso` (new, later) | CoW worktree isolation (APFS clonefile) for subagents | `crates/pi-iso` |
 | `ocean-daemon` (extend) | harness profiles, tool harness (output-meta, artifacts, bm25 discovery, resolve protocol), TTSR, compaction, checkpoint/rewind | `packages/coding-agent/src/{tools,session}` |
 | `ocean-agent` (extend) | models catalog (ocean.toml), role grammar v2, path-scoped policy, retry/fallback chains | `src/config/{model-registry,model-resolver,settings-schema}.ts` |
-| `ocean-context` (extend) | retain/recall/reflect memory verbs, session→mental-model reflection | `tools/memory-*.ts`, hindsight |
+| `ocean-context` (extend) | retain/recall and scoped memory edits in Ocean's SQLite store, future session→mental-model reflection | `tools/memory-*.ts`, hindsight |
 | `ocean-tui` (extend) | streaming markdown (prefix-freeze), diff cards, composer stack, theme tokens, status segments, image budget | `packages/tui/` + `modes/components/` |
 | `ocean-acp` (extend) | models as session config option, host-tool callback pattern | `src/modes/acp/` |
 
@@ -409,13 +409,17 @@ styled output of unchanged entries. The Ratatui workbench still handles
 wrapping, scrollback and selection, with native terminal scrollback listed
 as a separate W2 architecture gap.
 
-- W0 now names only its effective per-turn gates: hashline edits and artifact spill. LSP/memory
-  remain globally registered, and stream rules, rich context, and minimization are not advertised
-  until wired. The in-repo `acp-zed` emitter now resolves explicitly without changing its gates.
+- W0 now names only its effective per-turn gates: hashline edits and artifact spill.
+  LSP and scoped memory are independent of the profile. Stream rules, rich
+  context, and minimization remain unwired as profile capabilities. The
+  in-repo `acp-zed` emitter resolves explicitly with its existing gates.
 - `NoopLoopGuard` is wired into `hashline_edit`; it is no longer dead code.
 - Live runtime grep remains regex-first with literal fallback and does not consume the now-implemented standalone typed-search engine.
 - `ocean-lsp` is a live capability provider rather than a dormant profile flag.
-- `retain` and `recall` are live over the typed SQLite memory store; BM25 and `reflect` remain open.
+- CT01 adds ID-and-revision `memory_edit` (update, invalidate, forget) to Ocean's
+  SQLite `retain`/`recall` path. The runtime selects one registered project,
+  operator, or admitted Room partition per turn. Bedrock remains an optional
+  service. BM25 and `reflect` remain open.
 - W2 advanced materially: prefix-freeze, inverse diff cards, composer history/search/kill ring,
   slash discovery, expandable tool drawers, and basic Kitty image display are implemented.
 - Compaction is no longer only drop-oldest: old tool-result bodies are elided deterministically
