@@ -98,10 +98,16 @@ use ocean_core::{
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 mod room_connection;
+mod room_mail_drafts;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
+pub use room_mail_drafts::{
+    card_of as room_mail_draft_card_of, MailDraftDecisionOutcome, RoomMailDraftDecisionRecord,
+    RoomMailDraftInput, RoomMailDraftVersion, MAIL_BODY_MAX_CHARS, MAIL_DRAFT_MAX_VERSIONS,
+    MAIL_RECIPIENT_MAX_CHARS, MAIL_SOURCE_THREAD_MAX_CHARS, MAIL_SUBJECT_MAX_CHARS,
+};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
@@ -532,6 +538,20 @@ pub enum RoomStoreError {
         agent: String,
         cap: u32,
     },
+    /// A room mail draft field was empty, too long, or carried control
+    /// characters (issue #554). Nothing was written.
+    InvalidMailDraft {
+        field: &'static str,
+        reason: &'static str,
+    },
+    /// No mail draft with that id exists in the room (issue #554).
+    UnknownMailDraft { room: RoomKey, draft: String },
+    /// A mail draft reached its version cap; nothing was written (#554).
+    MailDraftVersionCapReached {
+        room: RoomKey,
+        draft: String,
+        cap: u64,
+    },
     /// An underlying SQLite error.
     Db(rusqlite::Error),
     /// A stored value could not be (de)serialized.
@@ -670,6 +690,18 @@ impl std::fmt::Display for RoomStoreError {
                 f,
                 "room '{room}': resource '{resource_id}' cannot move from '{from}' to '{to}'"
             ),
+            Self::InvalidMailDraft { field, reason } => {
+                write!(f, "mail draft field '{field}' is {reason}")
+            }
+            Self::UnknownMailDraft { room, draft } => {
+                write!(f, "room '{room}' has no mail draft '{draft}'")
+            }
+            Self::MailDraftVersionCapReached { room, draft, cap } => {
+                write!(
+                    f,
+                    "mail draft '{draft}' in room '{room}' reached its version cap ({cap})"
+                )
+            }
             Self::Db(e) => write!(f, "sqlite error: {e}"),
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Io(e) => write!(f, "io error: {e}"),
@@ -2405,6 +2437,8 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
+        self.conn
+            .execute_batch(room_mail_drafts::ROOM_MAIL_DRAFT_DDL)?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
         self.conn
             .execute_batch(room_retirement::ROOM_RETIREMENT_DDL)?;
