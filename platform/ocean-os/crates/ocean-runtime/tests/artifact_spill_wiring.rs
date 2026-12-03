@@ -17,8 +17,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use ocean_runtime::capability::{
-    BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_THRESHOLD_BYTES,
+    BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_HEAD_BYTES, SPILL_THRESHOLD_BYTES,
 };
+use ocean_runtime::tools::read::MAX_ARTIFACT_READ_BYTES;
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
 
@@ -175,8 +176,8 @@ fn decode_range(shown: &str) -> (usize, Vec<u8>) {
 }
 
 async fn read_bytes(read: &Arc<dyn AgentTool>, path: &str) -> Vec<u8> {
-    // A full byte-range read with no offset returns the whole body for small
-    // artifacts; page for larger ones.
+    // An explicit byte range always pages: follow the byte continuation until
+    // the artifact ends.
     let mut out = Vec::new();
     let mut offset = 0u64;
     loop {
@@ -330,6 +331,139 @@ async fn restarted_provider_rejects_old_spill_links_after_new_spills() {
     {
         assert_missing(path).await;
     }
+}
+
+#[tokio::test]
+async fn oversized_first_line_keeps_the_continuation_at_line_one() {
+    // The first line alone exceeds both the 16,000-byte preview budget and the
+    // 24,000-byte spill threshold (a payload under the threshold is never
+    // bounded at all), then a second line follows. A prefix of line 1 is not
+    // line 1: the continuation must stay at offset 1 so
+    // `read artifact://<id> offset=1` lands on the start of the whole first
+    // line, and nothing may claim lines were shown.
+    let long_first = "x".repeat(SPILL_HEAD_BYTES.max(SPILL_THRESHOLD_BYTES) + 4_000);
+    let payload = format!("{long_first}\nsecond line\n");
+    assert!(
+        payload.len() > SPILL_THRESHOLD_BYTES,
+        "fixture must cross the spill threshold to be bounded"
+    );
+    // Past the artifact read cap, so the oversized line window below comes back
+    // as a bounded byte page with a byte continuation instead of whole lines.
+    assert!(
+        payload.len() > MAX_ARTIFACT_READ_BYTES,
+        "fixture must also exceed one artifact page"
+    );
+    let registry = CapabilityRegistry::new(vec![
+        Arc::new(BuiltinProvider::new()),
+        Arc::new(EchoProvider {
+            payload: payload.clone(),
+        }),
+    ]);
+    let ctx = spill_ctx("s-long-first-line");
+
+    let echo = tool_named(&registry, &ctx, "echo").await;
+    let out = echo.execute("1", json!({})).await.expect("echo ok");
+    let shown = body(&out);
+    assert!(
+        shown.contains("showing nothing of 2"),
+        "no line is claimed as shown, got: {shown}"
+    );
+    assert!(
+        !shown.contains('x'),
+        "a prefix of the over-budget first line is not a shown line, got: {shown}"
+    );
+    let meta = out
+        .output_meta()
+        .expect("spilled result carries output meta");
+    let truncation = meta.truncation.as_ref().expect("preview was truncated");
+    assert_eq!(truncation.shown_lines, 0);
+    assert_eq!(
+        truncation.next_offset,
+        Some(1),
+        "following the footer lands on the unseen first line"
+    );
+    assert_eq!(truncation.shown_summary(), "lines none");
+
+    // The footer's offset is the real continuation: the artifact read at
+    // offset 1 lands on the whole first line, not a remainder of it. The body
+    // is larger than one artifact page, so the line window comes back as an
+    // exact byte page starting at byte 0 — the start of line 1, which was
+    // never shown — and pages forward by bytes from there.
+    let footer = meta.footer().expect("truncated results carry a footer");
+    assert!(footer.contains("continue with offset=1"), "{footer}");
+    let id = shown
+        .rsplit_once("read artifact://")
+        .and_then(|(_, rest)| rest.split(']').next())
+        .expect("artifact id in notice")
+        .to_string();
+    let read = tool_named(&registry, &ctx, "read").await;
+    let continued = read
+        .execute(
+            "2",
+            json!({ "path": format!("artifact://{id}"), "offset": 1 }),
+        )
+        .await
+        .expect("continued artifact read ok");
+    let shown = body(&continued);
+    let (start, first_page) = decode_range(&shown);
+    assert_eq!(
+        start, 0,
+        "offset 1 pages from byte 0: the first line was never shown, got: {shown:?}"
+    );
+    let next = shown
+        .rsplit_once("[continue with byte_offset=")
+        .map(|(_, rest)| {
+            rest.trim_end_matches("]\n")
+                .parse::<u64>()
+                .expect("next offset")
+        })
+        .expect("a body over one page continues by bytes");
+    assert_eq!(
+        next as usize,
+        first_page.len(),
+        "the byte continuation resumes where the page ended"
+    );
+    assert_eq!(
+        first_page.len(),
+        MAX_ARTIFACT_READ_BYTES,
+        "one full page is returned, no more"
+    );
+    assert!(
+        long_first.as_bytes().starts_with(&first_page),
+        "the page is the start of line 1"
+    );
+    assert!(
+        !shown.contains("second line"),
+        "the second line is past the first page"
+    );
+
+    // Follow the byte continuation to the end; the pages reconstruct the
+    // exact spilled output, first line and second line alike.
+    let mut recovered = first_page;
+    let mut offset = next;
+    loop {
+        let text = body(
+            &read
+                .execute(
+                    "3",
+                    json!({ "path": format!("artifact://{id}"), "byte_offset": offset }),
+                )
+                .await
+                .expect("byte continuation read"),
+        );
+        let (start, bytes) = decode_range(&text);
+        assert_eq!(start as u64, offset, "page starts where it was asked");
+        recovered.extend_from_slice(&bytes);
+        match text.rsplit_once("[continue with byte_offset=") {
+            Some((_, rest)) => offset = rest.trim_end_matches("]\n").parse().expect("next offset"),
+            None => break,
+        }
+    }
+    assert_eq!(
+        recovered,
+        payload.as_bytes(),
+        "byte continuation reconstructs the exact spilled output, first line and all"
+    );
 }
 
 #[tokio::test]
