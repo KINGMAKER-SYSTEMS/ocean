@@ -72,6 +72,9 @@ pub mod shared_session;
 /// Strict metadata-only lifecycle/service protocol DTOs for native extensions.
 pub mod extension_lifecycle;
 
+/// Private, session-bound execution kernel wire contract (OMP EX01).
+pub mod execution_kernel;
+
 /// Surface patch protocol — the shared agent-native canvas mutation contract.
 /// See [`surface`] for the wire types.
 pub mod surface;
