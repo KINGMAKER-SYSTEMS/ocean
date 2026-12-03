@@ -3160,3 +3160,15 @@ Known scoped limitation, separately tracked in issue #358: a temporary exact-out
 Validation (builder, Mac mini, Rust 1.97.0, CARGO_BUILD_JOBS=1): cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests: 4 passed; tools::walk_control::tests: 3 passed (owner drop, async timeout, exhausted budget); tools::grep::tests: 1 passed; rustfmt --edition 2021 --check and git diff --check passed. Both new regression fixtures fail on the baseline with no matches.
 
 Validation (this repair, PR #359 review fix): re-ran cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests — 4 passed; git diff --check passed; events.md is append-only (earlier bytes unchanged, verified by hash). Docs/ledger-only change; no runtime code changed.
+time: [13:14] [23-11-26]
+agent: [Claude Code]
+worktree: [jake/local-model-discovery]
+type: [feature-request]
+area: [backend]
+
+List the models a configured local or OpenAI-compatible endpoint serves in the
+daemon model picker. Ollama backends are narrowed to tool-capable models;
+discovery is cached and time-bounded, and a dead endpoint leaves the bundled
+catalog intact. Model selection refuses an id its endpoint does not serve, and
+sends OpenAI-compatible ids verbatim. Validated with ocean-providers and
+ocean-daemon tests against a stub endpoint and a live daemon on Ollama.

@@ -2915,6 +2915,7 @@ impl AgentRuntime {
         }
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
+            .with_tool_discovery(snapshot.provider_config.selection.provider != ProviderId::Fake)
             .with_max_turns(
                 req.max_turns
                     .or_else(|| positive_env_u32("OCEAN_AGENT_MAX_TURNS"))
@@ -5217,6 +5218,110 @@ mod tests {
             }
             std::fs::remove_dir_all(config_dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn tool_discovery_uses_final_named_agent_and_profile_ceiling() {
+        struct SearchProvider(Arc<std::sync::Mutex<Vec<ocean_protocol::Context>>>);
+        #[async_trait]
+        impl ocean_protocol::Provider for SearchProvider {
+            async fn stream(
+                &self,
+                _model: &ocean_protocol::Model,
+                ctx: &ocean_protocol::Context,
+                _options: &ocean_protocol::StreamOptions,
+            ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+                let mut contexts = self.0.lock().unwrap();
+                contexts.push(ctx.clone());
+                let mut message = scripted_assistant("done");
+                if contexts.len() == 1 {
+                    message.content = ["indexed", "lsp"]
+                        .map(|query| Content::ToolCall {
+                            id: query.into(),
+                            name: "search_tools".into(),
+                            arguments: serde_json::json!({"query": query}),
+                        })
+                        .to_vec();
+                    message.stop_reason = ocean_protocol::StopReason::ToolUse;
+                }
+                Ok(Box::pin(futures::stream::iter([Ok(
+                    ocean_protocol::AssistantMessageEvent::Done {
+                        reason: message.stop_reason,
+                        message,
+                    },
+                )])))
+            }
+        }
+
+        let mut runtime = provider_refusal_runtime("tool-discovery-ceiling", provider_env(&[]));
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(SearchProvider(
+            contexts.clone(),
+        ))));
+        let allowed = [
+            "indexed_alfa",
+            "indexed_bravo",
+            "indexed_charlie",
+            "indexed_delta",
+            "indexed_echo",
+            "indexed_foxtrot",
+            "indexed_golf",
+            "indexed_hotel",
+            "indexed_india",
+        ];
+        let extra_tools = allowed
+            .into_iter()
+            .chain(["indexed_aaa_denied"])
+            .map(tool)
+            .collect();
+        let ceiling = allowed
+            .into_iter()
+            .chain(["read", "lsp"])
+            .map(str::to_owned)
+            .collect();
+        let result = runtime
+            .prompt(
+                provider_refusal_prompt(&runtime),
+                PromptControl::yolo(true)
+                    .with_code_intelligence(false)
+                    .with_strict_tool_allowlist(ceiling)
+                    .with_extra_tools(extra_tools),
+            )
+            .await;
+        assert!(result.ok, "{}", result.stderr);
+        let contexts = contexts.lock().unwrap();
+        let [first, second] = contexts.as_slice() else {
+            panic!("expected search and response rounds");
+        };
+        assert_eq!(
+            first
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["search_tools", "read"]
+        );
+        assert_eq!(
+            second.tools[2..]
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            allowed[..8],
+        );
+        let results: Vec<Value> = second
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => {
+                    Some(serde_json::from_str(result.content[0].as_text().unwrap()).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
+        assert_eq!(results[1]["matches"], serde_json::json!([]));
+        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }
 
     #[tokio::test]
