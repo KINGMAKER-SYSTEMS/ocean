@@ -395,8 +395,13 @@ pub struct SessionOperationLease {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
-type SteeringRegistry =
-    Arc<std::sync::Mutex<HashMap<SessionId, Arc<ocean_runtime::SteeringInbox>>>>;
+#[derive(Debug)]
+struct SteeringTurn {
+    turn_id: RequestId,
+    inbox: Arc<ocean_runtime::SteeringInbox>,
+}
+
+type SteeringRegistry = Arc<std::sync::Mutex<HashMap<SessionId, SteeringTurn>>>;
 
 /// A running turn's claim on its session's steering inbox. Hand
 /// [`SteeringRegistration::inbox`] to the turn's [`PromptControl`]; dropping
@@ -431,7 +436,7 @@ impl Drop for SteeringRegistration {
         // already have registered its inbox.
         if registry
             .get(&self.session_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.inbox))
+            .is_some_and(|current| Arc::ptr_eq(&current.inbox, &self.inbox))
         {
             registry.remove(&self.session_id);
         }
@@ -721,21 +726,24 @@ impl AgentRuntime {
         }
     }
 
-    /// Try to acquire the shared mutation lane without queueing. Interactive
-    /// admission and compaction use this so a busy session returns conflict
-    /// before any model call or lifecycle claim.
     /// Open a steering inbox for the operator turn about to run on
     /// `session_id`, replacing (and closing) any stale one. Hold the returned
     /// registration for exactly the turn's lifetime.
-    pub fn open_steering(&self, session_id: SessionId) -> SteeringRegistration {
+    pub fn open_steering(&self, session_id: SessionId, turn_id: RequestId) -> SteeringRegistration {
         let inbox = Arc::new(ocean_runtime::SteeringInbox::new());
         let previous = self
             .steering
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(session_id, Arc::clone(&inbox));
+            .insert(
+                session_id,
+                SteeringTurn {
+                    turn_id,
+                    inbox: Arc::clone(&inbox),
+                },
+            );
         if let Some(previous) = previous {
-            previous.close();
+            previous.inbox.close();
         }
         SteeringRegistration {
             registry: Arc::clone(&self.steering),
@@ -744,26 +752,27 @@ impl AgentRuntime {
         }
     }
 
-    /// Steer `message` into the turn running on `session_id`. Refused with
-    /// [`ocean_runtime::SteerRefusal::Closed`] when no steerable turn is
-    /// running there (the caller should send it as a new turn instead).
+    /// Enqueue on the session's current turn and return the turn that accepted
+    /// the message. An expected turn must match that registration. Hold the
+    /// registry lock through the inbox push so replacement cannot interleave.
     pub fn steer(
         &self,
         session_id: SessionId,
+        expected_turn_id: Option<RequestId>,
         message: ocean_runtime::SteeringMessage,
-    ) -> Result<(), ocean_runtime::SteerRefusal> {
-        let inbox = self
-            .steering
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    ) -> Result<RequestId, ocean_runtime::SteerRefusal> {
+        let registry = self.steering.lock().unwrap_or_else(|p| p.into_inner());
+        let turn = registry
             .get(&session_id)
-            .cloned();
-        match inbox {
-            Some(inbox) => inbox.push(message),
-            None => Err(ocean_runtime::SteerRefusal::Closed),
-        }
+            .filter(|turn| expected_turn_id.is_none_or(|expected| expected == turn.turn_id))
+            .ok_or(ocean_runtime::SteerRefusal::Closed)?;
+        turn.inbox.push(message)?;
+        Ok(turn.turn_id)
     }
 
+    /// Try to acquire the shared mutation lane without queueing. Interactive
+    /// admission and compaction use this so a busy session returns conflict
+    /// before any model call or lifecycle claim.
     pub fn try_session_operation(
         &self,
         id: SessionId,
@@ -7625,21 +7634,22 @@ done
         );
         let busy = SessionId::new_v4();
         let idle = SessionId::new_v4();
+        let turn = RequestId::new_v4();
         let msg = |id: &str| ocean_runtime::SteeringMessage {
             id: id.into(),
             text: "note".into(),
         };
 
         assert_eq!(
-            rt.steer(busy, msg("before")),
+            rt.steer(busy, Some(turn), msg("before")),
             Err(ocean_runtime::SteerRefusal::Closed),
             "no turn registered yet"
         );
-        let registration = rt.open_steering(busy);
+        let registration = rt.open_steering(busy, turn);
         let inbox = registration.inbox();
-        assert_eq!(rt.steer(busy, msg("during")), Ok(()));
+        assert_eq!(rt.steer(busy, Some(turn), msg("during")), Ok(turn));
         assert_eq!(
-            rt.steer(idle, msg("elsewhere")),
+            rt.steer(idle, Some(turn), msg("elsewhere")),
             Err(ocean_runtime::SteerRefusal::Closed),
             "another session's turn is not this one"
         );
@@ -7648,33 +7658,38 @@ done
         drop(registration);
         assert!(inbox.is_closed(), "ending the turn closes its inbox");
         assert_eq!(
-            rt.steer(busy, msg("after")),
+            rt.steer(busy, Some(turn), msg("after")),
             Err(ocean_runtime::SteerRefusal::Closed),
             "a finished turn refuses steering"
         );
     }
 
     #[test]
-    fn a_stale_registration_never_unregisters_a_newer_turn() {
+    fn steering_stale_registration_never_unregisters_or_enqueues_on_a_replacement() {
         let rt = runtime(
             temp_config_dir("steering-registry"),
             provider_config(ProviderId::OpenAi, "test-model", true),
         );
         let sid = SessionId::new_v4();
-        let old = rt.open_steering(sid);
+        let old_turn = RequestId::new_v4();
+        let new_turn = RequestId::new_v4();
+        let msg = |id: &str| ocean_runtime::SteeringMessage {
+            id: id.into(),
+            text: "note".into(),
+        };
+        let old = rt.open_steering(sid, old_turn);
         let old_inbox = old.inbox();
-        let new = rt.open_steering(sid);
+        let new = rt.open_steering(sid, new_turn);
         assert!(old_inbox.is_closed(), "replacing a stale inbox closes it");
         drop(old);
         assert_eq!(
-            rt.steer(
-                sid,
-                ocean_runtime::SteeringMessage {
-                    id: "x".into(),
-                    text: "still steerable".into()
-                }
-            ),
-            Ok(()),
+            rt.steer(sid, Some(old_turn), msg("stale")),
+            Err(ocean_runtime::SteerRefusal::Closed)
+        );
+        assert!(new.inbox().take_pending().is_empty());
+        assert_eq!(
+            rt.steer(sid, None, msg("legacy")),
+            Ok(new_turn),
             "the old registration's drop must leave the new turn registered"
         );
         drop(new);

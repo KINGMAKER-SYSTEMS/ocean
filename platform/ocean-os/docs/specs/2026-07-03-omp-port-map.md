@@ -410,6 +410,11 @@ summary exists to keep the backlog honest.
   before the runtime's hard context-window trim. The richer OMP tiers remain absent.
 - The original W7 core destination is invalid. General orchestration must ship through extensions
   over generic permission-gated execution, cancellation, capability, and event/tool seams.
+- MP07 extends Ocean's existing operator steering inbox. The daemon accepts
+  an optional `expected_turn_id` and compares it against the registered inbox
+  while enqueueing. The same turn identity feeds the delivered/dropped ledger.
+  Multiplayer callers can supply the ID from the turn acknowledgement or SSE
+  once their daemon supports the field. Worker orchestration remains extension-owned.
 - Post-turn advisor attribution, its dedicated two-permit/no-backlog limiter, fixed 30-second
   timeout, and fixed-cardinality outcome/latency metrics are live; richer review evidence and
   durable notes remain separate privacy/persistence decisions.
