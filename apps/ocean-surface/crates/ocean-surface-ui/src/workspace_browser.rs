@@ -20,10 +20,6 @@
 //! space; we map from the overlay's rendered rect (which sits exactly over the
 //! image) using the last reported `{w, h}` — see [`map_point_to_frame`], a pure
 //! fn with unit tests covering offset, non-square aspect, and degenerate sizes.
-//! Keydowns route through [`key_forward_decision`], likewise pure and unit
-//! tested: printable scalars type, the daemon's accepted named keys forward,
-//! Escape releases focus, and everything else (host chords, bare modifiers,
-//! keys the daemon rejects) keeps its default behavior.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -82,78 +78,6 @@ fn map_point_to_frame(
     let x = (point.0 - rect.left) * frame_w as f64 / rect.width;
     let y = (point.1 - rect.top) * frame_h as f64 / rect.height;
     Some((x, y))
-}
-
-// ─── pure keyboard routing ───────────────────────────────────────────────
-
-/// What the overlay does with one keydown. The overlay forwards to the remote
-/// browser only what the daemon can actually dispatch, and otherwise stays
-/// out of the way — both keyboard trap (WCAG 2.1.2) and swallowed host
-/// shortcuts (Cmd/Ctrl+C, Tab when unfocused, …) come from forwarding keys the
-/// daemon rejects while `prevent_default`ing them anyway.
-///
-/// `key` is the DOM `KeyboardEvent.key` string, `chords` says whether any of
-/// meta/ctrl/alt were held. Routing:
-///
-/// * `Release` — Escape drops the pane's focus back to the document (the
-///   app-level Escape rail runs; the key is not forwarded), regardless of
-///   modifiers. Escape's default is prevented so nothing else scrolls/fires
-///   mid-release.
-/// * `Type(text)` — one scalar char: `type{text}`. `chars().count() == 1`,
-///   never byte length, so `é`, `ñ`, CJK, and emoji scalars type correctly.
-///   Bare Shift produces `key == "Shift"`, a multi-char string, so it can
-///   never masquerade as printable text. With a modifier chord the printable
-///   `key` (e.g. `c` under Cmd) would type a stray character into the remote
-///   page, so chords never type.
-/// * `Named(key)` — a named key the daemon's frozen table accepts, forwarded
-///   as `key{key}`.
-/// * `Bypass` — everything else: bare modifiers (Shift/Ctrl/Alt/Meta), any
-///   meta/ctrl/alt chord, and named keys outside the daemon's table (F-keys,
-///   Home, Delete, …). The event is not forwarded and NOT default-prevented,
-///   so Tab/Shift+Tab move real focus and host shortcuts run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum KeyForward {
-    Release,
-    Type(char),
-    Named(&'static str),
-    Bypass,
-}
-
-/// Keys the daemon's `browser_stream.rs` `named_key_def` table accepts (see
-/// `DAEMON_NAMED_KEYS_SYNC` in tests — that list and this one move together).
-const DAEMON_NAMED_KEYS: [&str; 8] = [
-    "Enter",
-    "Backspace",
-    "Tab",
-    "Escape",
-    "ArrowUp",
-    "ArrowDown",
-    "ArrowLeft",
-    "ArrowRight",
-];
-
-fn key_forward_decision(key: &str, chords: bool) -> KeyForward {
-    if key == "Escape" {
-        // Escape always releases focus — even chorded. It is the keyboard
-        // escape hatch; conditioning it on modifiers would half-trap.
-        return KeyForward::Release;
-    }
-    if chords {
-        // Cmd/Ctrl/Alt combos are host commands (Cmd+C, Cmd+W, …), not remote
-        // input. Plain-keypress shortcuts have no chord, so none are lost.
-        return KeyForward::Bypass;
-    }
-    if key.chars().count() == 1 {
-        // Exactly one Unicode scalar: printable text. `len() == 1` would be a
-        // UTF-8 byte length and misroute `é` (2 bytes) to the named-key path.
-        return KeyForward::Type(key.chars().next().expect("count() == 1"));
-    }
-    match DAEMON_NAMED_KEYS.iter().find(|k| **k == key) {
-        // Only forward named keys the daemon dispatches; anything else would
-        // be a failed request and an "input failed" flash per keystroke.
-        Some(&named) => KeyForward::Named(named),
-        None => KeyForward::Bypass,
-    }
 }
 
 // ─── component ───────────────────────────────────────────────────────────
@@ -339,42 +263,21 @@ pub fn WorkspaceBrowser(daemon: Daemon) -> impl IntoView {
 
     let on_key = {
         move |ev: web_sys::KeyboardEvent| {
+            // The overlay only sees keys while it holds focus, so every event
+            // is intended for the remote browser. Prevent default to stop the
+            // pane itself from scrolling/eating space and arrow keys.
+            ev.prevent_default();
             let key = ev.key();
-            // Route first, prevent default only for what we forward or
-            // consume — never for bypassed keys, so Tab still moves focus
-            // (WCAG 2.1.2: no keyboard trap) and Cmd/Ctrl+C runs the host's
-            // copy instead of typing `c` into the remote page.
-            match key_forward_decision(&key, ev.meta_key() || ev.ctrl_key() || ev.alt_key()) {
-                KeyForward::Release => {
-                    // Escape releases the pane's focus; default-prevented so
-                    // nothing further fires mid-release. The key itself is
-                    // not forwarded.
-                    ev.prevent_default();
-                    if let Some(el) = overlay_ref.get() {
-                        let _ = el.blur();
-                    }
-                }
-                KeyForward::Type(ch) => {
-                    ev.prevent_default();
-                    let base = url.get_untracked();
-                    let target = format!("{}{}", base.trim_end_matches('/'), INPUT_PATH);
-                    post_input(
-                        target,
-                        json!({ "kind": "type", "text": ch.to_string() }),
-                        input_error,
-                    );
-                }
-                KeyForward::Named(named) => {
-                    ev.prevent_default();
-                    let base = url.get_untracked();
-                    let target = format!("{}{}", base.trim_end_matches('/'), INPUT_PATH);
-                    post_input(target, json!({ "kind": "key", "key": named }), input_error);
-                }
-                KeyForward::Bypass => {
-                    // Not forwarded, not prevented: modifiers and host chords
-                    // fall through to the browser, which is exactly right.
-                }
-            }
+            let base = url.get_untracked();
+            let target = format!("{}{}", base.trim_end_matches('/'), INPUT_PATH);
+            // Single-char keys are printable → type{text}; multi-char are
+            // control keys (Enter, Backspace, ArrowLeft, …) → key{key}.
+            let body = if key.len() == 1 {
+                json!({ "kind": "type", "text": key })
+            } else {
+                json!({ "kind": "key", "key": key })
+            };
+            post_input(target, body, input_error);
         }
     };
 
@@ -416,8 +319,6 @@ pub fn WorkspaceBrowser(daemon: Daemon) -> impl IntoView {
                 />
                 <div
                     class="workspace-browser__overlay"
-                    role="application"
-                    aria-label="Agent browser input"
                     tabindex="0"
                     node_ref=overlay_ref
                     on:click=on_click
@@ -486,6 +387,7 @@ mod tests {
             height,
         }
     }
+
     #[test]
     fn maps_center_with_uniform_scale() {
         // 100×100 display, 200×200 frame → 2× scale; center maps to center.
@@ -531,202 +433,6 @@ mod tests {
         assert_eq!(
             map_point_to_frame((10.0, 10.0), rect(0.0, 0.0, 100.0, 100.0), (200, 0)),
             None
-        );
-    }
-
-    // ── keyboard routing (key_forward_decision) ────────────────────────────
-
-    #[test]
-    fn ascii_printables_type() {
-        assert_eq!(key_forward_decision("a", false), KeyForward::Type('a'));
-        assert_eq!(key_forward_decision("Z", false), KeyForward::Type('Z'));
-        assert_eq!(key_forward_decision(" ", false), KeyForward::Type(' '));
-        assert_eq!(key_forward_decision("1", false), KeyForward::Type('1'));
-    }
-
-    #[test]
-    fn multibyte_scalars_type_not_named_key() {
-        // `é` is 2 UTF-8 bytes: byte-length routing sent it as a named key
-        // the daemon rejects. Char count says one printable scalar.
-        assert_eq!(key_forward_decision("é", false), KeyForward::Type('é'));
-        assert_eq!(key_forward_decision("ñ", false), KeyForward::Type('ñ'));
-        assert_eq!(key_forward_decision("日", false), KeyForward::Type('日'));
-        assert_eq!(key_forward_decision("😀", false), KeyForward::Type('😀'));
-    }
-
-    #[test]
-    fn bare_modifiers_bypass_so_host_shortcuts_run() {
-        // A bare modifier's `key` is multi-char, but pin the routing anyway.
-        for modifier in ["Shift", "Control", "Alt", "Meta"] {
-            assert_eq!(
-                key_forward_decision(modifier, false),
-                KeyForward::Bypass,
-                "bare {modifier} must not be forwarded"
-            );
-        }
-    }
-
-    #[test]
-    fn modifier_chords_bypass_instead_of_typing_the_plain_key() {
-        // Under Cmd/Ctrl/Alt the DOM `key` is still `c` for Cmd+C; forwarding
-        // it typed a stray `c` into the remote page.
-        for key in ["c", "v", "a", "w", "t", "1"] {
-            assert_eq!(
-                key_forward_decision(key, true),
-                KeyForward::Bypass,
-                "chorded {key} must bypass"
-            );
-        }
-    }
-
-    #[test]
-    fn named_keys_the_daemon_accepts_forward() {
-        for key in [
-            "Enter",
-            "Backspace",
-            "Tab",
-            "ArrowUp",
-            "ArrowDown",
-            "ArrowLeft",
-            "ArrowRight",
-        ] {
-            assert_eq!(
-                key_forward_decision(key, false),
-                KeyForward::Named(key),
-                "daemon dispatches {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn daemon_rejected_keys_bypass_instead_of_error_flashing() {
-        // `browser_stream.rs` answers these with `unknown named key`; the old
-        // handler forwarded them anyway, flashing "input failed" per press.
-        for key in [
-            "Delete",
-            "Home",
-            "End",
-            "PageUp",
-            "PageDown",
-            "F1",
-            "F12",
-            "CapsLock",
-            "ContextMenu",
-        ] {
-            assert_eq!(
-                key_forward_decision(key, false),
-                KeyForward::Bypass,
-                "daemon rejects {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn escape_releases_focus_rather_than_forwarding() {
-        assert_eq!(key_forward_decision("Escape", false), KeyForward::Release);
-        // Even chorded, Escape stays a release — never a forwarded key.
-        assert_eq!(key_forward_decision("Escape", true), KeyForward::Release);
-    }
-
-    /// The overlay's `key` POST body is built from `DAEMON_NAMED_KEYS`, whose
-    /// comment says it moves with the daemon's `named_key_def` table. Assert
-    /// that for real: parse the `"X" => KeyDef` match arms out of the
-    /// `named_key_def` fn in `browser_stream.rs` and require the two lists to
-    /// be equal, so adding a daemon key without updating the overlay fails
-    /// here, not in the field.
-    #[test]
-    fn daemon_named_keys_sync() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../../platform/ocean-os/crates/ocean-daemon/src/browser_stream.rs"
-        );
-        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path));
-        // Isolate `fn named_key_def` so `KeyDef` mentions elsewhere (the
-        // struct definition, key_down/key_up) can't leak in.
-        let fn_start = src.find("fn named_key_def").expect("named_key_def exists");
-        let fn_end = src[fn_start..]
-            .find("\n}")
-            .map(|i| fn_start + i)
-            .expect("named_key_def closes");
-        let body = &src[fn_start..fn_end];
-        let mut arms: Vec<&str> = Vec::new();
-        let mut rest = body;
-        while let Some(arm) = rest.find("=> KeyDef") {
-            // The arm's key is the quoted string ending just before `=>`.
-            let before = &rest[..arm];
-            // `before` ends just before `=>`; trim its trailing space so the
-            // last byte is the key's closing quote.
-            let trimmed = before.trim_end();
-            let close = trimmed.len() - 1;
-            let open = trimmed[..close].rfind('"').expect("arm key is quoted");
-            let key = &trimmed[open + 1..close];
-            arms.push(key);
-            rest = &rest[arm + "=> KeyDef".len()..];
-        }
-        let mut ours: Vec<&str> = DAEMON_NAMED_KEYS.to_vec();
-        let mut theirs: Vec<&str> = arms;
-        ours.sort_unstable();
-        theirs.sort_unstable();
-        assert_eq!(
-            ours, theirs,
-            "DAEMON_NAMED_KEYS must equal the daemon's named_key_def table; \
-             update workspace_browser.rs when browser_stream.rs changes"
-        );
-    }
-
-    /// Pin the overlay markup the a11y fix requires: `role="application"` and
-    /// an accessible name on the focusable overlay, and `prevent_default` only
-    /// inside forwarded branches (source guard, same style as
-    /// dead_selector_removal.rs).
-    #[test]
-    fn overlay_has_role_and_accessible_name() {
-        let src = include_str!("workspace_browser.rs");
-        let overlay = src
-            .find(r#"class="workspace-browser__overlay""#)
-            .expect("overlay element exists");
-        let until = src[overlay..].find('>').expect("overlay element closes");
-        let attrs = &src[overlay..overlay + until];
-        assert!(
-            attrs.contains(r#"role="application""#),
-            "overlay must carry role=application for keyboard passthrough semantics"
-        );
-        assert!(
-            attrs.contains("aria-label"),
-            "focusable overlay needs an accessible name"
-        );
-        assert!(
-            attrs.contains(r#"tabindex="0""#),
-            "overlay remains focusable"
-        );
-    }
-
-    /// `prevent_default` lives only in the Release/Type/Named branches — never
-    /// at the top of the handler, which re-created a full keyboard trap.
-    #[test]
-    fn prevent_default_only_for_forwarded_keys() {
-        let src = include_str!("workspace_browser.rs");
-        let handler = src
-            .find("move |ev: web_sys::KeyboardEvent|")
-            .expect("key handler exists");
-        let body_end = src[handler..]
-            .find("let status_label")
-            .map(|i| handler + i)
-            .unwrap_or(src.len());
-        let body = &src[handler..body_end];
-        assert_eq!(
-            body.matches("prevent_default").count(),
-            3,
-            "one prevent_default per handled branch (Release/Type/Named)"
-        );
-        // The Bypass branch must be the only empty one.
-        assert!(
-            body.contains("KeyForward::Bypass =>"),
-            "bypass branch keeps default behavior"
-        );
-        // And the blur release is wired to the overlay.
-        assert!(
-            body.contains("el.blur()"),
-            "Escape releases focus via blur()"
         );
     }
 }

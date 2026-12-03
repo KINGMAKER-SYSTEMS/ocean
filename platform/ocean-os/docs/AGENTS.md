@@ -45,6 +45,12 @@ This child contract governs current architecture, operations, cross-repository r
   cross-repository Rooms finish-line contract. It records member-visible,
   executable acceptance criteria and remaining ownership across Ocean OS,
   Surface, and Bedrock; it authorizes no implementation by itself.
+- `MULTIPLAYER_OCEAN.md` is Johnny's 2026-12-01 direction for tailnet rooms
+  and the in-daemon factory. The operator authorized Phase 1 implementation;
+  its implementation-status note distinguishes completed primitives from the
+  missing host, transport, execution, and live acceptance evidence. Do not
+  treat the design or partial code as proof of a working two-node room.
+- `MULTIPLAYER_OCEAN_ACCEPTANCE.md` and `multiplayer-phase1-rehearsal.sh` distinguish the fake-peer component rehearsal from the blocked two-node acceptance run.
 
 ## Proposed A3b amendment boundary
 

@@ -464,35 +464,6 @@ impl SqliteMemoryStore {
         })
     }
 
-    /// Deterministic newest-first substring search inside the operator
-    /// partition for one owner. An empty query returns the newest rows.
-    ///
-    /// This is the operator-partition mirror of [`ScopedMemoryStore::search`]:
-    /// the partition, owner and content predicates are inseparable in SQL, and
-    /// the match runs before the limit so no bounded page scan can hide older
-    /// rows from a query.
-    pub fn search(
-        &self,
-        owner: &PrincipalId,
-        query: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<Memory>> {
-        let limit = clamp_page_limit(limit);
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope, owner, kind, body, provenance, trust, seq,
-                    written_at, updated_at, history
-             FROM memories
-             WHERE partition = ?1 AND owner = ?2 AND deleted_at IS NULL
-                   AND (?3 = '' OR instr(lower(body), lower(?3)) > 0)
-             ORDER BY seq DESC LIMIT ?4",
-        )?;
-        let mapped = stmt.query_map(
-            params![OPERATOR_PARTITION, owner.0, query, limit as i64],
-            decode_row,
-        )?;
-        Ok(mapped.collect::<std::result::Result<Vec<_>, _>>()?)
-    }
-
     /// Prepare this database for opening with a pre-partition Ocean binary.
     ///
     /// This is an explicit operator rollback operation, not an automatic
@@ -1325,47 +1296,6 @@ mod tests {
             .list_page(&PrincipalId::new("a"), page.next_seq, Some(2))
             .unwrap();
         assert!(next.memories[0].seq < page.memories[1].seq);
-    }
-
-    #[test]
-    fn operator_search_filters_and_ignores_size_of_the_store() {
-        let mut store = SqliteMemoryStore::open_in_memory().unwrap();
-        // More rows than any historical client-side page-scan cap.
-        for i in 0..600 {
-            store.put(sample_memory("a", &format!("filler row {i}"))).unwrap();
-        }
-        let old = store
-            .put(sample_memory("a", "the oldest matching fact"))
-            .unwrap();
-
-        let hits = store
-            .search(&PrincipalId::new("a"), "OLDEST MATCHING", Some(8))
-            .unwrap();
-        assert_eq!(
-            hits.iter().map(|m| &m.id).collect::<Vec<_>>(),
-            vec![&old.id],
-            "match must not depend on row count or age"
-        );
-        assert_eq!(
-            hits.iter().map(|m| &m.seq).collect::<Vec<_>>(),
-            vec![&old.seq]
-        );
-
-        // Empty query returns the newest rows, newest first, bounded by limit.
-        let newest = store.search(&PrincipalId::new("a"), "", Some(3)).unwrap();
-        assert_eq!(newest.len(), 3);
-        assert!(newest[0].seq > newest[1].seq);
-        assert_eq!(newest[0].body["note"], json!("filler row 599"));
-
-        // Another owner's rows are invisible.
-        assert!(store
-            .search(&PrincipalId::new("b"), "oldest matching", Some(8))
-            .unwrap()
-            .is_empty());
-        assert!(store
-            .search(&PrincipalId::new("b"), "filler row", Some(8))
-            .unwrap()
-            .is_empty());
     }
 
     #[test]

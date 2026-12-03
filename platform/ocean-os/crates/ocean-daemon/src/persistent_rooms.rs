@@ -126,7 +126,7 @@ impl RoomWakeBus {
         Self { tx }
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<RoomWakeHint> {
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<RoomWakeHint> {
         self.tx.subscribe()
     }
 
@@ -683,7 +683,7 @@ pub(super) fn room_history_text(
 /// The whitelist matches literal `type` values. Any new audit writer must add
 /// its type and regression coverage here in the same change. Named in
 /// `crates/ocean-store/AGENTS.md`.
-fn projected_room_message(mut message: RoomMessage) -> RoomMessage {
+pub(super) fn projected_room_message(mut message: RoomMessage) -> RoomMessage {
     message.body = room_history_text(message.body, message.author_kind, message.kind);
     message.author_id = rendered_author_id(message.author_id);
     message
@@ -1018,6 +1018,14 @@ pub(super) async fn room_create(
     State(state): State<AppState>,
     Json(req): Json<RoomCreateRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    room_create_as(State(state), Json(req), None).await
+}
+
+pub(super) async fn room_create_as(
+    State(state): State<AppState>,
+    Json(req): Json<RoomCreateRequest>,
+    creator: Option<RoomParticipant>,
+) -> (StatusCode, Json<serde_json::Value>) {
     if let Some(refusal) = req
         .trigger_policy
         .as_ref()
@@ -1030,14 +1038,22 @@ pub(super) async fn room_create(
         Ok(root) => root,
         Err(()) => return invalid_workspace_root_response(),
     };
-    let result = with_rooms(&state, |reg| {
-        reg.create_in_workspace(
+    let result = with_rooms(&state, |reg| match creator {
+        Some(creator) => reg.create_with_human(
+            key,
+            &req.name,
+            workspace_root,
+            req.trigger_policy,
+            creator,
+            Utc::now(),
+        ),
+        None => reg.create_in_workspace(
             key,
             &req.name,
             workspace_root,
             req.trigger_policy,
             Utc::now(),
-        )
+        ),
     });
     match result {
         Ok(rec) => (
@@ -1242,6 +1258,38 @@ pub(super) async fn room_close(
         CloserIdentity::Member(actor.to_string())
     };
 
+    // Persist the deny before cancelling live readers. Verify the same legacy
+    // closer lane first; an unauthorized close must not mark the room pending.
+    let pending = with_rooms(&state, |store| {
+        let member = match &closer_id {
+            CloserIdentity::Member(id) => {
+                let claimed_kind = store.get(&key)?.and_then(|record| {
+                    record
+                        .room
+                        .participants
+                        .iter()
+                        .find(|p| &p.id == id)
+                        .map(|p| p.kind)
+                });
+                if matches!(
+                    claimed_kind,
+                    Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
+                ) {
+                    return Ok(Err(forged_closer_response()));
+                }
+                Some(id.as_str())
+            }
+            CloserIdentity::Operator(_) => None,
+        };
+        store.authority_begin_room_close(&key, member)?;
+        Ok::<_, ocean_store::RoomStoreError>(Ok(()))
+    });
+    match pending {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(error) => return room_store_error_response(error),
+    }
+
     // Match final admission's requests -> store lock order. No request can
     // register between the durable close and cancellation of existing turns.
     let mut requests = state.requests.write().await;
@@ -1250,29 +1298,40 @@ pub(super) async fn room_close(
     // guard), which leaves a window where a roster edit lands between the check
     // and the write; there is no reason to copy that here when the check has to
     // read the room the close is about anyway.
-    let result = with_rooms(&state, |store| {
-        if let CloserIdentity::Member(id) = &closer_id {
-            let claimed_kind = store.get(&key)?.and_then(|record| {
-                record
-                    .room
-                    .participants
-                    .iter()
-                    .find(|participant| &participant.id == id)
-                    .map(|participant| participant.kind)
-            });
-            if matches!(
-                claimed_kind,
-                Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
-            ) {
-                return Ok(Err(forged_closer_response()));
-            }
-        }
-        let closer = match &closer_id {
-            CloserIdentity::Member(id) => ocean_store::RoomCloser::Member(id),
-            CloserIdentity::Operator(id) => ocean_store::RoomCloser::Operator(id),
-        };
-        store.close_with_marker(&key, closer, Utc::now()).map(Ok)
-    });
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |store| {
+                if let CloserIdentity::Member(id) = &closer_id {
+                    let claimed_kind = store.get(&key)?.and_then(|record| {
+                        record
+                            .room
+                            .participants
+                            .iter()
+                            .find(|participant| &participant.id == id)
+                            .map(|participant| participant.kind)
+                    });
+                    if matches!(
+                        claimed_kind,
+                        Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
+                    ) {
+                        return Ok(Err(forged_closer_response()));
+                    }
+                }
+                let closer = match &closer_id {
+                    CloserIdentity::Member(id) => ocean_store::RoomCloser::Member(id),
+                    CloserIdentity::Operator(id) => ocean_store::RoomCloser::Operator(id),
+                };
+                store.close_with_marker(&key, closer, Utc::now()).map(Ok)
+            }))
+        })
+        .await;
+    let Ok(result) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
     let cancelled = if matches!(&result, Ok(Ok(_))) {
         crate::room_agent_authority::cancel_room_requests_locked(&mut requests, &key)
     } else {
@@ -1981,9 +2040,25 @@ pub(super) async fn me_put(
         );
     };
     let (member_id, default_name) = owner_seed(&state);
-    match with_rooms(&state, |reg| {
-        reg.set_owner_display_name_as(member_id.as_deref(), &default_name, &req.display_name)
-    }) {
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |reg| {
+                reg.set_owner_display_name_as(
+                    member_id.as_deref(),
+                    &default_name,
+                    &req.display_name,
+                )
+            }))
+        })
+        .await;
+    let Ok(result) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
+    match result {
         Ok(Some(owner)) => (StatusCode::OK, Json(owner_json(&owner))),
         Ok(None) => (
             StatusCode::BAD_REQUEST,
@@ -2122,13 +2197,26 @@ pub(super) async fn room_join(
         kind: req.kind,
         display_name: req.display_name,
     };
-    let result = with_rooms(&state, |reg| match owner_id.as_deref() {
-        // The store validates the owner against the live roster INSIDE the same
-        // transaction as the insert, so a concurrent leave cannot strand an
-        // agent owned by someone who is gone.
-        Some(owner) => reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now()),
-        None => reg.add_participant_with_message(&key, participant, Utc::now()),
-    });
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |reg| match owner_id.as_deref() {
+                // The store validates the owner against the live roster INSIDE the same
+                // transaction as the insert, so a concurrent leave cannot strand an
+                // agent owned by someone who is gone.
+                Some(owner) => {
+                    reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now())
+                }
+                None => reg.add_participant_with_message(&key, participant, Utc::now()),
+            }))
+        })
+        .await;
+    let Ok(result) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
     match result {
         Ok((rec, message)) => {
             publish_room_wake(&state, &key, &message);
@@ -2541,16 +2629,42 @@ pub(super) async fn room_leave(
     Path((key, participant_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
+    if with_rooms(&state, |store| {
+        store.authority_begin_roster_revoke(&key, participant_id.trim())
+    })
+    .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    }
     let mut requests = state.requests.write().await;
-    let (result, cancelled) = with_rooms(&state, |store| {
-        let result = store.remove_participant_with_message(&key, participant_id.trim(), Utc::now());
-        let cancelled = if result.is_ok() {
-            room_agent_authority::cancel_ineligible_room_requests_locked(&mut requests, store, &key)
-        } else {
-            Vec::new()
-        };
-        (result, cancelled)
-    });
+    let fenced = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |store| {
+                let result =
+                    store.remove_participant_with_message(&key, participant_id.trim(), Utc::now());
+                let cancelled = if result.is_ok() {
+                    room_agent_authority::cancel_ineligible_room_requests_locked(
+                        &mut requests,
+                        store,
+                        &key,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (result, cancelled)
+            }))
+        })
+        .await;
+    let Ok((result, cancelled)) = fenced else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
     drop(requests);
     room_agent_authority::cleanup_cancelled(&state, cancelled).await;
     match result {
@@ -2706,6 +2820,27 @@ pub(super) async fn room_post_message(
     Path(key): Path<String>,
     Json(req): Json<RoomMessageRequest>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    room_post_message_as(State(state), Path(key), Json(req), None).await
+}
+
+pub(super) async fn room_post_message_as(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(req): Json<RoomMessageRequest>,
+    caller: Option<&str>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    room_post_message_bound(State(state), Path(key), Json(req), caller, None).await
+}
+
+/// Post on behalf of a TLS principal whose enrollment is checked again in
+/// the same store transaction as roster validation and the message append.
+pub(super) async fn room_post_message_bound(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(req): Json<RoomMessageRequest>,
+    caller: Option<&str>,
+    enrollment: Option<&ocean_store::AuthorityEnrollment>,
+) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let (owner_member_id, default_owner_name) = owner_seed(&state);
     // Classification and the Local append share one store guard. Credential
@@ -2716,6 +2851,9 @@ pub(super) async fn room_post_message(
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()).into());
         }
         if reg.room_credential(&key)?.is_some() {
+            if caller.is_some() {
+                return Err(LocalPostError::Rejected(PostRejection::AuthorNotInRoster));
+            }
             return Ok(None);
         }
         if reg.room_access(&key)?.state != RoomAccessState::Local {
@@ -2737,9 +2875,13 @@ pub(super) async fn room_post_message(
         // by a client-claimed id. The owner must still be on the roster.
         let owner_id;
         let claimed_author_id = if matches!(req.author_kind, RoomParticipantKind::Human) {
-            owner_id = reg
-                .owner_identity_as(owner_member_id.as_deref(), &default_owner_name)?
-                .participant_id;
+            owner_id = match caller {
+                Some(member) => member.to_owned(),
+                None => {
+                    reg.owner_identity_as(owner_member_id.as_deref(), &default_owner_name)?
+                        .participant_id
+                }
+            };
             owner_id.as_str()
         } else {
             req.author_id.as_str()
@@ -2754,19 +2896,41 @@ pub(super) async fn room_post_message(
             Some(parent_seq) => thread_root_author(reg, &key, parent_seq)?,
             None => None,
         };
-        let msg = match reg.append_message_threaded(
-            &key,
-            canonical_author_id,
-            req.author_kind,
-            RoomMessageKind::Message,
-            &req.body,
-            Utc::now(),
-            req.thread_parent_seq,
-            // G3: session attribution is daemon-derived, never client-supplied.
-            // An HTTP post has no owning daemon session.
-            None,
-        ) {
-            Ok(msg) => msg,
+        let result = if let Some(enrollment) = enrollment {
+            reg.append_certificate_human_message(
+                &key,
+                canonical_author_id,
+                &req.body,
+                Utc::now(),
+                req.thread_parent_seq,
+                enrollment,
+            )
+        } else if caller.is_some() {
+            reg.append_authenticated_human_message(
+                &key,
+                canonical_author_id,
+                &req.body,
+                Utc::now(),
+                req.thread_parent_seq,
+            )
+        } else {
+            reg.append_message_threaded(
+                &key,
+                canonical_author_id,
+                req.author_kind,
+                RoomMessageKind::Message,
+                &req.body,
+                Utc::now(),
+                req.thread_parent_seq,
+                // G3: session attribution is daemon-derived, never client-supplied.
+                // An HTTP post has no owning daemon session.
+                None,
+            )
+            .map(Some)
+        };
+        let msg = match result {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Err(LocalPostError::Rejected(PostRejection::AuthorNotInRoster)),
             // A bad parent is a client mistake, not a server fault: keep it a
             // typed 400 instead of collapsing onto `RoomStoreError::Encode`.
             Err(ThreadAppendError::InvalidThreadParent { .. }) => {
@@ -4436,6 +4600,17 @@ pub(super) async fn room_transcript(
     }
 }
 
+// Factory card ids are a reserved projection namespace. A normal human card
+// cannot change a factory status even if it copies the bot's participant id.
+fn board_event_authorized(body: &str, author_id: &str, author_kind: RoomParticipantKind) -> bool {
+    match ocean_board::decode(body) {
+        ocean_board::Decoded::Card(card) if card.card_id.starts_with("factory:") => {
+            author_kind == RoomParticipantKind::Bot && author_id == "ocean-factory"
+        }
+        _ => true,
+    }
+}
+
 /// Fold the transcript into the same card projection used by the TUI.
 pub(super) async fn room_board(
     State(state): State<AppState>,
@@ -4451,7 +4626,11 @@ pub(super) async fn room_board(
                     let page = read_transcript_page(store, &key, cursor, None)?;
                     rows.extend(projected_transcript(page.messages).into_iter().filter(
                         |message| {
-                            !matches!(
+                            board_event_authorized(
+                                &message.body,
+                                &message.author_id,
+                                message.author_kind,
+                            ) && !matches!(
                                 ocean_board::decode(&message.body),
                                 ocean_board::Decoded::NotCardEvent
                             )
@@ -4779,17 +4958,21 @@ pub(super) struct RoomEventsQuery {
     after_seq: Option<u64>,
 }
 
-type RoomEventsError = (StatusCode, Json<serde_json::Value>);
-type RoomTailSeam = (oneshot::Sender<()>, oneshot::Receiver<()>);
+pub(super) type RoomEventsError = (StatusCode, Json<serde_json::Value>);
+pub(super) type RoomTailSeam = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-fn room_events_error(status: StatusCode, code: &str, error: impl Into<String>) -> RoomEventsError {
+pub(super) fn room_events_error(
+    status: StatusCode,
+    code: &str,
+    error: impl Into<String>,
+) -> RoomEventsError {
     (
         status,
         Json(json!({ "ok": false, "code": code, "error": error.into() })),
     )
 }
 
-fn room_resume_seq(
+pub(super) fn room_resume_seq(
     headers: &HeaderMap,
     query: &RoomEventsQuery,
 ) -> Result<Option<u64>, RoomEventsError> {
@@ -4942,7 +5125,7 @@ async fn room_tail_still_open(
 }
 
 #[allow(dead_code)]
-fn room_message_tail(
+pub(super) fn room_message_tail(
     state: AppState,
     room: RoomKey,
     resume: Option<u64>,
@@ -5642,6 +5825,126 @@ pub(super) async fn room_retry_outbox(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn room_board_ignores_human_factory_card_spoofing() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("factory-board-fixture");
+        let event = |id: &str, op| ocean_board::CardEnvelope::new(id, op).encode().unwrap();
+        with_rooms(&state, |store| {
+            store.create(room.clone(), "Board", None, Utc::now())?;
+            for (author, kind, body) in [
+                (
+                    "ocean-factory",
+                    RoomParticipantKind::Bot,
+                    event(
+                        "factory:job",
+                        ocean_board::CardOp::Create {
+                            title: "real".into(),
+                            column: "backlog".into(),
+                        },
+                    ),
+                ),
+                (
+                    "ocean-factory",
+                    RoomParticipantKind::Human,
+                    event(
+                        "factory:job",
+                        ocean_board::CardOp::Move {
+                            column: "done".into(),
+                        },
+                    ),
+                ),
+                (
+                    "other",
+                    RoomParticipantKind::Bot,
+                    event("factory:job", ocean_board::CardOp::Close),
+                ),
+                (
+                    "alice",
+                    RoomParticipantKind::Human,
+                    event(
+                        "factory:fake",
+                        ocean_board::CardOp::Create {
+                            title: "fake".into(),
+                            column: "done".into(),
+                        },
+                    ),
+                ),
+                (
+                    "alice",
+                    RoomParticipantKind::Human,
+                    event(
+                        "normal",
+                        ocean_board::CardOp::Create {
+                            title: "normal".into(),
+                            column: "done".into(),
+                        },
+                    ),
+                ),
+            ] {
+                store.append_message(
+                    &room,
+                    author,
+                    kind,
+                    RoomMessageKind::Message,
+                    &body,
+                    Utc::now(),
+                )?;
+            }
+            Ok::<_, ocean_store::RoomStoreError>(())
+        })
+        .unwrap();
+        let (status, Json(value)) =
+            room_board(State(state), Path("factory-board-fixture".into())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["board"]["cards"]["factory:job"]["column"], "backlog");
+        assert_eq!(value["board"]["cards"]["factory:job"]["closed"], false);
+        assert!(value["board"]["cards"].get("factory:fake").is_none());
+        assert_eq!(value["board"]["cards"]["normal"]["title"], "normal");
+    }
+
+    #[test]
+    fn factory_board_namespace_requires_the_factory_bot() {
+        use super::*;
+        let reserved = ocean_board::CardEnvelope::new(
+            "factory:job",
+            ocean_board::CardOp::Move {
+                column: "done".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        let normal = ocean_board::CardEnvelope::new(
+            "card-1",
+            ocean_board::CardOp::Move {
+                column: "done".into(),
+            },
+        )
+        .encode()
+        .unwrap();
+        assert!(board_event_authorized(
+            &reserved,
+            "ocean-factory",
+            RoomParticipantKind::Bot
+        ));
+        assert!(!board_event_authorized(
+            &reserved,
+            "ocean-factory",
+            RoomParticipantKind::Human
+        ));
+        assert!(!board_event_authorized(
+            &reserved,
+            "other-bot",
+            RoomParticipantKind::Bot
+        ));
+        assert!(board_event_authorized(
+            &normal,
+            "alice",
+            RoomParticipantKind::Human
+        ));
+    }
     use super::*;
     use crate::tests::{
         authorize_room_agent_fixture, authorize_room_agent_package_fixture,
@@ -7248,7 +7551,7 @@ mod tests {
         })
         .unwrap();
 
-        let app = super::super::room_routes().with_state(state.clone());
+        let app = super::super::legacy_room_routes().with_state(state.clone());
         let request = axum::http::Request::builder()
             .uri(format!("/v1/rooms/persistent/{key}/events"))
             .body(axum::body::Body::empty())
@@ -14675,7 +14978,7 @@ env = { FIXTURE = "1" }
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let file = tmp.path().join("file");
         std::fs::write(&file, b"fixture").unwrap();
-        let app = super::super::room_routes().with_state(state.clone());
+        let app = super::super::legacy_room_routes().with_state(state.clone());
         for (index, root) in [
             "relative".to_string(),
             tmp.path().join("missing").to_str().unwrap().to_string(),
@@ -14749,6 +15052,9 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),
+            include_str!("../../ocean-store/src/room_creation.rs"),
+            include_str!("../../ocean-store/src/room_replication.rs"),
+            include_str!("../../ocean-store/src/factory_jobs.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

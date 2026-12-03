@@ -1,6 +1,6 @@
 # Ocean Surface
 
-The client face of [Ocean OS](../../platform/ocean-os).
+The client face of [Ocean OS](https://github.com/Risingtides-dev/ocean-os).
 One Rust + Leptos app, built once via Trunk and shipped to two hosts: the
 browser PWA and the Tauri native shell — both load the same `dist/` WASM bundle.
 A Chrome extension wraps that same bundle. Native macOS is delivered by the
@@ -102,7 +102,7 @@ permission requests, completion). Surfaces must subscribe scoped to their own
 
 ### One command (recommended)
 
-The daemon must be running (in `../../platform/ocean-os` relative to this directory: `cargo run -p ocean-daemon --release`). Then:
+The daemon must be running (in `../ocean-os`: `cargo run -p ocean-daemon --release`). Then:
 
 ```sh
 # Tailnet or trusted LAN: operator login is required because the default bind is 0.0.0.0:8790.

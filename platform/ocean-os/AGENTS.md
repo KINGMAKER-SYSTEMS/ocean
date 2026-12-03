@@ -45,7 +45,7 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 - The active behavior-neutral daemon refactor is governed by `docs/DAEMON_REFACTOR_MISSION.md` and the supporting code-health plan under `docs/specs/`.
 - Optimize for cold-agent discoverability: ownership, entry point, critical invariant, and narrow validation must remain findable from the root, `docs/README.md`, and `crates/AGENTS.md`.
 - Behavior-neutral extraction requires a written extraction manifest and must not bundle redesign, protocol changes, renames, or opportunistic fixes.
-- Subagent definitions, dispatch, lifecycle, and orchestration policy are extension-owned. Do not add a core daemon/runtime `task`, `spawn_worker`, fleet scheduler, or named-subagent runtime; core may expose only generic permission-gated execution, cancellation, capability-provider, and extension event/tool seams. Existing core subagent-shaped metadata/spec routes are compatibility surfaces pending a separately approved extension migration.
+- Subagent definitions, dispatch, lifecycle, and orchestration policy are extension-owned. The multiplayer direction authorizes one scheduling exception: `ocean-factory`, hosted by the daemon; the current Phase 1 work has not yet wired that host. Do not add a scheduler to `ocean-runtime`, a `spawn_worker` runtime, or named-subagent roles to core. Existing core subagent-shaped metadata/spec routes remain compatibility surfaces pending a separately approved extension migration.
 - Once the operator explicitly authorizes an ongoing program, continue through safe approved checkpoints without repeated approval prompts. Close each bounded change with verification, review, commit, upstream reconciliation, and a clean tree; pause only for a concrete blocker or required design decision.
 - A feature is not delivered while it exists only in a stash, detached worktree,
   local commit, or unmerged branch. Build and test feature branches normally;
@@ -85,7 +85,7 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
   are inspected before auth for personal packages from any prefix; after install,
   all three commands must match the bin entries of the installation just updated
   before identity is written (npm package root or Bun global bin links). Never execute those commands to infer provenance.
-- For docs-only changes, run `cargo xtask docs-check`; it validates active repo-local Markdown file targets (not heading fragments), archive boundaries, canonical workspace-index parity, and non-default-member rationale.
+- For docs-only changes, run `cargo xtask docs-check`; it validates active repo-local Markdown file targets (not heading fragments), archive boundaries, canonical workspace-index parity, and non-default-member rationale. Generated `node_modules` trees are excluded at any depth.
 
 ### Targeted completion checks
 
@@ -102,8 +102,6 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 - `cargo xtask ci --dry-run` prints the portable command manifest plus omitted CI-only matrix/setup lanes without executing them.
 - Fresh reviewer acknowledgement is required for feature, logic, security, protocol, or architecture changes.
 
-The component-local `.github/workflows/ci.yml` is historical standalone-repository
-configuration, not an active gate: GitHub does not load nested workflows.
 The monorepo root `.github/` owns automatic CI. Do not restore test, lint,
 audit, MSRV, documentation or compatibility matrices as merge requirements.
 
