@@ -68,6 +68,20 @@ impl AdvisorActivityView {
         self.render().len()
     }
 
+    /// Append the calls of a later round of the same operator prompt (a
+    /// stop-hook continuation), re-applying every bound so the combined view
+    /// never exceeds what one turn's view may.
+    pub fn extend(&mut self, later: AdvisorActivityView) {
+        for mut call in later.calls {
+            // Calls are numbered in turn order from 1; the continuation's
+            // first call follows this view's last.
+            call.index += self.calls.len() + self.omitted_calls;
+            self.calls.push(call);
+        }
+        self.omitted_calls += later.omitted_calls;
+        *self = finalize(std::mem::take(&mut self.calls));
+    }
+
     /// Plain-text rendering for the advisor's user turn.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -167,7 +181,7 @@ pub fn advisor_activity_view(messages: &[Message]) -> AdvisorActivityView {
 
 fn finalize(calls: Vec<AdvisorToolActivity>) -> AdvisorActivityView {
     let omitted = calls.len().saturating_sub(ADVISOR_ACTIVITY_MAX_CALLS);
-    let mut calls: Vec<AdvisorToolActivity> = calls.into_iter().skip(omitted).collect();
+    let calls: Vec<AdvisorToolActivity> = calls.into_iter().skip(omitted).collect();
     // The overall view bound is applied last, on the rendered text. Keep every
     // call's header and cut the newest-first so the end of the turn survives.
     let mut view = AdvisorActivityView {
@@ -470,5 +484,61 @@ mod tests {
         let view = advisor_activity_view(&[Message::user_text("just talk")]);
         assert!(view.calls.is_empty());
         assert_eq!(view.render(), "");
+    }
+
+    #[test]
+    fn extending_with_a_continuation_keeps_turn_order_and_the_bounds() {
+        let first = advisor_activity_view(&[
+            assistant(vec![call("a", "read", serde_json::json!({"n": 1}))]),
+            result("a", "read", "first body", false),
+        ]);
+        let continuation = advisor_activity_view(&[
+            assistant(vec![call("b", "bash", serde_json::json!({"n": 2}))]),
+            result("b", "bash", "exit code 1", true),
+        ]);
+        let mut combined = first.clone();
+        combined.extend(continuation);
+        assert_eq!(combined.omitted_calls, 0);
+        assert_eq!(combined.calls.len(), 2);
+        // The continuation's call is numbered after the main turn's, even
+        // though each view started its own numbering at 1.
+        assert_eq!(combined.calls[0].index, 1);
+        assert_eq!(combined.calls[1].index, 2);
+        assert!(combined.calls[1].is_error);
+        // The combined view is the two rounds rendered back to back.
+        let mut expected = first.render();
+        expected.push_str(&continuation.render());
+        assert_eq!(combined.render(), expected);
+
+        // Every bound is re-applied to the combination: past the call ceiling
+        // the oldest calls are omitted and counted, newest kept.
+        let mut many = AdvisorActivityView::default();
+        for _ in 0..4 {
+            many.extend(advisor_activity_view(&[assistant(vec![call(
+                "a",
+                "read",
+                Value::Null,
+            )])]));
+            many.extend(advisor_activity_view(&[assistant(vec![call(
+                "b",
+                "read",
+                Value::Null,
+            )])]));
+        }
+        assert_eq!(many.calls.len(), 8);
+        for _ in 0..ADVISOR_ACTIVITY_MAX_CALLS {
+            many.extend(advisor_activity_view(&[assistant(vec![call(
+                "c",
+                "read",
+                Value::Null,
+            )])]));
+        }
+        assert_eq!(many.calls.len(), ADVISOR_ACTIVITY_MAX_CALLS);
+        assert_eq!(many.omitted_calls, 8);
+        assert_eq!(
+            many.calls.last().map(|call| call.index),
+            Some(ADVISOR_ACTIVITY_MAX_CALLS + 8)
+        );
+        assert!(many.rendered_len() <= ADVISOR_ACTIVITY_MAX_VIEW_BYTES);
     }
 }
