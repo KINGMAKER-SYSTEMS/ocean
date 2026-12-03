@@ -31,6 +31,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCONNECT_GRACE: Duration = Duration::from_millis(750);
 const STDERR_TAIL_GRACE: Duration = Duration::from_millis(100);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +84,15 @@ fn valid_name(value: &str) -> bool {
 }
 
 impl Adapters {
+    /// Wait for detached session cleanup after HTTP intake has stopped.
+    pub(super) async fn drain_for_shutdown(&self) {
+        // The session owns the sole permit until process cleanup finishes.
+        // Allow for both disconnect windows, reaping, and the stderr tail.
+        if timeout(SHUTDOWN_GRACE, self.slot.acquire()).await.is_err() {
+            tracing::warn!("shutdown grace elapsed with debug adapter cleanup still running");
+        }
+    }
+
     pub(super) fn from_env() -> Self {
         match std::env::var("OCEAN_DAP_PROFILES") {
             Ok(raw) => Self::parse(&raw).unwrap_or_else(|| {
@@ -605,12 +615,15 @@ respond(disconnect)
             request(app, "attach", KEY, PROFILE).await.0,
             StatusCode::TOO_MANY_REQUESTS
         );
+        let drain = state.debug_adapters.drain_for_shutdown();
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+
         session.abort();
         assert!(session.await.unwrap_err().is_cancelled());
-        let _slot = timeout(Duration::from_secs(3), state.debug_adapters.slot.acquire())
-            .await
-            .unwrap()
-            .unwrap();
+        state.shutdown.cancel();
+        drain.await;
+        assert_eq!(state.debug_adapters.slot.available_permits(), 1);
         assert!(stalled.path().join("disconnected").exists());
     }
 }

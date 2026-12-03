@@ -1359,6 +1359,7 @@ async fn main() -> anyhow::Result<()> {
     // would be aborted the instant `main()` returns and the Tokio runtime drops.
     // Clone the registry handle BEFORE `state` is consumed by `with_state`.
     let drain_requests = state.requests.clone();
+    let debug_adapters = state.debug_adapters.clone();
     // OCEAN-300: clone the daemon-wide shutdown token too, BEFORE `state` is
     // consumed, so the graceful-shutdown future can fire it. Firing it is what
     // terminates the live SSE streams (`/v1/events`, `/v1/agent/events`) and lets
@@ -1433,6 +1434,9 @@ async fn main() -> anyhow::Result<()> {
     // Native extension groups are drained before other daemon task trees and
     // before the Tokio runtime can drop their direct-child handles.
     extension_supervisor.shutdown().await;
+
+    // A disconnected HTTP caller can leave its debug session in teardown.
+    debug_adapters.drain_for_shutdown().await;
 
     // All room task trees share the daemon shutdown token, but retain and join
     // their handles explicitly so no sender/receiver is runtime-aborted mid-

@@ -43,12 +43,13 @@ are manual, and the adapter starts with a cleared environment. Request bodies
 accept only the profile name. Each call uses one stdio adapter, with one
 debug session per daemon, a five-second request deadline, a 30-second session
 deadline, and short disconnect and reap handling. A dropped caller or daemon
-shutdown cancels the session. Disconnect asks the adapter to terminate launched
-targets or detach from attached targets. On Unix, cleanup signals the owned
-process group before reaping the adapter, even if the leader has already
-exited. Linux and macOS detect leader exit without reaping it, including when
-helpers still hold the output pipes open. Target cleanup outside that group
-depends on the adapter.
+shutdown cancels the session. After HTTP intake stops, shutdown waits up to
+three seconds for adapter teardown to release the session slot. Disconnect asks
+the adapter to terminate launched targets or detach from attached targets. On
+Unix, cleanup signals the owned process group before reaping the adapter, even
+if the leader has already exited. Linux and macOS detect leader exit without
+reaping it, including when helpers still hold the output pipes open. Target
+cleanup outside that group depends on the adapter.
 
 The response carries the DAP stack body and three separate capped streams
 for debuggee stdout, debuggee stderr, and adapter stderr. This API is intended
