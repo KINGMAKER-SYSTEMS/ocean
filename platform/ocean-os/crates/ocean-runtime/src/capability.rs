@@ -22,6 +22,7 @@ use ocean_protocol::Content;
 use serde_json::Value;
 
 use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
+use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
 use crate::tools::default_tools;
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
@@ -664,7 +665,14 @@ impl SpillingTool {
 
     /// Spill one oversized text block: `put` the full text and return the HEAD +
     /// notice. `tool` names the producing tool (recorded on the artifact).
-    fn spill_text(&self, tool: &str, text: String) -> String {
+    ///
+    /// Returns the model-visible text and the [`OutputMeta`] describing it. The
+    /// HEAD cut is a *head* window: lines 1..=N of the source are shown (1-based,
+    /// [`str::lines`]), the end is omitted, and `next_offset` is the first line
+    /// not shown. When the store is unavailable the model still gets the bounded
+    /// HEAD, the metadata says recovery is unavailable and why, and the footer
+    /// says so instead of promising an artifact that does not exist.
+    fn spill_text(&self, tool: &str, text: String) -> (String, OutputMeta) {
         // Cut the HEAD at a char boundary at or before the byte budget, then back
         // up to the last newline so we never show a partial line.
         let mut head_end = SPILL_HEAD_BYTES.min(text.len());
@@ -674,19 +682,39 @@ impl SpillingTool {
         if let Some(nl) = text[..head_end].rfind('\n') {
             head_end = nl + 1; // keep the newline so the head ends cleanly
         }
-        let head = &text[..head_end];
+        let head = text[..head_end].to_string();
         let shown_lines = head.lines().count();
         let total_lines = text.lines().count();
+        let total_bytes = text.len();
 
-        let id = match self.store.lock() {
-            Ok(mut store) => store.put(tool, text.clone()),
-            // Store poisoned: fall back to the raw text rather than losing it.
-            Err(_) => return text,
+        let recovery = match self.store.lock() {
+            Ok(mut store) => Recovery::Artifact {
+                id: store.put(tool, text),
+            },
+            // Store poisoned: bound the preview anyway, but say plainly that
+            // the full output was not kept.
+            Err(_) => Recovery::Unavailable {
+                reason: RecoveryUnavailable::StoreUnavailable,
+            },
         };
-
-        format!(
-            "{head}\n[output truncated: showing lines 1-{shown_lines} of {total_lines} · \
-             full output: read artifact://{id}]"
+        let meta = OutputMeta::truncated(Truncation::head(
+            shown_lines,
+            total_lines,
+            total_bytes,
+            recovery.clone(),
+        ));
+        let recovery_text = match &recovery {
+            Recovery::Artifact { id } => format!("full output: read artifact://{id}"),
+            Recovery::Unavailable { reason } => {
+                format!("full output unavailable ({})", reason.as_str())
+            }
+        };
+        (
+            format!(
+                "{head}\n[output truncated: showing lines 1-{shown_lines} of {total_lines} · \
+                 {recovery_text}]"
+            ),
+            meta,
         )
     }
 }
@@ -756,6 +784,14 @@ impl AgentTool for SpillingTool {
         if is_artifact_read {
             return Ok(ToolExecutionResult::plain(result));
         }
+        // A runtime-owned producer that already bounded its result has said
+        // exactly what it kept and how to recover the rest. Bounding it again
+        // would nest a second notice and, when the producer's copy is itself
+        // partial, mint an artifact of a preview and hand the model a
+        // "full output" link to something that is not the full output.
+        if result.is_bounded_by_producer() {
+            return Ok(ToolExecutionResult::plain(result));
+        }
         let oversized = result
             .content
             .iter()
@@ -771,16 +807,25 @@ impl AgentTool for SpillingTool {
             return Ok(ToolExecutionResult::plain(result));
         }
         let tool = self.inner.name().to_string();
+        let mut spill_meta: Option<OutputMeta> = None;
         result.content = result
             .content
             .into_iter()
             .map(|c| match c {
-                Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES => Content::Text {
-                    text: self.spill_text(&tool, text),
-                },
+                Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES => {
+                    let (text, meta) = self.spill_text(&tool, text);
+                    // Several oversized blocks in one result: the footer is
+                    // attached once below; keep the first block's metadata as
+                    // the record of what was bounded.
+                    spill_meta.get_or_insert(meta);
+                    Content::Text { text }
+                }
                 other => other,
             })
             .collect();
+        if let Some(meta) = spill_meta {
+            result = result.with_output_meta(meta);
+        }
         Ok(ToolExecutionResult::plain(result))
     }
 }

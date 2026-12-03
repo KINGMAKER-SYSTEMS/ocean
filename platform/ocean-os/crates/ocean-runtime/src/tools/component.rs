@@ -211,6 +211,7 @@ impl AgentTool for ComponentRenderTool {
                 props,
                 replace,
             }],
+            ..Default::default()
         })
     }
 }
@@ -265,6 +266,7 @@ impl AgentTool for ComponentUnmountTool {
             }),
             terminate: false,
             side_effects: vec![ToolSideEffect::Unmount { id: component_id }],
+            ..Default::default()
         })
     }
 }
@@ -423,6 +425,7 @@ impl AgentTool for ComponentWaitTool {
                 details: event,
                 terminate: false,
                 side_effects: Vec::new(),
+                ..Default::default()
             }),
             Ok(Err(_)) => Err("component interaction channel closed unexpectedly".into()),
             Err(_) => Err(format!(
