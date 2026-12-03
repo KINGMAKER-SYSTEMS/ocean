@@ -783,15 +783,16 @@ fn scan_workflow_dir(dir: &Path, out: &mut Vec<WorkflowBrief>) {
 
 /// Parse a workflow `.md` file's YAML frontmatter for `name:` + `description:`.
 ///
-/// Reuses the existing [`extract_frontmatter`] + [`yaml_scalar`] helpers —
+/// Reuses the existing [`extract_frontmatter`] + [`frontmatter_fields`] helpers —
 /// the same path as `parse_skill_md`, but without the `SKILL.md` filename gate
 /// and with no heading fallback (a workflow doc without a frontmatter `name` is
 /// simply skipped).
 fn parse_workflow_md(path: &Path) -> Option<WorkflowBrief> {
     let text = std::fs::read_to_string(path).ok()?;
     let fm = extract_frontmatter(&text)?;
-    let name = yaml_scalar(&fm, "name").filter(|s| !s.is_empty())?;
-    let description = yaml_scalar(&fm, "description").unwrap_or_default();
+    let fields = frontmatter_fields(&fm)?;
+    let name = fields.string("name").filter(|s| !s.is_empty())?;
+    let description = fields.string("description").unwrap_or_default();
     Some(WorkflowBrief {
         name,
         description,
@@ -946,16 +947,13 @@ fn scan_dir(dir: &Path, source: SkillSource, out: &mut Vec<SkillBrief>) {
 
 /// Parse a spawner `skill.yaml`'s top-level `name` + `description` scalars.
 ///
-/// We only need two top-level scalar fields, so we extract them directly rather
-/// than pulling in a full YAML dependency. Returns `None` if the file is
-/// unreadable or has no usable `name` (a skill with no name is unusable).
+/// Returns `None` if the file is unreadable, is not a YAML mapping, or has no
+/// usable `name` (a skill with no name is unusable).
 fn parse_skill_yaml(path: &Path) -> Option<SkillBrief> {
     let text = std::fs::read_to_string(path).ok()?;
-    let name = yaml_scalar(&text, "name")?;
-    if name.is_empty() {
-        return None;
-    }
-    let description = yaml_scalar(&text, "description").unwrap_or_default();
+    let fields = frontmatter_fields(&text)?;
+    let name = fields.string("name").filter(|s| !s.is_empty())?;
+    let description = fields.string("description").unwrap_or_default();
     Some(SkillBrief {
         name,
         description,
@@ -973,15 +971,18 @@ fn parse_skill_md(path: &Path) -> Option<SkillBrief> {
     let text = std::fs::read_to_string(path).ok()?;
     let frontmatter = extract_frontmatter(&text);
 
+    let frontmatter = frontmatter.as_deref().and_then(frontmatter_fields);
+    // Frontmatter `name`, else the first markdown heading. A frontmatter block
+    // that fails to parse as a mapping yields no fields, so the heading wins.
     let name = frontmatter
-        .as_deref()
-        .and_then(|fm| yaml_scalar(fm, "name"))
+        .as_ref()
+        .and_then(|f| f.string("name"))
         .filter(|s| !s.is_empty())
         .or_else(|| first_md_heading(&text))?;
 
     let description = frontmatter
-        .as_deref()
-        .and_then(|fm| yaml_scalar(fm, "description"))
+        .as_ref()
+        .and_then(|f| f.string("description"))
         .unwrap_or_default();
 
     Some(SkillBrief {
@@ -1013,89 +1014,40 @@ fn extract_frontmatter(text: &str) -> Option<String> {
     None
 }
 
-/// Extract a top-level YAML scalar `key: value` from a small YAML/frontmatter
-/// block. Handles quoted ("…" / '…') and bare values, ignores indented
-/// (nested) keys, and decodes the few escapes codex descriptions actually use
-/// (`\"`, `\\`, `\n`, `\t`, and `\uXXXX`). Good enough for two flat fields; this
-/// is deliberately not a general YAML parser.
-fn yaml_scalar(block: &str, key: &str) -> Option<String> {
-    for raw in block.lines() {
-        // Only top-level keys (no leading indentation) — skip nested mappings.
-        if raw.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let line = raw.trim_end();
-        let rest = match line.strip_prefix(key) {
-            Some(r) => r,
-            None => continue,
-        };
-        // Must be exactly `key:` (not `keyfoo:`).
-        let rest = match rest.strip_prefix(':') {
-            Some(r) => r,
-            None => continue,
-        };
-        let value = rest.trim();
-        if value.is_empty() {
-            return Some(String::new());
-        }
-        return Some(unquote_yaml(value));
-    }
-    None
-}
+/// The top-level fields of a skill.yaml body or a `---`-delimited frontmatter
+/// block. Only `name` and `description` are ever read, so the parsed mapping is
+/// kept as generic YAML values and a scalar is pulled out on demand.
+struct FrontmatterFields(serde_json::Value);
 
-/// Strip matching surrounding quotes and decode the common escapes. Bare values
-/// are returned as-is (trimmed). Inline `#` comments on bare values are dropped.
-fn unquote_yaml(value: &str) -> String {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        return decode_escapes(&value[1..value.len() - 1]);
-    }
-    if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
-        // YAML single-quotes only escape '' → '. No backslash escapes.
-        return value[1..value.len() - 1].replace("''", "'");
-    }
-    // Bare scalar: drop a trailing inline comment if any, then trim.
-    match value.split_once(" #") {
-        Some((head, _)) => head.trim().to_string(),
-        None => value.trim().to_string(),
+impl FrontmatterFields {
+    /// Top-level `key` as a string: `None` when it is absent, null, or a list or
+    /// nested mapping (not a usable brief field). Any other scalar — including a
+    /// bare `yes` or `42` — yields its own text, and an empty string is returned
+    /// as-is; callers decide whether an empty `name` is usable.
+    fn string(&self, key: &str) -> Option<String> {
+        match self.0.get(key)? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Null
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_) => None,
+            other => Some(other.to_string()),
+        }
     }
 }
 
-/// Decode the backslash escapes that appear in double-quoted YAML scalars.
-fn decode_escapes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('/') => out.push('/'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    Some(ch) => out.push(ch),
-                    None => {
-                        out.push('\\');
-                        out.push('u');
-                        out.push_str(&hex);
-                    }
-                }
-            }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
+/// Parse a skill.yaml body or `---`-delimited frontmatter block into its
+/// top-level [`FrontmatterFields`]. Returns `None` when the text is not a
+/// mapping, so a garbled file is skipped rather than loaded with junk fields.
+///
+/// This is real YAML: block scalars (`>-`, `|`, `>+` …) load as their joined
+/// text, quoted values are unescaped and inline `#` comments are dropped. A
+/// non-string value under `name`/`description` is surfaced by
+/// [`FrontmatterFields::string`] rather than failing the whole file.
+///
+/// An empty or whitespace-only block parses as null, hence not a mapping.
+fn frontmatter_fields(block: &str) -> Option<FrontmatterFields> {
+    let value: serde_json::Value = serde_yaml_ng::from_str(block).ok()?;
+    value.is_object().then_some(FrontmatterFields(value))
 }
 
 /// First `# Heading` text in a markdown doc, used as a name fallback.
@@ -1564,6 +1516,149 @@ mod tests {
         }
     }
 
+    /// A long "when to use" is normally written as a YAML block scalar. Every
+    /// header kind the loader reads must surface the folded text, never the
+    /// literal `>` / `|` indicator.
+    #[test]
+    fn block_scalar_descriptions_load_as_their_text() {
+        let tmp = TempDir::new().unwrap();
+        let spawner = tmp.path().join("spawner");
+        let codex = tmp.path().join("codex");
+
+        // Folded, strip chomping: continuation lines join with a space.
+        write(
+            &spawner,
+            "video/remotion/skill.yaml",
+            "name: Remotion Video\ndescription: >-\n  Build programmatic videos in React with Remotion.\n  Use it when a turn asks for a rendered video.\n",
+        );
+        // Literal, clip chomping: newlines are kept.
+        write(
+            &codex,
+            "pdf/SKILL.md",
+            "---\nname: \"pdf\"\ndescription: |\n  Use when reading or reviewing PDF files\n  where layout matters.\n---\n\n# PDF Skill\n",
+        );
+        // Folded, keep chomping, with a key after the block.
+        write(
+            &codex,
+            "sheets/SKILL.md",
+            "---\nname: sheets\ndescription: >+\n  Write spreadsheet formulas\nlicense: MIT\n---\n\n# Sheets\n",
+        );
+
+        let index = SkillIndex::load_from(&SkillRoots {
+            ocean: None,
+            spawner: Some(spawner),
+            codex: Some(codex),
+            repo: None,
+        });
+        assert_eq!(index.len(), 3, "every block-scalar skill should parse");
+
+        let by_name = |name: &str| {
+            index
+                .skills()
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("{name} parsed"))
+        };
+        assert_eq!(
+            by_name("Remotion Video").description,
+            "Build programmatic videos in React with Remotion. Use it when a turn asks for a rendered video."
+        );
+        assert_eq!(
+            by_name("pdf").description,
+            "Use when reading or reviewing PDF files\nwhere layout matters.\n"
+        );
+        assert_eq!(
+            by_name("sheets").description,
+            "Write spreadsheet formulas\n"
+        );
+    }
+
+    /// The bug's user-visible symptom: a prompt matching only the folded
+    /// description must surface the skill, and the injected brief must carry
+    /// the "when to use" text.
+    #[test]
+    fn folded_description_is_scored_and_injected() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "skills/zorp/SKILL.md",
+            "---\nname: zorp\ndescription: >-\n  Build programmatic videos in React with Remotion\n  compositions when a turn asks for a rendered clip.\n---\n",
+        );
+        // A name with no overlap with the prompt: before the fix the
+        // description was the literal `>-`, so nothing could match.
+        // Don't depend on the host's real ~/.spawner — only the repo root.
+        let index = SkillIndex::load_from(&SkillRoots {
+            ocean: None,
+            spawner: None,
+            codex: None,
+            repo: Some(tmp.path().join("skills")),
+        });
+        let prep = index.prepare(&TurnBrief::from_prompt(
+            "help me render a programmatic video with remotion",
+        ));
+        assert_eq!(prep.skills.len(), 1, "folded description must be scored");
+        assert_eq!(prep.skills[0].name, "zorp");
+        assert!(prep.skills[0].description.contains("programmatic videos"));
+        assert!(!prep.skills[0].description.contains('>'));
+    }
+
+    /// Quoting, comments and escapes that worked under the hand-rolled reader
+    /// must keep working under the real parser.
+    #[test]
+    fn quoted_and_commented_scalars_still_parse() {
+        let fields = |text: &str| frontmatter_fields(text).expect("mapping");
+        assert_eq!(
+            fields("name: pdf # the pdf skill\ndescription: Use PDFs # inline\n")
+                .string("name")
+                .as_deref(),
+            Some("pdf")
+        );
+        assert_eq!(
+            fields("name: 'it''s quoted'\n").string("name").as_deref(),
+            Some("it's quoted")
+        );
+        assert_eq!(
+            fields("name: \"a \\\"quoted\\\" \\u00e9\\nname\"\n")
+                .string("name")
+                .as_deref(),
+            Some("a \"quoted\" é\nname")
+        );
+        assert_eq!(
+            fields("name: pdf\ndescription:\n").string("description"),
+            None,
+            "an empty value is a null, not the string \"\""
+        );
+        assert_eq!(
+            fields("name:\n  - a\n  - b\ndescription: x\n").string("name"),
+            None,
+            "a list is not a usable scalar"
+        );
+        assert_eq!(
+            fields("name: 42\n").string("name").as_deref(),
+            Some("42"),
+            "a bare number keeps its text"
+        );
+        assert_eq!(
+            fields("metadata:\n  name: nested\ndescription: top-level\n").string("name"),
+            None,
+            "only top-level keys are read"
+        );
+    }
+
+    /// Garbage must still be skipped, never loaded with junk fields or panic.
+    #[test]
+    fn unparseable_headers_yield_no_fields() {
+        for junk in [
+            "\x00\x01 not yaml at all :::",
+            "name: pdf\ndescription: \"unterminated\n",
+            "name: pdf\ndescription: >\n\tUse PDFs\n",
+            "- just\n- a\n- list\n",
+            "",
+        ] {
+            assert!(frontmatter_fields(junk).is_none(), "must reject {junk:?}");
+        }
+    }
+
     // ---- prepare / relevance tests ----
 
     fn brief(name: &str, desc: &str) -> SkillBrief {
@@ -2025,6 +2120,25 @@ mod tests {
         assert!(index.workflows()[0]
             .description
             .contains("does something useful"));
+    }
+
+    /// Workflow frontmatter follows the same parser as skills, so its long
+    /// descriptions — normally block scalars — load as text too.
+    #[test]
+    fn workflow_index_loads_folded_description() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "docs/orchestrator/workflows/release-cut.md",
+            "---\nname: release-cut\ndescription: >-\n  Cut a release candidate from main\n  when the changelog is ready.\n---\n\n# Body\n",
+        );
+        let roots = WorkflowRoots::for_cwd(tmp.path());
+        let index = WorkflowIndex::load_from(&roots);
+        assert_eq!(index.len(), 1, "one workflow should parse");
+        assert_eq!(
+            index.workflows()[0].description,
+            "Cut a release candidate from main when the changelog is ready."
+        );
     }
 
     /// A missing workflow dir must yield an empty index, never an error.
