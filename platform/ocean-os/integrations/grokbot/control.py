@@ -21,6 +21,11 @@ import uuid
 MAX_REPLY = 1024 * 1024
 MAX_WORKSPACES = 1000
 MAX_DISCOVERY_DIRS = 50000
+MAX_DISCOVERY_DEPTH = 8
+BUNDLE_DIR_SUFFIXES = (
+    '.app', '.bundle', '.framework', '.plugin', '.kext', '.lproj',
+    '.xcodeproj', '.xcworkspace', '.photoslibrary', '.logicx', '.scptd',
+)
 WORKSPACE_NAME_MAX = 240
 DEFAULT_MAX_ACTIVE = 16
 DEFAULT_MAX_TASKS = 2000
@@ -117,12 +122,20 @@ def discover_git_repos(root, limit):
         if visited > MAX_DISCOVERY_DIRS or len(found) >= limit:
             dirnames[:] = []
             break
+        try:
+            depth = len(Path(dirpath).resolve(strict=False).relative_to(root).parts)
+        except ValueError:
+            dirnames[:] = []
+            continue
         keep = []
-        for name in dirnames:
-            child = Path(dirpath) / name
-            if name.startswith('.') or name.lower() in SKIP_DIR_NAMES or child.is_symlink():
-                continue
-            keep.append(name)
+        if depth < MAX_DISCOVERY_DEPTH:
+            for name in dirnames:
+                child = Path(dirpath) / name
+                lowered = name.lower()
+                if (name.startswith('.') or lowered in SKIP_DIR_NAMES or child.is_symlink()
+                        or lowered.endswith(BUNDLE_DIR_SUFFIXES)):
+                    continue
+                keep.append(name)
         dirnames[:] = keep
         current = Path(dirpath)
         if current.is_symlink():

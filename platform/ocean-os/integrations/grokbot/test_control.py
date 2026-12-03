@@ -404,6 +404,18 @@ class WorkspaceRootTests(unittest.TestCase):
         c=Controller(self.daemon,self.store,grants)
         self.assertEqual(len(c.workspaces),40)
 
+    def test_discovery_skips_bundle_directories_and_caps_depth(self):
+        visible=_git_repo(self.home/'root'/'harbor')
+        buried=self.home/'root'
+        for i in range(10):
+            buried=buried/'layer'
+        _git_repo(buried/'too-deep')
+        _git_repo(self.home/'root'/'Demo.app'/'Contents'/'hidden-repo')
+        _git_repo(self.home/'root'/'song.logicx'/'Media'/'project')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'root':str(self.home/'root')})
+        self.assertEqual(c.workspaces['harbor'],str(visible.resolve()))
+        self.assertFalse(any('too-deep' in name or 'hidden-repo' in name or 'project' in name for name in c.workspaces))
+
     def test_discovery_respects_workspace_cap(self):
         for i in range(5):
             _git_repo(self.home/'dev'/('r%d'%i))
