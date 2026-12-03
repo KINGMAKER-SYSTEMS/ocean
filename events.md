@@ -3283,3 +3283,13 @@ area: [backend]: Room authorization
 
 Bound response permits to the accepted TLS I/O lifetime, added permanent retired-certificate DER pin tombstones and durable delivery reservations that block authority reductions until exact release. The full store library suite passed 362/362; reservation tests passed 4/4, test-only pending-revoke mTLS release 1/1, TLS 6/6 including a slow reader, permits 8/8, ordering SSE 2/2, mutation and receipt 1/1 each, and replication handler tests 3/3. Previously deleted certificate pins cannot be reconstructed, release acknowledges a cooperative replica, and the release endpoint and all remote admission remain closed. Updated owning devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:01] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Direct ordering-room mTLS admission
+area: [backend]: Room authorization
+
+Enabled only six exact direct-mTLS ordering-room method/path pairs using the shared outer and inner route filter, current enrolled certificate and exclusive supported-writer store. The actual production router over real TLS passed its focused listener test, including allowed routes, source/self/role/store/certificate denials and revoke; tailnet 9/9, router contracts 8/8 and bind-source 1/1 passed. Test-only peer and local identity substitutions were used; no second-machine acceptance was claimed. Replica and legacy remote routes remain denied. Updated the daemon devlog and multiplayer design; no child index changed.
+_________________________________________________________________________________

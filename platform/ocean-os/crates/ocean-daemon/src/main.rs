@@ -787,15 +787,25 @@ async fn refuse_local_room_listener_source(
 /// The public Room surface includes host-local paths and legacy operator
 /// controls. Expose only the collaboration wire on a remote listener.
 fn remote_room_route_allowed(method: &axum::http::Method, path: &str) -> bool {
-    // Only replication reads bind membership and data to one SQLite snapshot.
-    // Legacy handlers still need transactional authorization.
+    // These ordering handlers bind enrollment and roster transactionally and
+    // retain authority through termination of the accepted TLS connection.
     matches!(
         (method.as_str(), path),
         ("POST", "/v1/rooms/persistent/{key}/replication/submit")
             | ("POST", "/v1/rooms/persistent/{key}/work")
             | ("GET", "/v1/rooms/persistent/{key}/replication/transcript")
+            | ("GET", "/v1/rooms/persistent/{key}/events")
+            | (
+                "GET",
+                "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}"
+            )
+            | ("POST", "/v1/rooms/persistent/{key}/replication/cancel")
     )
 }
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestRoomListenerSelfNode(String);
 
 async fn restrict_remote_room_routes(
     request: axum::extract::Request,
@@ -830,6 +840,17 @@ async fn refuse_self_room_listener_identity(
         )
             .into_response();
     };
+    #[cfg(test)]
+    if let Some(local) = request.extensions().get::<TestRoomListenerSelfNode>() {
+        if local.0 == peer.node_key {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"ok": false, "error": "room_access_denied"})),
+            )
+                .into_response();
+        }
+        return next.run(request).await;
+    }
     let local = tailnet::TailscaleLocalApi::from_config()
         .identify(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await;
@@ -1607,7 +1628,7 @@ async fn main() -> anyhow::Result<()> {
                     &dir.join("node.key"),
                 )
                 .context("loading room mTLS configuration")?;
-                tracing::info!(%room_addr, "room-only mTLS listener ready; remote authorization remains closed");
+                tracing::info!(%room_addr, "room-only mTLS listener ready; fenced ordering routes enabled");
                 RoomTransportListener::MutualTls(room_tls::RoomTlsListener::new(listener, tls))
             } else {
                 tracing::info!(%room_addr, "room-only listener ready; remote authorization remains closed");

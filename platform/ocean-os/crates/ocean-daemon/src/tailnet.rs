@@ -378,6 +378,51 @@ pub(crate) async fn authorize(
     if tls_connection.is_some() && bound.is_none() {
         return denied(StatusCode::UNAUTHORIZED);
     }
+    // Only a direct non-loopback mTLS connection may use the ordering
+    // allowlist; the outer listener additionally refuses its own addresses.
+    if !remote.ip().is_loopback() && tls_connection.is_some() {
+        let Some(enrollment) = bound else {
+            return denied(StatusCode::UNAUTHORIZED);
+        };
+        let matched = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map(|p| p.as_str())
+            .unwrap_or("");
+        if !crate::remote_room_route_allowed(request.method(), matched) {
+            return denied(StatusCode::FORBIDDEN);
+        }
+        let (mut parts, body) = request.into_parts();
+        let params = Path::<HashMap<String, String>>::from_request_parts(&mut parts, &())
+            .await
+            .ok()
+            .map(|Path(params)| params)
+            .unwrap_or_default();
+        request = Request::from_parts(parts, body);
+        let Some(key) = params
+            .get("key")
+            .filter(|key| !key.is_empty() && key.trim() == *key)
+        else {
+            return denied(StatusCode::FORBIDDEN);
+        };
+        let ordering = auth.rooms.lock().ok().is_some_and(|store| {
+            store.has_multiplayer_exclusive_ownership()
+                && matches!(
+                    store.room_replication_config(&RoomKey::new(key)),
+                    Ok(Some((_, true)))
+                )
+        });
+        if !ordering {
+            return denied(StatusCode::FORBIDDEN);
+        }
+        request.extensions_mut().insert(PeerIdentity {
+            node_key: enrollment.node_key.clone(),
+            user_id: enrollment.user_id,
+            member_id: enrollment.member_id.clone(),
+        });
+        request.extensions_mut().insert(enrollment);
+        return next.run(request).await;
+    }
     if remote.ip().is_loopback()
         && (!auth.allow_local_clients || !auth.local_session_authorized(request.headers()))
     {
@@ -1160,5 +1205,304 @@ mod tests {
             .transcript(&room, None)
             .unwrap()
             .is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod direct_tls_admission_tests {
+    use super::*;
+    use ocean_core::{RoomParticipant, RoomParticipantKind};
+    use ocean_store::RoomStore;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request(
+        tls: &crate::room_tls::RoomTls,
+        pin: &crate::room_tls::CertificatePin,
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> String {
+        controlled_request(tls, pin, address, method, path, body, Some("remote")).await
+    }
+
+    async fn controlled_request(
+        tls: &crate::room_tls::RoomTls,
+        pin: &crate::room_tls::CertificatePin,
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        mode: Option<&str>,
+    ) -> String {
+        let mut client = tls
+            .connect(
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                pin,
+            )
+            .await
+            .unwrap();
+        let fixture = mode
+            .map(|value| format!("X-Test-Source: {value}\r\n"))
+            .unwrap_or_default();
+        client.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{fixture}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    async fn inject_test_peer(mut request: Request, next: Next) -> Response {
+        if let Some(mode) = request
+            .headers()
+            .get("x-test-source")
+            .and_then(|value| value.to_str().ok())
+        {
+            let ip = if mode == "local" {
+                "100.64.0.2:1234"
+            } else {
+                "100.64.0.3:1234"
+            };
+            let self_node = if mode == "self" {
+                "nodekey:alice"
+            } else {
+                "nodekey:local"
+            };
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(ip.parse::<SocketAddr>().unwrap()));
+            request
+                .extensions_mut()
+                .insert(crate::TestRoomListenerSelfNode(self_node.into()));
+        }
+        next.run(request).await
+    }
+
+    #[tokio::test]
+    async fn actual_tls_listener_admits_only_fenced_ordering_routes() {
+        let (_dir, alice, server_tls, alice_pin, server_pin) = crate::room_tls::tests::fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("shared");
+        let person = RoomParticipant {
+            id: "alice".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Alice".into(),
+        };
+        let configure = |store: &mut ocean_store::SqliteRoomStore| {
+            store
+                .create(room.clone(), "Shared", None, chrono::Utc::now())
+                .unwrap();
+            store
+                .add_participant(&room, person.clone(), chrono::Utc::now())
+                .unwrap();
+            store
+                .configure_room_replication(&room, "nodekey:owner", true)
+                .unwrap();
+            store
+                .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+                .unwrap();
+            store
+                .provision_room_replica(
+                    &RoomKey::new("replica"),
+                    "Replica",
+                    "nodekey:owner",
+                    &[person.clone()],
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+        };
+        configure(&mut state.rooms.lock().unwrap());
+        let auth = RoomAuth::new(
+            Arc::new(TailscaleLocalApi::from_config()),
+            vec![],
+            state.rooms.clone(),
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = crate::room_tls::RoomTlsListener::new(tcp, server_tls.clone());
+        let app = crate::room_only_router(
+            crate::BrowserOrigins::default(),
+            crate::AllowedHosts::default(),
+        )
+        .with_state(state.clone())
+        .layer(axum::Extension(auth))
+        .layer(axum::Extension(crate::RoomListenerSources(vec![
+            "100.64.0.2".parse().unwrap(),
+        ])))
+        .layer(axum::middleware::from_fn(inject_test_peer))
+        .layer(axum::middleware::from_fn(
+            crate::room_tls::attach_socket_info,
+        ));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<crate::room_tls::RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let transcript = "/v1/rooms/persistent/shared/replication/transcript";
+        for mode in [None, Some("local")] {
+            assert!(
+                controlled_request(&alice, &server_pin, address, "GET", transcript, "", mode)
+                    .await
+                    .starts_with("HTTP/1.1 401"),
+                "source fixture {mode:?}"
+            );
+        }
+        assert!(request(&alice, &server_pin, address, "GET", transcript, "")
+            .await
+            .starts_with("HTTP/1.1 403"));
+        let mut exclusive = ocean_store::SqliteRoomStore::open_multiplayer_exclusive(
+            temp.path().join("rooms-exclusive.db"),
+        )
+        .unwrap();
+        configure(&mut exclusive);
+        *state.rooms.lock().unwrap() = exclusive;
+        assert!(controlled_request(
+            &alice,
+            &server_pin,
+            address,
+            "GET",
+            transcript,
+            "",
+            Some("self")
+        )
+        .await
+        .starts_with("HTTP/1.1 401"));
+        assert!(request(&alice, &server_pin, address, "GET", transcript, "")
+            .await
+            .starts_with("HTTP/1.1 200"));
+        for (method, path) in [
+            ("GET", "/v1/me"),
+            ("GET", "/v1/rooms/persistent/shared"),
+            ("POST", "/v1/rooms/persistent/shared/messages"),
+            ("GET", "/v1/rooms/persistent/replica/replication/transcript"),
+            ("GET", "/v1/rooms/persistent/shared/replication/submit"),
+        ] {
+            let response = request(&alice, &server_pin, address, method, path, "{}").await;
+            assert!(
+                response.starts_with("HTTP/1.1 403") || response.starts_with("HTTP/1.1 405"),
+                "{method} {path}: {response}"
+            );
+        }
+        assert!(
+            request(&server_tls, &server_pin, address, "GET", transcript, "")
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        let event = "ab".repeat(32);
+        let body = serde_json::json!({"event_id":event,"body":"hello","expected_member":"alice","expected_user_id":1}).to_string();
+        let response = request(
+            &alice,
+            &server_pin,
+            address,
+            "POST",
+            "/v1/rooms/persistent/shared/replication/submit",
+            &body,
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains("hello"),
+            "{response}"
+        );
+        let response = request(
+            &alice,
+            &server_pin,
+            address,
+            "GET",
+            &format!("/v1/rooms/persistent/shared/replication/receipts/{event}"),
+            "",
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains("accepted"),
+            "{response}"
+        );
+        let cancel = serde_json::json!({"event_id":"cd".repeat(32),"body":"cancel","expected_member":"alice","expected_user_id":1}).to_string();
+        let response = request(
+            &alice,
+            &server_pin,
+            address,
+            "POST",
+            "/v1/rooms/persistent/shared/replication/cancel",
+            &cancel,
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains("cancelled_by_submitter"),
+            "{response}"
+        );
+        let work = serde_json::json!({"event_id":"ef".repeat(32),"job_id":"job1","body":"work","repo":"owner/repo","harness":"ocean","expected_member":"alice","expected_user_id":1}).to_string();
+        let response = request(
+            &alice,
+            &server_pin,
+            address,
+            "POST",
+            "/v1/rooms/persistent/shared/work",
+            &work,
+        )
+        .await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains("policy_denied"),
+            "{response}"
+        );
+        let mut stream = alice
+            .connect(
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &server_pin,
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /v1/rooms/persistent/shared/events HTTP/1.1\r\nHost: localhost\r\nX-Test-Source: remote\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 4096];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_begin_revoke(alice_pin.as_bytes())
+            .unwrap();
+        state
+            .room_authority_fence
+            .revoke(*alice_pin.as_bytes(), || {
+                state
+                    .rooms
+                    .lock()
+                    .unwrap()
+                    .authority_revoke(alice_pin.as_bytes())
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .unwrap();
+        assert!(state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+            .is_err());
+        assert!(request(&alice, &server_pin, address, "GET", transcript, "")
+            .await
+            .starts_with("HTTP/1.1 401"));
+        server.abort();
     }
 }
