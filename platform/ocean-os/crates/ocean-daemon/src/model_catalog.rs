@@ -162,7 +162,7 @@ pub(super) async fn discovered_local_route_ids() -> Vec<String> {
 /// OpenAI-compatible endpoint that answered and does not serve it as a
 /// tool-capable model. `None` for every other selection, including one whose
 /// endpoint has no usable listing: discovery can veto, never invent, a route.
-pub(super) async fn unserved_local_model(spec: &str) -> Option<String> {
+pub(super) async fn unserved_local_selection(spec: &str) -> Option<String> {
     let (env, discovered) = discovered_local_models().await;
     match ocean_providers::check_local_selection(&env, spec, &discovered) {
         ocean_providers::LocalSelectionCheck::NotServed {
@@ -175,6 +175,22 @@ pub(super) async fn unserved_local_model(spec: &str) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// Why a session pin cannot be selected, when the pair this handler persists
+/// (`known.id` on `known.provider`, from [`ocean_providers::catalog_model`])
+/// routes to a configured local or OpenAI-compatible endpoint that answered and
+/// does not serve it as a tool-capable model. `None` for every other selection,
+/// including one whose endpoint has no usable listing: discovery can veto,
+/// never invent, a route.
+///
+/// The pair is checked, not the request string. A bare legacy id such as
+/// `gpt-4o` resolves to the local endpoint under an ambient
+/// `OCEAN_PROVIDER=openai-compatible` pin, yet is pinned on its catalog route
+/// (`openai`); re-resolving the bare id would let an unrelated local endpoint
+/// veto a valid hosted selection that worked before discovery existed.
+pub(super) async fn unserved_local_pin(provider: &str, model: &str) -> Option<String> {
+    unserved_local_selection(&format!("{provider}/{model}")).await
 }
 
 #[derive(serde::Deserialize)]
@@ -309,7 +325,7 @@ pub(super) async fn model_set(
 ) -> Json<serde_json::Value> {
     // Without this an OpenAI-compatible daemon accepts any string at all,
     // because the endpoint is the resolver's catch-all for unknown ids.
-    if let Some(error) = unserved_local_model(&req.model).await {
+    if let Some(error) = unserved_local_selection(&req.model).await {
         return Json(json!({"ok": false, "error": error}));
     }
     match state.runtime.set_model(&req.model) {

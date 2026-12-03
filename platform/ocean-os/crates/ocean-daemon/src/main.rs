@@ -8561,8 +8561,10 @@ async fn agent_session_config_patch(
         );
     };
     // A qualified local route is a catalog id by shape alone; refuse one its
-    // endpoint reports it does not serve, the same as `POST /v1/model`.
-    if let Some(error) = model_catalog::unserved_local_model(requested).await {
+    // endpoint reports it does not serve, the same as `POST /v1/model`. The
+    // check names the pair persisted below: the catalog route, not the bare
+    // request, which an ambient OCEAN_PROVIDER pin would resolve elsewhere.
+    if let Some(error) = model_catalog::unserved_local_pin(&known.provider, &known.id).await {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": error })),
@@ -16033,6 +16035,92 @@ mod tests {
                 .map(|known| (known.id, known.provider)),
             Some((pinned.model.clone(), pinned.provider.clone()))
         );
+    }
+
+    /// A session pin is validated as the pair that is persisted, not as the
+    /// bare request string. Under the Studio seat's ambient
+    /// `OCEAN_PROVIDER=openai-compatible` pin a legacy hosted id such as
+    /// `gpt-4o` would resolve to Ollama, which does not serve it; the pin is
+    /// its `openai` catalog route, so the local endpoint has no say in it.
+    #[tokio::test]
+    async fn session_config_http_keeps_a_hosted_bare_id_selectable_beside_a_local_pin() {
+        use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+            "OCEAN_PROVIDER",
+            "OCEAN_OPENAI_BASE_URL",
+            "OCEAN_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        use_local_endpoint(&stub.base_url);
+        std::env::set_var("OCEAN_PROVIDER", "openai-compatible");
+        let (session_id, _, _) = state
+            .runtime
+            .create_session(tmp.path().to_str().unwrap(), None)
+            .unwrap();
+        let uri = format!("/v1/agent/sessions/{}/config", sdk_sid(session_id));
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
+
+        // Ground truth for the scenario: the bare id alone would be sent to the
+        // local endpoint, and that endpoint does not list it.
+        assert!(matches!(
+            model_catalog::unserved_local_selection("gpt-4o").await,
+            Some(_)
+        ));
+
+        for (requested, provider) in [("gpt-4o", "openai"), ("openai/gpt-4o", "openai")] {
+            let (status, raw) = session_config_http_request(
+                app.clone(),
+                Method::PATCH,
+                uri.clone(),
+                Some(json!({ "model": requested })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{requested}: {raw}");
+            let body = session_config_response_json(&raw);
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["model"], "gpt-4o", "{requested}");
+            assert_eq!(body["provider"], provider, "{requested}");
+        }
+        let pinned = state.runtime.session_detail(session_id).unwrap();
+        assert_eq!(pinned.model, "gpt-4o");
+        assert_eq!(pinned.provider, "openai");
+
+        // The pin itself is still refused when it is the local route: a
+        // qualified id this endpoint answered about and does not serve.
+        for refused in [
+            "openai-compatible/definitely-not-a-model",
+            "openai-compatible/embeddinggemma-2:740m",
+        ] {
+            let (status, raw) = session_config_http_request(
+                app.clone(),
+                Method::PATCH,
+                uri.clone(),
+                Some(json!({ "model": refused })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {raw}");
+        }
+        // A served model still pins, so the veto is about the endpoint's list.
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::PATCH,
+            uri,
+            Some(json!({ "model": "openai-compatible/qwen3.8:27b-nvfp4" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let pinned = state.runtime.session_detail(session_id).unwrap();
+        assert_eq!(pinned.model, "qwen3.8:27b-nvfp4");
+        assert_eq!(pinned.provider, "openai-compatible");
     }
 
     // --- OCEAN-304: turn-intake backpressure ---------------------------------
