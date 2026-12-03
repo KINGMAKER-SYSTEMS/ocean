@@ -81,7 +81,12 @@ that component-relative path for daemon startup.
 ```
 
 `run-surface.sh` requires `OCEAN_SURFACE_USER` and `OCEAN_SURFACE_PASS` for its
-default LAN/tailnet bind. For trusted localhost diagnostics only, bind
+default LAN/tailnet bind. `finish.sh` validates the same defaulted,
+whitespace-stripped credential copies before building; unset, empty, partial or
+whitespace-only credentials fail with the existing preflight message. Original
+credential values remain unchanged for launch. Its executable fixtures preserve
+`HOME` and use disposable command/launcher shims; verify with
+`node scripts/surface-scripts.test.mjs`. For trusted localhost diagnostics only, bind
 `127.0.0.1` and set `OCEAN_SURFACE_AUTH=off`. Direct `cargo tauri dev` does not
 rebuild `dist/`; use `run-tauri.sh` whenever freshness matters.
 
