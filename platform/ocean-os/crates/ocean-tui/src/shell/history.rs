@@ -31,7 +31,13 @@ impl PromptHistory {
     /// Any error (missing dir/file, unreadable, malformed lines) degrades to an
     /// empty-but-writable history rather than failing.
     pub(crate) fn load() -> Self {
-        let path = history_path();
+        Self::load_from(history_path())
+    }
+
+    /// Load history from an explicit file, or keep it in-memory only when
+    /// `path` is `None`. Shared by [`Self::load`] and tests that must not
+    /// touch the process environment.
+    fn load_from(path: Option<PathBuf>) -> Self {
         let entries = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -123,13 +129,24 @@ impl PromptHistory {
 /// → `~/.config/ocean-rs`, file `tui_history`. `None` when none resolve (rare —
 /// no `$HOME`), in which case history stays in-memory only.
 fn history_path() -> Option<PathBuf> {
-    let dir = if let Some(p) = std::env::var_os("OCEAN_CONFIG_DIR") {
+    history_path_with(
+        std::env::var_os("OCEAN_CONFIG_DIR").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn history_path_with(
+    ocean: Option<&std::ffi::OsStr>,
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let dir = if let Some(p) = ocean {
         PathBuf::from(p)
-    } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    } else if let Some(xdg) = xdg {
         PathBuf::from(xdg).join("ocean-rs")
     } else {
-        let home = std::env::var_os("HOME")?;
-        PathBuf::from(home).join(".config").join("ocean-rs")
+        PathBuf::from(home?).join(".config").join("ocean-rs")
     };
     Some(dir.join("tui_history"))
 }
@@ -196,23 +213,58 @@ mod tests {
     }
 
     #[test]
+    fn path_follows_ocean_config_dir_then_xdg_then_home() {
+        use std::ffi::OsStr;
+        let history = |dir: &str| Some(PathBuf::from(dir).join("tui_history"));
+        assert_eq!(
+            history_path_with(
+                Some(OsStr::new("/fixture/ocean-profile")),
+                Some(OsStr::new("/fixture/xdg")),
+                Some(OsStr::new("/fixture/home"))
+            ),
+            history("/fixture/ocean-profile"),
+            "OCEAN_CONFIG_DIR wins over XDG and HOME"
+        );
+        assert_eq!(
+            history_path_with(
+                None,
+                Some(OsStr::new("/fixture/xdg")),
+                Some(OsStr::new("/fixture/home"))
+            ),
+            history("/fixture/xdg/ocean-rs"),
+            "XDG_CONFIG_HOME wins over HOME"
+        );
+        assert_eq!(
+            history_path_with(None, None, Some(OsStr::new("/fixture/home"))),
+            history("/fixture/home/.config/ocean-rs"),
+            "HOME keeps the historical default"
+        );
+        assert_eq!(
+            history_path_with(None, None, None),
+            None,
+            "no resolvable config dir leaves history in-memory only"
+        );
+    }
+
+    /// Round-trips a write and a reload through a temp profile directory. Only
+    /// the file path is injected; the process environment is left untouched, so
+    /// this never races the sibling tests that do mutate `OCEAN_CONFIG_DIR`.
+    #[test]
     fn roundtrips_through_a_temp_file() {
-        // Point OCEAN_CONFIG_DIR at a temp dir; write, reload, assert.
         let tmp = std::env::temp_dir().join(format!("ocean-tui-hist-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("OCEAN_CONFIG_DIR", &tmp);
+        let path = Some(tmp.join("tui_history"));
         {
-            let mut h = PromptHistory::load();
+            let mut h = PromptHistory::load_from(path.clone());
             assert!(h.is_empty());
             h.push("line one");
             h.push("multi\nline\nprompt");
         }
         {
-            let h = PromptHistory::load();
+            let h = PromptHistory::load_from(path);
             assert_eq!(h.len(), 2);
             assert_eq!(h.get(0), Some("line one"));
             assert_eq!(h.get(1), Some("multi\nline\nprompt"));
         }
-        std::env::remove_var("OCEAN_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

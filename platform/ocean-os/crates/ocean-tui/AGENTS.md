@@ -69,6 +69,17 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   path. `CLIENT_TAGS` mirrors every flag `ocean-agent`'s `surface_flag` emits
   (including `TAURI` for desktop-app turns); add a tag there when the taxonomy
   grows, or rail titles and resumed history leak the raw tag.
+- Config-dir environment tests in this crate never mutate process environment
+  variables from more than one module. The two `shell/sessions.rs` tests that
+  set `OCEAN_CONFIG_DIR`/`XDG_CONFIG_HOME`/`HOME`/`USERPROFILE` share one
+  in-module mutex and restore each prior value on drop; every other test
+  injects values instead (`shell/history.rs` passes overrides to
+  `history_path_with` and builds `PromptHistory` with an explicit path). Do
+  not add a second module's `set_var` on these variables — the default
+  multi-threaded runner would let it race the locked tests. HOME fixtures must
+  be native absolute paths (`std::env::temp_dir()`), because on Windows the
+  shared resolver rejects a rooted-but-not-absolute HOME in favour of
+  `USERPROFILE`, and pin `USERPROFILE` explicitly.
 - Preserve the Kairav Mittal / `aclfe/inertia` attribution and audited donor revision in `src/shell/spatial.rs`; the project-graph implementation reuses its 3D camera/projection mathematics under the elected MIT terms.
 - `/providers` keeps Kimi's two credential products distinct: `kimi-coding`
   configures the K3 coding-plan key (`KIMI_CODING_API_KEY` /

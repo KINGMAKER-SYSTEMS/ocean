@@ -611,8 +611,10 @@ mod tests {
     }
 
     /// Serializes the process-env tests below: they mutate `OCEAN_CONFIG_DIR`,
-    /// `XDG_CONFIG_HOME` and `HOME`, which the default multi-threaded runner
-    /// would otherwise let race each other.
+    /// `XDG_CONFIG_HOME`, `HOME` and `USERPROFILE`, which the default
+    /// multi-threaded runner would otherwise let race each other. These are the
+    /// only tests in this binary that write those variables; the history
+    /// round-trip test injects its path instead of setting `OCEAN_CONFIG_DIR`.
     fn config_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -654,36 +656,63 @@ mod tests {
     fn sessions_dir_follows_the_daemon_config_dir_resolution() {
         let _lock = config_env_lock();
 
+        // Native absolute paths: on Windows the resolver accepts only a
+        // `Path::is_absolute()` HOME (drive prefix + root), so a rooted
+        // `/fixture/home` literal would be skipped there in favour of
+        // `USERPROFILE`. `std::env::temp_dir()` is absolute on every platform.
+        let fixture = std::env::temp_dir().join(format!(
+            "ocean-tui-config-fixture-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let text = |tail: &str| fixture.join(tail).to_string_lossy().into_owned();
+        let profile = text("ocean-profile");
+        let xdg = text("xdg");
+        let home = text("home");
+        let other_profile = text("other-profile");
+
         let _env = set_env(&[
-            ("OCEAN_CONFIG_DIR", Some("/fixture/ocean-profile")),
-            ("XDG_CONFIG_HOME", Some("/fixture/xdg")),
-            ("HOME", Some("/fixture/home")),
+            ("OCEAN_CONFIG_DIR", Some(&profile)),
+            ("XDG_CONFIG_HOME", Some(&xdg)),
+            ("HOME", Some(&home)),
+            ("USERPROFILE", Some(&other_profile)),
         ]);
         assert_eq!(
             sessions_dir(),
-            PathBuf::from("/fixture/ocean-profile/sessions"),
+            PathBuf::from(&profile).join("sessions"),
             "OCEAN_CONFIG_DIR wins over XDG and HOME"
         );
 
         let _env = set_env(&[
             ("OCEAN_CONFIG_DIR", None),
-            ("XDG_CONFIG_HOME", Some("/fixture/xdg")),
-            ("HOME", Some("/fixture/home")),
+            ("XDG_CONFIG_HOME", Some(&xdg)),
+            ("HOME", Some(&home)),
+            ("USERPROFILE", Some(&other_profile)),
         ]);
         assert_eq!(
             sessions_dir(),
-            PathBuf::from("/fixture/xdg/ocean-rs/sessions"),
+            PathBuf::from(&xdg).join("ocean-rs").join("sessions"),
             "XDG_CONFIG_HOME wins over HOME"
         );
 
+        // USERPROFILE is pinned to a different absolute directory rather than
+        // left inherited: an absolute HOME keeps the historical default on
+        // every platform instead of the runner's real profile deciding the path.
         let _env = set_env(&[
             ("OCEAN_CONFIG_DIR", None),
             ("XDG_CONFIG_HOME", None),
-            ("HOME", Some("/fixture/home")),
+            ("HOME", Some(&home)),
+            ("USERPROFILE", Some(&other_profile)),
         ]);
         assert_eq!(
             sessions_dir(),
-            PathBuf::from("/fixture/home/.config/ocean-rs/sessions"),
+            PathBuf::from(&home)
+                .join(".config")
+                .join("ocean-rs")
+                .join("sessions"),
             "HOME keeps the historical default"
         );
 
@@ -696,6 +725,34 @@ mod tests {
             ("USERPROFILE", None),
         ]);
         assert_eq!(sessions_dir(), PathBuf::from(".ocean-rs/sessions"));
+    }
+
+    /// Windows only: the resolver refuses a HOME that is rooted but not
+    /// absolute (`Path::is_absolute()` needs a drive prefix), so such a HOME
+    /// yields to `USERPROFILE` rather than being selected.
+    #[cfg(windows)]
+    #[test]
+    fn windows_sessions_dir_falls_back_to_userprofile_without_an_absolute_home() {
+        let _lock = config_env_lock();
+
+        let profile = std::env::temp_dir()
+            .join("ocean-tui-config-windows-profile")
+            .to_string_lossy()
+            .into_owned();
+        let _env = set_env(&[
+            ("OCEAN_CONFIG_DIR", None),
+            ("XDG_CONFIG_HOME", None),
+            ("HOME", Some("/fixture/home")),
+            ("USERPROFILE", Some(&profile)),
+        ]);
+        assert_eq!(
+            sessions_dir(),
+            PathBuf::from(&profile)
+                .join(".config")
+                .join("ocean-rs")
+                .join("sessions"),
+            "a rooted-but-not-absolute HOME yields to USERPROFILE"
+        );
     }
 
     /// End to end through the public entry points: a session the daemon wrote
