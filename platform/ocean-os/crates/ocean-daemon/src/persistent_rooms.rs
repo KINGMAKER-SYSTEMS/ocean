@@ -3629,7 +3629,7 @@ fn authorized_room_transcript_context(
 
 /// The transcript row that convened a turn, or [`SCHEDULED_TURN_SEQ`] when a
 /// scheduled tick woke the agent with no row to reply to (#502).
-const SCHEDULED_TURN_SEQ: u64 = 0;
+pub(super) const SCHEDULED_TURN_SEQ: u64 = 0;
 
 fn build_room_prompt(
     room: &RoomKey,
@@ -3689,9 +3689,9 @@ or that you were mentioned."
 /// `room_post_message` refuses to evaluate triggers on agent-authored messages,
 /// so a reply can never re-convene anyone.
 #[derive(Debug, Clone)]
-struct RoomTurnFootprint {
-    payload: serde_json::Value,
-    audit_line: Option<String>,
+pub(super) struct RoomTurnFootprint {
+    pub(super) payload: serde_json::Value,
+    pub(super) audit_line: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3703,7 +3703,7 @@ pub(super) struct QueuedRoomAgentTurn {
 }
 
 #[derive(Debug)]
-enum RoomTurnStartError {
+pub(super) enum RoomTurnStartError {
     Authority(ApiError),
     WorkspaceUnavailable,
     RoomHistoryUnavailable,
@@ -3711,7 +3711,7 @@ enum RoomTurnStartError {
 }
 
 impl RoomTurnStartError {
-    fn code(&self) -> &'static str {
+    pub(super) fn code(&self) -> &'static str {
         match self {
             Self::Authority(error) => error.code(),
             Self::WorkspaceUnavailable => "workspace_unavailable",
@@ -3875,7 +3875,7 @@ async fn watch_room_request(
 /// and the reply attach to no thread, and the reply lands as a new top-level
 /// post (#502).
 #[allow(clippy::too_many_arguments)]
-async fn spawn_room_agent_turn(
+pub(super) async fn spawn_room_agent_turn(
     state: AppState,
     admission: RoomAgentAdmission,
     turn_permit: tokio::sync::OwnedSemaphorePermit,
@@ -5367,8 +5367,61 @@ pub(super) async fn room_agent_run_permission(
 
 /// Longest per-room instructions overlay (characters).
 const ROOM_AGENT_INSTRUCTIONS_CHARS: usize = 4000;
+/// Queue one scheduled wake (#501/#502) exactly as a mention queues a turn:
+/// same admission, same footprint contract, so a schedule only adds one more
+/// way for an agent's owner to ask it to speak and can never widen what the
+/// agent may do. The scheduler (`room_agent_schedule.rs`) owns *when*;
+/// everything about *how* the turn starts stays in [`spawn_room_agent_turn`].
+///
+/// Nobody posted anything, so there is no row to reply to and no thread: the
+/// turn runs with [`SCHEDULED_TURN_SEQ`], its prompt says it was woken by its
+/// schedule, and its single output lands as a NEW top-level post bounded by the
+/// binding's daily cap. Agent-authored posts never wake other agents, so a
+/// scheduled report cannot start a loop.
+///
+/// Returns the refusal code when the turn never reached the request registry,
+/// so the scheduler retries the wake on a later pass rather than consuming it.
+pub(super) async fn spawn_scheduled_room_agent_turn(
+    state: &AppState,
+    room: &RoomKey,
+    agent_member_id: &str,
+    every_minutes: u32,
+    admission: RoomAgentAdmission,
+    turn_permit: tokio::sync::OwnedSemaphorePermit,
+    agent: RoomParticipant,
+) -> Result<(), &'static str> {
+    spawn_room_agent_turn(
+        state.clone(),
+        admission,
+        turn_permit,
+        agent,
+        SCHEDULED_TURN_SEQ,
+        None,
+        Uuid::new_v4(),
+        None,
+        Some(RoomTurnFootprint {
+            payload: json!({
+                "room": room.as_str(),
+                "target": agent_member_id,
+                "reason": format!("on_schedule: every {every_minutes} minutes"),
+            }),
+            audit_line: Some(format!(
+                "scheduled wake: {agent_member_id} (every {every_minutes} minutes)"
+            )),
+        }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.code())
+}
+
 /// Longest model alias (characters).
 const ROOM_AGENT_MODEL_CHARS: usize = 128;
+/// Shortest and longest cadence, in minutes: one minute to one week. A
+/// cadence the daemon will not honor is refused, never clamped.
+pub(super) const SCHEDULE_EVERY_MINUTES_RANGE: (u32, u32) = (1, 10_080);
+/// Most scheduled top-level posts one agent may have in a UTC day.
+pub(super) const SCHEDULE_DAILY_CAP_RANGE: (u32, u32) = (1, 1_440);
 
 /// Trim, drop empties, and bound a settings body.
 fn normalize_agent_settings(mut s: RoomAgentSettings) -> Result<RoomAgentSettings, &'static str> {
@@ -5390,7 +5443,25 @@ fn normalize_agent_settings(mut s: RoomAgentSettings) -> Result<RoomAgentSetting
             return Err("invalid_model");
         }
     }
+    if let Some(schedule) = &s.schedule {
+        validate_agent_schedule(schedule)?;
+    }
     Ok(s)
+}
+
+/// Validate the schedule an owner asked for (issue #501/#502). Bounds are
+/// refused, never clamped: a stored schedule is one the daemon will honor, and
+/// a cap of `0` would mean an agent that wakes and can never post.
+pub(super) fn validate_agent_schedule(schedule: &RoomAgentSchedule) -> Result<(), &'static str> {
+    let (min, max) = SCHEDULE_EVERY_MINUTES_RANGE;
+    if schedule.every_minutes < min || schedule.every_minutes > max {
+        return Err("invalid_schedule_every_minutes");
+    }
+    let (min, max) = SCHEDULE_DAILY_CAP_RANGE;
+    if schedule.daily_cap < min || schedule.daily_cap > max {
+        return Err("invalid_schedule_daily_cap");
+    }
+    Ok(())
 }
 
 /// The room's agent participant `agent_id`, or a typed error response.

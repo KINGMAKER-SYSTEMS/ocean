@@ -90,9 +90,9 @@ use std::{path::Path, time::Duration};
 use chrono::{DateTime, Utc};
 use ocean_core::{
     bounded_prose, FederatedMessageMeta, FederatedRoomMemberProjection, OutboxItemState, Room,
-    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentRunState, RoomAgentSettings,
-    RoomArtifact, RoomArtifactKind, RoomArtifactState, RoomAttachment, RoomKey, RoomMessage,
-    RoomMessageKind, RoomOutboxItem, RoomParticipant, RoomParticipantKind, RoomPrefs,
+    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentRunState, RoomAgentSchedule,
+    RoomAgentSettings, RoomArtifact, RoomArtifactKind, RoomArtifactState, RoomAttachment, RoomKey,
+    RoomMessage, RoomMessageKind, RoomOutboxItem, RoomParticipant, RoomParticipantKind, RoomPrefs,
     RoomReadCursorProjection, RoomReadCursorUpdateRequest, RoomTriggerPolicy,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -1173,6 +1173,31 @@ pub struct AuthorizeAgentInput {
     pub request_digest: String,
 }
 
+/// The durable scheduler position of one scheduled room agent (#501): when
+/// its next wake is due and how many wakes it has already had today.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomAgentScheduleState {
+    pub next_due_at: DateTime<Utc>,
+    /// UTC calendar day `fired_today` counts wakes for, `YYYY-MM-DD`.
+    pub day: String,
+    /// Wakes already fired on `day`.
+    pub fired_today: u64,
+}
+
+/// One live scheduled binding the store enumerates for the daemon scheduler
+/// (#501): an `active` binding in an open local room whose per-room settings
+/// carry a schedule, with its durable position when a wake was ever planned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledRoomAgent {
+    pub room_id: RoomKey,
+    pub agent_member_id: String,
+    /// Generation of the active binding at read time.
+    pub generation: u64,
+    /// The schedule as stored in `room_agent_settings`.
+    pub schedule: RoomAgentSchedule,
+    pub state: Option<RoomAgentScheduleState>,
+}
+
 /// One replay-safe room-agent status decision.
 ///
 /// The caller owns canonical request hashing. The store persists and compares
@@ -2169,6 +2194,19 @@ impl SqliteRoomStore {
                 agent_id TEXT NOT NULL,
                 body     TEXT NOT NULL,        -- JSON RoomAgentSettings
                 PRIMARY KEY (room_id, agent_id)
+            );
+
+            -- Scheduler bookkeeping for one bound room agent's schedule (#501):
+            -- when its next wake is due and how many wakes it has had today.
+            -- The schedule itself lives in room_agent_settings; a row here
+            -- without one is inert and never wakes anything.
+            CREATE TABLE IF NOT EXISTS room_agent_schedule_state (
+                room_id         TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                agent_member_id TEXT NOT NULL,
+                next_due_at     TEXT NOT NULL,      -- RFC3339 UTC
+                day             TEXT NOT NULL,      -- YYYY-MM-DD UTC the count is for
+                fired_today     TEXT NOT NULL,      -- canonical decimal u64
+                PRIMARY KEY (room_id, agent_member_id)
             );
 
             -- Per-room owner preferences (team-platform P6). Local only.
@@ -6440,6 +6478,9 @@ impl SqliteRoomStore {
     }
 
     /// Replace one agent's per-room settings. Empty settings delete the row.
+    /// Removing the schedule also clears its durable scheduler position, so a
+    /// schedule saved again later starts from a full cadence rather than
+    /// inheriting the old one's count (#501).
     pub fn put_room_agent_settings(
         &mut self,
         key: &RoomKey,
@@ -6448,6 +6489,9 @@ impl SqliteRoomStore {
     ) -> Result<()> {
         if !self.room_exists(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+        if settings.schedule.is_none() {
+            self.clear_room_agent_schedule_state(key, agent_id)?;
         }
         if *settings == RoomAgentSettings::default() {
             self.conn.execute(
@@ -6462,6 +6506,138 @@ impl SqliteRoomStore {
             "INSERT INTO room_agent_settings (room_id, agent_id, body) VALUES (?1, ?2, ?3)
              ON CONFLICT (room_id, agent_id) DO UPDATE SET body = excluded.body",
             params![key.as_str(), agent_id, body],
+        )?;
+        Ok(())
+    }
+
+    /// Every `active` binding in an open room whose per-room settings carry a
+    /// schedule, with its durable scheduler position (#501). A suspended,
+    /// stale or revoked binding has nothing to schedule from the moment it
+    /// changes, and a settings row without a schedule is never returned.
+    pub fn scheduled_room_agents(&self) -> Result<Vec<ScheduledRoomAgent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.room_id, b.agent_member_id, b.generation, s.body,
+                    x.next_due_at, x.day, x.fired_today
+               FROM room_agent_bindings b
+               JOIN rooms r ON r.id = b.room_id AND r.closed_at IS NULL
+               JOIN room_agent_settings s
+                 ON s.room_id = b.room_id AND s.agent_id = b.agent_member_id
+               LEFT JOIN room_agent_schedule_state x
+                 ON x.room_id = b.room_id AND x.agent_member_id = b.agent_member_id
+              WHERE b.status = 'active'
+              ORDER BY b.room_id, b.agent_member_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (room_id, agent_member_id, generation, body, next_due_at, day, fired) = row?;
+            let settings: RoomAgentSettings = serde_json::from_str(&body)
+                .map_err(|e| RoomStoreError::Encode(format!("agent settings: {e}")))?;
+            let Some(schedule) = settings.schedule else {
+                continue;
+            };
+            let state = match (next_due_at, day, fired) {
+                (Some(next_due_at), Some(day), Some(fired)) => Some(RoomAgentScheduleState {
+                    next_due_at: parse_ts(&next_due_at)?,
+                    day,
+                    fired_today: parse_canonical_u64_text(&fired)?,
+                }),
+                _ => None,
+            };
+            out.push(ScheduledRoomAgent {
+                room_id: RoomKey::new(room_id),
+                agent_member_id,
+                generation: parse_canonical_u64_text(&generation)?,
+                schedule,
+                state,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Plan or advance one scheduled agent's durable position (#501).
+    ///
+    /// One IMMEDIATE transaction so a wake and its bookkeeping commit together
+    /// or not at all. `expected_generation` pins the binding the caller read:
+    /// if the binding was re-authorized, suspended or revoked in between, the
+    /// write is refused and no wake is planned for stale authority. `None` is
+    /// that refusal.
+    pub fn put_room_agent_schedule_state(
+        &mut self,
+        room: &RoomKey,
+        agent_member_id: &str,
+        expected_generation: u64,
+        next_due_at: DateTime<Utc>,
+        day: &str,
+        fired_today: u64,
+    ) -> Result<Option<RoomAgentScheduleState>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_exists_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_agent_bindings b
+                 JOIN rooms r ON r.id = b.room_id AND r.closed_at IS NULL
+              WHERE b.room_id = ?1 AND b.agent_member_id = ?2
+                AND b.status = 'active' AND b.generation = ?3)",
+            params![
+                room.as_str(),
+                agent_member_id,
+                write_u64_text(expected_generation)
+            ],
+            |row| row.get(0),
+        )?;
+        if !live {
+            return Ok(None);
+        }
+        let state = RoomAgentScheduleState {
+            next_due_at,
+            day: day.to_string(),
+            fired_today,
+        };
+        tx.execute(
+            "INSERT INTO room_agent_schedule_state
+                 (room_id, agent_member_id, next_due_at, day, fired_today)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(room_id, agent_member_id) DO UPDATE SET
+                 next_due_at = excluded.next_due_at,
+                 day         = excluded.day,
+                 fired_today = excluded.fired_today",
+            params![
+                room.as_str(),
+                agent_member_id,
+                fmt_ts(next_due_at),
+                day,
+                write_u64_text(fired_today),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(state))
+    }
+
+    /// Forget one scheduled agent's durable position (#501): its next schedule
+    /// starts again from a full cadence.
+    pub fn clear_room_agent_schedule_state(
+        &mut self,
+        room: &RoomKey,
+        agent_member_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM room_agent_schedule_state
+              WHERE room_id = ?1 AND agent_member_id = ?2",
+            params![room.as_str(), agent_member_id],
         )?;
         Ok(())
     }
@@ -16157,6 +16333,146 @@ mod tests {
         assert!(s
             .room_agent_settings(&RoomKey::new("nope"), "helper")
             .is_err());
+    }
+
+    fn schedule(every_minutes: u32, daily_cap: u32) -> Option<ocean_core::RoomAgentSchedule> {
+        Some(ocean_core::RoomAgentSchedule {
+            every_minutes,
+            daily_cap,
+        })
+    }
+
+    fn settings_with(schedule: Option<ocean_core::RoomAgentSchedule>) -> RoomAgentSettings {
+        RoomAgentSettings {
+            instructions: Some("Report briefly.".into()),
+            model: None,
+            schedule,
+        }
+    }
+
+    #[test]
+    fn scheduled_room_agents_lists_only_active_scheduled_bindings_in_open_rooms() {
+        let (mut s, key) = room_with_agent("agent-1");
+        // A second agent, bound and given a schedule, plus one with settings
+        // but no schedule, and one with a schedule in a closed room.
+        s.add_participant(
+            &key,
+            RoomParticipant {
+                id: "agent-2".into(),
+                kind: RoomParticipantKind::Agent,
+                display_name: "Agent Two".into(),
+            },
+            now(),
+        )
+        .unwrap();
+        s.authorize_room_agent(&key, auth_input("agent-2", "dec-2", "digest-2"), now())
+            .unwrap();
+        assert!(
+            s.scheduled_room_agents().unwrap().is_empty(),
+            "no schedule, nothing to schedule"
+        );
+        s.put_room_agent_settings(&key, "agent-1", &settings_with(schedule(60, 4)))
+            .unwrap();
+        s.put_room_agent_settings(
+            &key,
+            "agent-2",
+            &RoomAgentSettings {
+                instructions: Some("No schedule.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let listed = s.scheduled_room_agents().unwrap();
+        assert_eq!(
+            listed.len(),
+            1,
+            "only the binding with a schedule is listed"
+        );
+        assert_eq!(listed[0].agent_member_id, "agent-1");
+        assert_eq!(listed[0].room_id, key);
+        assert_eq!(listed[0].generation, 1);
+        assert_eq!(listed[0].schedule, schedule(60, 4).unwrap());
+        assert_eq!(listed[0].state, None, "no position until a wake is planned");
+
+        // A closed room never wakes, and a suspended binding has nothing to
+        // schedule from the moment it changes.
+        let (mut closed, closed_key) = room_with_agent("agent-9");
+        closed
+            .put_room_agent_settings(&closed_key, "agent-9", &settings_with(schedule(60, 4)))
+            .unwrap();
+        closed
+            .close_with_marker(&closed_key, RoomCloser::Operator("operator"), now())
+            .unwrap();
+        let listed = closed.scheduled_room_agents().unwrap();
+        assert!(listed.is_empty(), "a closed room is not scheduled");
+
+        s.set_room_agent_binding_status(
+            &key,
+            "agent-1",
+            status_input(
+                AgentBindingStatus::Suspended,
+                "suspend-1",
+                "digest-suspend-1",
+            ),
+            now(),
+        )
+        .unwrap();
+        assert!(s.scheduled_room_agents().unwrap().is_empty());
+    }
+
+    #[test]
+    fn schedule_position_round_trips_and_is_cleared_with_the_schedule() {
+        let (mut s, key) = room_with_agent("agent-1");
+        let due = now() + chrono::Duration::minutes(60);
+        // A position pins the binding generation it was planned for.
+        let planned = s
+            .put_room_agent_schedule_state(&key, "agent-1", 1, due, "2032-01-15", 3)
+            .unwrap()
+            .expect("the active generation is accepted");
+        assert_eq!(planned.next_due_at, due);
+        assert_eq!(planned.day, "2032-01-15");
+        assert_eq!(planned.fired_today, 3);
+        let listed = s.scheduled_room_agents().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state.as_ref().map(|p| p.fired_today), Some(3));
+        assert_eq!(listed[0].state.as_ref().map(|p| p.next_due_at), Some(due));
+        assert_eq!(
+            listed[0].state.as_ref().map(|p| p.day.as_str()),
+            Some("2032-01-15")
+        );
+        // A stale generation is refused and writes nothing.
+        assert!(s
+            .put_room_agent_schedule_state(&key, "agent-1", 7, due, "2032-01-15", 9)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            s.scheduled_room_agents().unwrap()[0]
+                .state
+                .as_ref()
+                .map(|p| p.fired_today),
+            Some(3)
+        );
+        // Saving settings without a schedule drops the position with it.
+        s.put_room_agent_settings(
+            &key,
+            "agent-1",
+            &RoomAgentSettings {
+                instructions: Some("No schedule.".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(s.scheduled_room_agents().unwrap().is_empty());
+        // An explicit clear forgets the position.
+        s.put_room_agent_settings(&key, "agent-1", &settings_with(schedule(30, 2)))
+            .unwrap();
+        s.put_room_agent_schedule_state(&key, "agent-1", 1, due, "2032-01-15", 1)
+            .unwrap()
+            .unwrap();
+        s.clear_room_agent_schedule_state(&key, "agent-1").unwrap();
+        let listed = s.scheduled_room_agents().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, None);
     }
 
     fn post(s: &mut SqliteRoomStore, key: &RoomKey, author: &str, body: &str) -> u64 {
