@@ -31,13 +31,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use ocean_core::{RoomKey, RoomParticipantKind};
+use ocean_core::RoomParticipantKind;
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
 
-use crate::persistent_rooms::{
-    append_authorized_room_agent_reply, append_room_message, publish_room_wake, with_rooms,
-};
+use crate::persistent_rooms::{append_authorized_room_agent_reply, publish_room_wake, with_rooms};
 use crate::room_agent_authority::{self, RoomAgentAdmission};
 use crate::room_agent_runs::RunTracker;
 use crate::AppState;
@@ -150,7 +148,8 @@ fn granted_device_capabilities_on(
         live.effective_capabilities()
             .into_iter()
             .filter(|capability| {
-                capability == COMFYUI_RESTART_CAPABILITY || capability == RAIL_KILL_SWITCH_CAPABILITY
+                capability == COMFYUI_RESTART_CAPABILITY
+                    || capability == RAIL_KILL_SWITCH_CAPABILITY
             })
             .collect(),
     )
@@ -269,7 +268,9 @@ enum DeviceBudget {
     /// Cleared; nothing reserved yet (reserved only once the action runs).
     Ok,
     OverCap,
-    CoolingDown { secs: u64 },
+    CoolingDown {
+        secs: u64,
+    },
 }
 
 /// Check this binding's daily cap and cooldown for one capability. Read-only:
@@ -308,10 +309,7 @@ fn record_device_action(binding: &RoomTurnBinding, capability: &str) {
         *counts.entry((key.0, key.1, key.2, day)).or_insert(0) += 1;
     }
     if let Ok(mut last) = DEVICE_LAST_ACTION.lock() {
-        last.insert(
-            device_budget_key(binding, capability),
-            Instant::now(),
-        );
+        last.insert(device_budget_key(binding, capability), Instant::now());
     }
 }
 
@@ -334,7 +332,10 @@ fn append_jsonl(path: &std::path::Path, line: &Value) -> Result<(), std::io::Err
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     file.write_all(format!("{line}\n").as_bytes())
 }
 
@@ -384,11 +385,6 @@ pub(crate) fn hq_pause_body(reason: &str, room: &str, seq: u64) -> String {
     format!("{HQ_PAUSE_PREFIX}{reason} ({room}#{seq})\n")
 }
 
-/// Whether a stop file's first line is HQ's own.
-pub(crate) fn is_hq_pause(first_line: &str) -> bool {
-    first_line.starts_with(HQ_PAUSE_PREFIX)
-}
-
 /// The one fixed `ssh` invocation a device action makes. Resolved through
 /// `PATH` (never a shell), with the remote command a constant and the only
 /// variable part the stop-file body, which is written over stdin so no
@@ -429,9 +425,10 @@ async fn ssh_to(
         Err(_) => return Err(DeviceRunError::Unreachable("ssh timed out".into())),
     };
     if !output.status.success() {
-        let stderr: String = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(400)])
-            .trim()
-            .to_string();
+        let stderr: String =
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(400)])
+                .trim()
+                .to_string();
         return Err(DeviceRunError::Remote(format!(
             "exit {}{}",
             output.status.code().unwrap_or(-1),
@@ -442,7 +439,8 @@ async fn ssh_to(
             }
         )));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(MAX_DEVICE_OUTPUT_BYTES)]);
+    let stdout =
+        String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(MAX_DEVICE_OUTPUT_BYTES)]);
     Ok(stdout.trim().to_string())
 }
 
@@ -462,16 +460,28 @@ impl std::fmt::Display for DeviceRunError {
     }
 }
 
-/// Run the fixed queue probe and report whether a render is running.
+/// Run the fixed queue probe and report whether a render is running. A `Remote`
+/// error means the Studio answered but ComfyUI's API did not (down, starting,
+/// or not JSON) — the state a restart is for; `Unreachable` means the Studio
+/// itself could not be reached, which a restart cannot fix.
 async fn comfyui_running() -> Result<bool, DeviceRunError> {
     let raw = ssh_to(STUDIO_HOST, COMFYUI_QUEUE_COMMAND, None).await?;
-    let queue: Value = serde_json::from_str(&raw).map_err(|_| {
-        DeviceRunError::Remote("the queue answer was not JSON".into())
-    })?;
+    let queue: Value = serde_json::from_str(&raw)
+        .map_err(|_| DeviceRunError::Remote("the queue answer was not JSON".into()))?;
     Ok(queue
         .get("queue_running")
         .and_then(Value::as_array)
         .is_some_and(|running| !running.is_empty()))
+}
+
+/// The pre-check's answer: a render is running, nothing is, or ComfyUI's API
+/// cannot be asked at all.
+#[derive(Debug)]
+enum QueueCheck {
+    Running,
+    Idle,
+    /// The Studio is reachable but its ComfyUI API is not answering.
+    ApiDown,
 }
 
 /// Poll ComfyUI's `/system_stats` on the Studio until it answers or the
@@ -501,6 +511,11 @@ async fn rail_pause_state() -> Result<RailPauseState, DeviceRunError> {
         p = RAIL_PAUSE_PATH
     );
     let raw = ssh_to(RAIL_HOST, &probe, None).await?;
+    // The sentinel is the one successful answer that means "no stop file";
+    // anything else present but unreadable still reads as a stop (fail-safe).
+    if raw.trim() == "__ABSENT__" {
+        return Ok(RailPauseState::Absent);
+    }
     Ok(read_pause_text(&raw).unwrap_or(RailPauseState::Present {
         first_line: "(unreadable)".to_string(),
     }))
@@ -571,12 +586,24 @@ struct DeviceActionRecord<'a> {
     after: &'a str,
     outcome: &'a str,
     code: &'a str,
+    /// Free text that may hold remote stderr. It goes to the append-only
+    /// device action log only — never into durable room history
+    /// (daemon contract: room failure logs carry fixed codes and
+    /// correlation ids only).
     detail: &'a str,
-    thread_root: u64,
 }
 
 impl DeviceActionRecord<'_> {
+    /// The full record, for the append-only device action log.
     fn body(&self) -> Value {
+        let mut line = self.room_body();
+        line["detail"] = json!(self.detail);
+        line
+    }
+
+    /// The room-history row: fixed identifiers and codes only. No reason text,
+    /// no detail, no before/after free text beyond the state word.
+    fn room_body(&self) -> Value {
         json!({
             "type": "room.device.action",
             "room_id": self.room,
@@ -586,21 +613,19 @@ impl DeviceActionRecord<'_> {
             "capability": self.capability,
             "outcome": self.outcome,
             "reason_code": self.code,
-            "reason": self.reason,
-            "before": self.before,
-            "after": self.after,
-            "detail": self.detail,
         })
     }
 }
 
-/// Write one attempt to room history and the append-only device action log.
-/// The room line is threaded under the run's root so it sits with the ask.
+/// Write one attempt to the append-only device action log and to room history.
+/// The room line is threaded under the run's root so it sits with the ask, and
+/// carries only fixed codes plus correlation ids: anything a device said stays
+/// in the device action log.
 fn log_device_action(binding: &RoomTurnBinding, record: &DeviceActionRecord<'_>) {
-    let body = record.body();
     // The append-only log first: it must hold every attempt, allowed or
-    // refused, even when the room write fails.
-    let mut line = body.clone();
+    // refused, even when the room write fails. It is the one place the full
+    // record (reason, before/after, device detail) is kept.
+    let mut line = record.body();
     line["at"] = json!(chrono::Utc::now().to_rfc3339());
     line["requested_by"] = json!(binding.admission.operator_principal_id);
     if let Err(error) = append_jsonl(&device_action_log_path(), &line) {
@@ -611,6 +636,7 @@ fn log_device_action(binding: &RoomTurnBinding, record: &DeviceActionRecord<'_>)
             "device action log append failed"
         );
     }
+    let room_body = record.room_body().to_string();
     let message = with_rooms(&binding.state, |store| {
         store
             .append_message_threaded(
@@ -618,7 +644,7 @@ fn log_device_action(binding: &RoomTurnBinding, record: &DeviceActionRecord<'_>)
                 "system",
                 RoomParticipantKind::System,
                 ocean_core::RoomMessageKind::System,
-                &body.to_string(),
+                &room_body,
                 chrono::Utc::now(),
                 (binding.thread_root > 0).then_some(binding.thread_root),
                 None,
@@ -630,7 +656,7 @@ fn log_device_action(binding: &RoomTurnBinding, record: &DeviceActionRecord<'_>)
                     "system",
                     RoomParticipantKind::System,
                     ocean_core::RoomMessageKind::System,
-                    &body.to_string(),
+                    &room_body,
                     chrono::Utc::now(),
                 )
             })
@@ -697,7 +723,8 @@ impl AgentTool for StudioComfyuiRestartTool {
         let reason = match device_reason(&args) {
             Ok(reason) => reason,
             Err(error) => {
-                self.binding.log_refusal(capability, "reason_required", "", &error);
+                self.binding
+                    .log_refusal(capability, "reason_required", "", &error);
                 return Err(error);
             }
         };
@@ -729,26 +756,46 @@ impl StudioComfyuiRestartTool {
             }
         }
         // The pre-check: is a render running? Read before anything changes.
-        let running = match comfyui_running().await {
-            Ok(running) => running,
+        // An unreachable Studio is refused either way: a restart cannot fix
+        // the machine, and the budget is left unspent. A Studio that answers
+        // while ComfyUI's API does not is the recovery case: refused without
+        // `force`, since a render may be mid-flight unobserved, and allowed
+        // with it.
+        let check = match comfyui_running().await {
+            Ok(running) => {
+                if running {
+                    QueueCheck::Running
+                } else {
+                    QueueCheck::Idle
+                }
+            }
+            Err(DeviceRunError::Remote(_)) => QueueCheck::ApiDown,
             Err(error) => {
                 let refusal = DeviceRefusal::new(
                     "device_unreachable",
-                    format!("could not read ComfyUI's queue: {error}; nothing was restarted"),
+                    format!("could not reach the Studio to read ComfyUI's queue: {error}; nothing was restarted"),
                 );
                 self.binding
                     .log_refusal(capability, refusal.code, &before, &refusal.message);
                 return Err(refusal);
             }
         };
-        if running && !force {
-            let refusal = DeviceRefusal::new(
-                "render_running",
-                "ComfyUI is rendering right now; nothing was restarted. Pass force=true with the stuck job named in the reason if it must be interrupted.",
-            );
-            self.binding
-                .log_refusal(capability, refusal.code, &before, &refusal.message);
-            return Err(refusal);
+        if let QueueCheck::Running | QueueCheck::ApiDown = check {
+            if !force {
+                let refusal = match check {
+                    QueueCheck::ApiDown => DeviceRefusal::new(
+                        "queue_unavailable",
+                        "ComfyUI's queue could not be read on the Studio (its API is not answering); nothing was restarted. Pass force=true with what is wrong named in the reason to restart it anyway.",
+                    ),
+                    _ => DeviceRefusal::new(
+                        "render_running",
+                        "ComfyUI is rendering right now; nothing was restarted. Pass force=true with the stuck job named in the reason if it must be interrupted.",
+                    ),
+                };
+                self.binding
+                    .log_refusal(capability, refusal.code, &before, &refusal.message);
+                return Err(refusal);
+            }
         }
         // Allowed. Charge the budget, then run the fixed commands.
         record_device_action(&self.binding, capability);
@@ -759,6 +806,11 @@ impl StudioComfyuiRestartTool {
                 Err(error) => RestartOutcome::Failed(error.to_string()),
             },
             Err(error) => RestartOutcome::Failed(error.to_string()),
+        };
+        let queue_before = match check {
+            QueueCheck::Running => "rendering",
+            QueueCheck::Idle => "idle",
+            QueueCheck::ApiDown => "unavailable",
         };
         let (after, result) = match &outcome {
             RestartOutcome::Ready => ("answering".to_string(), format!("ComfyUI restarted and answering on the Studio ({reason}).")),
@@ -777,7 +829,7 @@ impl StudioComfyuiRestartTool {
             &after,
             code,
             &format!(
-                "running_before={running} forced={force}{}",
+                "queue_before={queue_before} forced={force}{}",
                 match &outcome {
                     RestartOutcome::Failed(error) => format!(" error={error}"),
                     _ => String::new(),
@@ -891,7 +943,8 @@ impl AgentTool for RailKillSwitchTool {
         let reason = match device_reason(&args) {
             Ok(reason) => reason,
             Err(error) => {
-                self.binding.log_refusal(capability, "reason_required", "", &error);
+                self.binding
+                    .log_refusal(capability, "reason_required", "", &error);
                 return Err(error);
             }
         };
@@ -1037,11 +1090,16 @@ impl RailKillSwitchTool {
         let matches = matches!(outcome, SwitchOutcome::Flipped)
             && matches!(
                 (state, &after),
-                (RailSwitch::On, RailPauseState::Present { .. }) | (RailSwitch::Off, RailPauseState::Absent)
+                (RailSwitch::On, RailPauseState::Present { .. })
+                    | (RailSwitch::Off, RailPauseState::Absent)
             );
         let (code, result) = if matches {
             (
-                if state == RailSwitch::On { "paused" } else { "resumed" },
+                if state == RailSwitch::On {
+                    "paused"
+                } else {
+                    "resumed"
+                },
                 if state == RailSwitch::On {
                     format!("Rail stop ON — posting paused ({reason}). It will stay paused until HQ or a human turns it off.")
                 } else {
@@ -1065,7 +1123,10 @@ impl RailKillSwitchTool {
             &before_text,
             &after_text,
             code,
-            &format!("requested={}", if state == RailSwitch::On { "on" } else { "off" }),
+            &format!(
+                "requested={}",
+                if state == RailSwitch::On { "on" } else { "off" }
+            ),
         );
         if matches {
             // The rail's ledger side-log, so rail reporting shows HQ's flip.
@@ -1098,7 +1159,9 @@ fn pause_text(state: &RailPauseState) -> String {
 }
 
 fn parent_of(path: &str) -> &str {
-    path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or(path)
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or(path)
 }
 
 fn file_name_of(path: &str) -> &str {
@@ -1107,13 +1170,7 @@ fn file_name_of(path: &str) -> &str {
 
 /// The room-turn methods shared by the two device tools.
 impl RoomTurnBinding {
-    fn log_refusal(
-        &self,
-        capability: &str,
-        code: &'static str,
-        before: &str,
-        message: &str,
-    ) {
+    fn log_refusal(&self, capability: &str, code: &'static str, before: &str, message: &str) {
         log_device_action(
             self,
             &DeviceActionRecord {
@@ -1128,7 +1185,6 @@ impl RoomTurnBinding {
                 outcome: "refused",
                 code,
                 detail: message,
-                thread_root: self.thread_root,
             },
         );
     }
@@ -1141,7 +1197,7 @@ impl RoomTurnBinding {
         after: &str,
         code: &'static str,
         detail: &str,
-    }) {
+    ) {
         log_device_action(
             self,
             &DeviceActionRecord {
@@ -1156,7 +1212,6 @@ impl RoomTurnBinding {
                 outcome: "allowed",
                 code,
                 detail,
-                thread_root: self.thread_root,
             },
         );
     }
