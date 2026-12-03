@@ -3553,3 +3553,13 @@ area: [frontend]: Room client transport
 
 Connected the configured native Room to the typed direct mTLS host for bounded open, transcript and SSE, with stream cancellation and local-room fallback fencing. Direct message, thread and attachment controls remain disabled until safe trigger execution is available. Final Surface suite passed 1,115 unit tests and all integration groups; final Trunk bundle passed. Native Tauri 124/124 and shared-client/CLI focused suites passed in the preceding checkpoint. No real webview, two-node acceptance, browser proxy or live worker is claimed. Updated the Surface devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:09] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Closed ordering message intake checkpoint
+area: [backend]: Room intake
+
+Added a bounded, idempotent ordering-side message adapter behind the existing remote route denial, with exact principal and event binding and durable trigger intake. The focused handler test passed; the adapter does not advertise or expose the route and does not start the test-only trigger consumer. Real TLS admission and safe worker execution remain prerequisites. Updated the daemon devlog, including the macOS accepted-descriptor inheritance finding; no child index changed.
+_________________________________________________________________________________
