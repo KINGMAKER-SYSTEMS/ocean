@@ -21313,9 +21313,11 @@ mod tests {
         let state_assembly = &production_main[state_start..state_start + 2_000];
         assert!(state_assembly.contains("\n        longhouse,"));
 
+        // Issue #313: the route table is parameterized on the startup-resolved
+        // mode, so the marker follows the real signature.
         let routes = source_section(
             production_main,
-            "fn longhouse_routes()",
+            "fn longhouse_routes(enabled: bool)",
             "// --- Skill-librarian API",
         );
         for mount in [
@@ -22983,7 +22985,7 @@ mod tests {
 
         let routes = source_section(
             production_main,
-            "fn longhouse_routes()",
+            "fn longhouse_routes(enabled: bool)",
             "// --- Skill-librarian API",
         );
         for (path, handler) in [
@@ -26862,11 +26864,16 @@ mod tests {
     #[tokio::test]
     async fn longhouse_mode_disabled_injects_no_brief_into_the_turn() {
         let _guard = longhouse_prepare_env_guard_async().await;
-        let _restore =
-            TestEnvRestore::capture(&["OCEAN_LONGHOUSE_PREPARE", "OCEAN_LONGHOUSE_MODE"]);
+        // The TTL variable is part of the restore guard so a pre-existing value
+        // is restored on success AND on a panicking assertion alike.
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_LONGHOUSE_PREPARE",
+            "OCEAN_LONGHOUSE_MODE",
+            "OCEAN_LONGHOUSE_SKILL_TTL_SECS",
+        ]);
         // TTL=0 so the control half always cold-loads its planted skill, never a
         // stale cache entry another test left behind.
-        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
+        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
         ocean_longhouse::clear_index_cache();
         env::remove_var("OCEAN_LONGHOUSE_PREPARE");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -26904,7 +26911,6 @@ mod tests {
             "control: embedded mode must still consult, got {enabled:?}"
         );
         ocean_longhouse::clear_index_cache();
-        std::env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS");
     }
 
     #[tokio::test]
