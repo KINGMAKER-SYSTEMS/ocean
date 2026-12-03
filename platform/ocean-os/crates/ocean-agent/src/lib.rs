@@ -582,9 +582,11 @@ impl AgentRuntime {
             .map(|cfg| cfg.hooks)
             .unwrap_or_default();
         let runtime = Self {
-            config_dir,
+            config_dir: config_dir.clone(),
             state: Arc::new(RwLock::new(state)),
-            capabilities: Arc::new(CapabilityRegistry::builtin_only()),
+            capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(
+                BuiltinProvider::with_artifact_state(&config_dir),
+            )])),
             memory_factory: None,
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
@@ -4149,7 +4151,8 @@ async fn build_capability_registry(
     config_dir: &Path,
     longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
 ) -> BuiltCapabilities {
-    let mut providers: Vec<Arc<dyn CapabilityProvider>> = vec![Arc::new(BuiltinProvider::new())];
+    let mut providers: Vec<Arc<dyn CapabilityProvider>> =
+        vec![Arc::new(BuiltinProvider::with_artifact_state(config_dir))];
 
     // Browser control. With the default-off `legacy-chromium` feature, Chrome
     // is launched lazily on the first turn that asks for tools (see
@@ -7842,6 +7845,114 @@ done
         // config_dir intentionally not created.
         let providers = discover_plugin_providers(&config_dir).await;
         assert!(providers.is_empty(), "no plugins dir → no providers");
+    }
+
+    /// Both the initial runtime and fully assembled production registry use
+    /// the owned config root; no provider calls or external tools are needed.
+    #[tokio::test]
+    async fn production_registry_artifacts_survive_restart() {
+        let state = tempfile::tempdir().unwrap();
+        persist_last_model(state.path(), "claude-code/claude-sonnet-4-6");
+        let source = state.path().join("output.txt");
+        std::fs::write(&source, "production artifact line\n".repeat(1_500)).unwrap();
+        let ctx = SessionContext {
+            cwd: state.path().to_path_buf(),
+            session_id: Some("production-artifact-fixture".into()),
+            artifacts: true,
+            hashline: false,
+            code_intelligence: false,
+            ..SessionContext::default()
+        };
+        let mut saved = Vec::new();
+        for assembled in [false, true] {
+            let registry = if assembled {
+                Arc::new(build_capability_registry(state.path(), None).await.registry)
+            } else {
+                AgentRuntime::with_config_dir(state.path().to_path_buf())
+                    .unwrap()
+                    .capabilities
+            };
+            let read = registry
+                .tools_for_session(&ctx)
+                .await
+                .into_iter()
+                .find(|tool| tool.name() == "read")
+                .unwrap();
+            let plain_ctx = SessionContext {
+                artifacts: false,
+                ..ctx.clone()
+            };
+            let plain = registry
+                .tools_for_session(&plain_ctx)
+                .await
+                .into_iter()
+                .find(|tool| tool.name() == "read")
+                .unwrap();
+            let expected = plain
+                .execute("plain", serde_json::json!({"path": source}))
+                .await
+                .unwrap();
+            let expected = expected.content[0].as_text().unwrap().as_bytes().to_vec();
+            let result = read
+                .execute("spill", serde_json::json!({"path": source}))
+                .await
+                .unwrap();
+            let shown = result.content[0].as_text().unwrap();
+            let id = shown
+                .rsplit_once("read artifact://")
+                .unwrap()
+                .1
+                .trim_end_matches(']');
+            saved.push((format!("artifact://{id}"), expected));
+        } // All registries and tools destroyed before reopening.
+
+        let registry = build_capability_registry(state.path(), None).await.registry;
+        let read = registry
+            .tools_for_session(&ctx)
+            .await
+            .into_iter()
+            .find(|tool| tool.name() == "read")
+            .unwrap();
+        for (path, expected) in saved {
+            let mut recovered = Vec::new();
+            while recovered.len() < expected.len() {
+                let result = read
+                    .execute(
+                        "recover",
+                        serde_json::json!({
+                            "path": path, "byte_offset": recovered.len(), "byte_limit": 4096
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                let shown = result.content[0].as_text().unwrap();
+                assert!(shown.len() < 32 * 1024);
+                let (_, payload) = shown.split_once('\n').unwrap();
+                let payload = payload
+                    .rsplit_once("[continue with byte_offset=")
+                    .map_or(payload, |(body, _)| body);
+                assert!(!payload.is_empty());
+                recovered.extend_from_slice(payload.as_bytes());
+            }
+            assert_eq!(recovered, expected);
+            let other = SessionContext {
+                session_id: Some("foreign-fixture".into()),
+                ..ctx.clone()
+            };
+            let foreign_read = registry
+                .tools_for_session(&other)
+                .await
+                .into_iter()
+                .find(|tool| tool.name() == "read")
+                .unwrap();
+            assert_eq!(
+                foreign_read
+                    .execute("foreign", serde_json::json!({"path": path}))
+                    .await
+                    .unwrap_err(),
+                format!("artifact not found: {path}")
+            );
+        }
     }
 
     // An enabled `[offshore]` table registers the offshore provider and its ten

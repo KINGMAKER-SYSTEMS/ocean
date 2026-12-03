@@ -1,0 +1,36 @@
+# Ocean — repository license map
+
+This file is the root license guide for `KINGMAKER-SYSTEMS/ocean`. It does not
+replace or restate the license texts; each component's own files remain
+authoritative for the code in that component.
+
+| Path | License | Authoritative files |
+| --- | --- | --- |
+| `platform/ocean-os/` | MIT OR Apache-2.0, at your option | [`platform/ocean-os/LICENSE`](platform/ocean-os/LICENSE), [`LICENSE-MIT`](platform/ocean-os/LICENSE-MIT), [`LICENSE-APACHE`](platform/ocean-os/LICENSE-APACHE), [`NOTICE.md`](platform/ocean-os/NOTICE.md), [`TRADEMARKS.md`](platform/ocean-os/TRADEMARKS.md) |
+| `apps/ocean-surface/` | MIT | [`apps/ocean-surface/Cargo.toml`](apps/ocean-surface/Cargo.toml) and [`crates/ocean-tauri/Cargo.toml`](apps/ocean-surface/crates/ocean-tauri/Cargo.toml) (`license = "MIT"`), [`vscode-extension/package.json`](apps/ocean-surface/vscode-extension/package.json) (`"license": "MIT"`); asset notices in [`packaging/ASSET-NOTICES.txt`](apps/ocean-surface/packaging/ASSET-NOTICES.txt) and [`public/fonts/OFL.txt`](apps/ocean-surface/public/fonts/OFL.txt) |
+| `packages/ocean-agents/` | All rights reserved | [`packages/ocean-agents/README.md`](packages/ocean-agents/README.md#license-status) |
+
+## What the root file covers
+
+The root `README.md`, `AGENTS.md`, `docs/`, `events/` and the other top-level
+files are documentation and project-authored material for this repository. They
+are available under the same `MIT OR Apache-2.0` choice as Ocean OS, with the
+full texts in [`platform/ocean-os/LICENSE-MIT`](platform/ocean-os/LICENSE-MIT)
+and [`platform/ocean-os/LICENSE-APACHE`](platform/ocean-os/LICENSE-APACHE).
+
+Unless a file or directory states different terms, code and documentation
+under `platform/ocean-os/` fall under that component's `LICENSE`, and code
+under `apps/ocean-surface/` is MIT as declared in its package manifests.
+
+Third-party code, donor ports, bundled fonts, icons and other assets remain
+under their respective upstream licenses. See
+[`platform/ocean-os/NOTICE.md`](platform/ocean-os/NOTICE.md), the crate-local
+`NOTICE`/`LICENSE` files it references, and Surface's asset notices.
+
+Ocean names, logos, and distinctive brand assets are not granted by any license
+in this repository. Nominative use is described in
+[`platform/ocean-os/TRADEMARKS.md`](platform/ocean-os/TRADEMARKS.md).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this repository by you is licensed under the same terms as the
+component it lands in, and you confirm that you have the right to submit it.
