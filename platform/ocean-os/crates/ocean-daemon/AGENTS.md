@@ -775,8 +775,9 @@ target.
   stage authority, production activation or release of migration hold #22.
 
 - Persistent-room list `read_states.latest_seq` is the latest visible conversation
-  sequence for Local rooms (`room_latest_attention_seq`); routine System execution
-  audits do not relight unread attention. Live/federated summaries retain their
+  sequence for Local rooms (`room_latest_attention_seq`). The room-list fixture
+  uses the store's admission writer to verify routine audits preserve the Local
+  attention frontier. Live/federated summaries retain their
   confirmed global frontier. Transcript pagination/SSE and read cursor PATCH still
   use the full durable sequence. Deploy with Surface's matching attention filter.
 
