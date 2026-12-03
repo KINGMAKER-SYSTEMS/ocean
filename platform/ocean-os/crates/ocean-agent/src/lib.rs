@@ -1788,11 +1788,21 @@ impl AgentRuntime {
     /// aliases do not lose ownership), and finally resolves the git common-dir's
     /// main worktree and canonically matches THAT. None on any git/lookup failure.
     pub fn owning_project_for_root(&self, workspace_root: &str) -> Option<Project> {
-        if let Ok(Some(project)) = self.project_for_workspace(workspace_root) {
+        Self::resolve_owning_project(workspace_root, &self.list_projects().ok()?, false)
+    }
+
+    fn resolve_owning_project(
+        workspace_root: &str,
+        projects: &[Project],
+        include_ancestors: bool,
+    ) -> Option<Project> {
+        let exact_owner = |root: &str| projects.iter().find(|p| p.workspace_root == root).cloned();
+        if let Some(project) = exact_owner(workspace_root) {
             return Some(project);
         }
-
-        let projects = self.list_projects().ok()?;
+        if projects.is_empty() {
+            return None;
+        }
         let workspace_canonical = std::fs::canonicalize(workspace_root).ok()?;
         let canonical_owner = |candidate: &Path| {
             projects.iter().find_map(|project| {
@@ -1802,6 +1812,20 @@ impl AgentRuntime {
         };
         if let Some(project) = canonical_owner(&workspace_canonical) {
             return Some(project);
+        }
+        if include_ancestors {
+            let nearest = projects
+                .iter()
+                .filter_map(|project| {
+                    let root = std::fs::canonicalize(&project.workspace_root).ok()?;
+                    workspace_canonical
+                        .starts_with(&root)
+                        .then_some((root.components().count(), project))
+                })
+                .min_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+            if let Some((_, project)) = nearest {
+                return Some(project.clone());
+            }
         }
 
         let out = std::process::Command::new("git")
@@ -1835,10 +1859,18 @@ impl AgentRuntime {
             return None;
         }
 
-        self.project_for_workspace(main_root_str)
-            .ok()
-            .flatten()
-            .or_else(|| canonical_owner(&main_root))
+        exact_owner(main_root_str).or_else(|| canonical_owner(&main_root))
+    }
+
+    fn local_memory_scope(&self, cwd: &str) -> ocean_memory::SessionMemoryScope {
+        use ocean_memory::SessionMemoryScope;
+        let Ok(projects) = self.list_projects() else {
+            return SessionMemoryScope::Disabled;
+        };
+        Self::resolve_owning_project(cwd, &projects, true)
+            .map_or(SessionMemoryScope::Operator, |project| {
+                SessionMemoryScope::for_project(project.id)
+            })
     }
 
     /// A cheap owning-project index: each project's `workspace_root` → the
@@ -2810,7 +2842,20 @@ impl AgentRuntime {
             // separately reviewed M2c profile wiring lands.
             command_output_minimization: false,
         };
-        let tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        let local_memory = if matches!(memory, PromptMemory::Operator) && !tools_disabled {
+            self.memory_factory.as_ref().and_then(|factory| {
+                let scope = self.local_memory_scope(&req.cwd);
+                tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
+                if scope == ocean_memory::SessionMemoryScope::Disabled {
+                    return None;
+                }
+                tools.extend(factory.local_tools(scope.clone(), session_id));
+                Some(scope)
+            })
+        } else {
+            None
+        };
         // `tools_disabled` is a fail-closed authorization boundary. Unlike an
         // empty/unmatched allowlist, it clears every registered capability and
         // prevents folder-agent subprocess capabilities from being added later.
@@ -2880,6 +2925,11 @@ impl AgentRuntime {
             room_turn_tools.as_ref(),
             tools_disabled,
         );
+        if let PromptMemory::Room(room) = &memory {
+            if !tools_disabled {
+                tools.extend(room.tools(session_id));
+            }
+        }
 
         // Final exact-name ceiling: includes extra tools and admitted Room tools,
         // so nothing appended above can escape a strict caller's captured policy.
@@ -2887,13 +2937,30 @@ impl AgentRuntime {
             apply_strict_tool_allowlist(tools, strict_tool_allowlist.as_deref(), tools_disabled)?;
 
         let mut system_prompt = match &memory {
-            PromptMemory::Operator => {
-                system_prompt::build_system_prompt(Some(&req.cwd), req.client_type.as_deref())
+            PromptMemory::Operator
+                if matches!(
+                    local_memory,
+                    Some(ocean_memory::SessionMemoryScope::Operator)
+                ) =>
+            {
+                system_prompt::build_system_prompt(
+                    Some(&req.cwd),
+                    req.client_type.as_deref(),
+                    &self.config_dir.join("memory.sqlite"),
+                )
             }
-            PromptMemory::Disabled => system_prompt::build_system_prompt_without_memory(
-                Some(&req.cwd),
-                req.client_type.as_deref(),
-            ),
+            PromptMemory::Operator if local_memory.is_some() => {
+                system_prompt::build_system_prompt_with_project_memory(
+                    Some(&req.cwd),
+                    req.client_type.as_deref(),
+                )
+            }
+            PromptMemory::Operator | PromptMemory::Disabled => {
+                system_prompt::build_system_prompt_without_memory(
+                    Some(&req.cwd),
+                    req.client_type.as_deref(),
+                )
+            }
             PromptMemory::Room(_) if tools_disabled => {
                 system_prompt::build_system_prompt_without_memory(
                     Some(&req.cwd),
@@ -3637,13 +3704,10 @@ fn apply_admitted_room_tools(
         )
     });
     if !matches!(memory, PromptMemory::Operator) {
-        tools.retain(|tool| !matches!(tool.name(), "retain" | "recall"));
+        tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
     }
     if let Some(capabilities) = authorized_capabilities {
         tools.retain(|tool| capability_authorizes_tool(capabilities, tool.name()));
-    }
-    if let PromptMemory::Room(room) = memory {
-        tools.extend(room.tools());
     }
     if let Some(history) = room_history {
         tools.push(history.tool());
@@ -3958,21 +4022,16 @@ async fn build_capability_registry(
     // process-wide per (server, workspace-root).
     providers.push(Arc::new(ocean_lsp::LspProvider));
 
-    // Memory verbs (port-map "cheapest win"): `retain`/`recall` over the typed
-    // SQLite store at <config>/memory.sqlite. Fail-soft — a store that can't
-    // open logs and is skipped; the turn runs without memory tools.
-    let memory_factory = match memory_tools::MemoryToolsFactory::open(
-        &config_dir.join("memory.sqlite"),
-    ) {
-        Ok(factory) => {
-            providers.push(Arc::new(factory.operator_provider()));
-            Some(factory)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "memory store unavailable; retain/recall tools disabled");
-            None
-        }
-    };
+    // All memory verbs share the SQLite store. Session/Room authority binds
+    // their partition during turn assembly.
+    let memory_factory =
+        match memory_tools::MemoryToolsFactory::open(&config_dir.join("memory.sqlite")) {
+            Ok(factory) => Some(factory),
+            Err(e) => {
+                tracing::warn!(error = %e, "memory store unavailable; memory tools disabled");
+                None
+            }
+        };
 
     let cfg = match config::DaemonConfig::load(config_dir) {
         Ok(c) => c,
@@ -5602,6 +5661,62 @@ mod tests {
     }
 
     #[test]
+    fn local_memory_uses_resolved_project_or_operator_scope() {
+        use ocean_memory::SessionMemoryScope;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let subdir = root.join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let runtime = runtime(
+            temp.path().to_path_buf(),
+            provider_config(ProviderId::OpenAi, "test-model", true),
+        );
+        let workspace_root = root.to_str().unwrap();
+        let project = Project {
+            id: uuid::Uuid::new_v4(),
+            name: "test project".into(),
+            workspace_root: workspace_root.into(),
+            config: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+        };
+        assert_eq!(
+            runtime.local_memory_scope(workspace_root),
+            SessionMemoryScope::Operator
+        );
+        project::save_all(temp.path(), std::slice::from_ref(&project)).unwrap();
+        assert_eq!(
+            runtime.local_memory_scope(workspace_root),
+            SessionMemoryScope::for_project(project.id)
+        );
+        assert_eq!(
+            runtime.local_memory_scope(temp.path().to_str().unwrap()),
+            SessionMemoryScope::Operator
+        );
+        assert_eq!(
+            runtime.local_memory_scope(subdir.to_str().unwrap()),
+            SessionMemoryScope::for_project(project.id)
+        );
+        let nested = Project {
+            id: uuid::Uuid::new_v4(),
+            workspace_root: subdir.to_str().unwrap().into(),
+            ..project.clone()
+        };
+        let child = subdir.join("child");
+        std::fs::create_dir(&child).unwrap();
+        project::save_all(temp.path(), &[project, nested.clone()]).unwrap();
+        assert_eq!(
+            runtime.local_memory_scope(child.to_str().unwrap()),
+            SessionMemoryScope::for_project(nested.id)
+        );
+        std::fs::write(temp.path().join("projects.json"), "{").unwrap();
+        assert_eq!(
+            runtime.local_memory_scope(workspace_root),
+            SessionMemoryScope::Disabled
+        );
+    }
+
+    #[test]
     fn without_tools_suppresses_combined_room_memory_history_and_resources() {
         struct RefusingResources;
         #[async_trait]
@@ -5648,6 +5763,7 @@ mod tests {
                 vec![
                     tool("read"),
                     tool("retain"),
+                    tool("memory_edit"),
                     tool("room_history"),
                     tool("room_list"),
                 ],
