@@ -70,6 +70,14 @@ EX01 draws on the persistent kernels and tool bridge in
 [`packages/coding-agent/src/tools/eval.ts` at the principal audited revision](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/tools/eval.ts).
 Ocean's private execution-kernel protocol, gate and fixtures are Ocean-authored.
 
+IDE04 follows bounded request lifetimes, request correlation, and single-session
+debugging from Oh My Pi's
+[`dap/client.ts`](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/dap/client.ts)
+and [`dap/session.ts`](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/dap/session.ts)
+at the principal audited MIT revision. Ocean's original Rust implementation
+uses the [Debug Adapter Protocol specification](https://github.com/microsoft/debug-adapter-protocol/blob/33b31f1f5243fc56bb531af1846974c383fe6877/specification.md)
+for stdio framing and startup sequencing. No donor source was copied.
+
 Narrow donor paths and exclusions are recorded in source headers and
 crate-local notices where available, especially under `ocean-minimizer`,
 `ocean-walker`, and `ocean-search`.

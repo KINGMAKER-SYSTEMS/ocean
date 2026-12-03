@@ -107,7 +107,9 @@ Source: `packages/coding-agent/src/tools/` · behavior contracts in `prompts/too
 - **job** — background lifecycle; results self-deliver on completion; `poll` blocks until any
   watched job or a steering message. **ssh** — remote exec, `ssh://` paths in read/write/grep.
 - **debug** — full DAP client (breakpoints/step/stack/variables/evaluate; gdb, lldb-dap,
-  debugpy, dlv). Moderate: DAP is JSON-RPC.
+  debugpy, dlv). IDE04 supplies [operator-only stdio stack snapshots](../../crates/ocean-daemon/AGENTS.md#debug-adapter-snapshots-omp-ide04)
+  using `ocean-dap`. Interactive debugging and client integration remain open.
+  DAP has its own request, response, and event envelope.
 
 ### Code intelligence — profile: tui/acp
 
