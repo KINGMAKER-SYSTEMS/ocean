@@ -344,5 +344,40 @@ class InstallerFixture(unittest.TestCase):
         self.assertTrue(self.old_binary.exists())
 
 
+class ToolchainPinContract(unittest.TestCase):
+    """PATH values must keep rustup's proxies so rust-toolchain.toml is honored.
+
+    A direct ~/.rustup/toolchains/<name>/bin directory holds the real
+    cargo/rustc, so prepending it silently overrides the pinned channel.
+    """
+
+    OPERATIONS = SOURCE.parent
+    DEPLOY = OPERATIONS.parent / "deploy"
+    # (path, expected leading PATH entry). Entries are matched as prefixes
+    # because `${HOME:-}` itself contains a colon.
+    CONTRACTS = (
+        (OPERATIONS / "install-ocean-daemon.sh", "$HOME/.cargo/bin:"),
+        (OPERATIONS / "install-ocean-tui.sh", "$HOME/.cargo/bin:"),
+        (DEPLOY / "ocean-daemon.sh", "${HOME:-}/.cargo/bin:"),
+        (DEPLOY / f"{LABEL}.plist", "__OCEAN_HOME__/.cargo/bin:"),
+    )
+
+    def test_path_entries_never_bypass_the_rust_toolchain_pin(self):
+        for path, first in self.CONTRACTS:
+            with self.subTest(path=path.name):
+                text = path.read_text()
+                self.assertNotIn(".rustup/toolchains/", text,
+                                 f"{path.name} must not prepend a direct toolchain directory")
+                if path.suffix == ".plist":
+                    match = re.search(r"<key>PATH</key>\s*<string>([^<]+)</string>", text)
+                else:
+                    match = re.search(r'^export PATH="([^"]+)"', text, re.M)
+                    self.assertTrue(match.group(1).endswith(":$PATH"),
+                                    f"{path.name} must preserve the inherited PATH")
+                self.assertIsNotNone(match, f"{path.name} must define a PATH")
+                self.assertTrue(match.group(1).startswith(first),
+                                f"{path.name} must prefer rustup's proxies: {match.group(1)}")
+
+
 if __name__ == "__main__":
     unittest.main()
