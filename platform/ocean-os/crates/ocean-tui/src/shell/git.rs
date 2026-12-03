@@ -11,7 +11,7 @@ pub enum Mark {
     Deleted,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Status {
     pub is_repo: bool,
     pub branch: String,
@@ -22,6 +22,8 @@ pub struct Status {
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        // A background status must not refresh the index under index.lock.
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -111,4 +113,64 @@ pub fn parse_hunks(diff: &str) -> HashMap<usize, Mark> {
         }
     }
     marks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn git_status_poll_does_not_refresh_the_index() {
+        let root = std::env::temp_dir().join(format!("ocean-git-status-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env("GIT_OPTIONAL_LOCKS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "--initial-branch=poll-test"]);
+        fs::write(root.join("tracked"), "tracked file").unwrap();
+        run(&["add", "tracked"]);
+        run(&[
+            "-c",
+            "user.name=Ocean Test",
+            "-c",
+            "user.email=ocean@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/disabled-hooks",
+            "commit",
+            "-m",
+            "fixture",
+        ]);
+        let index_path = root.join(".git/index");
+        // Rebuild the index without stat data so plain status would refresh it.
+        fs::remove_file(&index_path).unwrap();
+        run(&["read-tree", "HEAD"]);
+        let index_before = fs::read(&index_path).unwrap();
+        fs::write(root.join("untracked"), "dirty file").unwrap();
+
+        let git_status = status(&root);
+        let index_after_poll = fs::read(&index_path).unwrap();
+        run(&["status", "--porcelain"]);
+        let index_after_plain_status = fs::read(&index_path).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(git_status.is_repo);
+        assert_eq!(git_status.branch, "poll-test");
+        assert_eq!(git_status.dirty, 1);
+        assert_eq!(index_before, index_after_poll);
+        assert_ne!(index_before, index_after_plain_status);
+    }
 }

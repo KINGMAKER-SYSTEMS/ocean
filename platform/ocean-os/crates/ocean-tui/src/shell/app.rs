@@ -722,9 +722,10 @@ pub struct App {
     /// Last time the file tree was re-read from disk (throttles the live rescan).
     last_tree_scan: Instant,
     /// Cached git status of the active workspace for the status-line dashboard.
-    /// Refreshed on the same throttled tick as the tree (git shells out, so it
-    /// must not run per-frame) and immediately on a workspace re-root.
+    /// Refreshed in the background at startup and on the throttled tree tick.
     git_status: git::Status,
+    git_status_in_flight: bool,
+    git_status_generation: u64,
     /// `/settings` overlay: open flag + selected row.
     settings_open: bool,
     settings_sel: usize,
@@ -771,9 +772,6 @@ impl App {
     pub fn new(client: DaemonClient, workspace_root: String) -> Self {
         let (actions_tx, actions_rx) = mpsc::unbounded_channel();
         let root = PathBuf::from(&workspace_root);
-        // Status-bar git segment, populated from frame 1 (before `root` is
-        // moved into the components below).
-        let git_status = git::status(&root);
         let mut app = Self {
             client,
             workspace_root,
@@ -894,9 +892,9 @@ impl App {
             buttons: Vec::new(),
             esc_armed: false,
             last_tree_scan: Instant::now(),
-            // Populated above from `root`, before it was moved into components;
-            // refreshed thereafter on the 1s tick.
-            git_status,
+            git_status: git::Status::default(),
+            git_status_in_flight: false,
+            git_status_generation: 0,
             settings_open: false,
             settings_sel: 0,
             permissions_open: false,
@@ -968,6 +966,7 @@ impl App {
     }
 
     pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<()> {
+        self.request_git_status();
         // One-shot startup fetch of the model registry so the status row can
         // show the daemon's current model BEFORE the first turn (chat.model()
         // is None until TurnStarted; the picker fetch only runs on `/models`).
@@ -1111,9 +1110,7 @@ impl App {
                     // ~1s so it's a couple of cheap read_dirs, not per-tick.
                     if self.last_tree_scan.elapsed() >= Duration::from_millis(1000) {
                         self.tree.rescan();
-                        // Refresh the status-bar git segment on the same cheap
-                        // cadence (git shells out — never per-frame).
-                        self.git_status = git::status(std::path::Path::new(&self.workspace_root));
+                        self.request_git_status();
                         self.last_tree_scan = Instant::now();
                         dirty = true;
                     }
@@ -2011,6 +2008,20 @@ impl App {
             let _ = tx.send(Action::ClipboardImages(
                 read_clipboard_image().map(|image| vec![image]),
             ));
+        });
+    }
+
+    fn request_git_status(&mut self) {
+        if self.git_status_in_flight {
+            return;
+        }
+        self.git_status_in_flight = true;
+        let generation = self.git_status_generation;
+        let root = PathBuf::from(&self.workspace_root);
+        let tx = self.actions_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let status = git::status(&root);
+            let _ = tx.send(Action::GitStatusLoaded { generation, status });
         });
     }
 
@@ -3012,6 +3023,12 @@ impl App {
                 self.editor.open(path.clone());
                 self.center = Center::Editor;
                 self.focus_to(Focus::Center);
+            }
+            Action::GitStatusLoaded { generation, status } => {
+                self.git_status_in_flight = false;
+                if *generation == self.git_status_generation {
+                    self.git_status = status.clone();
+                }
             }
             Action::ResumeSessionsLoaded {
                 workspace_root,
@@ -4613,11 +4630,12 @@ impl App {
             return false;
         }
         self.workspace_root = s;
+        self.git_status = git::Status::default();
+        self.git_status_generation += 1;
         self.tree.set_root(cwd.clone());
         self.graph.set_root(cwd.clone());
         self.chat.set_mention_root(cwd); // `@` picker follows the project
-                                         // Force the file tree to re-read on the next tick rather than waiting
-                                         // out the throttle window.
+                                         // Schedule the tree rescan and Git poll on the next tick.
         self.last_tree_scan = Instant::now() - Duration::from_secs(2);
         true
     }
@@ -9883,6 +9901,64 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         dir.canonicalize().expect("canonicalize scratch dir")
+    }
+
+    #[test]
+    fn git_status_polls_once_until_the_completion_is_dispatched() {
+        let mut app = offline_app();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            app.request_git_status();
+            app.request_git_status();
+            // Drain prior work on the sole blocking thread.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+        });
+
+        let action = app.actions_rx.try_recv().expect("Git poll completion");
+        assert!(matches!(action, Action::GitStatusLoaded { .. }));
+        assert!(matches!(
+            app.actions_rx.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert!(app.git_status_in_flight);
+        app.git_status.is_repo = true;
+        app.dispatch(action);
+        assert!(!app.git_status_in_flight);
+        assert!(
+            !app.git_status.is_repo,
+            "the fixture directory has no repository"
+        );
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[test]
+    fn git_status_discards_a_late_result_even_after_switching_back() {
+        let mut app = offline_app();
+        let original_root = PathBuf::from(&app.workspace_root);
+        let other_root = scratch_dir("git-status");
+        let generation = app.git_status_generation;
+        app.git_status.is_repo = true;
+        app.git_status_in_flight = true;
+
+        assert!(app.set_active_project(other_root.clone()));
+        assert!(!app.git_status.is_repo);
+        assert!(app.git_status_in_flight);
+        assert!(app.set_active_project(original_root.clone()));
+        app.dispatch(Action::GitStatusLoaded {
+            generation,
+            status: git::Status {
+                is_repo: true,
+                branch: "stale".into(),
+                ..Default::default()
+            },
+        });
+        assert!(!app.git_status.is_repo);
+        assert!(!app.git_status_in_flight);
+        std::fs::remove_dir_all(original_root).unwrap();
+        std::fs::remove_dir_all(other_root).unwrap();
     }
 
     #[test]
