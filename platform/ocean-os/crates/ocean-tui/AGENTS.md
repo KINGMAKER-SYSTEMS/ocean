@@ -59,6 +59,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the PTY is left alone because it may hold a live shell.
 - The `shell/` workbench is the sole TUI. Do not reintroduce `--legacy`, nested TUI session resume, Track-0 room tabs, the mesh parity subcommand, or room-scoped `AgentTurnRequest` fields.
 - Do not introduce agent/session logic into the TUI; session state lives in the daemon via `ocean-agent`.
+- Session discovery and `--session` resolve (`shell/sessions.rs`) read the
+  daemon's own store: `sessions_dir()` is the daemon config dir
+  (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → HOME, Windows
+  `USERPROFILE` → `./.ocean-rs`, via `ocean_providers::default_config_dir`)
+  plus `sessions`. Never join `$HOME/.config/ocean-rs` directly — with a
+  config-dir override set the TUI would report "session not found" or list
+  another profile's sessions, and with no `HOME` it fell back to a relative
+  path. `CLIENT_TAGS` mirrors every flag `ocean-agent`'s `surface_flag` emits
+  (including `TAURI` for desktop-app turns); add a tag there when the taxonomy
+  grows, or rail titles and resumed history leak the raw tag.
 - Preserve the Kairav Mittal / `aclfe/inertia` attribution and audited donor revision in `src/shell/spatial.rs`; the project-graph implementation reuses its 3D camera/projection mathematics under the elected MIT terms.
 - `/providers` keeps Kimi's two credential products distinct: `kimi-coding`
   configures the K3 coding-plan key (`KIMI_CODING_API_KEY` /
