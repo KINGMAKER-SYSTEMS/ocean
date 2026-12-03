@@ -3732,6 +3732,7 @@ fn interrupted_room_result(
         stderr: "room_turn_interrupted".into(),
         cwd: String::new(),
         usage: Default::default(),
+        tool_activity: String::new(),
     }
 }
 

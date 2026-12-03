@@ -36,6 +36,9 @@ use tracing::Instrument;
 
 mod config;
 pub use config::{DaemonConfig, McpSection, OffshoreSection};
+/// Bounded, attributed read-only projection of one completed turn's tool
+/// activity, for the daemon's post-turn advisor observer (OMP/AD01).
+pub mod advisor_activity;
 /// Filesystem-first agent definitions (folder = agent). Module-qualified to
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
@@ -1109,6 +1112,7 @@ impl AgentRuntime {
                         stderr: e.to_string(),
                         cwd,
                         usage: TokenUsage::default(),
+                        tool_activity: String::new(),
                     };
                 }
             },
@@ -1172,6 +1176,7 @@ impl AgentRuntime {
                     stderr,
                     cwd,
                     usage: TokenUsage::default(),
+                    tool_activity: String::new(),
                 };
             }
         };
@@ -1220,18 +1225,24 @@ impl AgentRuntime {
             .await;
 
         match result {
-            Ok((session_id, stdout, stderr, usage, stop_reason)) => PromptResponse {
-                request_id: Some(request_id),
-                ok: true,
-                session_id: Some(session_id),
-                code: Some(0),
-                stop_reason: stop_reason.into(),
-                wall_ms: start.elapsed().as_millis() as u64,
-                stdout,
-                stderr,
-                cwd,
-                usage,
-            },
+            Ok((session_id, stdout, stderr, usage, stop_reason, activity)) => {
+                // Bounded view of the tool calls the completed turn made, for
+                // the daemon's post-turn advisor observer (OMP/AD01). Only a
+                // turn that ran has one; every early return above ran no tool.
+                PromptResponse {
+                    request_id: Some(request_id),
+                    ok: true,
+                    session_id: Some(session_id),
+                    code: Some(0),
+                    stop_reason: stop_reason.into(),
+                    wall_ms: start.elapsed().as_millis() as u64,
+                    stdout,
+                    stderr,
+                    cwd,
+                    usage,
+                    tool_activity: activity.render(),
+                }
+            }
             Err(e) => {
                 let (code, stop_reason) = prompt_error_status(&e);
                 let mut stderr = failure.stderr;
@@ -1250,6 +1261,9 @@ impl AgentRuntime {
                     stderr,
                     cwd,
                     usage: failure.usage,
+                    // A failed turn is not reviewed: its partial activity
+                    // stays with the transcript, not the advisor.
+                    tool_activity: String::new(),
                 }
             }
         }
@@ -1355,7 +1369,7 @@ impl AgentRuntime {
         env: &ProviderEnv,
         admitted_lease: Option<&SessionOperationLease>,
         failure: &mut FailedTurnOutput,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         // Pin an implicit new session once for the whole primary+fallback
         // attempt. Otherwise each dispatch mints independently, orphaning the
         // primary's durable accepted-user checkpoint on pre-stream failover.
@@ -1390,9 +1404,9 @@ impl AgentRuntime {
             .dispatch_turn(req.clone(), control.clone(), &state, false)
             .await
         {
-            Ok(ok) => {
+            Ok(turn) => {
                 self.provider_quarantine.clear(&attempted_provider);
-                (ok, state)
+                (turn, state)
             }
             Err(e) => {
                 // Auth refusal is not availability, so record before that gate.
@@ -1485,20 +1499,23 @@ impl AgentRuntime {
                 // The primary already persisted the accepted user row. Reuse
                 // it rather than appending the same prompt a second time.
                 let alt_provider = alt_state.provider_config.selection.provider.clone();
-                let ok = match self
+                // The primary never streamed, so it made no tool call whose
+                // activity a review would need; only the attempt that ran
+                // contributes to the advisor's view.
+                let turn = match self
                     .dispatch_turn(req.clone(), control.clone(), &alt_state, true)
                     .await
                 {
-                    Ok(ok) => {
+                    Ok(turn) => {
                         self.provider_quarantine.clear(&alt_provider);
-                        ok
+                        turn
                     }
                     Err(error) => {
                         self.note_auth_rejection(&error, &alt_provider);
                         return Err(take_turn_failure(error, failure));
                     }
                 };
-                (ok, alt_state)
+                (turn, alt_state)
             }
         };
 
@@ -1543,11 +1560,11 @@ impl AgentRuntime {
     ///   appended to stderr and never fail the already-completed turn.
     async fn run_stop_hook_continuations(
         &self,
-        turn: (SessionId, String, String, TokenUsage, &'static str),
+        turn: TurnOutcome,
         req: &PromptRequest,
         control: &PromptControl,
         state: &RuntimeState,
-    ) -> (SessionId, String, String, TokenUsage, &'static str) {
+    ) -> TurnOutcome {
         use ocean_hooks::{HookEvent, HookOutcome};
 
         /// Hard upper bound on hook-driven continuation turns per operator
@@ -1558,7 +1575,7 @@ impl AgentRuntime {
         if self.hooks.count_for(HookEvent::Stop) == 0 {
             return turn;
         }
-        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason) = turn;
+        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason, mut activity) = turn;
         let context = ocean_hooks::HookContext::new(req.cwd.clone(), session_id.to_string());
         let mut stop_hook_active = false;
         for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
@@ -1589,7 +1606,7 @@ impl AgentRuntime {
                 .dispatch_turn(follow, control.clone(), state, false)
                 .await
             {
-                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason)) => {
+                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason, cont_activity)) => {
                     if !stdout.is_empty() && !stdout.ends_with('\n') {
                         stdout.push('\n');
                     }
@@ -1597,6 +1614,9 @@ impl AgentRuntime {
                     stderr.push_str(&cont_stderr);
                     add_continuation_usage(&mut usage, &cont_usage);
                     stop_reason = cont_stop_reason;
+                    // The advisor reviews what the operator's prompt set in
+                    // motion, continuation rounds included.
+                    activity.extend(cont_activity);
                 }
                 Err(e) => {
                     // Fail-open: the operator's turn already completed and
@@ -1617,7 +1637,7 @@ impl AgentRuntime {
                 }
             }
         }
-        (session_id, stdout, stderr, usage, stop_reason)
+        (session_id, stdout, stderr, usage, stop_reason, activity)
     }
 
     /// Dispatch a single turn to the fake echo path or the real agent loop,
@@ -1626,13 +1646,19 @@ impl AgentRuntime {
     /// the fallback provider without duplicating the fake-vs-real branching.
     /// Dispatch one provider attempt. The caller holds the session's turn lock
     /// across the complete primary/fallback transaction.
+    ///
+    /// The last element is the attempt's [`advisor_activity::AdvisorActivityView`]:
+    /// a bounded projection of the tool calls this attempt made, read from the
+    /// rows the attempt itself added to the transcript. It is the only thing the
+    /// daemon's advisor learns about tool activity from; the attempt re-opens no
+    /// permission decision and hands nothing onward but this read-only view.
     async fn dispatch_turn(
         &self,
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
         // Validate before any provider attempt, persistence, or subprocess launch.
         // A plain fixed error is deliberately ineligible for provider failover.
@@ -2447,7 +2473,7 @@ impl AgentRuntime {
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
         let session_id = req.session_id.unwrap_or_else(SessionId::new_v4);
@@ -2537,6 +2563,9 @@ impl AgentRuntime {
         }
 
         let mut messages = session.messages.clone();
+        // Everything past this index is this turn's; the advisor's view reads
+        // only that slice, so no earlier turn's tool calls leak in.
+        let turn_start = messages.len();
         if reuse_accepted_user {
             anyhow::ensure!(
                 matches!(messages.last(), Some(Message::User { .. })),
@@ -2566,13 +2595,16 @@ impl AgentRuntime {
         session.replace_messages(messages);
         session::save(&self.config_dir, &session)?;
 
-        // The fake provider does no real inference; report zero usage.
+        // The fake provider does no real inference; report zero usage. It runs
+        // the real loop's transcript shape but makes no tool call, so the
+        // advisor's view of it is empty.
         Ok((
             session.id,
             stdout,
             String::new(),
             TokenUsage::default(),
             "completed",
+            advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
         ))
     }
 
@@ -2590,7 +2622,7 @@ impl AgentRuntime {
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
         // Session label for a first-turn (the daemon-supplied pre-composition
@@ -3219,9 +3251,30 @@ impl AgentRuntime {
             context_is_floor: run.stopped_at_turn_limit,
         };
 
-        Ok((session.id, stdout, stderr, usage, run.stop_reason))
+        // Bounded view of the tool calls this turn made, for the daemon's
+        // post-turn advisor observer (OMP/AD01). Projected from the rows the
+        // turn added to its own transcript (from `turn_start`, so no earlier
+        // turn leaks in) after the final round was checkpointed. Both forms of
+        // the turn's durable transcript carry the same tool calls.
+        let activity = match &capped_messages {
+            Some(capped) => advisor_activity::advisor_activity_view(&capped[turn_start..]),
+            None => advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
+        };
+        Ok((session.id, stdout, stderr, usage, run.stop_reason, activity))
     }
 }
+
+/// What one completed provider attempt hands back to [`AgentRuntime::prompt`]:
+/// the response fields plus the bounded, read-only view of the tool calls the
+/// attempt itself made (OMP/AD01).
+type TurnOutcome = (
+    SessionId,
+    String,
+    String,
+    TokenUsage,
+    &'static str,
+    advisor_activity::AdvisorActivityView,
+);
 
 /// A failed turn, carrying whether the provider had begun streaming output when
 /// it failed (OCEAN-275).
