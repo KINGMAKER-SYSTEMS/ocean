@@ -59,6 +59,8 @@ Capability Matrix). The load-bearing rules:
   toggle. Docked workspaces stay open on Escape. Collapsed workspace content is
   inert and hidden from accessibility traversal; the toggle exposes its current
   expanded state and controls relationship. Existing pane state and tabs persist.
+- Workspace tab labels fill the tab strip's available height for pointer selection;
+  their sibling close buttons stay centered and independently keyboard-focusable.
 - Shared-file discipline (`app.rs`): smallest hunks, committed promptly;
   NEVER reference an uncommitted module from a shared file — `mod x;` +
   usage lands only when `x` compiles with passing tests.
