@@ -3513,3 +3513,13 @@ area: [backend]: Harness isolation
 
 A live Seatbelt probe showed the localhost port rule also reaches a link-local loopback address; IPv4 aliases and dynamic changes are not fully reserved. Public provider-broker startup now fails closed; private mock-only tests continue. Focused broker tests passed 7/7. No worker or provider request was enabled. Updated factory devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:45] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: No-PR canary receipt gate
+area: [backend]: Factory merge protection
+
+Added an unhosted no-PR branch gate using exact app-bound check evidence, repeated policy/ref observations and the existing expected-old-base fast-forward CAS, with a durable per-job uncertain reservation before push and ref readback before confirmation. Factory gate tests passed 15/15 and store receipt tests 2/2, including restart and no replay. The real GitHub runner remains closed without non-bypass credential/check-authority proof; protection races require server enforcement. No hosted canary or factory job was run. Updated factory/store devlogs; no child index changed.
+_________________________________________________________________________________

@@ -99,26 +99,27 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 pub mod room_creation;
 
+mod factory_canary;
 mod factory_jobs;
 mod room_authority;
 mod room_client_status;
 mod room_connection;
 mod room_delivery;
 mod room_ordering_open;
-mod room_trigger_delivery;
 mod room_profile;
 mod room_replication;
 mod room_store_owner;
+mod room_trigger_delivery;
 pub use room_replication::ReplicationMessageRejection;
 mod room_resources;
 mod room_retirement;
+pub use factory_canary::FactoryCanaryReceipt;
 pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RESULT_BYTES};
 pub use room_authority::AuthorityEnrollment;
 pub use room_client_status::{ReplicaClientReceipt, ReplicaClientStatus};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_delivery::PendingReplicaDelivery;
 pub use room_ordering_open::OrderingRoomPage;
-pub use room_trigger_delivery::OrderingMessageTrigger;
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
@@ -133,6 +134,7 @@ pub use room_resources::{
 pub use room_retirement::{
     ParticipantAlias, ParticipantAliasPage, RetireParticipantInput, RetiredParticipant,
 };
+pub use room_trigger_delivery::OrderingMessageTrigger;
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///
@@ -2446,6 +2448,8 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_authority::ROOM_AUTHORITY_DDL)?;
         self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
+        self.conn
+            .execute_batch(factory_canary::FACTORY_CANARY_DDL)?;
         self.migrate_room_replication()?;
         self.conn.execute_batch(room_delivery::ROOM_DELIVERY_DDL)?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
