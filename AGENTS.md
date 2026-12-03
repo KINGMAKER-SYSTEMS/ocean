@@ -17,6 +17,7 @@ All four Kingmaker maintainers work from this repository.
 - Never import `org/`, `services/`, private deployments, production data, credentials, or mixed historical branches into this repository. Port selected public-component diffs onto public `main`.
 - Preserve component build systems, licenses, notices, and trademark restrictions. Public use must not require private components.
 - Keep runtime authority in Ocean OS; Surface renders state and gathers intent; reusable packages stay organization-neutral.
+- Security reporting and support routing live in the root `SECURITY.md` and `SUPPORT.md`; GitHub reads the policy only from the repository root or `.github/`. Do not add a second policy under a component.
 - Record meaningful work in one new repository-root `events/YYYY-MM-DD-HHMM-<branch-slug>.md` file, naming the branch/ref in `worktree:`, time, date, agent, type, area, and validation. Commit the entry before final head review and checks.
 - Existing event entries and legacy `events.md` are frozen history: never edit, append to, or delete them. The release owner holds the reviewed branch through merge; do not advance frozen heads solely for checkpoint or ledger documentation. Imported historical ledgers remain private.
 - After changes, update the nearest owning devlog and affected child indexes.
