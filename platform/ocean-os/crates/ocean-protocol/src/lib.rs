@@ -56,6 +56,7 @@ pub async fn stream_simple(
         )));
     }
     match model.api.as_str() {
+        "native-cli" => providers::native_cli::stream(model, context, options).await,
         "anthropic-messages" => {
             AnthropicProvider::new()
                 .stream(model, context, options)

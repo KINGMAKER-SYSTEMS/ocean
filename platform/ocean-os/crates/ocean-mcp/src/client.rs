@@ -106,6 +106,7 @@ type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
 /// response slot, so it leaves `ack` empty).
 struct Outgoing {
     line: String,
+    timeout: Duration,
     ack: Option<oneshot::Sender<Result<()>>>,
 }
 
@@ -277,7 +278,15 @@ impl McpClient {
 
         // Hand the line to the I/O task to write. If the channel is closed the
         // I/O task is gone (server exited / transport dropped).
-        if self.outbound.send(Outgoing { line, ack: None }).is_err() {
+        if self
+            .outbound
+            .send(Outgoing {
+                line,
+                timeout: self.request_timeout,
+                ack: None,
+            })
+            .is_err()
+        {
             self.pending.lock().await.remove(&id);
             return Err(anyhow!("MCP request `{method}` failed: connection closed"));
         }
@@ -302,7 +311,7 @@ impl McpClient {
 
     /// Fire a notification (no id, no response expected). Still routed through
     /// the I/O task so it can't interleave with a concurrent request's write;
-    /// awaits the write ack so a transport error still surfaces.
+    /// awaits completion (HTTP acknowledges the bounded notification POST).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
         let note = Notification::new(method, params);
         let line = serde_json::to_string(&note)?;
@@ -310,6 +319,7 @@ impl McpClient {
         self.outbound
             .send(Outgoing {
                 line,
+                timeout: self.request_timeout,
                 ack: Some(ack_tx),
             })
             .map_err(|_| anyhow!("MCP notify `{method}` failed: connection closed"))?;
@@ -340,21 +350,15 @@ fn spawn_io_task(
                         let _ = transport.close().await;
                         break;
                     };
-                    let res = transport.send(&out.line).await;
-                    match out.ack {
-                        Some(ack) => {
-                            let _ = ack.send(res);
-                        }
-                        None => {
-                            if let Err(e) = res {
-                                // A request's write failed. The line is opaque
-                                // here, so we can't map it back to a specific id;
-                                // log it and let the waiting request surface a
-                                // timeout. Rare — stdin writes fail only on a dead
-                                // child, which also closes recv and ends the task.
-                                tracing::warn!(error = %e, "MCP transport write failed");
-                            }
-                        }
+                    let res = match out.ack {
+                        Some(ack) => transport.send_with_ack(&out.line, out.timeout, ack).await,
+                        None => transport.send_with_timeout(&out.line, out.timeout).await,
+                    };
+                    if let Err(e) = res {
+                        // Returned send failures retain the existing logging path;
+                        // notification completion also carries
+                        // the error to its caller through the acknowledgement.
+                        tracing::warn!(error = %e, "MCP transport write failed");
                     }
                 }
 
