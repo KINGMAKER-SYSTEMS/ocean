@@ -1045,9 +1045,47 @@ impl FrontmatterFields {
 /// [`FrontmatterFields::string`] rather than failing the whole file.
 ///
 /// An empty or whitespace-only block parses as null, hence not a mapping.
+///
+/// A spawner `skill.yaml` is a whole document, and real ones often carry a
+/// syntax error deep in the body (an unquoted `:` inside a list item, a stray
+/// tab in an embedded code sample) far below a perfectly good `name:` /
+/// `description:` header. Only those two fields are ever read, so a document
+/// that fails to parse is retried on the lines before the error
+/// ([`header_before_error`]). The header then loads with its real block-scalar
+/// text, as the old line reader loaded its name; the broken body is simply
+/// not indexed.
 fn frontmatter_fields(block: &str) -> Option<FrontmatterFields> {
-    let value: serde_json::Value = serde_yaml_ng::from_str(block).ok()?;
-    value.is_object().then_some(FrontmatterFields(value))
+    match serde_yaml_ng::from_str::<serde_json::Value>(block) {
+        Ok(value) => value.is_object().then_some(FrontmatterFields(value)),
+        Err(err) => header_before_error(block, err.location()?.index()),
+    }
+}
+
+/// Re-parse `block[..error_index]` and shorter line prefixes until one is a
+/// mapping, so a header that precedes a body-level YAML error still loads.
+/// Fields on or after the error's line are lost; earlier ones survive.
+fn header_before_error(block: &str, error_index: usize) -> Option<FrontmatterFields> {
+    let mut end = error_index.min(block.len());
+    loop {
+        // `is_char_boundary` keeps a multi-byte character from being split at
+        // the error index.
+        while end > 0 && !block.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Drop the line that holds `end` entirely: cut back to its first byte.
+        end = block[..end].rfind('\n').map_or(0, |newline| newline + 1);
+        if end == 0 {
+            return None;
+        }
+        if let Ok(value) = serde_yaml_ng::from_str::<serde_json::Value>(&block[..end]) {
+            if let Some(fields) = value.is_object().then_some(FrontmatterFields(value)) {
+                return Some(fields);
+            }
+        }
+        // Not a mapping: drop one more line next round. The prefix ends with
+        // the newline before the line just cut, so step past it first.
+        end -= 1;
+    }
 }
 
 /// First `# Heading` text in a markdown doc, used as a name fallback.
@@ -1646,17 +1684,119 @@ mod tests {
     }
 
     /// Garbage must still be skipped, never loaded with junk fields or panic.
+    /// Nothing precedes the error here, so there is no header to recover.
     #[test]
     fn unparseable_headers_yield_no_fields() {
         for junk in [
             "\x00\x01 not yaml at all :::",
-            "name: pdf\ndescription: \"unterminated\n",
-            "name: pdf\ndescription: >\n\tUse PDFs\n",
+            "name: \"unterminated\n",
             "- just\n- a\n- list\n",
             "",
         ] {
             assert!(frontmatter_fields(junk).is_none(), "must reject {junk:?}");
         }
+    }
+
+    /// Real spawner libraries carry `skill.yaml` files whose *body* is not
+    /// valid YAML (an unquoted `:` in a list item, a stray tab in an embedded
+    /// code sample, an unterminated quote) far below a perfectly good `name:` /
+    /// `description:` header. A whole-document parse would drop those skills
+    /// from the index, which the old line reader never did — so the header
+    /// before the error must still load, as its real block-scalar text.
+    ///
+    /// The cut is made at the error's own line, not the last line that
+    /// happens to parse: a later `description:`-less key must never be
+    /// satisfied by an earlier, incomplete block scalar.
+    #[test]
+    fn header_before_a_body_yaml_error_still_loads() {
+        let broken_body = concat!(
+            "id: cultural-remix\n",
+            "name: Cultural Remix\n",
+            "version: 1.0.0\n",
+            "description: |\n",
+            "  Expert in identifying and adapting to cultural moments.\n",
+            "  Covers trend identification and format adaptation.\n",
+            "owns:\n",
+            "  - Trend identification\n",
+            "patterns:\n",
+            "  - name: Lifecycle\n",
+            "  when_to_use: Evaluating any trend: yes, always\n",
+        );
+        let fields =
+            frontmatter_fields(broken_body).expect("header before the body error should load");
+        assert_eq!(fields.string("name").as_deref(), Some("Cultural Remix"));
+        assert_eq!(
+            fields.string("description").as_deref(),
+            Some(
+                "Expert in identifying and adapting to cultural moments.\n\
+                 Covers trend identification and format adaptation.\n"
+            )
+        );
+
+        // A tab where a block scalar wants an indentation space: libyaml
+        // reports it on the block's first content line, so the cut lands on
+        // `description: >` and the half-open scalar loads as empty — never as
+        // the literal `>` or the garbled text below it.
+        let fields = frontmatter_fields("name: pdf\ndescription: >\n\tUse PDFs\n")
+            .expect("name survives a tab in its block scalar");
+        assert_eq!(fields.string("name").as_deref(), Some("pdf"));
+        assert_eq!(fields.string("description").as_deref(), Some(""));
+        let unterminated =
+            "name: Typography\ndescription: Type\nexamples:\n  - text: 'unterminated\n";
+        let fields =
+            frontmatter_fields(unterminated).expect("header before an unterminated quote loads");
+        assert_eq!(fields.string("name").as_deref(), Some("Typography"));
+        assert_eq!(fields.string("description").as_deref(), Some("Type"));
+        // An unquoted `:` inside a list item, the most common real break.
+        let stray_colon = "name: v0\nversion: 1.0\ndescription: Build UIs\nrules:\n  - a: b: c\n";
+        let fields =
+            frontmatter_fields(stray_colon).expect("flat header before the error should load");
+        assert_eq!(fields.string("name").as_deref(), Some("v0"));
+        assert_eq!(fields.string("description").as_deref(), Some("Build UIs"));
+
+        // An error inside the header itself: earlier fields survive, the broken
+        // one is absent rather than half-read. Cutting back past every line
+        // yields nothing.
+        let fields = frontmatter_fields("name: pdf\ndescription: \"unterminated\n")
+            .expect("name survives a broken description");
+        assert_eq!(fields.string("name").as_deref(), Some("pdf"));
+        assert_eq!(fields.string("description"), None);
+        assert!(frontmatter_fields("name: \"unterminated\n").is_none());
+
+        // A multi-byte character right before the error index must not panic.
+        assert_eq!(
+            frontmatter_fields("name: éé\nrules:\n  - a: b: c\n")
+                .and_then(|f| f.string("name"))
+                .as_deref(),
+            Some("éé")
+        );
+
+        // Through the loader: the same file is indexed, with its real text.
+        // Only the spawner root is set, so the host's real libraries stay out.
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "creative/cultural-remix/skill.yaml",
+            concat!(
+                "name: Cultural Remix\n",
+                "description: |\n",
+                "  Expert in identifying and adapting to cultural moments.\n",
+                "patterns:\n",
+                "  - name: Lifecycle\n",
+                "  when_to_use: Evaluating any trend: yes, always\n",
+            ),
+        );
+        let index = SkillIndex::load_from(&SkillRoots {
+            ocean: None,
+            spawner: Some(tmp.path().to_path_buf()),
+            codex: None,
+            repo: None,
+        });
+        assert_eq!(index.len(), 1, "a body error must not drop the skill");
+        assert_eq!(
+            index.skills()[0].description,
+            "Expert in identifying and adapting to cultural moments.\n"
+        );
     }
 
     // ---- prepare / relevance tests ----
