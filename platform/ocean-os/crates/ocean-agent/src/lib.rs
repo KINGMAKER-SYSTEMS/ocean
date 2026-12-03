@@ -2990,42 +2990,24 @@ impl AgentRuntime {
         tools =
             apply_strict_tool_allowlist(tools, strict_tool_allowlist.as_deref(), tools_disabled)?;
 
-        let mut system_prompt = match &memory {
-            PromptMemory::Operator
-                if matches!(
-                    local_memory,
-                    Some(ocean_memory::SessionMemoryScope::Operator)
-                ) =>
-            {
-                system_prompt::build_system_prompt(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                    &self.config_dir.join("memory.sqlite"),
-                )
-            }
-            PromptMemory::Operator if local_memory.is_some() => {
-                system_prompt::build_system_prompt_with_project_memory(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                )
-            }
-            PromptMemory::Operator | PromptMemory::Disabled => {
-                system_prompt::build_system_prompt_without_memory(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                )
-            }
-            PromptMemory::Room(_) if tools_disabled => {
-                system_prompt::build_system_prompt_without_memory(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                )
-            }
-            PromptMemory::Room(_) => system_prompt::build_system_prompt_with_room_memory(
-                Some(&req.cwd),
-                req.client_type.as_deref(),
-            ),
+        use system_prompt::PromptMemoryContext;
+        let prompt_memory = match &memory {
+            PromptMemory::Operator => match local_memory {
+                Some(ocean_memory::SessionMemoryScope::Operator) => {
+                    PromptMemoryContext::Operator(self.config_dir.join("memory.sqlite"))
+                }
+                Some(_) => PromptMemoryContext::Project,
+                None => PromptMemoryContext::None,
+            },
+            PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
+            PromptMemory::Room(_) | PromptMemory::Disabled => PromptMemoryContext::None,
         };
+        let mut system_prompt = system_prompt::build_turn_system_prompt(
+            &req.cwd,
+            req.client_type.as_deref(),
+            &self.config_dir,
+            prompt_memory,
+        );
         // A retained handle is not an advertised capability when the caller
         // selected the stronger fail-closed `without_tools()` boundary.
         if room_history.is_some() && !tools_disabled {
@@ -12419,6 +12401,7 @@ done
     }
 }
 
+mod project_instruction;
 mod system_prompt;
 
 #[cfg(test)]

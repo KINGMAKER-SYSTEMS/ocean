@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    config::{DaemonConfig, ProjectCompatibility, ProjectSource},
+    project_instruction::{InstructionFile, ProjectInstructions},
+};
 
 const BASE_SYSTEM_PROMPT: &str = r#"You are an Ocean agent: a local-first coding agent with permission-gated tools on the operator's machine. Act on clear requests instead of asking for permission again. Ask only before destructive, externally visible, or genuinely ambiguous actions.
 
@@ -20,50 +24,45 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are an Ocean agent: a local-first coding
 
 Project instructions loaded for the current workspace override or extend this baseline."#;
 
-/// Build the system prompt, optionally scoped to `cwd` and `client_type`.
-pub fn build_system_prompt(
-    cwd: Option<&str>,
+pub(crate) enum PromptMemoryContext {
+    None,
+    Operator(PathBuf),
+    Project,
+    Room,
+}
+
+/// Build a turn prompt using the operator config captured by this runtime.
+/// Read it afresh so removing an entry takes effect on the next turn, even
+/// for an existing session. A failed load leaves only native instructions.
+pub(crate) fn build_turn_system_prompt(
+    cwd: &str,
     client_type: Option<&str>,
-    memory_db: &Path,
+    config_dir: &Path,
+    memory: PromptMemoryContext,
 ) -> String {
-    build_system_prompt_from(
-        cwd,
+    let config = DaemonConfig::load(config_dir).unwrap_or_else(|error| {
+        tracing::warn!(%error, "project compatibility unavailable");
+        DaemonConfig::default()
+    });
+    let memory_db = match &memory {
+        PromptMemoryContext::Operator(path) => Some(path.as_path()),
+        _ => None,
+    };
+    let mut prompt = assemble_system_prompt(
+        Some(cwd),
         client_type,
         assistants_root().as_deref(),
-        Some(memory_db),
-    )
-}
-
-/// Build the ordinary prompt while deliberately omitting operator-global
-/// memory guidance and auto-recalled facts. Room-scoped turns use this boundary
-/// when their durable memory scope is `none`.
-pub fn build_system_prompt_without_memory(cwd: Option<&str>, client_type: Option<&str>) -> String {
-    build_system_prompt_from(cwd, client_type, assistants_root().as_deref(), None)
-}
-
-/// Build a prompt whose memory guidance is fixed to one admitted Room.
-///
-/// Unlike the ordinary prompt, this never auto-loads operator-global facts.
-/// The matching retain/recall tools carry their opaque store-issued partition
-/// through `PromptControl`.
-pub fn build_system_prompt_with_room_memory(
-    cwd: Option<&str>,
-    client_type: Option<&str>,
-) -> String {
-    let mut prompt = build_system_prompt_without_memory(cwd, client_type);
-    append_room_memory_context(&mut prompt);
-    prompt
-}
-
-pub fn build_system_prompt_with_project_memory(
-    cwd: Option<&str>,
-    client_type: Option<&str>,
-) -> String {
-    let mut prompt = build_system_prompt_without_memory(cwd, client_type);
-    prompt.push_str(concat!(
-        "\n## Project memory\n",
-        "Memory tools use this project's local facts. Use recall IDs and revisions for memory_edit.\n"
-    ));
+        memory_db,
+        &config.project_compatibility,
+    );
+    match memory {
+        PromptMemoryContext::Room => append_room_memory_context(&mut prompt),
+        PromptMemoryContext::Project => prompt.push_str(concat!(
+            "\n## Project memory\n",
+            "Memory tools use this project's local facts. Use recall IDs and revisions for memory_edit.\n"
+        )),
+        PromptMemoryContext::None | PromptMemoryContext::Operator(_) => {}
+    }
     prompt
 }
 
@@ -91,39 +90,22 @@ pub(crate) fn append_room_resources_context(prompt: &mut String) {
     );
 }
 
-/// Inner form of [`build_system_prompt`] that resolves any file-loaded
-/// surface profile against an explicit `assistants_root` instead of the
-/// process-global one. This is the isolation seam (OCEAN-285): tests pass a
-/// temp root (or `None`) so a surface-profile lookup never reads — or
-/// depends on the contents of — the operator's real
-/// `~/.config/ocean-rs/assistants`, and never has to mutate process env.
-/// Passing `assistants_root()` reproduces production behavior exactly.
-fn build_system_prompt_from(
+/// Keep profile and memory lookups explicit so prompt fixtures can use
+/// disposable paths instead of the operator's profile.
+fn assemble_system_prompt(
     cwd: Option<&str>,
     client_type: Option<&str>,
     assistants_root: Option<&Path>,
     memory_db: Option<&Path>,
+    grants: &[ProjectCompatibility],
 ) -> String {
-    // The explicit, non-empty cwd the caller named — captured BEFORE the
-    // current-dir fallback below. The Environment block is grounded on
-    // THIS only, never on the process cwd we fall back to for
-    // project-instruction loading. So a `None`/empty cwd still loads
-    // project instructions from wherever the process happens to run
-    // (unchanged behavior) but produces NO Environment block — it never
-    // invents a workspace the caller didn't name. Production always passes
-    // `Some(req.cwd)`, so the block is present on every real turn.
-    let explicit_cwd = cwd.and_then(|s| (!s.is_empty()).then(|| PathBuf::from(s)));
-
-    let resolved_cwd = explicit_cwd
-        .clone()
-        .or_else(|| std::env::current_dir().ok());
-    let project = resolved_cwd
-        .as_ref()
-        .map(|p| load_project_prompt(p))
+    let explicit_cwd = cwd.filter(|dir| !dir.is_empty()).map(Path::new);
+    let project = explicit_cwd
+        .map(|dir| load_project_prompt(dir, grants))
         .unwrap_or_default();
 
     let mut prompt = String::from(BASE_SYSTEM_PROMPT);
-    if let Some(dir) = &explicit_cwd {
+    if let Some(dir) = explicit_cwd {
         prompt.push('\n');
         prompt.push_str(&environment_block(dir));
     }
@@ -466,7 +448,7 @@ fn load_surface_profile_from(root: &Path, client_type: Option<&str>) -> Option<S
 /// Append the per-surface ("current client") section to a base prompt,
 /// resolving any file-loaded surface profile against an explicit optional
 /// assistants root rather than the process-global one (OCEAN-285 isolation
-/// seam — see [`build_system_prompt_from`]). Production passes
+/// seam — see [`assemble_system_prompt`]). Production passes
 /// `assistants_root()`; tests pass a temp root (or `None`).
 fn append_client_type_from(
     prompt: &str,
@@ -535,58 +517,83 @@ const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 64 * 1024;
 /// the budget are named-but-skipped so the model knows they exist.
 const MAX_PROJECT_PROMPT_TOTAL_BYTES: usize = 192 * 1024;
 
-fn load_project_prompt(start: &Path) -> String {
-    const FILES: &[&str] = &[
-        "AGENTS.md",
-        ".ocean/AGENTS.md",
-        "CLAUDE.md",
-        ".pi/instructions.md",
-    ];
-    let mut found = Vec::new();
-    for ancestor in start.ancestors() {
-        for name in FILES {
-            let path = ancestor.join(name);
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    found.push((path, trimmed.to_string()));
-                }
-            }
+fn load_project_prompt(start: &Path, grants: &[ProjectCompatibility]) -> String {
+    let workspace = match ProjectInstructions::resolve(start, grants) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            tracing::warn!(cwd = ?start, error = %format_args!("{error:#}"), "project instruction workspace unavailable");
+            return String::new();
         }
-    }
-    if found.is_empty() {
-        return String::new();
-    }
+    };
     let mut out = String::new();
-    let mut total = 0usize;
-    for (path, content) in found {
-        let mut body = content;
-        if body.len() > MAX_PROJECT_PROMPT_FILE_BYTES {
-            let mut cut = MAX_PROJECT_PROMPT_FILE_BYTES;
-            while cut > 0 && !body.is_char_boundary(cut) {
-                cut -= 1;
+    let mut total = 0;
+    for dir in workspace.directories() {
+        let instruction = select_project_instruction(&workspace, dir).and_then(|selected| {
+            let Some(file) = selected else {
+                return Ok(None);
+            };
+            let path = file.path.clone();
+            let (body, truncated) = file.read(MAX_PROJECT_PROMPT_FILE_BYTES)?;
+            Ok(Some((path, body, truncated)))
+        });
+        let (path, mut body, truncated) = match instruction {
+            Ok(Some(instruction)) => instruction,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "project instruction skipped");
+                continue;
             }
-            body.truncate(cut);
+        };
+        if truncated {
             body.push_str("\n[instruction file truncated to fit the prompt budget]");
         }
-        if total.saturating_add(body.len()) > MAX_PROJECT_PROMPT_TOTAL_BYTES {
-            out.push_str(&format!(
-                "\n\n----- {} -----\n[skipped: project-instruction budget exhausted]",
-                path.display()
-            ));
+        if body.is_empty() {
             continue;
         }
-        total += body.len();
         out.push_str(&format!("\n\n----- {} -----\n", path.display()));
-        out.push_str(&body);
+        if total + body.len() > MAX_PROJECT_PROMPT_TOTAL_BYTES {
+            out.push_str("[skipped: project-instruction budget exhausted]");
+        } else {
+            total += body.len();
+            out.push_str(&body);
+        }
     }
     out
+}
+
+fn select_project_instruction(
+    workspace: &ProjectInstructions<'_>,
+    dir: &Path,
+) -> anyhow::Result<Option<InstructionFile>> {
+    let native = dir.join("AGENTS.md");
+    if let Some(file) = workspace.open(None, &native)? {
+        return Ok(Some(file));
+    }
+
+    let mut selected: Option<InstructionFile> = None;
+    for (source, name) in [
+        (ProjectSource::Codex, "AGENTS.override.md"),
+        (ProjectSource::Claude, "CLAUDE.md"),
+    ] {
+        let path = dir.join(name);
+        if let Some(file) = workspace.open(Some(source), &path)? {
+            if let Some(other) = selected {
+                anyhow::bail!(
+                    "conflicting project instruction fallbacks in {dir:?}: {} and {}",
+                    other.source,
+                    file.source
+                );
+            }
+            selected = Some(file);
+        }
+    }
+    Ok(selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        append_room_history_context, append_room_memory_context, build_system_prompt_from,
+        append_room_history_context, append_room_memory_context, assemble_system_prompt,
         load_surface_profile_from, surface_dir, surface_flag,
     };
     use ocean_context::{ClaimStatus, Provenance};
@@ -595,6 +602,15 @@ mod tests {
     };
     use std::path::Path;
     use tempfile::TempDir;
+
+    fn build_system_prompt_from(
+        cwd: Option<&str>,
+        client_type: Option<&str>,
+        assistants_root: Option<&Path>,
+        memory_db: Option<&Path>,
+    ) -> String {
+        assemble_system_prompt(cwd, client_type, assistants_root, memory_db, &[])
+    }
 
     /// A fresh, empty, auto-cleaned assistants root. Building a system prompt
     /// against this root resolves NO on-disk surface profile (the dir holds
@@ -629,11 +645,12 @@ mod tests {
     /// a huge AGENTS.md anywhere up the ancestor walk rode into EVERY
     /// turn's system prompt in full.
     #[test]
-    fn project_prompt_ingestion_is_budgeted() {
+    fn project_instruction_ingestion_is_budgeted() {
         let root = tempfile::Builder::new()
             .prefix("ocean-project-prompt-")
             .tempdir()
             .expect("temp project root");
+        std::fs::create_dir(root.path().join(".git")).unwrap();
         // A file 4x over the per-file cap.
         let big = "R".repeat(super::MAX_PROJECT_PROMPT_FILE_BYTES * 4);
         std::fs::write(root.path().join("AGENTS.md"), &big).unwrap();
@@ -643,10 +660,10 @@ mod tests {
         let sub = root.path().join("a/b/c");
         std::fs::create_dir_all(&sub).unwrap();
         for anc in [root.path().join("a"), root.path().join("a/b"), sub.clone()] {
-            std::fs::write(anc.join("CLAUDE.md"), &big).unwrap();
+            std::fs::write(anc.join("AGENTS.md"), &big).unwrap();
         }
 
-        let prompt = super::load_project_prompt(&sub);
+        let prompt = super::load_project_prompt(&sub, &[]);
         assert!(
             prompt.len()
                 < super::MAX_PROJECT_PROMPT_TOTAL_BYTES + super::MAX_PROJECT_PROMPT_FILE_BYTES,
@@ -661,6 +678,329 @@ mod tests {
             prompt.contains("[skipped: project-instruction budget exhausted]"),
             "beyond-budget files are named but skipped"
         );
+    }
+
+    fn project_config(root: &Path, sources: &str) -> String {
+        format!(
+            "[[project_compatibility]]\nroot = {:?}\nsources = {sources}\n",
+            root.to_str().unwrap()
+        )
+    }
+
+    #[test]
+    fn project_instruction_reads_bounded_utf8_with_redacted_errors() {
+        use super::ProjectInstructions;
+        use std::fs;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("AGENTS.md");
+        let resolver = ProjectInstructions::resolve(&root, &[]).unwrap();
+        let open = || resolver.open(None, &file).unwrap().unwrap();
+        fs::write(&file, "ok é trailing content").unwrap();
+        assert_eq!(open().read(4).unwrap(), ("ok".into(), true));
+
+        fs::write(&file, b"private body\xff").unwrap();
+        let error = format!("{:#}", open().read(64).unwrap_err());
+        assert!(error.contains("Ocean AGENTS.md"));
+        assert!(error.contains("UTF-8"));
+        assert!(!error.contains("private body"));
+
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("outside.md");
+        fs::rename(&file, &target).unwrap();
+        fs::hard_link(&target, &file).unwrap();
+        assert!(resolver.open(None, &file).is_err());
+    }
+
+    #[test]
+    fn project_instruction_native_precedence_and_per_directory_fallback() {
+        use super::{
+            load_project_prompt, select_project_instruction, DaemonConfig, ProjectInstructions,
+        };
+        use std::fs;
+
+        let workspace = TempDir::new().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let nested = root.join("a/b/c");
+        let config = TempDir::new().unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        for (name, body) in [
+            ("AGENTS.md", "native root"),
+            ("CLAUDE.md", "shadowed Claude root"),
+            ("AGENTS.override.md", "shadowed Codex root"),
+            ("a/CLAUDE.md", "Claude fallback"),
+            ("a/b/AGENTS.override.md", "Codex fallback"),
+            ("a/b/c/CLAUDE.md", "conflicting Claude content"),
+            ("a/b/c/AGENTS.override.md", "conflicting Codex content"),
+        ] {
+            fs::write(root.join(name), body).unwrap();
+        }
+        fs::create_dir(root.join(".pi")).unwrap();
+        fs::write(root.join(".pi/instructions.md"), "legacy Pi content").unwrap();
+        let settings = project_config(&root, r#"["codex", "claude"]"#);
+        // A config file checked into the project has no authority.
+        fs::write(root.join("ocean.toml"), &settings).unwrap();
+        let default_prompt = load_project_prompt(&nested, &[]);
+        assert!(default_prompt.contains("native root"));
+        assert!(!default_prompt.contains("fallback"));
+
+        let config_path = config.path().join("ocean.toml");
+        fs::write(&config_path, settings).unwrap();
+        let grants = DaemonConfig::load(config.path())
+            .unwrap()
+            .project_compatibility;
+        let resolver = ProjectInstructions::resolve(&nested, &grants).unwrap();
+        let error = select_project_instruction(&resolver, &nested)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("Codex AGENTS.override.md"));
+        assert!(error.contains("Claude CLAUDE.md"));
+        assert!(!error.contains("content"));
+
+        let prompt = load_project_prompt(&nested, &grants);
+        assert!(prompt.contains("native root"));
+        assert!(prompt.contains("Claude fallback"));
+        assert!(prompt.contains("Codex fallback"));
+        assert!(!prompt.contains("shadowed"));
+        assert!(!prompt.contains("conflicting"));
+        assert!(!prompt.contains("legacy Pi content"));
+
+        // An empty native file is still the explicit choice for its directory.
+        fs::write(nested.join("AGENTS.md"), "").unwrap();
+        assert_eq!(
+            select_project_instruction(&resolver, &nested)
+                .unwrap()
+                .unwrap()
+                .source,
+            "Ocean AGENTS.md"
+        );
+
+        fs::write(&config_path, project_config(&root, r#"["claude"]"#)).unwrap();
+        let grants = DaemonConfig::load(config.path())
+            .unwrap()
+            .project_compatibility;
+        let prompt = load_project_prompt(&nested, &grants);
+        assert!(prompt.contains("Claude fallback"));
+        assert!(!prompt.contains("Codex fallback"));
+    }
+
+    #[test]
+    fn project_instruction_turn_uses_current_config_and_workspace() {
+        use super::{build_turn_system_prompt, PromptMemoryContext};
+        use std::fs;
+
+        let sandbox = TempDir::new().unwrap();
+        let root = sandbox.path().canonicalize().unwrap().join("parent");
+        let nested_root = root.join("modules/nested");
+        let nested_cwd = nested_root.join("src");
+        let config = sandbox.path().join("config");
+        for dir in [
+            root.join(".git"),
+            nested_root.join(".git"),
+            nested_cwd.clone(),
+            config.clone(),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("AGENTS.md"), "outer native").unwrap();
+        fs::write(root.join("modules/CLAUDE.md"), "outer compatibility").unwrap();
+        fs::write(nested_root.join("AGENTS.md"), "nested native").unwrap();
+        fs::write(nested_cwd.join("CLAUDE.md"), "nested compatibility").unwrap();
+        let path = config.join("ocean.toml");
+        let outer = project_config(&root, r#"["claude"]"#);
+        fs::write(&path, &outer).unwrap();
+        let prompt_at = |dir: &Path| {
+            build_turn_system_prompt(
+                dir.to_str().unwrap(),
+                None,
+                &config,
+                PromptMemoryContext::None,
+            )
+        };
+
+        assert!(prompt_at(&root.join("modules")).contains("outer compatibility"));
+        let prompt = prompt_at(&nested_cwd);
+        assert!(prompt.contains("nested native"));
+        assert!(!prompt.contains("outer native"));
+        assert!(!prompt.contains("outer compatibility"));
+        assert!(!prompt.contains("nested compatibility"));
+
+        fs::write(
+            &path,
+            outer + &project_config(&nested_root, r#"["claude"]"#),
+        )
+        .unwrap();
+        assert!(prompt_at(&nested_cwd).contains("nested compatibility"));
+        fs::write(&path, "[[project_compatibility]]\nsources = true").unwrap();
+        let prompt = prompt_at(&nested_cwd);
+        assert!(prompt.contains("nested native"));
+        assert!(!prompt.contains("nested compatibility"));
+        fs::remove_file(path).unwrap();
+        assert!(!prompt_at(&nested_cwd).contains("nested compatibility"));
+    }
+
+    #[test]
+    fn project_instruction_linked_worktree_requires_its_own_grant() {
+        use super::{load_project_prompt, DaemonConfig};
+        use std::{fs, process::Command};
+
+        let sandbox = TempDir::new().unwrap();
+        let sandbox = sandbox.path();
+        let root = sandbox.join("main");
+        let worktree = sandbox.join("linked");
+        fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .arg("-c")
+                .arg(format!(
+                    "core.hooksPath={}",
+                    sandbox.join("empty-hooks").display()
+                ))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        git(&["init", "-q", "--template="]);
+        git(&[
+            "-c",
+            "user.name=Ocean",
+            "-c",
+            "user.email=ocean@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+            "--allow-empty",
+        ]);
+        git(&["worktree", "add", "--detach", worktree.to_str().unwrap()]);
+        let root = root.canonicalize().unwrap();
+        let worktree = worktree.canonicalize().unwrap();
+        fs::write(root.join("CLAUDE.md"), "main fallback").unwrap();
+        fs::write(worktree.join("CLAUDE.md"), "linked fallback").unwrap();
+
+        let main = project_config(&root, r#"["claude"]"#);
+        let path = sandbox.join("ocean.toml");
+        fs::write(&path, &main).unwrap();
+        let grants = DaemonConfig::load(sandbox).unwrap().project_compatibility;
+        assert!(load_project_prompt(&root, &grants).contains("main fallback"));
+        assert!(load_project_prompt(&worktree, &grants).is_empty());
+
+        fs::write(&path, main + &project_config(&worktree, r#"["claude"]"#)).unwrap();
+        let grants = DaemonConfig::load(sandbox).unwrap().project_compatibility;
+        assert!(load_project_prompt(&worktree, &grants).contains("linked fallback"));
+    }
+
+    #[test]
+    fn project_instruction_config_rejects_malformed_and_duplicate_entries() {
+        use super::DaemonConfig;
+        use std::fs;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("ocean.toml");
+        let valid = project_config(&root, r#"["codex"]"#);
+        assert!(DaemonConfig::load(&root)
+            .unwrap()
+            .project_compatibility
+            .is_empty());
+        let cases = [
+            (
+                project_config(Path::new("relative"), r#"["codex"]"#),
+                "absolute",
+            ),
+            (
+                project_config(&root.join("missing"), r#"["codex"]"#),
+                "resolve",
+            ),
+            (project_config(&path, r#"["codex"]"#), "canonical directory"),
+            (project_config(&root, "[]"), "nonempty"),
+            (project_config(&root, r#"["pi"]"#), "unknown variant"),
+            (project_config(&root, r#""codex""#), "invalid type"),
+            (format!("{valid}unknown = true\n"), "unknown field"),
+            (project_config(&root, r#"["codex", "codex"]"#), "duplicate"),
+            (valid.repeat(2), "duplicate"),
+        ];
+        for (settings, expected) in cases {
+            fs::write(&path, settings).unwrap();
+            let error = format!("{:#}", DaemonConfig::load(&root).unwrap_err());
+            assert!(
+                error.contains(expected),
+                "expected {expected:?}, got {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_instruction_canonical_cwd_alias_and_outside_links() {
+        use super::{
+            load_project_prompt, select_project_instruction, DaemonConfig, ProjectInstructions,
+            ProjectSource,
+        };
+        use std::{fs, os::unix::fs::symlink};
+
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let alias = base.join("alias");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("CLAUDE.md"), "outside body").unwrap();
+        fs::write(root.join("CLAUDE.md"), "authorized body").unwrap();
+        symlink(&root, &alias).unwrap();
+
+        let settings = base.join("ocean.toml");
+        fs::write(&settings, project_config(&alias, r#"["claude"]"#)).unwrap();
+        assert!(
+            format!("{:#}", DaemonConfig::load(&base).unwrap_err()).contains("canonical directory")
+        );
+        fs::write(&settings, project_config(&root, r#"["claude"]"#)).unwrap();
+        let grants = DaemonConfig::load(&base).unwrap().project_compatibility;
+        assert!(load_project_prompt(&alias, &grants).contains("authorized body"));
+
+        let leaf = root.join("CLAUDE.md");
+        fs::remove_file(&leaf).unwrap();
+        symlink(outside.join("CLAUDE.md"), &leaf).unwrap();
+        let resolver = ProjectInstructions::resolve(&root, &grants).unwrap();
+        let error = format!(
+            "{:#}",
+            select_project_instruction(&resolver, &root).err().unwrap()
+        );
+        assert!(error.contains("Claude CLAUDE.md"));
+        assert!(!error.contains("outside body"));
+        assert!(load_project_prompt(&root, &grants).is_empty());
+
+        let parent_link = root.join("escape");
+        symlink(&outside, &parent_link).unwrap();
+        assert!(resolver
+            .open(Some(ProjectSource::Claude), &parent_link.join("CLAUDE.md"))
+            .is_err());
+        assert!(load_project_prompt(&parent_link, &grants).is_empty());
+
+        assert!(resolver
+            .open(Some(ProjectSource::Codex), &leaf)
+            .unwrap()
+            .is_none());
+
+        fs::remove_file(&leaf).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&leaf)
+            .status()
+            .unwrap()
+            .success());
+        assert!(resolver.open(Some(ProjectSource::Claude), &leaf).is_err());
     }
 
     #[test]
@@ -834,9 +1174,10 @@ mod tests {
     }
 
     #[test]
-    fn project_prompt_loads_ocean_agents_md_from_ancestor() {
+    fn project_instruction_scopes_dot_ocean_agents_md_to_its_subtree() {
         let assistants = empty_assistants_root();
         let project = TempDir::new().expect("create project tempdir");
+        std::fs::create_dir(project.path().join(".git")).unwrap();
         let ocean_dir = project.path().join(".ocean");
         std::fs::create_dir_all(&ocean_dir).expect("create .ocean dir");
         std::fs::write(
@@ -854,7 +1195,11 @@ mod tests {
             None,
         );
 
-        assert!(prompt.contains(".ocean/AGENTS.md"));
+        assert!(!prompt.contains("OCEAN PROJECT CONTRACT FROM DOT OCEAN"));
+        let nested = ocean_dir.join("runtime");
+        std::fs::create_dir(&nested).unwrap();
+        let prompt =
+            build_system_prompt_from(nested.to_str(), Some("tui"), Some(assistants.path()), None);
         assert!(prompt.contains("OCEAN PROJECT CONTRACT FROM DOT OCEAN"));
     }
 

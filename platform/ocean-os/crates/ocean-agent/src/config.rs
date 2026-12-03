@@ -15,7 +15,7 @@
 //! daemon's process environment (loaded from `tools.env`) at spawn time.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use ocean_hooks::HooksConfig;
@@ -54,6 +54,23 @@ pub struct DaemonConfig {
     /// Opt-in ordered recipients for the permission-gated `web_search` tool.
     #[serde(default)]
     pub web_search: Option<WebSearchConfig>,
+    /// Operator grants for importing named compatibility sources in a workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_compatibility: Vec<ProjectCompatibility>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCompatibility {
+    pub root: PathBuf,
+    pub sources: Vec<ProjectSource>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSource {
+    Codex,
+    Claude,
 }
 
 impl DaemonConfig {
@@ -188,7 +205,7 @@ impl DaemonConfig {
             toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         cfg.validate()
             .with_context(|| format!("invalid {}", path.display()))?;
-        tracing::info!(
+        tracing::debug!(
             path = %path.display(),
             mcp_servers = cfg.mcp.server.len(),
             stop_hooks = cfg.hooks.count_for(ocean_hooks::HookEvent::Stop),
@@ -203,6 +220,36 @@ impl DaemonConfig {
     /// it — instead of silently as a confusing per-tool "duplicate" warning at
     /// runtime, or an ambiguous namespaced tool name.
     fn validate(&self) -> anyhow::Result<()> {
+        let mut roots = HashSet::new();
+        for grant in &self.project_compatibility {
+            let root = &grant.root;
+            anyhow::ensure!(
+                root.is_absolute(),
+                "[[project_compatibility]] root must be absolute: {root:?}"
+            );
+            let canonical = root
+                .canonicalize()
+                .with_context(|| format!("resolve [[project_compatibility]] root {root:?}"))?;
+            anyhow::ensure!(
+                root.as_os_str() == canonical.as_os_str() && canonical.is_dir(),
+                "[[project_compatibility]] root must name a canonical directory: {root:?} (resolved to {canonical:?})"
+            );
+            anyhow::ensure!(
+                roots.insert(root),
+                "duplicate [[project_compatibility]] root {root:?}"
+            );
+            anyhow::ensure!(
+                !grant.sources.is_empty(),
+                "[[project_compatibility]] sources must be nonempty for {root:?}"
+            );
+            let mut sources = HashSet::new();
+            for source in &grant.sources {
+                anyhow::ensure!(
+                    sources.insert(source),
+                    "duplicate [[project_compatibility]] source {source:?} for {root:?}"
+                );
+            }
+        }
         let mut seen = HashSet::new();
         for s in &self.mcp.server {
             // Server names namespace tools as `mcp__<name>__<tool>`. Two servers
