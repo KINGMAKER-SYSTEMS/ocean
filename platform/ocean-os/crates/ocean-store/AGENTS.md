@@ -65,6 +65,24 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   room). Not a transcript: `put_room_agent_run` upserts (seeding/recovery); the running turn writes through `put_room_agent_run_from_turn`, which in one immediate transaction never rewrites a stored terminal run and keeps the stored `answer_seq`, so turn writes never regress claim state; `room_agent_runs`
   returns the newest N oldest-first, `interrupt_open_room_agent_runs` fails
   every non-terminal run at startup.
+- `room_agent_schedule_state` (#501) keeps one scheduled agent's durable
+  position `{next_due_at, day, fired_today}` by `(room_id, agent_member_id)`;
+  the schedule itself lives in `room_agent_settings`, and a row here without
+  one is inert. `scheduled_room_agents` lists every `active` binding in an open
+  room whose settings carry a schedule (an inner join: no settings row, no
+  listing), with its position when one was ever planned.
+  `put_room_agent_schedule_state` pins `expected_generation` in one IMMEDIATE
+  transaction and returns `None` (writing nothing) for a re-authorized,
+  suspended or revoked binding. Removing the schedule in
+  `put_room_agent_settings`, or `clear_room_agent_schedule_state`, forgets the
+  position so a schedule saved again starts from a full cadence.
+- A scheduled-tick turn has nobody to reply to, so `append_authorized_agent_reply`
+  with `thread_parent_seq == None` writes a NEW top-level `message` attributed to
+  the agent (#502). `daily_cap` bounds exactly that case — top-level `message`
+  rows this agent authored in this room during the current UTC day — and is
+  refused with `ScheduledPostCapReached` having written nothing. A threaded reply
+  (mention, thread reply or invoke turn) is never counted. Agent-authored rows
+  never wake other agents; that loop guard lives in the daemon.
 - `room_prefs` (team-platform P6) keys owner-local `RoomPrefs` JSON by
   `room_id` (cascade with the room); open rooms only, default prefs delete the
   row. Read-side P6 APIs: `search_room_messages` (bounded `LIKE ? ESCAPE '\'`
