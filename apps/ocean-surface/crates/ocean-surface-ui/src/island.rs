@@ -267,6 +267,9 @@ pub(crate) fn permission_action_state(
     pending
         .iter()
         .find(|item| item.permission_id == permission_id && item.session_id == session_id)
+        // The compact card only shows the tool and reason. Keep structural
+        // decisions on the full permission card with the replacement preview.
+        .filter(|item| item.tool != "ast_edit_apply")
         .map(|item| item.deciding)
 }
 
@@ -638,7 +641,7 @@ mod tests {
 
     #[test]
     fn permission_actions_require_focused_submitter_authority() {
-        let pending = vec![PendingPermission {
+        let mut pending = vec![PendingPermission {
             permission_id: "permission-a".into(),
             session_id: "session-a".into(),
             tool: "bash".into(),
@@ -678,6 +681,18 @@ mod tests {
                 &pending,
             ),
             None
+        );
+        pending[0].tool = "ast_edit_apply".into();
+        assert_eq!(
+            permission_action_state(
+                Some("permission-a"),
+                Some("session-a"),
+                Some("session-a"),
+                true,
+                &pending,
+            ),
+            None,
+            "structural edits require the full permission preview card"
         );
     }
 

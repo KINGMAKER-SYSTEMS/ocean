@@ -63,6 +63,11 @@ target.
 
 - `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
+- Structural edits are offered on token-bound Surface turns that advertise
+  preview support. The shared Surface
+  UI displays the runtime-owned preview and requires a click on its permission
+  card. Apply asks for a decision in every mode, scoped to the offered preview.
+  Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
   UUID and arm a registry-only terminal guard before advisory preparation.

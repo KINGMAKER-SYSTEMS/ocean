@@ -2725,6 +2725,21 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
 
+        self.request_permission(tool_name, args).await
+    }
+
+    async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
+        if self.decision_token.is_none() {
+            return AgentPermissionDecision::Deny {
+                reason: "explicit approval requires a submitter decision token".into(),
+            };
+        }
+        self.request_permission(tool_name, preview).await
+    }
+}
+
+impl DaemonPermissionPolicy {
+    async fn request_permission(&self, tool_name: &str, args: &Value) -> AgentPermissionDecision {
         // OCEAN-21: within one turn, an identical tool+args combination must map
         // to a single, stable `PermissionId`. Re-issuing the same call (e.g. the
         // agent retrying after a failure) otherwise mints a fresh id and shows a
@@ -7351,6 +7366,12 @@ async fn agent_turn_admission(
         }
     });
 
+    let structural_edits = harness_profile.structural_edits(
+        client_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.structural_edit_previews),
+        decision_token.is_some(),
+    );
     let control = build_prompt_control_with_lifecycle(
         &state,
         request_id,
@@ -7380,6 +7401,7 @@ async fn agent_turn_admission(
     // TASK-26: voice turns don't get the `lsp` tool — spoken replies can't
     // carry definitions/references/diagnostics.
     .with_code_intelligence(harness_caps.code_intelligence)
+    .with_structural_edits(structural_edits)
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the

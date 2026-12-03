@@ -31,6 +31,18 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- IDE07 offers `ast_grep` for bound, code-intelligence-enabled turns with an
+  absolute cwd. `ast_edit` and `ast_edit_apply` also require the daemon's
+  explicit-preview client gate. Queries select Tree-sitter `@target` byte
+  ranges in one workspace-relative source file.
+  Previews contain distinct literal replacements and SHA-256 versions.
+  Hidden, ignored, linked and generated files are excluded. Each preview is
+  turn-local, pins the canonical target and can request one exact operator
+  decision. Compare the original bytes again just before atomic replacement. The commit gate serializes
+  structural applies within this process. Other programs can write between the
+  final comparison and rename. Cancellation before publication drops the staged
+  file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
+  and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
 - Grep and glob blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.

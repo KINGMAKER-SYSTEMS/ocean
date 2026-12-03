@@ -45,6 +45,11 @@ follow [`search-tool-bm25.ts` at `1dba122c534302dd3e13a0195086f8feeee7578f`](htt
 under the MIT notice above. The implementation is Ocean-authored Rust extending
 the existing keyword ranking and runtime dispatch.
 
+IDE07 reuses the existing `ocean-ast` grammar selection adapted from
+[`crates/pi-ast` at the principal audited revision](https://github.com/can1357/oh-my-pi/tree/03c48d073bd4849726cc14750b5aecfa310bdf26/crates/pi-ast). Its Tree-sitter
+queries, literal replacement planning and Ocean permission flow are
+Ocean-authored.
+
 QA01 draws on the isolated-worktree mechanism in
 [`packages/coding-agent/src/task/worktree.ts` at the principal audited revision](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/task/worktree.ts).
 Ocean's evaluator uses Git's detached worktrees in a private repository pinned
