@@ -3160,3 +3160,22 @@ Known scoped limitation, separately tracked in issue #358: a temporary exact-out
 Validation (builder, Mac mini, Rust 1.97.0, CARGO_BUILD_JOBS=1): cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests: 4 passed; tools::walk_control::tests: 3 passed (owner drop, async timeout, exhausted budget); tools::grep::tests: 1 passed; rustfmt --edition 2021 --check and git diff --check passed. Both new regression fixtures fail on the baseline with no matches.
 
 Validation (this repair, PR #359 review fix): re-ran cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests — 4 passed; git diff --check passed; events.md is append-only (earlier bytes unchanged, verified by hash). Docs/ledger-only change; no runtime code changed.
+time: [01:55] [03-12-26]
+agent: [ocean-glm] [Ocean glm/glm-5.4] [factory run ocean-330-c77a5e, attempt 1]
+worktree: [codex/issue327-tab-target]
+type: [ci repair] [dependency lockfile]
+area: [surface] [build]
+
+Repaired the Build Surface failure on PR #330 (run 47043041395): `cargo build --locked`
+in apps/ocean-surface/crates/ocean-tauri refused the standalone shell's Cargo.lock.
+The branch's merge of main (1200b3cd) brought #320's `libc.workspace = true` dependency on
+ocean-providers, which the Tauri shell consumes by path, but the shell's separate lockfile
+still listed ocean-providers without libc. Added only the missing `libc` edge to the
+ocean-providers dependency list in that lockfile; no other resolution changed (`libc` 0.2.186
+was already in the lock, so no package versions moved). Cargo.toml, CI and workflow files
+are untouched.
+
+validation: in apps/ocean-surface/crates/ocean-tauri, `cargo metadata --locked` exit 0 (failed
+101 before); with rust 1.97.0, `trunk build --locked` then `cargo build --locked` (the exact
+failing CI command) Finished dev profile; `cargo test --locked --lib` 120 passed, 0 failed.
+Not run here: proxy build, VSCode extension, Build Ocean. No push, PR edit, merge or deployment.
