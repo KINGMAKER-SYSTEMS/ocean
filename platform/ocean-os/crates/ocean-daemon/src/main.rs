@@ -228,6 +228,7 @@ use longhouse_topics::{longhouse_demo, longhouse_topic, longhouse_topics};
 use longhouse_turn_preparation::{apply_longhouse_prep, longhouse_prep_for_turn};
 use metrics::{InFlightGuard, TurnMetrics};
 use ocean_buddy::ocean_buddy_event;
+use ocean_longhouse::LonghouseMode;
 
 use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
