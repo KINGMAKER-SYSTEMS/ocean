@@ -394,13 +394,15 @@ async fn wake_once(daemon_url: &str, args: WakeArgs) -> Result<i32> {
     }
 }
 
-/// Stream `/v1/agent/events?session_id=…` until `turn_id`'s `turn_finished`
+/// Stream `/v1/agent/events?session_id=…&replay=1` until `turn_id`'s `turn_finished`
 /// frame arrives. Returns `true` iff the turn completed successfully.
 async fn wait_for_turn_finished(base: &str, session_id: &str, turn_id: &str) -> Result<bool> {
     // No overall client timeout here — the SSE connection is long-lived; the
     // caller bounds the wait with `tokio::time::timeout`.
     let client = reqwest::Client::builder().build()?;
-    let url = format!("{base}/v1/agent/events?session_id={session_id}");
+    // The turn can finish before its admission ACK reaches us. Replay the
+    // session history so that its terminal event cannot be missed in that gap.
+    let url = format!("{base}/v1/agent/events?session_id={session_id}&replay=1");
     let mut response = client
         .get(&url)
         .send()
@@ -846,6 +848,88 @@ mod tests {
             ready_model_route(&legacy, "legacy-only").unwrap(),
             "legacy-only"
         );
+    }
+
+    #[tokio::test]
+    async fn wake_replays_turns_finished_before_subscription() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (status, expected) in [("completed", WAKE_DELIVERED), ("failed", WAKE_FAILED)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            // The terminal event already exists before the admission ACK is
+            // returned. Include unrelated history to check turn-id filtering.
+            let events = format!(
+                "data: {{\"type\":\"turn_finished\",\"turn_id\":\"older-turn\",\"status\":\"failed\"}}\n\n\
+                 data: {{\"type\":\"turn_finished\",\"turn_id\":\"wake-turn\",\"status\":\"running\"}}\n\n\
+                 data: {{\"type\":\"turn_finished\",\"turn_id\":\"wake-turn\",\"status\":\"{status}\"}}\n\n"
+            );
+            let server = tokio::spawn(async move {
+                for (request_line, status_line, content_type, body) in [
+                    ("GET /health HTTP/1.1", "200 OK", "application/json", "{}"),
+                    (
+                        "POST /v1/agent/turns HTTP/1.1",
+                        "202 Accepted",
+                        "application/json",
+                        r#"{"ok":true,"session_id":"wake-session","turn_id":"wake-turn"}"#,
+                    ),
+                    (
+                        "GET /v1/agent/events?session_id=wake-session&replay=1 HTTP/1.1",
+                        "200 OK",
+                        "text/event-stream",
+                        events.as_str(),
+                    ),
+                ] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    // Read the headers without assuming a TCP packet boundary.
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let headers = String::from_utf8(request).unwrap();
+                    assert_eq!(headers.lines().next().unwrap(), request_line);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    let mut body_bytes = vec![0; content_length];
+                    socket.read_exact(&mut body_bytes).await.unwrap();
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                wake_once(
+                    &base,
+                    WakeArgs {
+                        session_id: Some("wake-session".into()),
+                        session_file: None,
+                        prompt: "wake".into(),
+                        cwd: PathBuf::from("."),
+                        client_type: "wake".into(),
+                        project_id: None,
+                        timeout_seconds: 2,
+                        no_wait: false,
+                        allow_new_session: false,
+                        model: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            server.await.unwrap();
+            assert_eq!(result, expected, "terminal status {status}");
+        }
     }
 
     #[test]

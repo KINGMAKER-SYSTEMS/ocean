@@ -1,0 +1,7 @@
+# Pending canonical ledger receipt — issue #249
+
+Canonical `events.md` append deferred: this factory run permits writes only in
+this working copy and forbids a worktree-local ledger. Append this receipt to
+the canonical ledger during factory completion.
+
+- 2026-12-02 04:00 EST | agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol) | type: fix | area: ocean-daemon SSE shutdown | worktree: factory/249-graceful-shutdown-hangs-while-an-ec7a85 | issue: #249 | Wrap Observatory live tails and both browser screencast implementations with `sse_until_shutdown` using the daemon token; also pass it to the legacy browser producer. Extend the real-socket graceful shutdown regression to hold all four SSE connections open, including an authenticated disposable Observatory store. Update the owning daemon devlog. Validation from `platform/ocean-os`: `cargo test --locked -p ocean-daemon graceful_shutdown_completes_with_live_sse_connection -- --nocapture` (1 passed); `cargo test --locked -p ocean-daemon --features legacy-chromium graceful_shutdown_completes_with_live_sse_connection -- --nocapture` (1 passed); `cargo test --locked -p ocean-daemon observatory:: -- --nocapture` (23 passed); `cargo test --locked -p ocean-daemon browser_stream -- --nocapture` (2 passed); `cargo test --locked -p ocean-daemon shutdown -- --nocapture` (8 passed); `cargo xtask docs-check` passed (31 packages, 168 active Markdown files, 194 local links). Existing dependency/unused-import warnings remain. `git diff --check` passed. No push, PR, merge, deployment, or live daemon restart performed.

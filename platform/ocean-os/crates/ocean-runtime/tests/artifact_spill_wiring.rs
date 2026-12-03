@@ -162,6 +162,62 @@ async fn oversized_output_spills_and_reads_back() {
 }
 
 #[tokio::test]
+async fn restarted_provider_rejects_old_spill_links_after_new_spills() {
+    let ctx = spill_ctx("same-session-after-restart");
+    let mut old_paths = Vec::new();
+    {
+        let registry = CapabilityRegistry::new(vec![
+            Arc::new(BuiltinProvider::new()),
+            Arc::new(EchoProvider {
+                payload: "old output\n".repeat(SPILL_THRESHOLD_BYTES),
+            }),
+        ]);
+        let echo = tool_named(&registry, &ctx, "echo").await;
+        for _ in 0..3 {
+            let shown = body(&echo.execute("old", json!({})).await.unwrap());
+            let path = shown.rsplit_once("read ").unwrap().1.trim_end_matches(']');
+            old_paths.push(path.to_string());
+        }
+    } // All old provider/store handles are gone, as after a daemon restart.
+
+    let payload = "new output\n".repeat(SPILL_THRESHOLD_BYTES);
+    let registry = CapabilityRegistry::new(vec![
+        Arc::new(BuiltinProvider::new()),
+        Arc::new(EchoProvider {
+            payload: payload.clone(),
+        }),
+    ]);
+    let read = tool_named(&registry, &ctx, "read").await;
+    let assert_missing = async |path: &str| {
+        let error = read
+            .execute("stale", json!({ "path": path }))
+            .await
+            .unwrap_err();
+        assert_eq!(error, format!("artifact not found: {path}"));
+    };
+    for path in &old_paths {
+        assert_missing(path).await;
+    }
+    let echo = tool_named(&registry, &ctx, "echo").await;
+    for _ in 0..3 {
+        let shown = body(&echo.execute("new", json!({})).await.unwrap());
+        let path = shown.rsplit_once("read ").unwrap().1.trim_end_matches(']');
+        let result = read
+            .execute("current", json!({ "path": path }))
+            .await
+            .unwrap();
+        assert_eq!(body(&result), payload, "current links still round-trip");
+    }
+    for path in old_paths
+        .iter()
+        .map(String::as_str)
+        .chain(["artifact://a1", "artifact://a3"])
+    {
+        assert_missing(path).await;
+    }
+}
+
+#[tokio::test]
 async fn under_threshold_output_is_untouched() {
     let payload = "small output".to_string();
     let registry = CapabilityRegistry::new(vec![

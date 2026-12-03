@@ -77,6 +77,14 @@ impl NoopLoopGuard {
         Ok(())
     }
 
+    /// Retained path and fingerprint bytes, excluding allocator overhead.
+    pub fn total_bytes(&self) -> usize {
+        self.state
+            .iter()
+            .map(|(path, (hash, _))| path.len() + hash.len())
+            .sum()
+    }
+
     /// A successful (changing) edit clears the guard state for `path`.
     pub fn reset(&mut self, path: &str) {
         self.state.remove(path);

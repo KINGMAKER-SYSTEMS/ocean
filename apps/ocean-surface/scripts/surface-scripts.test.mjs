@@ -8,6 +8,9 @@
 //   - capture-gauntlet-cli.sh must create its session with `workspace_root`
 //     (the daemon's AgentSessionCreateRequest has no alias for
 //     `workspace_path`) and must exit when no session id comes back.
+//   - finish.sh must not prompt for or write an xAI key (voice credentials
+//     are daemon-owned), and must preflight the credentials run-surface.sh
+//     requires instead of exec-ing into a guaranteed FATAL (#280).
 //
 // Source checks cover gauntlet contracts; disposable command shims below execute
 // the real smoke script without live-network or provider traffic.
@@ -28,6 +31,8 @@ const gauntlet = await readFile(
   join(here, 'capture-gauntlet-cli.sh'),
   'utf8',
 );
+const finish = await readFile(join(here, '..', 'finish.sh'), 'utf8');
+
 
 const args = '${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"}';
 
@@ -115,6 +120,65 @@ assert.match(
   gauntlet,
   /exit 1/,
   'gauntlet script exits nonzero when creation fails',
+);
+
+// --- finish.sh: no xAI key prompt or write (#280) ---------------------------
+
+// Voice credentials are daemon-owned: finish.sh must not prompt for, read,
+// or persist an xAI key. The proxy never reads xai.key (#281), so a key
+// file written here would be consumed by nothing.
+assert.ok(
+  !finish.includes('xai.key'),
+  'finish.sh no longer points at an xai.key file nothing reads',
+);
+assert.ok(
+  !finish.includes('KEY_FILE'),
+  'finish.sh defines no key file to write',
+);
+assert.ok(
+  !/read -rs/.test(finish),
+  'finish.sh does not prompt for a hidden xAI key',
+);
+assert.ok(
+  !finish.includes('chmod 600'),
+  'finish.sh writes no credential file',
+);
+
+// --- finish.sh: preflight the credentials run-surface.sh requires (#280) -----
+
+// The gate run-surface.sh enforces must be checked before the build and the
+// exec, so a missing credential is a message here, not a FATAL from the
+// child launcher.
+const finishBody = finish.slice(finish.indexOf('bold "Ocean Surface'));
+const launchIdx = finishBody.indexOf('bold "launching');
+assert.ok(
+  launchIdx > 0,
+  'finish.sh has a launch step for the preflight to guard',
+);
+const preflight = finishBody.slice(0, launchIdx);
+for (const token of [
+  'OCEAN_SURFACE_AUTH',
+  'OCEAN_SURFACE_BIND',
+  'OCEAN_SURFACE_USER',
+  'OCEAN_SURFACE_PASS',
+]) {
+  assert.ok(
+    preflight.includes(token),
+    `finish.sh preflight checks ${token} before launching`,
+  );
+}
+assert.ok(
+  preflight.includes('127.0.0.1'),
+  'finish.sh explains the trusted-localhost auth-off escape hatch',
+);
+assert.ok(
+  finishBody.indexOf('OCEAN_SURFACE_USER') < finishBody.indexOf('trunk build'),
+  'finish.sh checks credentials before building the bundle',
+);
+assert.match(
+  finish,
+  /exec "\$REPO\/run-surface\.sh"/,
+  'finish.sh still launches through run-surface.sh',
 );
 
 // --- build/deploy entry points: rustup must select rust-toolchain.toml -------

@@ -3363,6 +3363,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "fs2",
  "futures",
  "ocean-context",
  "ocean-core",
@@ -3639,6 +3640,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3742,9 +3744,11 @@ dependencies = [
  "chrono",
  "eventsource-stream",
  "futures",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -3759,6 +3763,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs2",
+ "libc",
  "ocean-observatory",
  "serde",
  "serde_json",
