@@ -190,7 +190,7 @@ impl SessionStores {
 /// `AgentTool::execute` itself takes no context (tools resolve cwd from the
 /// process and permissions are gated separately on `AgentConfig`), so this is
 /// *only* a selection hint: a provider can vary its toolset by workspace or
-/// session. Built-ins ignore it. Kept deliberately small; grow it (room id,
+/// session. Kept deliberately small; grow it (room id,
 /// selected skills) rather than inventing a parallel context type.
 #[derive(Debug, Clone)]
 pub struct SessionContext {
@@ -204,11 +204,13 @@ pub struct SessionContext {
     /// (web/voice) so their tool contract is unchanged. Resolved per-turn from
     /// the daemon's `HarnessProfile`.
     pub hashline: bool,
-    /// Whether the `lsp` code-intelligence tool may be offered this turn.
+    /// Whether `lsp` and read-only structural query tools may be offered.
     /// False for voice, whose spoken replies cannot carry definitions,
     /// references, or diagnostics (TASK-26). Defaults true so every existing
     /// construction keeps today's behavior.
     pub code_intelligence: bool,
+    /// This client presents exact structural previews for explicit approval.
+    pub structural_edits: bool,
     /// Artifact-spill harness capability (W3 / harness profiles). When true,
     /// every tool's oversized text output is truncated for the model with an
     /// explicit notice and the full output is spilled to the session artifact
@@ -251,6 +253,7 @@ impl Default for SessionContext {
             hashline: false,
             code_intelligence: true,
             artifacts: false,
+            structural_edits: false,
             command_output_minimization: false,
         }
     }
@@ -478,6 +481,12 @@ impl CapabilityProvider for BuiltinProvider {
                 ));
             }
         }
+        if ctx.session_id.is_some() && ctx.code_intelligence && ctx.cwd.is_absolute() {
+            tools.extend(crate::tools::ast_edit::for_turn(
+                ctx.cwd.clone(),
+                ctx.structural_edits,
+            ));
+        }
         tools
     }
 }
@@ -703,6 +712,9 @@ impl AgentTool for SpillingTool {
     fn requires_permission(&self) -> bool {
         self.inner.requires_permission()
     }
+    fn explicit_permission_preview(&self, args: &Value) -> Result<Option<Value>, String> {
+        self.inner.explicit_permission_preview(args)
+    }
     /// Forwarded (M2 design §3.6). The wrapper hid it before, so a read-only
     /// `Shared` tool was batched as `Exclusive` whenever artifact spill was
     /// on — the same tool ran concurrently without artifacts and serially
@@ -786,6 +798,7 @@ mod tests {
             hashline: false,
             artifacts: false,
             code_intelligence: true,
+            structural_edits: false,
             command_output_minimization: false,
         }
     }
@@ -1169,6 +1182,7 @@ mod tests {
             hashline: false,
             artifacts: false,
             code_intelligence: true,
+            structural_edits: false,
             command_output_minimization: false,
         };
         let got = provider.tools(&no_sess).await;
@@ -1230,6 +1244,7 @@ mod tests {
             hashline: false,
             artifacts: false,
             code_intelligence: true,
+            structural_edits: false,
             command_output_minimization: false,
         };
         let got = provider.tools(&no_sess).await;

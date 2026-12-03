@@ -70,6 +70,7 @@ fn spill_ctx(session: &str) -> SessionContext {
         hashline: false,
         artifacts: true,
         code_intelligence: true,
+        structural_edits: false,
         command_output_minimization: false,
     }
 }
@@ -255,6 +256,7 @@ async fn profile_off_is_byte_identical_and_no_artifact_scheme() {
         hashline: false,
         artifacts: false,
         code_intelligence: true,
+        structural_edits: false,
         command_output_minimization: false,
     };
 

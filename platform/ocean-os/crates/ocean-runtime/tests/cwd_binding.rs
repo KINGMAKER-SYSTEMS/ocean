@@ -47,6 +47,7 @@ fn session_ctx(cwd: std::path::PathBuf, id: &str) -> SessionContext {
         hashline: false,
         code_intelligence: true,
         artifacts: false,
+        structural_edits: false,
         command_output_minimization: false,
     }
 }

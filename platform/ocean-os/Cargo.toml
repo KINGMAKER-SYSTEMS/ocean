@@ -32,7 +32,8 @@ members = [
   "crates/ocean-observatory",
   "xtask",
 ]
-# ocean-ast, ocean-minimizer, ocean-walker, and ocean-search are standalone,
+# ocean-ast is built through ocean-runtime and has an opt-in direct test suite.
+# ocean-minimizer, ocean-walker, and ocean-search are standalone,
 # unwired libraries; xtask is a dev-only task runner (the cargo-xtask pattern). They compile under
 # workspace commands, but bare `cargo build` / `cargo test` skips them via
 # default-members.

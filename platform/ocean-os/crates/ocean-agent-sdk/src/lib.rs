@@ -310,6 +310,9 @@ pub struct ClientContext {
     /// Browser state for in-browser surfaces (e.g. `surface-extension`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<BrowserContext>,
+    /// The client renders structural changes before collecting a decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structural_edit_previews: bool,
 }
 
 /// Request payload for `POST /v1/agent/turns`.
@@ -1730,6 +1733,7 @@ mod tests {
             require_named_agent: false,
             client_context: Some(ClientContext {
                 client_type: "surface-extension".into(),
+                structural_edit_previews: false,
                 browser: Some(BrowserContext {
                     active_tab_url: Some("https://example.com/article".into()),
                     active_tab_title: Some("An Example Article".into()),
@@ -1775,11 +1779,27 @@ mod tests {
     }
 
     #[test]
+    fn structural_edit_previews_require_explicit_client_opt_in() {
+        let mut ctx: ClientContext =
+            serde_json::from_str(r#"{"client_type":"surface-web"}"#).unwrap();
+        assert!(!ctx.structural_edit_previews);
+        assert!(serde_json::to_value(&ctx)
+            .unwrap()
+            .get("structural_edit_previews")
+            .is_none());
+        ctx.structural_edit_previews = true;
+        let restored: ClientContext =
+            serde_json::from_value(serde_json::to_value(ctx).unwrap()).unwrap();
+        assert!(restored.structural_edit_previews);
+    }
+
+    #[test]
     fn browser_context_empty_tabs_are_omitted_on_the_wire() {
         // An active-tab-only context (no full tab list) must not emit an empty
         // `tabs` array — keeps the wire minimal and additive.
         let ctx = ClientContext {
             client_type: "surface-extension".into(),
+            structural_edit_previews: false,
             browser: Some(BrowserContext {
                 active_tab_url: Some("https://example.com".into()),
                 active_tab_title: None,

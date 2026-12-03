@@ -5,6 +5,7 @@
 //! Mirrors the core toolset shipped in `packages/coding-agent/src/core/...`.
 
 pub mod artifact_resource;
+pub(crate) mod ast_edit;
 pub mod bash;
 pub mod browser;
 pub mod component;
@@ -20,9 +21,9 @@ pub mod resource_uri;
 pub mod slack_canvas;
 pub mod surface;
 pub mod todo;
+mod walk_control;
 pub mod web_fetch;
 pub mod write;
-mod walk_control;
 
 use std::sync::Arc;
 
