@@ -144,6 +144,45 @@ pub(crate) async fn recover_before_listening(state: &AppState) -> anyhow::Result
     Ok(())
 }
 
+/// Settle a live obligation only after its exact downstream TLS transport has
+/// finished. This is not wired to client reads: those also need an ordering
+/// protocol that binds each response to the same reservation token and blocks
+/// release while any corresponding upstream response remains active.
+#[allow(dead_code)]
+async fn settle_after_downstream(
+    state: &AppState,
+    transport: &crate::room_replication::TailnetHttpTransport,
+    item: &ocean_store::PendingReplicaDelivery,
+    downstream: &RoomConnectionInfo,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    ensure!(
+        downstream
+            .certificate
+            .as_ref()
+            .is_some_and(|pin| pin.as_bytes() == &item.local_certificate),
+        "downstream certificate changed"
+    );
+    let closer = downstream
+        .closer
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("downstream TLS connection unavailable"))?;
+    let eligible = with_rooms(state, |store| {
+        Ok::<bool, ocean_store::RoomStoreError>(
+            store.has_multiplayer_exclusive_ownership()
+                && store.pending_replica_deliveries()?.contains(item),
+        )
+    })?;
+    ensure!(eligible, "replica delivery obligation unavailable");
+    closer.wait_finished().await?;
+    release_over_tls(transport, item).await?;
+    ensure!(
+        with_rooms(state, |store| store.finish_replica_delivery(item))?,
+        "replica delivery obligation changed"
+    );
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseRequest {
@@ -440,7 +479,7 @@ mod tests {
             .unwrap()
             .authority_revoke(alice_pin.as_bytes())
             .is_err());
-        let transport = crate::room_replication::TailnetHttpTransport {
+        let transport = std::sync::Arc::new(crate::room_replication::TailnetHttpTransport {
             address,
             ordering_node: "nodekey:ordering".into(),
             provider: std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::new(
@@ -451,20 +490,116 @@ mod tests {
                 server_name: "ocean-room.test".into(),
                 rooms: state.rooms.clone(),
             }),
-        };
-        let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
-        let mut item = replica.pending_replica_deliveries().unwrap().pop().unwrap();
+        });
+        let replica_state_dir = tempfile::tempdir().unwrap();
+        let mut replica_state = crate::tests::fake_convene_state(&replica_state_dir);
+        replica_state.rooms = std::sync::Arc::new(std::sync::Mutex::new(
+            SqliteRoomStore::open_multiplayer_exclusive(&replica_path).unwrap(),
+        ));
+        let mut item = replica_state
+            .rooms
+            .lock()
+            .unwrap()
+            .pending_replica_deliveries()
+            .unwrap()
+            .pop()
+            .unwrap();
         item.ordering_certificate = *alice_pin.as_bytes();
         assert!(release_over_tls(&transport, &item).await.is_err());
         item.ordering_certificate = *bob_pin.as_bytes();
         item.local_certificate = *bob_pin.as_bytes();
         assert!(release_over_tls(&transport, &item).await.is_err());
         item.local_certificate = *alice_pin.as_bytes();
+        // Keep a second, real TLS downstream response open while settlement
+        // waits. Neither side may finalize its pending revocation yet.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let downstream_address = listener.local_addr().unwrap();
+        let listener = crate::room_tls::RoomTlsListener::new(listener, bob.clone());
+        let (closer_tx, closer_rx) = tokio::sync::oneshot::channel();
+        let closer_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(closer_tx)));
+        let app = Router::new().route("/", axum::routing::get({
+            let closer_tx = closer_tx.clone();
+            move |ConnectInfo(info): ConnectInfo<RoomConnectionInfo>| {
+                let closer_tx = closer_tx.clone();
+                async move {
+                    closer_tx.lock().unwrap().take().unwrap().send(info).unwrap();
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(hyper::body::Bytes::from_static(b"open"));
+                        std::future::pending::<()>().await;
+                    };
+                    axum::body::Body::from_stream(body)
+                }
+            }
+        }));
+        let downstream_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = alice
+            .connect(
+                TcpStream::connect(downstream_address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let downstream = tokio::time::timeout(std::time::Duration::from_secs(2), closer_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let closer = downstream.closer.clone().unwrap();
+        let mut settlement = tokio::spawn({
+            let state = replica_state.clone();
+            let transport = transport.clone();
+            let item = item.clone();
+            async move { settle_after_downstream(&state, &transport, &item, &downstream).await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut settlement)
+                .await
+                .is_err()
+        );
+        assert!(state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(alice_pin.as_bytes())
+            .is_err());
+        assert!(replica_state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(alice_pin.as_bytes())
+            .is_err());
+        closer.close().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), settlement)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // A lost acknowledgement may be retried without changing its result.
         release_over_tls(&transport, &item).await.unwrap();
-        // A lost response may be retried without changing the acknowledgement.
-        release_over_tls(&transport, &item).await.unwrap();
-        assert!(replica.finish_replica_delivery(&item).unwrap());
-        assert!(replica.authority_revoke(alice_pin.as_bytes()).unwrap());
+        assert!(replica_state
+            .rooms
+            .lock()
+            .unwrap()
+            .pending_replica_deliveries()
+            .unwrap()
+            .is_empty());
+        assert!(replica_state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(alice_pin.as_bytes())
+            .unwrap());
         assert!(state
             .rooms
             .lock()
@@ -473,5 +608,7 @@ mod tests {
             .unwrap());
         server.abort();
         let _ = server.await;
+        downstream_server.abort();
+        let _ = downstream_server.await;
     }
 }

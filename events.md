@@ -3343,3 +3343,13 @@ area: [backend]: Revocation recovery
 
 Added startup-only recovery before Room tasks and listeners: under exclusive supported-writer ownership, recorded ordering and local certificate pins authenticate exact release and only an acknowledged obligation is settled. The TLS connection completion signal is issued after socket shutdown and guard release. Focused recovery/release tests passed 2/2 and the TLS slow-reader signal test passed 1/1. The release endpoint is unregistered and live downstream acknowledgement remains unwired; unresolved recovery fails startup. Updated the daemon devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:26] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Fence live obligation release
+area: [backend]: Revocation recovery
+
+Added an uncalled live settlement helper that waits for the exact downstream TLS socket to finish before pinned ordering release and exact local settlement. Real TLS release tests passed 2/2, including revoke while downstream remains open. Ordering token-to-response binding, serialization and route registration remain absent; replica access stays closed. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
