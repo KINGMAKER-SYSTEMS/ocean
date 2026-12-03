@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ocean_runtime::capability::{
-    BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_THRESHOLD_BYTES,
+    BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_HEAD_BYTES, SPILL_THRESHOLD_BYTES,
 };
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
@@ -216,6 +216,69 @@ async fn restarted_provider_rejects_old_spill_links_after_new_spills() {
     {
         assert_missing(path).await;
     }
+}
+
+#[tokio::test]
+async fn oversized_first_line_keeps_the_continuation_at_line_one() {
+    // The first line alone exceeds the 16,000-byte preview budget, then a
+    // second line follows. A prefix of line 1 is not line 1: the continuation
+    // must stay at offset 1 so `read artifact://<id> offset=1` (no limit)
+    // returns the whole first line, and nothing may claim lines were shown.
+    let long_first = "x".repeat(SPILL_HEAD_BYTES + 4_000);
+    let payload = format!("{long_first}\nsecond line\n");
+    let registry = CapabilityRegistry::new(vec![
+        Arc::new(BuiltinProvider::new()),
+        Arc::new(EchoProvider {
+            payload: payload.clone(),
+        }),
+    ]);
+    let ctx = spill_ctx("s-long-first-line");
+
+    let echo = tool_named(&registry, &ctx, "echo").await;
+    let out = echo.execute("1", json!({})).await.expect("echo ok");
+    let shown = body(&out);
+    assert!(
+        shown.contains("showing nothing of 2"),
+        "no line is claimed as shown, got: {shown}"
+    );
+    assert!(
+        !shown.contains('x'),
+        "a prefix of the over-budget first line is not a shown line, got: {shown}"
+    );
+    let meta = out
+        .output_meta()
+        .expect("spilled result carries output meta");
+    let truncation = meta.truncation.as_ref().expect("preview was truncated");
+    assert_eq!(truncation.shown_lines, 0);
+    assert_eq!(
+        truncation.next_offset,
+        Some(1),
+        "following the footer lands on the unseen first line"
+    );
+    assert_eq!(truncation.shown_summary(), "lines none");
+
+    // The footer's offset is the real continuation: the artifact read at
+    // offset 1 returns the whole first line, not a remainder of it.
+    let footer = meta.footer().expect("truncated results carry a footer");
+    assert!(footer.contains("continue with offset=1"), "{footer}");
+    let id = shown
+        .rsplit_once("read artifact://")
+        .and_then(|(_, rest)| rest.split(']').next())
+        .expect("artifact id in notice")
+        .to_string();
+    let read = tool_named(&registry, &ctx, "read").await;
+    let continued = read
+        .execute(
+            "2",
+            json!({ "path": format!("artifact://{id}"), "offset": 1 }),
+        )
+        .await
+        .expect("continued artifact read ok");
+    assert_eq!(
+        body(&continued),
+        format!("{long_first}\nsecond line").trim_end(),
+        "offset 1 is the complete output: the first line was never shown"
+    );
 }
 
 #[tokio::test]

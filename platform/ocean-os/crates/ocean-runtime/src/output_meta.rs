@@ -132,7 +132,7 @@ pub struct Truncation {
     pub direction: Direction,
     /// What the ranges count.
     pub unit: Unit,
-    /// Shown line range, 1-based inclusive. `Head` and `Tail` have one range
+    /// Shown line range, 1-based half-open. `Head` and `Tail` have one range
     /// with no gaps; `Middle` has a head range and a tail range.
     pub shown: ShownRanges,
     /// Lines in the complete source output, when known.
@@ -177,6 +177,16 @@ pub enum ShownRanges {
         /// Lines between the kept ranges.
         elided_lines: usize,
     },
+}
+
+impl ShownRanges {
+    /// The one contiguous range, when there is no elided gap.
+    pub fn single_range(&self) -> Option<Range> {
+        match self {
+            ShownRanges::Single { range } => Some(*range),
+            ShownRanges::Split { .. } => None,
+        }
+    }
 }
 
 /// Structured output metadata attached to a tool result.
@@ -306,13 +316,16 @@ impl Truncation {
         total_bytes: usize,
         recovery: Recovery,
     ) -> Self {
+        // Exclusive `end`: the window keeps lines `start..=total_lines`, so it
+        // ends one past the last line. `saturating_add` keeps the constructor
+        // total at `usize::MAX`.
         Self {
             direction: Direction::Tail,
             unit: Unit::Lines,
             shown: ShownRanges::Single {
                 range: Range {
                     start: total_lines.saturating_sub(shown_lines) + 1,
-                    end: total_lines,
+                    end: total_lines.saturating_add(1),
                 },
             },
             total_lines: Some(total_lines),
@@ -337,13 +350,16 @@ impl Truncation {
             direction: Direction::Middle,
             unit: Unit::Lines,
             shown: ShownRanges::Split {
+                // Exclusive `end` on both windows: the head keeps
+                // `1..=head_lines`, the tail keeps its last `tail_lines`
+                // through `total_lines`.
                 head: Range {
                     start: 1,
-                    end: head_lines,
+                    end: head_lines.saturating_add(1),
                 },
                 tail: Range {
                     start: total_lines.saturating_sub(tail_lines) + 1,
-                    end: total_lines,
+                    end: total_lines.saturating_add(1),
                 },
                 elided_lines: elided,
             },
@@ -464,7 +480,7 @@ mod tests {
         assert_eq!(
             t.shown,
             ShownRanges::Single {
-                range: Range { start: 8, end: 10 }
+                range: Range { start: 8, end: 11 }
             }
         );
         assert_eq!(t.shown_summary(), "lines 8-10");
@@ -482,8 +498,8 @@ mod tests {
         assert_eq!(
             t.shown,
             ShownRanges::Split {
-                head: Range { start: 1, end: 3 },
-                tail: Range { start: 9, end: 10 },
+                head: Range { start: 1, end: 4 },
+                tail: Range { start: 9, end: 11 },
                 elided_lines: 5,
             }
         );
@@ -516,7 +532,10 @@ mod tests {
     }
 
     /// The constructors take counts, not indexes, so they must stay total on
-    /// the largest representable values in debug builds too.
+    /// the largest representable values in debug builds too. A half-open range
+    /// cannot close a window that ends at `usize::MAX` (the exclusive end is
+    /// unrepresentable), so those endpoints saturate; the constructors must
+    /// neither panic nor wrap.
     #[test]
     fn constructors_stay_total_at_the_integer_boundary() {
         let max = Truncation::head(usize::MAX, usize::MAX, usize::MAX, artifact("a1-7"));
@@ -543,6 +562,31 @@ mod tests {
         );
         assert!(tail.next_offset.is_none());
 
+        // One line short of the boundary the exclusive end is representable
+        // again and the windows cover exactly what was kept.
+        let tail = Truncation::tail(1, usize::MAX - 1, usize::MAX, artifact("a1-7"));
+        assert_eq!(
+            tail.shown,
+            ShownRanges::Single {
+                range: Range {
+                    start: usize::MAX - 1,
+                    end: usize::MAX
+                }
+            }
+        );
+        let head = Truncation::middle(1, 1, usize::MAX, usize::MAX, artifact("a1-7"));
+        assert_eq!(
+            head.shown,
+            ShownRanges::Split {
+                head: Range { start: 1, end: 2 },
+                tail: Range {
+                    start: usize::MAX,
+                    end: usize::MAX
+                },
+                elided_lines: usize::MAX - 2,
+            }
+        );
+
         let middle = Truncation::middle(
             usize::MAX / 2,
             usize::MAX / 2,
@@ -554,15 +598,52 @@ mod tests {
     }
 
     /// `Range` is half-open: every constructor's window must cover exactly the
-    /// number of lines it kept.
+    /// number of lines it kept, including one-line windows, the empty window
+    /// and the exact-fit window.
     #[test]
     fn half_open_range_agrees_with_shown_lines() {
+        let whole = Truncation::tail(10, 10, 1, artifact("a"));
+        assert_eq!(
+            whole.shown,
+            ShownRanges::Single {
+                range: Range { start: 1, end: 11 }
+            }
+        );
+        assert_eq!(whole.shown_summary(), "lines 1-10");
+        let one_line_tail = Truncation::tail(1, 10, 1, artifact("a"));
+        assert_eq!(
+            one_line_tail.shown_summary(),
+            "lines 10",
+            "a one-line tail is shown, never `none`"
+        );
+        let one_line_middle = Truncation::middle(1, 1, 3, 1, artifact("a"));
+        assert_eq!(
+            one_line_middle.shown,
+            ShownRanges::Split {
+                head: Range { start: 1, end: 2 },
+                tail: Range { start: 3, end: 4 },
+                elided_lines: 1,
+            }
+        );
+        assert_eq!(one_line_middle.shown_summary(), "lines 1 and 3");
+        let empty_tail = Truncation::tail(0, 10, 1, artifact("a"));
+        assert_eq!(empty_tail.shown_summary(), "lines none");
+        assert!(empty_tail
+            .shown
+            .single_range()
+            .is_some_and(|range| range.is_empty()));
+
         for (t, kept) in [
             (Truncation::head(4, 10, 1, artifact("a")), 4),
             (Truncation::head(1, 10, 1, artifact("a")), 1),
             (Truncation::head(0, 10, 1, artifact("a")), 0),
+            (Truncation::head(10, 10, 1, artifact("a")), 10),
             (Truncation::tail(3, 10, 1, artifact("a")), 3),
+            (Truncation::tail(10, 10, 1, artifact("a")), 10),
+            (Truncation::tail(1, 10, 1, artifact("a")), 1),
+            (Truncation::tail(0, 10, 1, artifact("a")), 0),
             (Truncation::middle(3, 2, 10, 1, artifact("a")), 5),
+            (Truncation::middle(1, 1, 3, 1, artifact("a")), 2),
         ] {
             let covered = match &t.shown {
                 ShownRanges::Single { range } => range.len(),
@@ -658,8 +739,8 @@ mod tests {
                         "unit": "lines",
                         "shown": {
                             "split": {
-                                "head": {"start": 1, "end": 2},
-                                "tail": {"start": 6, "end": 6},
+                                "head": {"start": 1, "end": 3},
+                                "tail": {"start": 6, "end": 7},
                                 "elided_lines": 3
                             }
                         },

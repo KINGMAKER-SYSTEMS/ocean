@@ -610,7 +610,9 @@ fn is_builtin_argv_bash(tool: &SharedTool) -> bool {
 pub const SPILL_THRESHOLD_BYTES: usize = 24_000;
 
 /// Bytes of the HEAD kept in-context when a text block is spilled (W3). The cut
-/// is backed up to the last line boundary so the model never sees a half-line.
+/// is backed up to the last line boundary so the model never sees a half-line;
+/// when the first line alone is over budget nothing is shown and the
+/// continuation stays at line 1.
 pub const SPILL_HEAD_BYTES: usize = 16_000;
 
 /// A [`SharedTool`] decorator that spills oversized text output to a session
@@ -672,20 +674,30 @@ impl SpillingTool {
     /// not shown. When the store is unavailable the model still gets the bounded
     /// HEAD, the metadata says recovery is unavailable and why, and the footer
     /// says so instead of promising an artifact that does not exist.
+    ///
+    /// The window keeps only whole lines, so every line it counts as shown is
+    /// really on screen. A first line longer than the byte budget is never
+    /// split into a misleading prefix: nothing is shown, `next_offset` is 1 and
+    /// the notice says the first line alone is over budget.
     fn spill_text(&self, tool: &str, text: String) -> (String, OutputMeta) {
-        // Cut the HEAD at a char boundary at or before the byte budget, then back
-        // up to the last newline so we never show a partial line.
+        // Whole lines that fit the byte budget, ending before the first one
+        // that does not. Backing the byte cut up to the previous newline keeps
+        // the cut on a char boundary too, because every `\n` is one byte.
         let mut head_end = SPILL_HEAD_BYTES.min(text.len());
         while head_end > 0 && !text.is_char_boundary(head_end) {
             head_end -= 1;
         }
         if let Some(nl) = text[..head_end].rfind('\n') {
             head_end = nl + 1; // keep the newline so the head ends cleanly
+        } else if text.contains('\n') || text.len() > SPILL_HEAD_BYTES {
+            // No whole line fits: the first line alone is over budget.
+            head_end = 0;
         }
         let head = text[..head_end].to_string();
         let shown_lines = head.lines().count();
         let total_lines = text.lines().count();
         let total_bytes = text.len();
+        let first_line_over_budget = head_end == 0 && !text.is_empty();
 
         let recovery = match self.store.lock() {
             Ok(mut store) => Recovery::Artifact {
@@ -709,9 +721,14 @@ impl SpillingTool {
                 format!("full output unavailable ({})", reason.as_str())
             }
         };
+        let shown_text = if first_line_over_budget {
+            "nothing".to_string()
+        } else {
+            format!("lines 1-{shown_lines}")
+        };
         (
             format!(
-                "{head}\n[output truncated: showing lines 1-{shown_lines} of {total_lines} · \
+                "{head}\n[output truncated: showing {shown_text} of {total_lines} · \
                  {recovery_text}]"
             ),
             meta,
