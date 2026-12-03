@@ -103,24 +103,11 @@ html.is-resizing {
   overflow-x: auto;
 }
 
-/* The tab itself is a div wrapper (label button + close button siblings, so
-   the close control is a real focusable button, not a span inside a button). */
 .workspace-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 0;
-  white-space: nowrap;
-  border-bottom: 2px solid transparent;
-}
-
-.workspace-tab.is-active {
-  border-bottom-color: var(--accent);
-}
-
-.workspace-tab__label {
   appearance: none;
   background: transparent;
   border: none;
+  border-bottom: 2px solid transparent;
   color: var(--fg-3);
   font-family: var(--font);
   font-size: 12px;
@@ -135,13 +122,14 @@ html.is-resizing {
     border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
-.workspace-tab__label:hover {
+.workspace-tab:hover {
   color: var(--fg-2);
   background: var(--bg-hover);
 }
 
-.workspace-tab.is-active .workspace-tab__label {
+.workspace-tab.is-active {
   color: var(--fg);
+  border-bottom-color: var(--accent);
 }
 
 .workspace-tab__title {
@@ -151,10 +139,6 @@ html.is-resizing {
 }
 
 .workspace-tab__close {
-  appearance: none;
-  background: transparent;
-  border: none;
-  padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -173,7 +157,7 @@ html.is-resizing {
   background: var(--bg-well);
 }
 
-/* Coarse pointer: extend tab-close 16px → 44×44 via invisible pseudo-element. */
+/* coarse-pointer: extend tab-close 16px → 44×44 via invisible pseudo-element. */
 @media (pointer: coarse) {
   .workspace-tab__close {
     position: relative;

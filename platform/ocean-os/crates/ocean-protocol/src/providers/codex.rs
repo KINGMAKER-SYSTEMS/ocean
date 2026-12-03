@@ -11,7 +11,7 @@
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::{EventStreamError, Eventsource};
+use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -935,11 +935,6 @@ impl Provider for CodexProvider {
             // verbatim replay on the next turn (see REASONING_ITEM_MARKER).
             let mut reasoning = ReasoningItems::default();
             let mut stop = StopReason::Stop;
-            // Set by the Responses terminal events (`response.completed` or a
-            // length-capped `response.incomplete`). A stream that ends without
-            // either was cut off by the transport — see
-            // `unterminated_stream_error`.
-            let mut saw_terminal = false;
             let mut usage = Usage::default();
 
             while let Some(ev) = sse.next().await {
@@ -951,10 +946,6 @@ impl Provider for CodexProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
-                    Err(EventStreamError::Transport(e)) => {
-                        yield Err(Error::Http(e));
-                        return;
-                    }
                     Err(e) => {
                         yield Err(Error::InvalidResponse(format!("sse: {e}")));
                         return;
@@ -1108,7 +1099,6 @@ impl Provider for CodexProvider {
                     }
                     "response.completed" => {
                         apply_terminal_usage(&mut usage, value);
-                        saw_terminal = true;
                         break;
                     }
                     // Safety refusal. The Responses API streams a decline through
@@ -1152,7 +1142,6 @@ impl Provider for CodexProvider {
                             // reported zero tokens for the most expensive rounds.
                             apply_terminal_usage(&mut usage, value);
                             stop = StopReason::Length;
-                            saw_terminal = true;
                             break;
                         }
                         let parsed = serde_json::from_value::<FailedEvent>(value).ok();
@@ -1195,19 +1184,6 @@ impl Provider for CodexProvider {
                     }
                     _ => {}
                 }
-            }
-
-            // The stream ended without `response.completed` (or a length-capped
-            // `response.incomplete`): the Responses API never finished the
-            // response. Report a transport-class error rather than a clean
-            // completion — truncated text must not be persisted as a finished
-            // assistant turn.
-            if !saw_terminal {
-                yield Err(super::unterminated_stream_error(
-                    "Codex Responses",
-                    "response.completed",
-                ));
-                return;
             }
 
             if let Some(i) = text_index {

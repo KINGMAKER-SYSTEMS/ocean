@@ -85,11 +85,25 @@ mod tests {
 
     fn fixture(tmp: &tempfile::TempDir) -> (AppState, Router) {
         let state = crate::tests::fake_convene_state(tmp);
-        let app = crate::app_router(
-            crate::BrowserOrigins::default(),
-            crate::AllowedHosts::default(),
-        )
-        .with_state(state.clone());
+        // Test this operator-only handler and the same global browser guards
+        // independently; production's separate tailnet boundary is tested on
+        // the real app router in tailnet tests.
+        let origins = crate::BrowserOrigins::default();
+        let app = Router::new()
+            .route(
+                "/v1/rooms/connection",
+                axum::routing::get(super::get).put(super::put),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                origins.clone(),
+                crate::cross_site_write::refuse_cross_site_writes,
+            ))
+            .layer(crate::cors_layer(origins))
+            .layer(axum::middleware::from_fn_with_state(
+                crate::AllowedHosts::default(),
+                crate::host_guard::refuse_foreign_hosts,
+            ))
+            .with_state(state.clone());
         (state, app)
     }
 

@@ -3363,7 +3363,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "fs2",
  "futures",
  "ocean-context",
  "ocean-core",
@@ -3512,6 +3511,7 @@ name = "ocean-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -3522,6 +3522,8 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "moka",
  "ocean-agent",
@@ -3540,12 +3542,14 @@ dependencies = [
  "ocean-store",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "toml 0.8.23",
@@ -3555,6 +3559,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3564,6 +3569,22 @@ dependencies = [
  "semver",
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "ocean-factory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "libc",
+ "ocean-core",
+ "ocean-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3640,7 +3661,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -3744,11 +3764,9 @@ dependencies = [
  "chrono",
  "eventsource-stream",
  "futures",
- "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -3763,7 +3781,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs2",
- "libc",
  "ocean-observatory",
  "serde",
  "serde_json",
@@ -3819,10 +3836,14 @@ name = "ocean-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "fs2",
+ "libc",
+ "ocean-board",
  "ocean-core",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

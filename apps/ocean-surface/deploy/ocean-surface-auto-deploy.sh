@@ -28,7 +28,7 @@ TAURI_STALE_MARKER="$STATE_DIR/tauri-stale"
 TAURI_REBUILD_MARKER="$STATE_DIR/tauri-rebuild-required"
 DOMAIN="gui/$(id -u)"
 
-export PATH="$OWNER_HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$OWNER_HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$OWNER_HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 fail() {
   echo "ERROR: $*" >&2
