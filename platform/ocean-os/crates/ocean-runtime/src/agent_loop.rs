@@ -1470,13 +1470,20 @@ pub async fn run_agent_with_history(
         // "next yield" point. Let the mutation sink settle its deferred work
         // and append any note for the model, before this round is checkpointed.
         // The batch itself is already persisted; cancellation during the drain
-        // unwinds here rather than waiting on the sink.
+        // unwinds here rather than waiting on the sink. A completed rewind is
+        // part of this batch, so it rides the pre-drain checkpoint: its result
+        // row is in that delta, and a drain note appended afterwards must not
+        // be the only row a consumer sees for the round.
+        if let Some(ContextChange::Rewound(rewind)) = &context_change {
+            context_history.record_rewind(rewind.clone());
+        }
         if drain_mutations(
             config,
             &events,
             &sid,
             &mut messages,
             &mut checkpointed_messages,
+            context_change.clone(),
         )
         .await
         {
@@ -1494,9 +1501,10 @@ pub async fn run_agent_with_history(
                 session_id: sid.clone(),
             },
         );
-        if let Some(ContextChange::Rewound(rewind)) = &context_change {
-            context_history.record_rewind(rewind.clone());
-        }
+        // Without a bound sink the pre-drain checkpoint never ran, so this call
+        // is the one that publishes the batch (with its context change). With a
+        // sink it finds no new rows unless the drain appended a note, which the
+        // drain already checkpointed on its own.
         emit_turn_checkpoint(
             &events,
             &sid,
@@ -1844,18 +1852,24 @@ fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
 /// work runs, so an outer timeout that drops the turn mid-drain cannot lose
 /// the transcript rows of writes that already completed, and cancellation
 /// never waits on the sink's own timeout.
+///
+/// `context_change` is the batch's completed `checkpoint`/`rewind` outcome.
+/// It belongs to these rows: this is the checkpoint that publishes them, so a
+/// later call with the same change would find no new rows and emit nothing.
+/// A drain note appended afterwards is checkpointed on its own, without it.
 async fn drain_mutations(
     config: &AgentConfig,
     events: &Option<mpsc::UnboundedSender<AgentEvent>>,
     sid: &Option<String>,
     messages: &mut Vec<Message>,
     checkpointed_messages: &mut usize,
+    context_change: Option<ContextChange>,
 ) -> bool {
     let Some(sink) = config.mutation_sink.as_ref() else {
         return false;
     };
     // The ordered batch is complete: persist it before any deferred work.
-    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, None);
+    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, context_change);
     // Deferred work runs on the loop's critical path, so it races the cancel
     // token pre-yield like every other blocking await boundary (biased:
     // cancellation wins). A sink must still bound its own waits.

@@ -4,6 +4,7 @@
 //! patch against that tag and rewrites the file. Also proves the profile gate:
 //! with `hashline: false`, `read` is untagged and no `hashline_edit` is offered.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ocean_runtime::capability::{BuiltinProvider, CapabilityProvider, SessionContext};
@@ -673,6 +674,12 @@ async fn staged_unrecoverable_tag_reports_drift_without_publishing_snapshots() {
 /// side effects, so the tool itself must report the writes that did land or
 /// their deferred diagnostics and generation fences would go stale. The failing
 /// file itself is never reported.
+///
+/// The failure must be injected at the commit boundary, after preflight.
+/// Preflight canonicalizes and reads every section before any write, so a
+/// directory or a missing file in place of `second.txt` is refused there
+/// (`read second.txt: ...`) and never reaches the commit loop. A read-only
+/// regular file keeps every preflight read intact and refuses only its write.
 #[tokio::test]
 async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     use async_trait::async_trait;
@@ -718,9 +725,20 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
          [second.txt#{hash}]\nSWAP 1:\n+SECOND\n\
          [third.txt#{hash}]\nSWAP 1:\n+THIRD\n"
     );
-    // Force the second commit to fail, root or not: a directory in its place.
-    std::fs::remove_file(dir.join("second.txt")).unwrap();
-    std::fs::create_dir(dir.join("second.txt")).unwrap();
+    // Force the second commit to fail: `second.txt` stays a readable regular
+    // file, but read-only, so preflight passes and only its write is refused.
+    let second = dir.join("second.txt");
+    let mut permissions = std::fs::metadata(&second).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&second, permissions).unwrap();
+    if running_as_root() {
+        // Root writes through mode bits, so this failure cannot be induced
+        // here; the scenario needs an ordinary user.
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&second, permissions).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
 
     let error = edit
         .execute("fail", json!({"patch": patch}))
@@ -729,6 +747,10 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     assert!(
         error.contains("write second.txt:") && error.contains("already written: [\"first.txt\"]"),
         "the error still reports the committed path: {error}"
+    );
+    assert!(
+        !error.contains("read second.txt"),
+        "the failure happened at the commit boundary, not in preflight: {error}"
     );
     assert_eq!(
         std::fs::read_to_string(dir.join("first.txt")).unwrap(),
@@ -746,5 +768,18 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
         "the file committed before the failure reaches the mutation sink; the \
          failing file and the never-attempted one do not"
     );
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&second, permissions).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn running_as_root() -> bool {
+    false
 }
