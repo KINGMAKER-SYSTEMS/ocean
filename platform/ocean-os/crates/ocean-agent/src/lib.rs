@@ -2163,15 +2163,25 @@ impl AgentRuntime {
         };
 
         // Reserve the summary output and system prompt before dispatch, just as
-        // a normal turn does. The final, small user instruction remains even
-        // when an oversized tool-call batch must be dropped from the request.
+        // a normal turn does. Unlike a live turn, compaction must refuse if this
+        // budget would drop source history that its summary would replace.
         let summary_max_tokens = model.max_tokens / 4;
+        let source_message_count = ctx.messages.len();
         ctx.messages = ocean_runtime::agent_loop::trim_to_context_window(
             &ctx.messages,
             ctx.system_prompt.as_deref().unwrap_or_default(),
             model.context_window,
             summary_max_tokens,
         );
+        // A summary can replace history only if the provider receives all of
+        // that history. A suffix-only request (even one with some source left)
+        // would silently discard unsummarized facts when the session is saved.
+        if ctx.messages.len() != source_message_count {
+            return Ok(fail(
+                "compact: complete conversation does not fit the summary input budget; history unchanged".into(),
+                &start,
+            ));
+        }
 
         // Full credential wiring, mirroring `complete_once`: api key, provider
         // base URL, auth method, and the codex account header when present.
@@ -6502,6 +6512,11 @@ mod tests {
             temp_config_dir(name),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
+        rt.test_env = Some(ProviderEnv {
+            auth_file: Some(rt.config_dir.join("fixture-auth.json")),
+            codex_auth_file: Some(rt.config_dir.join("fixture-codex-auth.json")),
+            ..Default::default()
+        });
         rt.test_compact_provider = Some(TestCompactProvider(Arc::new(ScriptedCompactProvider {
             calls: calls.clone(),
             script,
@@ -6535,7 +6550,7 @@ mod tests {
                 },
             ],
         );
-        let original: Vec<Message> = (0..6).map(|_| big_user(600)).collect();
+        let original: Vec<Message> = (0..6).map(|_| big_user(200)).collect();
         let expected_split = compact_protected_split(&original, rt.snapshot().model.context_window);
         assert!(expected_split > 0, "fixture must actually need compaction");
         let (id, _path) = seeded_session(&rt, original.clone());
@@ -6607,8 +6622,91 @@ mod tests {
         }
     }
 
+    async fn assert_compaction_refuses_missing_source(name: &str, original: Vec<Message>) {
+        let (mut rt, _) = compact_runtime(name, Vec::new());
+        {
+            let mut state = rt.state.write().unwrap();
+            state.model.context_window = 2_000;
+            state.model.max_tokens = 800;
+        }
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+        assert!(compact_protected_split(&original, 2_000) > 0);
+        let (id, path) = seeded_session(&rt, original);
+        let before = std::fs::read(&path).unwrap();
+        let res = rt.compact_session(id).await.unwrap();
+        assert!(
+            !res.ok,
+            "must refuse, but provider saw {} messages and storage changed: {}",
+            provider
+                .request
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |(_, ctx, _)| ctx.messages.len()),
+            std::fs::read(&path).unwrap() != before
+        );
+        assert!(
+            res.stderr.contains("complete conversation"),
+            "{}",
+            res.stderr
+        );
+        assert_eq!(res.elided_messages, 0);
+        assert!(
+            provider.request.lock().unwrap().is_none(),
+            "refuse before dispatch"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "preserve exact session bytes"
+        );
+        let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
     #[tokio::test]
-    async fn compact_session_trims_oversized_tool_arguments_and_reserves_summary_output() {
+    async fn compact_session_refuses_instruction_only_source() {
+        assert_compaction_refuses_missing_source(
+            "compact-no-source",
+            vec![
+                Message::user_text("old fact that must survive"),
+                big_user(40_000),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn compact_session_refuses_partial_source_coverage() {
+        let mut original = vec![big_user(20_000)];
+        original.extend((0..8).map(|_| big_user(600)));
+        assert_compaction_refuses_missing_source("compact-partial-source", original).await;
+    }
+
+    #[tokio::test]
+    async fn compact_session_refuses_oversized_tool_arguments() {
+        let mut call = scripted_assistant("");
+        call.content = vec![Content::ToolCall {
+            id: "oversized-call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"pad": "x".repeat(40_000)}),
+        }];
+        let mut original = vec![
+            Message::Assistant(call),
+            Message::ToolResult(ocean_protocol::ToolResultMessage {
+                tool_call_id: "oversized-call".into(),
+                tool_name: "read".into(),
+                content: vec![Content::text("small result")],
+                is_error: false,
+                timestamp: 0,
+            }),
+        ];
+        original.extend((0..8).map(|_| big_user(600)));
+        assert_compaction_refuses_missing_source("compact-tool-source", original).await;
+    }
+
+    #[tokio::test]
+    async fn compact_session_fitting_tool_arguments_reserves_summary_output() {
         let (mut rt, _) = compact_runtime("compact-trim", Vec::new());
         {
             let mut state = rt.state.write().unwrap();
@@ -6621,7 +6719,7 @@ mod tests {
         call.content = vec![Content::ToolCall {
             id: "oversized-call".into(),
             name: "read".into(),
-            arguments: serde_json::json!({"pad": "x".repeat(40_000)}),
+            arguments: serde_json::json!({"pad": "x".repeat(400)}),
         }];
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
             tool_call_id: "oversized-call".into(),
@@ -6631,7 +6729,7 @@ mod tests {
             timestamp: 0,
         });
         let mut original = vec![Message::Assistant(call), result];
-        original.extend((0..8).map(|_| big_user(1_000)));
+        original.extend((0..4).map(|_| big_user(600)));
         let split = compact_protected_split(&original, 2_000);
         let (id, _) = seeded_session(&rt, original.clone());
         let res = rt.compact_session(id).await.unwrap();
@@ -6659,8 +6757,12 @@ mod tests {
             serde_json::to_value(&ctx.messages).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
-        assert!(ctx.messages.len() < untrimmed.len());
-        assert!(!ctx
+        assert_eq!(
+            ctx.messages.len(),
+            untrimmed.len(),
+            "all source messages supplied"
+        );
+        assert!(ctx
             .messages
             .iter()
             .any(|m| matches!(m, Message::ToolResult(_))));
@@ -6847,7 +6949,7 @@ mod tests {
                 error,
             }],
         );
-        let original: Vec<Message> = (0..6).map(|_| big_user(600)).collect();
+        let original: Vec<Message> = (0..6).map(|_| big_user(200)).collect();
         let (id, _path) = seeded_session(&rt, original.clone());
 
         let res = rt.compact_session(id).await.expect("error is a response");
