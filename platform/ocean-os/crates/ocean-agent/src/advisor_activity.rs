@@ -72,14 +72,16 @@ impl AdvisorActivityView {
     /// stop-hook continuation), re-applying every bound so the combined view
     /// never exceeds what one turn's view may.
     pub fn extend(&mut self, later: AdvisorActivityView) {
+        // Calls the bound already dropped stay counted: `finalize` only sees
+        // the calls it is handed, so the running total is passed in.
+        let already_omitted = self.omitted_calls + later.omitted_calls;
         for mut call in later.calls {
             // Calls are numbered in turn order from 1; the continuation's
             // first call follows this view's last.
             call.index += self.calls.len() + self.omitted_calls;
             self.calls.push(call);
         }
-        self.omitted_calls += later.omitted_calls;
-        *self = finalize(std::mem::take(&mut self.calls));
+        *self = finalize(std::mem::take(&mut self.calls), already_omitted);
     }
 
     /// Plain-text rendering for the advisor's user turn.
@@ -176,17 +178,21 @@ pub fn advisor_activity_view(messages: &[Message]) -> AdvisorActivityView {
         call.permission_denied = result.is_error && body.starts_with(PERMISSION_DENIED_PREFIX);
         call.result = Some(cut(body, ADVISOR_ACTIVITY_MAX_RESULT_BYTES));
     }
-    finalize(calls.into_iter().map(|(_, call)| call).collect())
+    finalize(calls.into_iter().map(|(_, call)| call).collect(), 0)
 }
 
-fn finalize(calls: Vec<AdvisorToolActivity>) -> AdvisorActivityView {
-    let omitted = calls.len().saturating_sub(ADVISOR_ACTIVITY_MAX_CALLS);
-    let calls: Vec<AdvisorToolActivity> = calls.into_iter().skip(omitted).collect();
+/// Apply every bound to `calls`: keep the most recent `ADVISOR_ACTIVITY_MAX_CALLS`,
+/// then shrink to the view ceiling. `already_omitted` is the count of calls a
+/// prior bound dropped from this turn, which the advisor must still be told
+/// about.
+fn finalize(calls: Vec<AdvisorToolActivity>, already_omitted: usize) -> AdvisorActivityView {
+    let overflow = calls.len().saturating_sub(ADVISOR_ACTIVITY_MAX_CALLS);
+    let calls: Vec<AdvisorToolActivity> = calls.into_iter().skip(overflow).collect();
     // The overall view bound is applied last, on the rendered text. Keep every
     // call's header and cut the newest-first so the end of the turn survives.
     let mut view = AdvisorActivityView {
         calls,
-        omitted_calls: omitted,
+        omitted_calls: already_omitted + overflow,
     };
     while view.rendered_len() > ADVISOR_ACTIVITY_MAX_VIEW_BYTES && !view.calls.is_empty() {
         view.omitted_calls += 1;
@@ -225,6 +231,7 @@ fn cut(text: String, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use ocean_protocol::{AssistantMessage, StopReason, ToolResultMessage};
+    use serde_json::Value;
 
     fn assistant(blocks: Vec<Content>) -> Message {
         Message::Assistant(AssistantMessage {
@@ -497,7 +504,7 @@ mod tests {
             result("b", "bash", "exit code 1", true),
         ]);
         let mut combined = first.clone();
-        combined.extend(continuation);
+        combined.extend(continuation.clone());
         assert_eq!(combined.omitted_calls, 0);
         assert_eq!(combined.calls.len(), 2);
         // The continuation's call is numbered after the main turn's, even
@@ -505,9 +512,14 @@ mod tests {
         assert_eq!(combined.calls[0].index, 1);
         assert_eq!(combined.calls[1].index, 2);
         assert!(combined.calls[1].is_error);
-        // The combined view is the two rounds rendered back to back.
+        // The combined view is the two rounds rendered back to back, with
+        // the continuation's calls numbered after the first round's.
+        let mut renumbered = continuation.clone();
+        for call in &mut renumbered.calls {
+            call.index += first.calls.len() + first.omitted_calls;
+        }
         let mut expected = first.render();
-        expected.push_str(&continuation.render());
+        expected.push_str(&renumbered.render());
         assert_eq!(combined.render(), expected);
 
         // Every bound is re-applied to the combination: past the call ceiling

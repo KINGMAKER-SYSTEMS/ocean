@@ -2113,6 +2113,7 @@ async fn prompt(
                         .to_string(),
                     cwd: req.cwd.clone(),
                     usage: ocean_core::TokenUsage::default(),
+                    tool_activity: String::new(),
                 }),
             );
         }
@@ -2134,6 +2135,7 @@ async fn prompt(
                     stderr: error.to_string(),
                     cwd: req.cwd.clone(),
                     usage: ocean_core::TokenUsage::default(),
+                    tool_activity: String::new(),
                 }),
             );
         }
@@ -2160,6 +2162,7 @@ async fn prompt(
                         stderr: "session has an active operation; try again shortly".into(),
                         cwd: req.cwd.clone(),
                         usage: ocean_core::TokenUsage::default(),
+                        tool_activity: String::new(),
                     }),
                 );
             }
@@ -2236,6 +2239,7 @@ async fn prompt(
                         stderr: format!("prompt exceeded its {deadline:?} deadline"),
                         cwd,
                         usage: ocean_core::TokenUsage::default(),
+                        tool_activity: String::new(),
                     },
                 )
             }
