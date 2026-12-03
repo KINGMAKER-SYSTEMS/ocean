@@ -1,0 +1,3 @@
+{"protocol":"ocean.share.session","version":1,"share":"00000000-0000-4000-8000-000000000100","participant":"00000000-0000-4000-8000-000000000002","command":{"command":"prompt","text":"list the files in src/"}}
+{"protocol":"ocean.share.session","version":1,"share":"00000000-0000-4000-8000-000000000100","participant":"00000000-0000-4000-8000-000000000002","command":{"command":"steer","turn":"00000000-0000-4000-8000-000000000010","text":"focus on the parser"}}
+{"protocol":"ocean.share.session","version":1,"share":"00000000-0000-4000-8000-000000000100","participant":"00000000-0000-4000-8000-000000000002","command":{"command":"cancel","turn":"00000000-0000-4000-8000-000000000010"}}

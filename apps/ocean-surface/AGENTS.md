@@ -59,6 +59,8 @@ Capability Matrix). The load-bearing rules:
   toggle. Docked workspaces stay open on Escape. Collapsed workspace content is
   inert and hidden from accessibility traversal; the toggle exposes its current
   expanded state and controls relationship. Existing pane state and tabs persist.
+- Workspace tab labels fill the tab strip's available height for pointer selection;
+  their sibling close buttons stay centered and independently keyboard-focusable.
 - Shared-file discipline (`app.rs`): smallest hunks, committed promptly;
   NEVER reference an uncommitted module from a shared file — `mod x;` +
   usage lands only when `x` compiles with passing tests.
@@ -81,7 +83,12 @@ that component-relative path for daemon startup.
 ```
 
 `run-surface.sh` requires `OCEAN_SURFACE_USER` and `OCEAN_SURFACE_PASS` for its
-default LAN/tailnet bind. For trusted localhost diagnostics only, bind
+default LAN/tailnet bind. `finish.sh` validates the same defaulted,
+whitespace-stripped credential copies before building; unset, empty, partial or
+whitespace-only credentials fail with the existing preflight message. Original
+credential values remain unchanged for launch. Its executable fixtures preserve
+`HOME` and use disposable command/launcher shims; verify with
+`node scripts/surface-scripts.test.mjs`. For trusted localhost diagnostics only, bind
 `127.0.0.1` and set `OCEAN_SURFACE_AUTH=off`. Direct `cargo tauri dev` does not
 rebuild `dist/`; use `run-tauri.sh` whenever freshness matters.
 
@@ -1446,6 +1453,18 @@ commit an organization-owned browser key or restore a compiled-in default.
   check, Clippy and independent exact-head review; no live service or owner auth
   is a fixture input.
 
+### Browser pane keyboard input
+
+- The overlay inserts resolved Unicode scalars, including reported AltGraph and
+  macOS Option text. Consume the browser's AltGraph state; never infer it from
+  Ctrl+Alt flags alone. On macOS, Control always retains host behavior even when
+  Option also reports AltGraph. Browsers that identify Ctrl+Alt as AltGraph
+  share that browser-defined text behavior; physical-layout acceptance is separate.
+  Cmd/Ctrl shortcuts and modified named keys retain host behavior. Escape releases
+  overlay focus. Dead keys are not resolved text and remain unforwarded.
+- Verify with `cargo test -p ocean-surface-ui workspace_browser` and the real
+  WASM build. Synthetic key routing does not establish physical-layout acceptance.
+
 ### Browser pane forwarding (ocean-private #100)
 
 - Expose only the exact daemon `GET /v1/browser/screencast` SSE and
@@ -1670,17 +1689,19 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
 
 ## Buffered daemon reply integrity (#278)
 
-- All buffered proxy lanes, including coding plans and attachment downloads,
-  use `read_daemon_body`. Body-read failures log through
-  `daemon_unreachable_body` and return 502 with the fixed `daemon unreachable`
-  body, never the upstream success status or attachment headers. Streaming
-  responses are unchanged; complete responses retain their status and bytes.
+- All buffered proxy lanes, including coding plans, attachment downloads and
+  Observatory snapshot/replay, use `read_daemon_body`. Body-read failures log
+  through `daemon_unreachable_body` and return 502 with the fixed
+  `daemon unreachable` body, never the upstream success status, attachment
+  headers or Observatory cursor/cache headers. Streaming responses are
+  unchanged; complete responses retain their status, bytes and allowed headers.
 - Regression fixtures in `src/tests/daemon_body.rs` cover premature EOF across
   every buffered lane, timeout after headers, complete upstream errors, and
-  legitimate empty bodies without live services or credentials.
+  legitimate empty bodies without live services or credentials. Observatory
+  fixtures use a disposable synthetic observer token and exercise both buffered
+  routes through the authenticated router, plus an open SSE response.
 - Verification: from `apps/ocean-surface`, run
-  `cargo test --locked -p ocean-surface-proxy` (76 passed).
-- Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol).
+  `cargo test --locked -p ocean-surface-proxy`.
 
 ## Child devlog Index
 

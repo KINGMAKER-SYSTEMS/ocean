@@ -49,14 +49,16 @@ transcripts by session id.
   bounds each call to 45 seconds, and prints fixed error classes and token counts.
   It never refreshes credentials or constructs sessions/stores. Configured
   credentials alone do not prove entitlement or completed inference.
-- Mid-turn steering is owned per operator turn: `AgentRuntime::open_steering`
-  registers one `SteeringInbox` per session and returns a
+- `AgentRuntime::open_steering` registers the operator turn's request ID and
+  `SteeringInbox` together, one entry per session, and returns a
   `SteeringRegistration` whose drop closes and unregisters it (only its own
   entry, by pointer). `PromptControl::steering` carries the inbox into every
   attempt of the turn, so a pre-stream failover retry delivers what the failed
-  attempt never read. `AgentRuntime::steer` refuses with `Closed` when no
-  steerable turn runs on the session. Room, subagent and direct turns carry no
-  inbox and cannot be steered.
+  attempt never read. `AgentRuntime::steer` checks the optional expected turn
+  and pushes under the same registry lock, then returns the accepting turn ID.
+  Missing, mismatched and closed targets return `Closed`. Room, subagent and
+  direct turns carry no inbox and cannot be steered. Verify with
+  `cargo test --locked -p ocean-agent --lib steering_`.
   (PR #129 reconciliation: the candidate's turn-bound registry archive,
   checkpoint-custody receipts, and `SteeringSnapshotChanged` detail retries were
   an independent #148 solution, superseded by main's #156 daemon-side ledger.)

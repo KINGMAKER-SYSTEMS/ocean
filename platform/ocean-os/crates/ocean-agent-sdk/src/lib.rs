@@ -66,6 +66,9 @@ impl ContextUsage {
 /// Ocean Buddy watch/iPhone/backend card and event vocabulary.
 pub mod buddy;
 
+/// Strict authority and wire contracts for shared sessions (OMP MP01).
+pub mod shared_session;
+
 /// Strict metadata-only lifecycle/service protocol DTOs for native extensions.
 pub mod extension_lifecycle;
 

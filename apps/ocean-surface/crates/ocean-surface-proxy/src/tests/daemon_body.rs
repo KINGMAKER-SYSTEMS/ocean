@@ -118,3 +118,112 @@ async fn timeout_after_headers_is_a_bad_gateway() {
     task.abort();
     assert_unreachable(failure).await;
 }
+
+const OBSERVATORY_ROUTES: [&str; 2] = [
+    "/v1/observatory/snapshot",
+    "/v1/observatory/replay?after=fixture-cursor",
+];
+
+async fn forward_observatory(
+    path: &str,
+    reply: &'static [u8],
+    stall: bool,
+) -> (axum::response::Response, tokio::task::JoinHandle<()>) {
+    let (url, task) = raw_daemon(reply, stall).await;
+    let credential_dir = tempfile::tempdir().unwrap();
+    let token_path = credential_dir.path().join("observer-token");
+    write_private_fixture(&token_path, "synthetic-observer-token\n");
+    let mut state = auth_test_state();
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.daemon_url = url;
+    inner.observer_token_path = token_path;
+    inner.http_json = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let dist = tempfile::tempdir().unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        build_app(state, dist.path()).oneshot(
+            Request::builder()
+                .uri(path)
+                .header(header::COOKIE, "ocean_session=test-session")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("proxy response must not wait forever")
+    .unwrap();
+    (response, task)
+}
+
+const OBSERVATORY_PARTIAL: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: application/json\r\nCache-Control: private\r\nPragma: upstream-pragma\r\nExpires: upstream-expiry\r\nX-Observatory-Cursor: incomplete-cursor\r\nX-Observatory-Instance: fixture-instance\r\nConnection: close\r\n\r\n{";
+
+async fn assert_observatory_unreachable(response: axum::response::Response) {
+    for name in [
+        "cache-control",
+        "pragma",
+        "expires",
+        "x-observatory-cursor",
+        "x-observatory-instance",
+    ] {
+        assert!(!response.headers().contains_key(name), "{name}");
+    }
+    assert_unreachable(response).await;
+}
+
+#[tokio::test]
+async fn observatory_truncated_bodies_fail_without_upstream_headers() {
+    for path in OBSERVATORY_ROUTES {
+        let (response, task) = forward_observatory(path, OBSERVATORY_PARTIAL, false).await;
+        task.await.unwrap();
+        assert_observatory_unreachable(response).await;
+    }
+}
+
+#[tokio::test]
+async fn observatory_body_timeouts_fail_without_upstream_headers() {
+    for path in OBSERVATORY_ROUTES {
+        let (response, task) = forward_observatory(path, OBSERVATORY_PARTIAL, true).await;
+        task.abort();
+        assert_observatory_unreachable(response).await;
+    }
+}
+
+#[tokio::test]
+async fn observatory_complete_replies_keep_status_body_and_headers() {
+    for path in OBSERVATORY_ROUTES {
+        let (response, task) = forward_observatory(path, b"HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\nContent-Type: application/json\r\nCache-Control: private\r\nPragma: no-cache\r\nExpires: 0\r\nX-Observatory-Cursor: fixture-cursor\r\nX-Observatory-Instance: fixture-instance\r\nConnection: close\r\n\r\n{}", false).await;
+        task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("cache-control", "private"),
+            ("pragma", "no-cache"),
+            ("expires", "0"),
+            ("x-observatory-cursor", "fixture-cursor"),
+            ("x-observatory-instance", "fixture-instance"),
+        ] {
+            assert_eq!(response.headers()[name], value, "{name}");
+        }
+        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), "{}");
+    }
+}
+
+#[tokio::test]
+async fn observatory_events_returns_before_the_stream_finishes() {
+    let (response, task) = forward_observatory(
+        "/v1/observatory/events",
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nid: 1\ndata: {}\n\n",
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert!(!task.is_finished(), "upstream stream is still open");
+    task.abort();
+}
