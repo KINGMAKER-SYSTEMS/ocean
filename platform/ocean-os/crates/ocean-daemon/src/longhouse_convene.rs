@@ -24,7 +24,7 @@ pub(super) struct LonghouseConveneRequest {
     /// commons. Defaults to `commons` if omitted or unrecognized.
     #[serde(default)]
     federation: Option<String>,
-    /// Optional model alias override; one worker per alias. Every supplied alias
+    /// Required nonempty model selection; one worker per alias. Every supplied alias
     /// is validated against the daemon's live ready-model registry before the
     /// council starts; unknown or unready aliases are rejected (never silently
     /// resolved as a fallback).
@@ -68,31 +68,33 @@ pub(super) async fn longhouse_convene(
     let titles = state.titles.clone();
     let federation = parse_federation(req.federation.as_deref());
 
-    let mut convene_req = ocean_longhouse::ConveneRequest::new(req.question.clone(), federation);
-    if let Some(models) = req.models {
-        if !models.is_empty() {
-            let ready: std::collections::HashSet<_> = ocean_providers::known_models_with_readiness(
-                &ocean_providers::ProviderEnv::from_process(),
-            )
+    let convene_req = match ocean_longhouse::ConveneRequest::new(
+        req.question.clone(),
+        federation,
+        req.models.unwrap_or_default(),
+    ) {
+        Ok(request) => request,
+        Err(error) => return Json(json!({ "ok": false, "error": error })),
+    };
+    let ready: std::collections::HashSet<_> =
+        ocean_providers::known_models_with_readiness(&ocean_providers::ProviderEnv::from_process())
             .into_iter()
             .filter(|model| model.ready)
             .map(|model| model.model.id)
             .collect();
-            let invalid: Vec<_> = models
-                .iter()
-                .filter(|model| !ready.contains(model.as_str()))
-                .cloned()
-                .collect();
-            if !invalid.is_empty() {
-                return Json(json!({
-                    "ok": false,
-                    "error": "longhouse council requires ready model ids from GET /v1/models",
-                    "invalid_models": invalid,
-                    "ready_models": ready,
-                }));
-            }
-            convene_req.models = models;
-        }
+    let invalid: Vec<_> = convene_req
+        .models
+        .iter()
+        .filter(|model| !ready.contains(model.as_str()))
+        .cloned()
+        .collect();
+    if !invalid.is_empty() {
+        return Json(json!({
+            "ok": false,
+            "error": "longhouse council requires ready model ids from GET /v1/models",
+            "invalid_models": invalid,
+            "ready_models": ready,
+        }));
     }
 
     let topic_hint = convene_req.question.clone();

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use anyhow::Context;
-use axum::{routing::get, routing::post, Json, Router};
+use axum::{http::StatusCode, routing::get, routing::post, Json, Router};
 use clap::{Parser, Subcommand};
 use ocean_longhouse::{
     convene, ConveneRequest, Federation, LonghouseConfig, LonghouseEvent, LonghouseMode,
@@ -106,11 +106,14 @@ async fn health(config: LonghouseConfig) -> Json<HealthResponse> {
 
 async fn council_convene(
     Json(req): Json<CouncilConveneHttpRequest>,
-) -> Json<CouncilConveneHttpResponse> {
-    let mut convene_req = ConveneRequest::new(req.question, req.federation);
-    if !req.models.is_empty() {
-        convene_req.models = req.models;
-    }
+) -> Result<Json<CouncilConveneHttpResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let mut convene_req =
+        ConveneRequest::new(req.question, req.federation, req.models).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": error })),
+            )
+        })?;
     if let Some(max_rounds) = req.max_rounds {
         convene_req.max_rounds = max_rounds;
     }
@@ -122,7 +125,7 @@ async fn council_convene(
     let mut events = Vec::new();
     let outcome = convene(convene_req, &clock, |ev| events.push(ev)).await;
 
-    Json(CouncilConveneHttpResponse {
+    Ok(Json(CouncilConveneHttpResponse {
         topic_id: outcome.topic_id,
         board_id: outcome.board_id,
         decision: outcome.decision,
@@ -130,5 +133,26 @@ async fn council_convene(
         tallies: outcome.tallies,
         proposals: outcome.proposals,
         events,
-    })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn council_requires_models_before_starting() {
+        for body in [
+            serde_json::json!({"question": "question"}),
+            serde_json::json!({"question": "question", "models": []}),
+        ] {
+            let request = serde_json::from_value(body).unwrap();
+            let (status, Json(error)) = council_convene(Json(request)).await.unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(error["error"]
+                .as_str()
+                .unwrap()
+                .contains("requires explicit model ids"));
+        }
+    }
 }

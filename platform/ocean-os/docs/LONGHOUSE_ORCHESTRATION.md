@@ -40,9 +40,8 @@ and its `/v1/council/convene` alias.
 - A non-empty explicit `models` array is checked against ready IDs from the daemon's
   live model registry. Any invalid ID rejects the whole request with
   `invalid_models`; the handler does not silently substitute a model.
-- An omitted or empty roster uses `ConveneRequest` defaults. Resolution then occurs
-  inside `ocean_longhouse::convene`, where aliases that fail resolution or lack a
-  credential are warned and skipped.
+- An omitted or empty roster is rejected before a council starts. All entry
+  paths require explicitly selected models; there are no provider defaults.
 - Each emitted `LonghouseEvent` is folded into the shared `LonghouseRegistry` before
   being published on the daemon event bus.
 - The HTTP path uses `LonghouseEvent::into_turn_event()`, which produces an
@@ -59,8 +58,8 @@ and its `/v1/council/convene` alias.
 - `longhouse__convene`
 - `longhouse__board_read`
 
-Both report `requires_permission() == true`. `longhouse__convene` accepts model aliases
-directly; `convene` skips aliases that cannot resolve or lack credentials, so this path
+Both report `requires_permission() == true`. `longhouse__convene` requires a non-empty
+array of explicitly selected model aliases; `convene` skips aliases that cannot resolve or lack credentials, so this path
 may run a partial council. It folds events into the shared in-memory registry but does
 not publish them to the daemon event bus. Its result includes topic, proposal, tally,
 decision, and convergence-basis data; it does not grant or return a persisted
@@ -78,8 +77,9 @@ cargo run -p ocean-longhouse --bin ocean-longhouse -- serve \
   --bind 127.0.0.1:4781
 ```
 
-It exposes `/health` and `POST /v1/council/convene`. Its council route accepts aliases
-directly and returns collected events in the response; it does not reproduce the
+It exposes `/health` and `POST /v1/council/convene`. Its council route requires a
+non-empty explicit `models` array (otherwise HTTP 400) and returns collected events
+in the response; it does not reproduce the
 embedded daemon's full governance, registry, SSE, or readiness-validation surface.
 
 ## Identity and state
@@ -97,8 +97,8 @@ extension or caller from introducing additional identities. Conserved child cred
 remain future work.
 
 Live convening also registers each worker under its resolved `provider:model` identity.
-Workers in the same group share one capped log-likelihood evidence budget, so the two
-default DeepSeek seats cannot manufacture two independent signals. This is correlation
+Workers in the same group share one capped log-likelihood evidence budget, so two
+seats using the same model cannot manufacture two independent signals. This is correlation
 control, not identity conservation: a caller can still introduce other identities or
 models, and partial correlation between different model IDs is not learned automatically.
 
