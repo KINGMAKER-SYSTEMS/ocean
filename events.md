@@ -3333,3 +3333,13 @@ area: [backend]: Room privacy and resource bounds
 
 Independent review found remote ordering SSE retained machine-local session identifiers, did not enforce the non-federated-room boundary, and used unbounded legacy catch-up. Removed SSE from the shared remote allowlist pending the bounded and projected stream. The actual production-router real TLS test passed 1/1 with SSE and raw transcript denied. Updated the daemon devlog and design; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:22] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Recover replica delivery obligations at startup
+area: [backend]: Revocation recovery
+
+Added startup-only recovery before Room tasks and listeners: under exclusive supported-writer ownership, recorded ordering and local certificate pins authenticate exact release and only an acknowledged obligation is settled. The TLS connection completion signal is issued after socket shutdown and guard release. Focused recovery/release tests passed 2/2 and the TLS slow-reader signal test passed 1/1. The release endpoint is unregistered and live downstream acknowledgement remains unwired; unresolved recovery fails startup. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________

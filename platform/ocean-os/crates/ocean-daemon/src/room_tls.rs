@@ -192,6 +192,7 @@ pub(crate) struct ConnectionCloser {
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
     authority: std::sync::Mutex<Option<Vec<Arc<crate::room_permit::ConnectionAuthorityGuard>>>>,
+    finished: tokio::sync::watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for ConnectionCloser {
@@ -211,9 +212,11 @@ impl ConnectionCloser {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            let (finished, _) = tokio::sync::watch::channel(false);
             Ok(Self {
                 fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
                 authority: std::sync::Mutex::new(None),
+                finished,
             })
         }
         #[cfg(not(unix))]
@@ -262,7 +265,23 @@ impl ConnectionCloser {
             // A failed shutdown cannot establish the delivery boundary.
             // Keep authority held rather than acknowledge an unsafe revoke.
             std::mem::forget(held);
+        } else {
+            // Publish only after the exact transport has closed and its
+            // connection-owned authority guards have been dropped.
+            drop(held);
+            self.finished.send_replace(true);
         }
+    }
+
+    /// Wait for this exact accepted transport to finish and shut down. A
+    /// failed shutdown never resolves this signal and cannot authorize a
+    /// replica delivery acknowledgement.
+    pub(crate) async fn wait_finished(&self) -> anyhow::Result<()> {
+        let mut finished = self.finished.subscribe();
+        while !*finished.borrow_and_update() {
+            finished.changed().await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn close(&self) -> std::io::Result<()> {
@@ -805,6 +824,11 @@ pub(crate) mod tests {
         // than the socket's buffers, so the TLS writer is still live here.
         let closer = observed.lock().unwrap().clone().unwrap();
         assert!(closer.authority.lock().unwrap().is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), closer.wait_finished())
+                .await
+                .is_err()
+        );
         tokio::time::timeout(Duration::from_secs(2), fence.revoke(pin, || Ok(())))
             .await
             .unwrap()
@@ -813,6 +837,10 @@ pub(crate) mod tests {
             closer.authority.lock().unwrap().is_none(),
             "revoke returned before the TLS I/O object terminated"
         );
+        tokio::time::timeout(Duration::from_secs(2), closer.wait_finished())
+            .await
+            .unwrap()
+            .unwrap();
         let mut received = Vec::new();
         let _ =
             tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received)).await;

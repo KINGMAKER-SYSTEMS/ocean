@@ -173,7 +173,6 @@ mod room_agent_runs;
 mod room_attachments;
 /// Operator-owned first team-service selection (GET/PUT /v1/rooms/connection).
 mod room_connection;
-#[cfg(test)]
 mod room_delivery_release;
 mod room_enrollment;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
@@ -1487,6 +1486,13 @@ async fn main() -> anyhow::Result<()> {
         turn_limiter: Arc::new(tokio::sync::Semaphore::new(max_concurrent_turns())),
         advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
     };
+
+    // A previous process may have left a durable replica delivery obligation.
+    // Settle it only under exclusive store ownership, before starting any room
+    // task or listener that could own a protected downstream connection.
+    room_delivery_release::recover_before_listening(&state)
+        .await
+        .context("recovering replica delivery obligations before room startup")?;
 
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.

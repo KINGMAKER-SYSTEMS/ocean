@@ -1,6 +1,6 @@
 //! Narrow direct-mTLS acknowledgement of a replica delivery drain.
 //!
-//! This handler deliberately does not use the normal current-enrollment lookup:
+//! The release handler deliberately does not use the normal current-enrollment lookup:
 //! a pending revoke hides that lookup, yet the same certificate must be able
 //! to release its exact outstanding reservation. No middleware currently
 //! exposes this route. The verified leaf pin comes from the accepted TLS
@@ -112,6 +112,38 @@ async fn release_over_tls(
     .context("ordering release timed out")?
 }
 
+/// Recovery runs before any room tasks or listeners start, while this process
+/// exclusively owns the multiplayer database. Thus no connection from the
+/// previous process can still be producing protected output. If the old TLS
+/// credential, pinned ordering peer, or acknowledgement is unavailable, keep
+/// the obligation and fail startup rather than guessing that it was released.
+pub(crate) async fn recover_before_listening(state: &AppState) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let pending = with_rooms(state, |store| store.pending_replica_deliveries())?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        with_rooms(state, |store| Ok::<bool, ocean_store::RoomStoreError>(
+            store.has_multiplayer_exclusive_ownership()
+        ))?,
+        "replica recovery requires exclusive multiplayer store ownership"
+    );
+    for item in pending {
+        let transport = crate::room_replication::configured_client_transport(
+            state.runtime.config_dir(),
+            state.rooms.clone(),
+            &item.room,
+        )?;
+        release_over_tls(&transport, &item).await?;
+        ensure!(
+            with_rooms(state, |store| store.finish_replica_delivery(&item))?,
+            "replica recovery obligation changed"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseRequest {
@@ -209,6 +241,52 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+
+    #[tokio::test]
+    async fn startup_never_recovers_pending_delivery_without_exclusive_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        recover_before_listening(&state).await.unwrap();
+        let room = RoomKey::new("replica");
+        {
+            let mut store = state.rooms.lock().unwrap();
+            store
+                .provision_room_replica(
+                    &room,
+                    "Replica",
+                    "nodekey:ordering",
+                    &[RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    }],
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            let local = store
+                .authority_enroll([1; 32], "nodekey:alice", 1, "alice")
+                .unwrap();
+            let ordering = store
+                .authority_enroll([2; 32], "nodekey:ordering", 2, "owner")
+                .unwrap();
+            let generation = store.begin_replica_import(&room).unwrap();
+            assert!(store.finish_replica_import(&room, generation).unwrap());
+            store
+                .begin_replica_delivery(&room, &"ab".repeat(32), &local, &ordering)
+                .unwrap();
+        }
+        assert!(recover_before_listening(&state).await.is_err());
+        assert_eq!(
+            state
+                .rooms
+                .lock()
+                .unwrap()
+                .pending_replica_deliveries()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn pending_revoke_can_be_released_only_by_its_exact_tls_pin() {
