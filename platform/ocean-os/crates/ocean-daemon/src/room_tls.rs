@@ -188,10 +188,16 @@ impl RoomTls {
 
 /// Owns a duplicate of the accepted connection socket. Shutting it down
 /// affects the exact TLS connection, even if its response body is stalled.
-#[derive(Debug)]
 pub(crate) struct ConnectionCloser {
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
+    authority: std::sync::Mutex<Option<Vec<Arc<crate::room_permit::ConnectionAuthorityGuard>>>>,
+}
+
+impl std::fmt::Debug for ConnectionCloser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionCloser").finish_non_exhaustive()
+    }
 }
 
 impl ConnectionCloser {
@@ -207,6 +213,7 @@ impl ConnectionCloser {
             }
             Ok(Self {
                 fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+                authority: std::sync::Mutex::new(None),
             })
         }
         #[cfg(not(unix))]
@@ -216,6 +223,45 @@ impl ConnectionCloser {
                 std::io::ErrorKind::Unsupported,
                 "room connection shutdown unsupported",
             ))
+        }
+    }
+
+    pub(crate) fn activate(&self) -> anyhow::Result<()> {
+        let mut authority = self
+            .authority
+            .lock()
+            .map_err(|_| anyhow::anyhow!("connection authority unavailable"))?;
+        anyhow::ensure!(authority.is_none(), "connection authority already active");
+        *authority = Some(Vec::new());
+        Ok(())
+    }
+
+    pub(crate) fn hold_authority(
+        &self,
+        guard: Arc<crate::room_permit::ConnectionAuthorityGuard>,
+    ) -> anyhow::Result<()> {
+        let mut authority = self
+            .authority
+            .lock()
+            .map_err(|_| anyhow::anyhow!("connection authority unavailable"))?;
+        let held = authority
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("connection is not live"))?;
+        anyhow::ensure!(held.len() < 1024, "connection authority capacity exhausted");
+        held.push(guard);
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) {
+        let (mut authority, poisoned) = match self.authority.lock() {
+            Ok(guard) => (guard, false),
+            Err(error) => (error.into_inner(), true),
+        };
+        let held = authority.take();
+        if self.close().is_err() || poisoned {
+            // A failed shutdown cannot establish the delivery boundary.
+            // Keep authority held rather than acknowledge an unsafe revoke.
+            std::mem::forget(held);
         }
     }
 
@@ -242,6 +288,50 @@ impl ConnectionCloser {
     }
 }
 
+/// Ties authority to the accepted TLS transport itself, not a response body.
+pub(crate) struct RoomTlsIo {
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    closer: Arc<ConnectionCloser>,
+}
+
+impl Drop for RoomTlsIo {
+    fn drop(&mut self) {
+        self.closer.finish();
+    }
+}
+
+impl tokio::io::AsyncRead for RoomTlsIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for RoomTlsIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 /// The certificate digest comes exclusively from the accepted TLS stream.
 /// It is not sufficient authorization until enrolled under the room fence.
 #[derive(Clone, Debug)]
@@ -254,12 +344,7 @@ pub(crate) struct RoomConnectionInfo {
 pub(crate) struct RoomTlsListener {
     listener: tokio::net::TcpListener,
     tls: RoomTls,
-    handshakes: tokio::task::JoinSet<
-        Option<(
-            tokio_rustls::server::TlsStream<TcpStream>,
-            RoomConnectionInfo,
-        )>,
-    >,
+    handshakes: tokio::task::JoinSet<Option<(RoomTlsIo, RoomConnectionInfo)>>,
 }
 
 impl RoomTlsListener {
@@ -273,7 +358,7 @@ impl RoomTlsListener {
 }
 
 impl axum::serve::Listener for RoomTlsListener {
-    type Io = tokio_rustls::server::TlsStream<TcpStream>;
+    type Io = RoomTlsIo;
     type Addr = RoomConnectionInfo;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -286,7 +371,8 @@ impl axum::serve::Listener for RoomTlsListener {
                             self.handshakes.spawn(async move {
                                 let (stream, certificate) = tls.accept(socket).await.ok()?;
                                 let closer = Arc::new(ConnectionCloser::capture(stream.get_ref().0).ok()?);
-                                Some((stream, RoomConnectionInfo { remote, certificate: Some(certificate), closer: Some(closer) }))
+                                closer.activate().ok()?;
+                                Some((RoomTlsIo { stream, closer: closer.clone() }, RoomConnectionInfo { remote, certificate: Some(certificate), closer: Some(closer) }))
                             });
                         }
                         Err(error) => {
@@ -599,7 +685,7 @@ pub(crate) mod tests {
                 async move {
                     assert_eq!(info.certificate, Some(expected));
                     let permit = fence
-                        .acquire_stream(pin_bytes, info.closer.unwrap(), || true)
+                        .acquire_connection(pin_bytes, info.closer.unwrap(), || true)
                         .await
                         .unwrap()
                         .unwrap();
@@ -654,6 +740,86 @@ pub(crate) mod tests {
         .unwrap();
         assert!(committed.load(Ordering::SeqCst));
         drop(client);
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_reader_keeps_authority_until_tls_transport_shuts_down() {
+        use axum::{extract::ConnectInfo, routing::get, Router};
+        use std::convert::Infallible;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, alice, bob, alice_pin, bob_pin) = fixture();
+        let pin = *alice_pin.as_bytes();
+        let fence = Arc::new(crate::room_permit::AuthorityFence::for_test());
+        let yielded = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(std::sync::Mutex::new(None::<Arc<ConnectionCloser>>));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = RoomTlsListener::new(tcp, bob);
+        let app = Router::new().route("/", get({
+            let fence = fence.clone();
+            let yielded = yielded.clone();
+            let observed = observed.clone();
+            move |ConnectInfo(info): ConnectInfo<RoomConnectionInfo>| {
+                let fence = fence.clone();
+                let yielded = yielded.clone();
+                let observed = observed.clone();
+                async move {
+                    let closer = info.closer.unwrap();
+                    *observed.lock().unwrap() = Some(closer.clone());
+                    let permit = fence.acquire_connection(pin, closer, || true).await.unwrap().unwrap();
+                    let source = async_stream::stream! {
+                        yielded.notify_one();
+                        yield Ok::<_, Infallible>(hyper::body::Bytes::from(vec![b'x'; 16 * 1024 * 1024]));
+                    };
+                    axum::body::Body::from_stream(crate::room_permit::guarded_stream(source, permit, || true))
+                }
+            }
+        }));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = alice
+            .connect(
+                TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), yielded.notified())
+            .await
+            .unwrap();
+        // The client deliberately does not read: the 16 MiB response is larger
+        // than the socket's buffers, so the TLS writer is still live here.
+        let closer = observed.lock().unwrap().clone().unwrap();
+        assert!(closer.authority.lock().unwrap().is_some());
+        tokio::time::timeout(Duration::from_secs(2), fence.revoke(pin, || Ok(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            closer.authority.lock().unwrap().is_none(),
+            "revoke returned before the TLS I/O object terminated"
+        );
+        let mut received = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received)).await;
+        assert!(
+            received.len() < 16 * 1024 * 1024,
+            "slow response had unexpectedly drained"
+        );
         server.abort();
     }
 }

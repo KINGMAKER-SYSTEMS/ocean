@@ -173,6 +173,8 @@ mod room_agent_runs;
 mod room_attachments;
 /// Operator-owned first team-service selection (GET/PUT /v1/rooms/connection).
 mod room_connection;
+#[cfg(test)]
+mod room_delivery_release;
 mod room_enrollment;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;

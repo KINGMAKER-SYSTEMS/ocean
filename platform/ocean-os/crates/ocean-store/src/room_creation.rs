@@ -280,8 +280,11 @@ mod tests {
             .append_certificate_human_message(&key, "alice", "revoked", Utc::now(), None, &original)
             .unwrap()
             .is_none());
-        let replacement = operator
+        assert!(operator
             .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .is_err());
+        let replacement = operator
+            .authority_enroll([8; 32], "nodekey:one", 1, "alice")
             .unwrap();
         assert!(writer
             .append_certificate_human_message(&key, "alice", "stale", Utc::now(), None, &original)

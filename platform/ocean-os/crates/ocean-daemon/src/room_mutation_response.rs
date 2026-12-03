@@ -37,7 +37,7 @@ async fn acquire(
     }
     state
         .room_authority_fence
-        .acquire_stream(enrollment.certificate_sha256, closer, || {
+        .acquire_connection(enrollment.certificate_sha256, closer, || {
             with_rooms(state, |store| {
                 store.ordering_live_authority(room, enrollment)
             })
@@ -221,10 +221,11 @@ mod tests {
                 .unwrap();
             let (socket, remote) = listener.accept().await.unwrap();
             let closer = Arc::new(crate::room_tls::ConnectionCloser::capture(&socket).unwrap());
+            closer.activate().unwrap();
             let connection = Some(Extension(ConnectInfo(RoomConnectionInfo {
                 remote,
                 certificate: Some(alice_pin.clone()),
-                closer: Some(closer),
+                closer: Some(closer.clone()),
             })));
             let message = serde_json::json!({"event_id": "ab".repeat(32), "body":"hello", "expected_member":"alice", "expected_user_id":1});
             let response = match kind {
@@ -264,6 +265,7 @@ mod tests {
                 body.is_empty(),
                 "{kind} exposed a receipt after revocation began"
             );
+            closer.finish();
             tokio::time::timeout(Duration::from_secs(1), revoke)
                 .await
                 .unwrap()

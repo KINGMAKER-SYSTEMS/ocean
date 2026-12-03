@@ -236,7 +236,7 @@ pub(crate) async fn transcript_authenticated(
     }
     let Ok(Some(permit)) = state
         .room_authority_fence
-        .acquire_stream(enrollment.certificate_sha256, closer, || true)
+        .acquire_connection(enrollment.certificate_sha256, closer, || true)
         .await
     else {
         return (
@@ -416,12 +416,13 @@ mod tests {
             .await
             .unwrap();
         let (socket, remote) = listener.accept().await.unwrap();
+        let closer =
+            std::sync::Arc::new(crate::room_tls::ConnectionCloser::capture(&socket).unwrap());
+        closer.activate().unwrap();
         let connection = crate::room_tls::RoomConnectionInfo {
             remote,
             certificate: Some(crate::room_tls::CertificatePin::parse(&"07".repeat(32)).unwrap()),
-            closer: Some(std::sync::Arc::new(
-                crate::room_tls::ConnectionCloser::capture(&socket).unwrap(),
-            )),
+            closer: Some(closer.clone()),
         };
         let read = || {
             transcript_authenticated(
@@ -436,8 +437,8 @@ mod tests {
         let response = read().await;
         assert_eq!(response.status(), StatusCode::OK);
         // A response constructed before revocation must not emit its snapshot
-        // after a pending deny has been published. The permit remains owned by
-        // the body until it is polled or dropped.
+        // after a pending deny has been published. The transport retains the
+        // authority guard even after the response body is polled or dropped.
         state
             .rooms
             .lock()
@@ -446,13 +447,14 @@ mod tests {
             .unwrap();
         use http_body_util::BodyExt as _;
         assert!(response.into_body().frame().await.is_none());
+        closer.finish();
         state
             .rooms
             .lock()
             .unwrap()
             .authority_revoke(&[7; 32])
             .unwrap();
-        assert_eq!(read().await.status(), StatusCode::CONFLICT);
+        assert_eq!(read().await.status(), StatusCode::SERVICE_UNAVAILABLE);
         let result = submit_authenticated(
             State(state.clone()),
             Extension(peer),

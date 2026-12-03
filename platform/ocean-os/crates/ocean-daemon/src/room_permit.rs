@@ -78,11 +78,15 @@ impl Default for AuthorityFence {
 /// Dropping it admits a waiting revocation. A stream must select on
 /// `cancelled()` even while idle, stop producing data, then drop this permit.
 pub(crate) struct AuthorityPermit {
+    guard: Arc<ConnectionAuthorityGuard>,
+    _connection: Option<Arc<crate::room_tls::ConnectionCloser>>,
+    cancellation: watch::Receiver<u64>,
+}
+
+pub(crate) struct ConnectionAuthorityGuard {
     _principal: Arc<Principal>,
     _guard: OwnedRwLockReadGuard<()>,
     _global_guard: OwnedRwLockReadGuard<()>,
-    _connection: Option<Arc<crate::room_tls::ConnectionCloser>>,
-    cancellation: watch::Receiver<u64>,
 }
 
 impl AuthorityPermit {
@@ -154,6 +158,24 @@ impl AuthorityFence {
         self.acquire_inner(pin, Some(connection), validate).await
     }
 
+    /// Hold authority until the accepted TLS I/O object has shut down, even
+    /// after Hyper polls the final response chunk into its own buffers.
+    pub(crate) async fn acquire_connection(
+        &self,
+        pin: [u8; 32],
+        connection: Arc<crate::room_tls::ConnectionCloser>,
+        validate: impl FnOnce() -> bool,
+    ) -> anyhow::Result<Option<AuthorityPermit>> {
+        let Some(permit) = self
+            .acquire_inner(pin, Some(connection.clone()), validate)
+            .await?
+        else {
+            return Ok(None);
+        };
+        connection.hold_authority(permit.guard.clone())?;
+        Ok(Some(permit))
+    }
+
     async fn acquire_inner(
         &self,
         pin: [u8; 32],
@@ -193,9 +215,11 @@ impl AuthorityFence {
         drop(admission);
         drop(global_admission);
         Ok(Some(AuthorityPermit {
-            _principal: principal,
-            _guard: guard,
-            _global_guard: global_guard,
+            guard: Arc::new(ConnectionAuthorityGuard {
+                _principal: principal,
+                _guard: guard,
+                _global_guard: global_guard,
+            }),
             _connection: connection,
             cancellation,
         }))

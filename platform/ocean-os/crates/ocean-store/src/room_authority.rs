@@ -3,6 +3,8 @@
 //! This table alone does not authorize a request. The daemon must verify the
 //! certificate against the live TLS connection, and must check enrollment and
 //! the room roster in the same critical section as the protected operation.
+//! Retired-pin records begin with this schema; earlier deleted enrollments
+//! cannot be reconstructed. A new DER pin does not prove a new private key.
 use super::*;
 
 pub(super) const ROOM_AUTHORITY_DDL: &str = r#"
@@ -13,6 +15,32 @@ pub(super) const ROOM_AUTHORITY_DDL: &str = r#"
         user_id TEXT NOT NULL,
         member_id TEXT NOT NULL
     );
+    -- A TLS connection authenticated with a retired leaf must never be
+    -- rebound to a later enrollment generation after revoke and readmit.
+    CREATE TABLE IF NOT EXISTS room_authority_retired_certificates (
+        certificate_sha256 BLOB PRIMARY KEY CHECK(length(certificate_sha256) = 32)
+    );
+    CREATE TRIGGER IF NOT EXISTS room_authority_retire_certificate
+    AFTER DELETE ON room_authority_enrollments
+    BEGIN
+        INSERT OR IGNORE INTO room_authority_retired_certificates(certificate_sha256)
+        VALUES(OLD.certificate_sha256);
+    END;
+    CREATE TRIGGER IF NOT EXISTS room_authority_refuse_retired_insert
+    BEFORE INSERT ON room_authority_enrollments
+    WHEN EXISTS(SELECT 1 FROM room_authority_retired_certificates WHERE certificate_sha256=NEW.certificate_sha256)
+    BEGIN SELECT RAISE(ABORT, 'certificate was permanently retired'); END;
+    CREATE TRIGGER IF NOT EXISTS room_authority_refuse_retired_update
+    BEFORE UPDATE OF certificate_sha256 ON room_authority_enrollments
+    WHEN EXISTS(SELECT 1 FROM room_authority_retired_certificates WHERE certificate_sha256=NEW.certificate_sha256)
+    BEGIN SELECT RAISE(ABORT, 'certificate was permanently retired'); END;
+    CREATE TRIGGER IF NOT EXISTS room_authority_retire_replaced_certificate
+    AFTER UPDATE OF certificate_sha256 ON room_authority_enrollments
+    WHEN OLD.certificate_sha256 != NEW.certificate_sha256
+    BEGIN
+        INSERT OR IGNORE INTO room_authority_retired_certificates(certificate_sha256)
+        VALUES(OLD.certificate_sha256);
+    END;
     CREATE TABLE IF NOT EXISTS room_factory_policy (
         room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
         repo TEXT NOT NULL,
@@ -298,6 +326,15 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let retired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_authority_retired_certificates WHERE certificate_sha256=?1)",
+            params![certificate_sha256.as_slice()], |row| row.get(0),
+        )?;
+        if retired {
+            return Err(RoomStoreError::Encode(
+                "certificate was permanently retired".into(),
+            ));
+        }
         let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_authority_pending_revocation WHERE certificate_sha256=?1)", params![certificate_sha256.as_slice()], |r| r.get(0))?;
         if pending {
             return Err(RoomStoreError::Encode(
@@ -340,8 +377,8 @@ impl SqliteRoomStore {
         })
     }
 
-    /// Revoke this exact certificate. A later re-enrollment gets a new
-    /// generation so a live operation cannot survive revoke-and-readmit.
+    /// Revoke this exact certificate and permanently retire its DER pin. A
+    /// later admission requires a different certificate pin and generation.
     pub fn authority_revoke(&mut self, certificate_sha256: &[u8; 32]) -> Result<bool> {
         let tx = self
             .conn
@@ -441,7 +478,7 @@ pub(super) fn factory_rule_on(
 
 pub(super) fn lookup_on(conn: &Connection, pin: &[u8; 32]) -> Result<Option<AuthorityEnrollment>> {
     let row: Option<(String, String, String, i64)> = conn.query_row(
-        "SELECT node_key,user_id,member_id,generation FROM room_authority_enrollments e WHERE certificate_sha256=?1 AND NOT EXISTS(SELECT 1 FROM room_authority_pending_revocation r WHERE r.certificate_sha256=e.certificate_sha256)",
+        "SELECT node_key,user_id,member_id,generation FROM room_authority_enrollments e WHERE certificate_sha256=?1 AND NOT EXISTS(SELECT 1 FROM room_authority_pending_revocation r WHERE r.certificate_sha256=e.certificate_sha256) AND NOT EXISTS(SELECT 1 FROM room_authority_retired_certificates t WHERE t.certificate_sha256=e.certificate_sha256)",
         params![pin.as_slice()],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?;
@@ -642,7 +679,7 @@ mod tests {
             .reject_ordering_work_bound(&room, &rejected, &enrollment)
             .is_err());
         let newer = operator
-            .authority_enroll([1; 32], "nodekey:one", 1, "alice")
+            .authority_enroll([9; 32], "nodekey:one", 1, "alice")
             .unwrap();
         assert!(store
             .authorized_replication_snapshot_bound(&room, &enrollment, None)
@@ -763,7 +800,7 @@ mod tests {
             .unwrap());
         assert!(
             store
-                .authority_enroll(enrollment.certificate_sha256, "nodekey:one", 1, "alice")
+                .authority_enroll([9; 32], "nodekey:one", 1, "alice")
                 .unwrap()
                 .generation
                 > enrollment.generation
@@ -927,8 +964,15 @@ mod tests {
         assert!(store.authority_revoke(&pin).unwrap());
         assert_eq!(store.authority_lookup(&pin).unwrap(), None);
         assert!(!store.authority_revoke(&pin).unwrap());
-        let next = store
+        assert!(store.conn.execute(
+            "INSERT INTO room_authority_enrollments(certificate_sha256,node_key,user_id,member_id) VALUES(?1,'nodekey:one','1','alice')",
+            [pin.as_slice()],
+        ).is_err());
+        assert!(store
             .authority_enroll(pin, "nodekey:one", u64::MAX, "alice")
+            .is_err());
+        let next = store
+            .authority_enroll([9; 32], "nodekey:one", u64::MAX, "alice")
             .unwrap();
         assert!(next.generation > first.generation);
     }
@@ -948,12 +992,71 @@ mod tests {
         };
         let mut store = SqliteRoomStore::open(&path).unwrap();
         assert_eq!(store.authority_lookup(&pin).unwrap(), None);
+        assert!(store
+            .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .is_err());
         assert!(
             store
-                .authority_enroll(pin, "nodekey:one", 1, "alice")
+                .authority_enroll([9; 32], "nodekey:one", 1, "alice")
                 .unwrap()
                 .generation
                 > old_generation
         );
+    }
+
+    #[test]
+    fn pre_tombstone_database_migrates_without_losing_enrollment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy.db");
+        let pin = [4; 32];
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            let _enrolled = store
+                .authority_enroll(pin, "nodekey:one", 1, "alice")
+                .unwrap();
+            // Model an older schema while preserving the active enrollment.
+            store.conn.execute_batch("DROP TRIGGER room_authority_retire_certificate; DROP TRIGGER room_authority_refuse_retired_insert; DROP TRIGGER room_authority_refuse_retired_update; DROP TRIGGER room_authority_retire_replaced_certificate; DROP TABLE room_authority_retired_certificates;").unwrap();
+            let count: i64 = store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM room_authority_enrollments",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            assert!(store.authority_lookup(&pin).unwrap().is_some());
+            assert!(store.authority_revoke(&pin).unwrap());
+        }
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        assert!(store
+            .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .is_err());
+        assert!(store
+            .authority_enroll([5; 32], "nodekey:one", 1, "alice")
+            .is_ok());
+    }
+
+    #[test]
+    fn conflicting_retired_and_active_records_fail_closed() {
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let pin = [6; 32];
+        store
+            .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO room_authority_retired_certificates(certificate_sha256) VALUES(?1)",
+                [pin.as_slice()],
+            )
+            .unwrap();
+        assert!(store.authority_lookup(&pin).unwrap().is_none());
+        assert!(store
+            .authority_enroll(pin, "nodekey:one", 1, "alice")
+            .is_err());
     }
 }

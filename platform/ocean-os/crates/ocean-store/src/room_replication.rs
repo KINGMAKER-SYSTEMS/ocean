@@ -2264,7 +2264,7 @@ mod tests {
             .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)
             .unwrap());
         store
-            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .authority_enroll([9; 32], "nodekey:owner", 1, "alice")
             .unwrap();
         assert!(!store
             .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)

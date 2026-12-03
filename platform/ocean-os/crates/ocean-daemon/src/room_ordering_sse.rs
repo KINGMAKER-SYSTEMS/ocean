@@ -98,7 +98,7 @@ pub(crate) async fn events(
     let room = RoomKey::new(raw_key.trim());
     let permit = match state
         .room_authority_fence
-        .acquire_stream(enrollment.certificate_sha256, closer, || {
+        .acquire_connection(enrollment.certificate_sha256, closer, || {
             current_authority(&state, &room, &enrollment)
         })
         .await
@@ -333,12 +333,49 @@ mod tests {
         assert!(request("/v1/rooms/persistent/shared/events")
             .await
             .starts_with("HTTP/1.1 403"));
+        // An idle connection established before revocation must not regain
+        // authority if the operator attempts to enroll that certificate again.
+        let mut old_connection = alice
+            .connect(
+                TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
         state
             .rooms
             .lock()
             .unwrap()
             .authority_begin_revoke(alice_pin.as_bytes())
             .unwrap();
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(alice_pin.as_bytes())
+            .unwrap();
+        assert!(state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+            .is_err());
+        old_connection
+            .write_all(b"GET /v1/me HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut old_response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            old_connection.read_to_end(&mut old_response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(String::from_utf8(old_response)
+            .unwrap()
+            .starts_with("HTTP/1.1 401"));
         assert!(request("/v1/me").await.starts_with("HTTP/1.1 401"));
         server.abort();
     }

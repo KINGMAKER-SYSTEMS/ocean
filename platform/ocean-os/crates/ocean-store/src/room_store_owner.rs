@@ -105,6 +105,7 @@ mod tests {
         assert!(SqliteRoomStore::open_multiplayer_exclusive(&path).is_err());
         drop(second);
         let mut owner = SqliteRoomStore::open_multiplayer_exclusive(&path).unwrap();
+        assert!(owner.has_multiplayer_exclusive_ownership());
         let key = RoomKey::new("owner");
         owner
             .create(key.clone(), "Owner", None, chrono::Utc::now())
@@ -116,6 +117,7 @@ mod tests {
         assert!(reopened.get(&key).unwrap().is_some());
         drop(reopened);
         assert!(SqliteRoomStore::open_multiplayer_exclusive(&path).is_ok());
+        assert!(!SqliteRoomStore::open_in_memory().unwrap().has_multiplayer_exclusive_ownership());
     }
 
     #[test]

@@ -103,6 +103,7 @@ mod factory_jobs;
 mod room_authority;
 mod room_client_status;
 mod room_connection;
+mod room_delivery;
 mod room_profile;
 mod room_replication;
 mod room_store_owner;
@@ -1801,6 +1802,7 @@ pub struct SqliteRoomStore {
     conn: Connection,
     // Declared after the connection so SQLite closes before ownership releases.
     _ownership: Option<std::fs::File>,
+    multiplayer_exclusive: bool,
 }
 
 impl SqliteRoomStore {
@@ -1883,6 +1885,7 @@ impl SqliteRoomStore {
         let mut store = Self {
             conn,
             _ownership: ownership,
+            multiplayer_exclusive: exclusive,
         };
         store.migrate()?;
         enforce_owner_only_db_mode(path)?;
@@ -1895,9 +1898,16 @@ impl SqliteRoomStore {
         let mut store = Self {
             conn,
             _ownership: None,
+            multiplayer_exclusive: false,
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Whether this live file store holds the supported-writer exclusive lock.
+    /// Raw SQLite and older software cannot be forced to honor this contract.
+    pub fn has_multiplayer_exclusive_ownership(&self) -> bool {
+        self.multiplayer_exclusive
     }
 
     /// Read the durability settings back off the live connection.
@@ -2432,6 +2442,7 @@ impl SqliteRoomStore {
             .execute_batch(room_authority::ROOM_AUTHORITY_DDL)?;
         self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
         self.migrate_room_replication()?;
+        self.conn.execute_batch(room_delivery::ROOM_DELIVERY_DDL)?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
         self.conn
             .execute_batch(room_retirement::ROOM_RETIREMENT_DDL)?;

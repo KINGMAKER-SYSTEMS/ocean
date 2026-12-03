@@ -44,7 +44,7 @@ pub(crate) async fn get(
     let room = RoomKey::new(raw_room);
     let Ok(Some(permit)) = state
         .room_authority_fence
-        .acquire_stream(enrollment.certificate_sha256, closer, || {
+        .acquire_connection(enrollment.certificate_sha256, closer, || {
             with_rooms(&state, |store| {
                 store.ordering_live_authority(&room, &enrollment)
             })

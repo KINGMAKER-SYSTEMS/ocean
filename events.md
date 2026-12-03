@@ -3273,3 +3273,13 @@ area: [backend]: Room delivery
 
 Added certificate-generation-bound non-authoritative replica message intents and direct ordering receipt forwarding. Submit, cancellation and work receipts now retain the actual socket permit through body delivery. Focused replica conduit/intake tests passed 3/3, bound-intent store test 1/1, mutation delivery race 1/1 across three paths, factory tests 3/3, replication handler tests 3/3 and router contracts 8/8. Ordering and replica admission gates remain closed pending an exact allowlist and end-to-end freshness proof. Updated daemon/store devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:52] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Hold revocation through transport delivery
+area: [backend]: Room authorization
+
+Bound response permits to the accepted TLS I/O lifetime, added permanent retired-certificate DER pin tombstones and durable delivery reservations that block authority reductions until exact release. The full store library suite passed 362/362; reservation tests passed 4/4, test-only pending-revoke mTLS release 1/1, TLS 6/6 including a slow reader, permits 8/8, ordering SSE 2/2, mutation and receipt 1/1 each, and replication handler tests 3/3. Previously deleted certificate pins cannot be reconstructed, release acknowledges a cooperative replica, and the release endpoint and all remote admission remain closed. Updated owning devlogs; no child index changed.
+_________________________________________________________________________________
