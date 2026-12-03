@@ -14,7 +14,7 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ocean_agent_sdk::{AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel, ToolCallId};
-use ocean_core::{OceanEvent, PermissionId};
+use ocean_core::{OceanEvent, PermissionId, RequestId};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
@@ -95,6 +95,7 @@ enum Turn {
     /// while waiting, then Some(allowed).
     Permission {
         permission_id: PermissionId,
+        request_id: Option<RequestId>,
         tool: String,
         reason: String,
         resolved: Option<bool>,
@@ -2328,6 +2329,27 @@ impl ChatComponent {
         })
     }
 
+    fn show_permission(
+        &mut self,
+        permission_id: PermissionId,
+        request_id: Option<RequestId>,
+        tool: &str,
+        reason: &str,
+    ) {
+        if self.turns.iter().any(|turn| {
+            matches!(turn, Turn::Permission { permission_id: id, .. } if *id == permission_id)
+        }) {
+            return;
+        }
+        self.turns.push(Turn::Permission {
+            permission_id,
+            request_id,
+            tool: tool.to_owned(),
+            reason: reason.to_owned(),
+            resolved: None,
+        });
+    }
+
     fn resolve_permission(&mut self, id: PermissionId, allowed: bool) {
         for t in self.turns.iter_mut().rev() {
             if let Turn::Permission {
@@ -4013,22 +4035,44 @@ impl Component for ChatComponent {
             self.scroll_back = 0;
             return None;
         }
+        if let Action::PendingPermissions(permissions) = action {
+            let pending: HashSet<_> = permissions.iter().map(|p| p.permission_id).collect();
+            self.turns.retain(|turn| {
+                !matches!(turn, Turn::Permission { permission_id, resolved: None, .. }
+                    if !pending.contains(permission_id))
+            });
+            // The registry returns newest first. Append recovered cards oldest first.
+            for permission in permissions.iter().rev() {
+                self.show_permission(
+                    permission.permission_id,
+                    Some(permission.request_id),
+                    &permission.tool,
+                    &permission.reason,
+                );
+            }
+            return None;
+        }
         // Permission traffic rides the GLOBAL event stream, not the agent one.
         if let Action::OceanEvent(env) = action {
             match &env.event {
                 OceanEvent::PermissionRequest { tool, reason, .. } => {
                     if let Some(pid) = env.permission_id {
-                        self.turns.push(Turn::Permission {
-                            permission_id: pid,
-                            tool: tool.clone(),
-                            reason: reason.clone(),
-                            resolved: None,
-                        });
+                        self.show_permission(pid, env.request_id, tool, reason);
                     }
                 }
                 OceanEvent::PermissionDecision { allowed, .. } => {
                     if let Some(pid) = env.permission_id {
                         self.resolve_permission(pid, *allowed);
+                    }
+                }
+                OceanEvent::TurnFinished { .. }
+                | OceanEvent::Cancelled { .. }
+                | OceanEvent::Error { .. } => {
+                    if let Some(request_id) = env.request_id {
+                        self.turns.retain(|turn| {
+                            !matches!(turn, Turn::Permission { request_id: Some(id), resolved: None, .. }
+                                if *id == request_id)
+                        });
                     }
                 }
                 _ => {}
@@ -5965,12 +6009,14 @@ mod tests {
             .push(Turn::Assistant("about to run a command".into()));
         chat.turns.push(Turn::Permission {
             permission_id: PermissionId::new_v4(),
+            request_id: None,
             tool: "bash".into(),
             reason: "already answered".into(),
             resolved: Some(true),
         });
         chat.turns.push(Turn::Permission {
             permission_id: pending,
+            request_id: None,
             tool: "bash".into(),
             reason: "rm -rf build".into(),
             resolved: None,
@@ -6700,6 +6746,7 @@ mod tests {
         let mut chat = ChatComponent::default();
         chat.turns.push(Turn::Permission {
             permission_id: PermissionId::new_v4(),
+            request_id: None,
             tool: "bash".into(),
             reason: "wants to run a command".into(),
             resolved: None,
