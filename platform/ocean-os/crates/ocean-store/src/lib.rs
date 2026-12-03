@@ -114,6 +114,7 @@ pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RE
 pub use room_authority::AuthorityEnrollment;
 pub use room_client_status::{ReplicaClientReceipt, ReplicaClientStatus};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
+pub use room_delivery::PendingReplicaDelivery;
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };

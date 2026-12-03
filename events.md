@@ -3303,3 +3303,13 @@ area: [backend]: Room privacy
 
 Independent review found the remotely admitted replication transcript exposed raw structured system-audit details. Removed it from both shared route filters until a sequence-preserving safe projection is implemented. The actual production-router real TLS denial regression and bind/source route-filter test passed 1/1 each. Other ordering operations remain narrowly admitted; replica reads and sync remain blocked. Updated the daemon devlog and design; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:07] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Recover replica delivery obligations
+area: [backend]: Durable revocation
+
+Added a durable replica reservation outbox, bounded early-release tombstones with room-principal checks, and transactional replacement of old SQLite triggers on upgrade. Focused delivery tests passed 9/9, including prior-schema upgrade and restart with outstanding obligations; test-only real TLS reserve/release passed 1/1. Network release remains unregistered, and acknowledgements depend on cooperative replicas. Updated owning devlogs; no child index changed.
+_________________________________________________________________________________

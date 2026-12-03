@@ -5,7 +5,9 @@
 //! to release its exact outstanding reservation. No middleware currently
 //! exposes this route. The verified leaf pin comes from the accepted TLS
 //! connection, never a header or address lookup.
-use crate::{persistent_rooms::with_rooms, room_tls::RoomConnectionInfo, AppState};
+use crate::{
+    persistent_rooms::with_rooms, room_tls::RoomConnectionInfo, tailnet::PeerIdentity, AppState,
+};
 use axum::{
     extract::{ConnectInfo, Path, State},
     http::StatusCode,
@@ -13,12 +15,66 @@ use axum::{
     Extension, Json,
 };
 use ocean_core::RoomKey;
+use ocean_store::AuthorityEnrollment;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseRequest {
     token: String,
+}
+
+/// Reserve a single ordering-side delivery obligation before any response
+/// bytes are authorized. A lost response leaves the durable reservation in
+/// place; it is never automatically interpreted as a release.
+pub(crate) async fn reserve(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<AuthorityEnrollment>>,
+    connection: Option<Extension<ConnectInfo<RoomConnectionInfo>>>,
+    Path(raw_room): Path<String>,
+    Json(request): Json<ReleaseRequest>,
+) -> Response {
+    let (Some(Extension(enrollment)), Some(Extension(ConnectInfo(connection)))) =
+        (enrollment, connection)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let (Some(certificate), Some(closer)) = (connection.certificate, connection.closer) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if raw_room.is_empty()
+        || raw_room.trim() != raw_room
+        || certificate.as_bytes() != &enrollment.certificate_sha256
+        || peer.node_key != enrollment.node_key
+        || peer.user_id != enrollment.user_id
+        || peer.member_id != enrollment.member_id
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let room = RoomKey::new(raw_room);
+    let Ok(Some(_permit)) = state
+        .room_authority_fence
+        .acquire_connection(enrollment.certificate_sha256, closer, || {
+            with_rooms(&state, |store| {
+                store.ordering_live_authority(&room, &enrollment)
+            })
+            .unwrap_or(false)
+        })
+        .await
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    match with_rooms(&state, |store| {
+        store.reserve_ordering_delivery(&room, &request.token, &enrollment)
+    }) {
+        Ok(()) => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(axum::http::header::CONNECTION, "close")
+            .body(axum::body::Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => StatusCode::CONFLICT.into_response(),
+    }
 }
 
 /// Release or tombstone only a reservation for the exact verified TLS leaf.
@@ -67,7 +123,7 @@ mod tests {
         let state = crate::tests::fake_convene_state(&temp);
         let room = RoomKey::new("shared");
         let token = "ab".repeat(32);
-        {
+        let enrollment = {
             let mut store = state.rooms.lock().unwrap();
             store
                 .create(room.clone(), "Shared", None, chrono::Utc::now())
@@ -89,25 +145,27 @@ mod tests {
             let alice = store
                 .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
                 .unwrap();
-            store
-                .reserve_ordering_delivery(&room, &token, &alice)
-                .unwrap();
-            assert!(store.authority_begin_revoke(alice_pin.as_bytes()).unwrap());
-            assert!(store
-                .authority_lookup(alice_pin.as_bytes())
-                .unwrap()
-                .is_none());
-            assert!(store.authority_revoke(alice_pin.as_bytes()).is_err());
-        }
+            alice
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let listener = crate::room_tls::RoomTlsListener::new(listener, bob.clone());
         let app = Router::new()
             .route(
+                "/v1/rooms/persistent/{key}/replication/delivery-reserve",
+                post(reserve),
+            )
+            .route(
                 "/v1/rooms/persistent/{key}/replication/delivery-release",
                 post(release),
             )
-            .with_state(state.clone());
+            .with_state(state.clone())
+            .layer(Extension(PeerIdentity {
+                node_key: enrollment.node_key.clone(),
+                user_id: enrollment.user_id,
+                member_id: enrollment.member_id.clone(),
+            }))
+            .layer(Extension(enrollment));
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -121,6 +179,7 @@ mod tests {
             address: std::net::SocketAddr,
             pin: &crate::room_tls::CertificatePin,
             token: &str,
+            operation: &str,
         ) -> Vec<u8> {
             let mut client = tls
                 .connect(
@@ -131,7 +190,7 @@ mod tests {
                 .await
                 .unwrap();
             let body = serde_json::json!({"token":token}).to_string();
-            let request = format!("POST /v1/rooms/persistent/shared/replication/delivery-release HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let request = format!("POST /v1/rooms/persistent/shared/replication/delivery-{operation} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
             client.write_all(request.as_bytes()).await.unwrap();
             let mut response = Vec::new();
             tokio::time::timeout(
@@ -143,7 +202,28 @@ mod tests {
             .unwrap();
             response
         }
-        let wrong = request(&bob, address, &bob_pin, &token).await;
+        let wrong = request(&bob, address, &bob_pin, &token, "reserve").await;
+        assert!(std::str::from_utf8(&wrong)
+            .unwrap()
+            .starts_with("HTTP/1.1 403"));
+        let reserved = request(&alice, address, &bob_pin, &token, "reserve").await;
+        assert!(std::str::from_utf8(&reserved)
+            .unwrap()
+            .starts_with("HTTP/1.1 204"));
+        let duplicate = request(&alice, address, &bob_pin, &token, "reserve").await;
+        assert!(std::str::from_utf8(&duplicate)
+            .unwrap()
+            .starts_with("HTTP/1.1 409"));
+        {
+            let mut store = state.rooms.lock().unwrap();
+            assert!(store.authority_begin_revoke(alice_pin.as_bytes()).unwrap());
+            assert!(store
+                .authority_lookup(alice_pin.as_bytes())
+                .unwrap()
+                .is_none());
+            assert!(store.authority_revoke(alice_pin.as_bytes()).is_err());
+        }
+        let wrong = request(&bob, address, &bob_pin, &token, "release").await;
         assert!(std::str::from_utf8(&wrong)
             .unwrap()
             .starts_with("HTTP/1.1 404"));
@@ -153,7 +233,7 @@ mod tests {
             .unwrap()
             .authority_revoke(alice_pin.as_bytes())
             .is_err());
-        let released = request(&alice, address, &bob_pin, &token).await;
+        let released = request(&alice, address, &bob_pin, &token, "release").await;
         assert!(std::str::from_utf8(&released)
             .unwrap()
             .starts_with("HTTP/1.1 204"));
