@@ -1723,3 +1723,11 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
   `vscode-extension/AGENTS.md`. Shared Surface UI direction remains owned by this parent.
 - `packaging/` — native desktop candidates, bundled daemon/MCP bridge and legal payload →
   `packaging/AGENTS.md`. Existing proxy deployment remains owned by this parent.
+
+## Council explicit roster (#545 review)
+
+`council.rs` loads ready legacy model ids from `GET /v1/models.models`
+(the daemon convene endpoint does not accept provider-qualified `routes` ids).
+Operators explicitly check a nonempty roster before submitting. Admission errors
+in HTTP 200 responses are displayed, and failed requests preserve the question.
+Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui council::tests`.
