@@ -415,6 +415,12 @@ summary exists to keep the backlog honest.
   while enqueueing. The same turn identity feeds the delivered/dropped ledger.
   Multiplayer callers can supply the ID from the turn acknowledgement or SSE
   once their daemon supports the field. Worker orchestration remains extension-owned.
+- MP01 adapts OMP's `/collab` authority model into `ocean-agent-sdk::shared_session`:
+  view/control grants, a disclosure policy, a three-command guest allowlist, and a
+  host-authoritative evaluator. The contracts and the trusted-TLS-alpha versus
+  blind-relay-E2EE acceptance split are fixed in
+  `specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`. No
+  daemon route, transport or relay ships with it.
 - Post-turn advisor attribution, its dedicated two-permit/no-backlog limiter, fixed 30-second
   timeout, and fixed-cardinality outcome/latency metrics are live; richer review evidence and
   durable notes remain separate privacy/persistence decisions.
