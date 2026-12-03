@@ -19782,8 +19782,8 @@ mod tests {
     /// live alias of `POST /v1/longhouse/convene`. The canonical `docs/LONGHOUSE.md`
     /// documents the council path; before this alias a doc-following client 404'd.
     ///
-    /// We assert the alias returns the convene handler's synchronous ack
-    /// (`200 { ok: true, .. }`), that the canonical path returns the identical
+    /// We assert the alias returns the convene handler's missing-model error
+    /// (`200 { ok: false, .. }`), that the canonical path returns the identical
     /// shape, and that an unregistered sibling (`/v1/council/nope`) still 404s so
     /// the alias is a specific route — not a catch-all swallowing everything.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19822,20 +19822,18 @@ mod tests {
             StatusCode::OK,
             "POST /v1/council/convene must be a live route (the canonical doc lists it), got {alias_status}"
         );
-        assert_eq!(alias_body["ok"], json!(true), "alias body: {alias_body}");
-        assert_eq!(
-            alias_body["question"],
-            json!("ship it?"),
-            "alias must reach the real convene handler and echo the question"
-        );
+        assert_eq!(alias_body["ok"], json!(false), "alias body: {alias_body}");
+        assert!(alias_body["error"]
+            .as_str()
+            .unwrap()
+            .contains("requires explicit model ids"));
 
         // The canonical longhouse path returns the identical shape — same handler.
         let (canon_status, canon_body) = post_convene(app.clone(), "/v1/longhouse/convene").await;
         assert_eq!(canon_status, StatusCode::OK);
-        assert_eq!(canon_body["ok"], json!(true));
         assert_eq!(
-            canon_body["question"], alias_body["question"],
-            "alias and canonical path must be the same convene flow"
+            canon_body, alias_body,
+            "both routes must reject missing models"
         );
 
         // A sibling that was never registered still 404s: the alias is a specific
@@ -23266,62 +23264,30 @@ mod tests {
         assert_eq!(body["ok"], json!(true), "body: {body}");
     }
 
-    // OCEAN-339: the `POST /v1/longhouse/convene` route now includes a
-    // `converged` boolean and convergence basis in its response body. When
-    // models do not resolve (CI / no credentials) the council aborts, so both
-    // remain false/null. When the council does converge (real LLMs), the basis
-    // names the daemon stopping rule and `title_id` + `token` are also present.
-    // This test covers the keyless non-converging path to pin the response shape.
+    /// Missing or empty selections fail before emitting events or staffing
+    /// workers, regardless of credentials (including unavailable DeepSeek).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn convene_route_response_includes_converged_flag() {
+    async fn convene_route_requires_explicit_models() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes().with_state(state.clone());
 
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
-        let req = axum::http::Request::builder()
-            .method(axum::http::Method::POST)
-            .uri("/v1/longhouse/convene")
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(
-                json!({ "question": "ship it?" }).to_string(),
-            ))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let body: serde_json::Value =
-            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-
-        assert_eq!(status, StatusCode::OK, "convene must 200; body: {body}");
-        assert_eq!(body["ok"], json!(true), "body: {body}");
-        assert_eq!(
-            body["question"],
-            json!("ship it?"),
-            "question echoed in response: {body}"
-        );
-        // The new `converged` field must always be present (OCEAN-339).
-        assert!(
-            body.get("converged").is_some(),
-            "response must include `converged` field (OCEAN-339); body: {body}"
-        );
-        assert_eq!(
-            body.get("convergence_basis"),
-            Some(&serde_json::Value::Null),
-            "aborted response must include a null convergence basis; body: {body}"
-        );
-        // Without real credentials the council aborts → not converged, so
-        // title_id and token must NOT be present.
-        assert!(
-            body.get("title_id").is_none(),
-            "title_id must be absent when not converged; body: {body}"
-        );
-        assert!(
-            body.get("token").is_none(),
-            "token must be absent when not converged; body: {body}"
-        );
+        for request in [
+            json!({ "question": "ship it?" }),
+            json!({ "question": "ship it?", "models": [] }),
+        ] {
+            let (status, body) = post_json(app.clone(), "/v1/longhouse/convene", request).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["ok"], json!(false));
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("requires explicit model ids"));
+            assert!(body.get("title_id").is_none());
+            assert!(body.get("token").is_none());
+        }
+        assert_eq!(state.longhouse.lock().unwrap().len(), 0);
 
         std::env::remove_var("OCEAN_YOLO");
     }

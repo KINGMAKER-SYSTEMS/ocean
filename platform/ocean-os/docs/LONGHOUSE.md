@@ -186,14 +186,16 @@ binary already runs a minimal local service on `127.0.0.1:4781` by default.
 
 ### Council model-selection behavior
 
-For embedded HTTP `POST /v1/longhouse/convene`, a non-empty explicit `models`
-array must contain ready IDs from the daemon's live `GET /v1/models` registry.
+All council entry paths require an explicit, non-empty `models` array. Missing
+or empty selections fail before a council starts; there is no default roster.
+For embedded HTTP `POST /v1/longhouse/convene`, the array must contain ready IDs
+from the daemon's live `GET /v1/models` registry.
 The handler rejects the whole explicit roster with `invalid_models` when any ID
 is not ready; it does not silently substitute a model.
 
-That rejection rule is not universal. An omitted/empty HTTP roster uses
-`ConveneRequest` defaults. The `longhouse__convene` capability tool and the
-standalone service also pass aliases directly into `convene`. In those paths,
+Readiness validation is not universal. The `longhouse__convene` capability tool
+and the standalone service pass explicitly selected aliases directly into
+`convene`. In those paths,
 aliases that fail resolution or lack credentials are warned and skipped, so a
 partial council can run. See `LONGHOUSE_ORCHESTRATION.md` for the exact entry-path
 boundary.
