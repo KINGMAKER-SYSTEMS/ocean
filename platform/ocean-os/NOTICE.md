@@ -40,6 +40,10 @@ search, command-output minimization, runtime retry/tool scheduling, selected
 TUI history, diff, and Markdown interaction patterns, and the shared-session
 authority model (view/control links, host-only session mutation, guest command
 scoping) adapted from `packages/wire` into `ocean-agent-sdk::shared_session`.
+For TH01, the essential/deferred tool split and model-triggered activation
+follow [`search-tool-bm25.ts` at `1dba122c534302dd3e13a0195086f8feeee7578f`](https://github.com/can1357/oh-my-pi/blob/1dba122c534302dd3e13a0195086f8feeee7578f/packages/coding-agent/src/tools/search-tool-bm25.ts)
+under the MIT notice above. The implementation is Ocean-authored Rust extending
+the existing keyword ranking and runtime dispatch.
 Narrow donor paths and exclusions are recorded in source headers and
 crate-local notices where available, especially under `ocean-minimizer`,
 `ocean-walker`, and `ocean-search`.

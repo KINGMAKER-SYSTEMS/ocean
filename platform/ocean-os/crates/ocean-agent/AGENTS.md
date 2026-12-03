@@ -20,6 +20,10 @@ transcripts by session id.
 ## Local Contracts
 
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
+- Agent enables standard-route tool discovery after the profile, Room admission
+  and strict named-agent filters. The runtime indexes the resulting tools and
+  advertises `search_tools` only for eligible catalogs. Check the production
+  assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
 
 - Persist the latest terminal turn outcome under the same session operation lease. Store the failure classification without retaining raw provider error text.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.

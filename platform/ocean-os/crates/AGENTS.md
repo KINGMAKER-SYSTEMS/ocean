@@ -33,6 +33,9 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   enforces that ceiling after all tool additions and across provider fallback.
   Existing callers omit false. It requires a supporting daemon (older servers
   can ignore unknown fields), and conveys no caller identity or member grant.
+- Tool discovery consumes Agent's final permitted catalog. Runtime owns
+  the per-run search snapshot, activation, and exact-round dispatch check.
+  See [ocean-runtime's contract](ocean-runtime/AGENTS.md).
 - The current desktop product client is `surface-tauri`; removed client
   identifiers and parallel desktop prompt families must not be restored.
 - Daemon Room execution uses immutable persisted binding/generation admission,
