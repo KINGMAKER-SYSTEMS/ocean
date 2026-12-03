@@ -175,6 +175,12 @@ Idempotent — safe to re-run after a pull/rebuild. (Equivalent manual steps:
 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist`
 and `launchctl enable gui/$(id -u)/dev.risingtides.ocean-daemon`.)
 
+The installer and both launchd `PATH` values (plist and `deploy/ocean-daemon.sh`)
+put `~/.cargo/bin` first — rustup's proxies — and never a direct
+`~/.rustup/toolchains/<name>/bin` directory, so `rust-toolchain.toml` picks the
+compiler. A toolchain `bin` directory holds the real `cargo`/`rustc` and would
+silently override the pin with whatever `stable` is installed, unlike CI.
+
 > **This supersedes the hand-launch.** Once installed, do **not** also run
 > `./target/release/ocean-daemon` by hand — you'd get two daemons fighting over
 > `:4780`. launchd owns it now.
