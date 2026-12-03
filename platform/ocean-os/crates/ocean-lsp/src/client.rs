@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use url::Url;
 
@@ -93,16 +93,62 @@ struct Progress {
     last_change: Option<std::time::Instant>,
 }
 
+struct Lifecycle {
+    child: Mutex<Option<Child>>,
+    stopped: AtomicBool,
+    pending: Pending,
+    tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl Lifecycle {
+    fn register_task(&self, task: AbortHandle) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        // A terminal reader/writer can stop before its handle is registered.
+        if self.stopped.load(Ordering::SeqCst) {
+            task.abort();
+        } else {
+            tasks.push(task);
+        }
+    }
+
+    fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = child.start_kill();
+            // Dropping the kill-on-drop handle also hands reaping to Tokio.
+        }
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|p| p.into_inner()));
+        for task in tasks {
+            task.abort();
+        }
+        for (_, slot) in self
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+        {
+            let _ = slot.send(Err("language server stopped".into()));
+        }
+    }
+}
+
+struct StopOnDrop<'a>(&'a LspClient);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.lifecycle.stop();
+    }
+}
+
 pub struct LspClient {
     /// Server name, for logs ("rust-analyzer").
     pub server: String,
     /// Workspace root the server was initialized against.
     pub root: PathBuf,
     outbound: mpsc::UnboundedSender<String>,
-    child: Mutex<Option<Child>>,
-    stopped: AtomicBool,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
+    lifecycle: Arc<Lifecycle>,
     next_id: AtomicU64,
     pending: Pending,
     diagnostics: DiagStore,
@@ -136,8 +182,16 @@ impl LspClient {
         let progress_notify = Arc::new(Notify::new());
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
+        let lifecycle = Arc::new(Lifecycle {
+            child: Mutex::new(Some(child)),
+            stopped: AtomicBool::new(false),
+            pending: pending.clone(),
+            tasks: Mutex::new(Vec::new()),
+        });
+
         // Writer task: sole owner of stdin. Serializes writes without callers
         // holding a lock across their response wait.
+        let writer_lifecycle = Arc::downgrade(&lifecycle);
         let writer_task = tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(line) = out_rx.recv().await {
@@ -145,7 +199,11 @@ impl LspClient {
                     break;
                 }
             }
+            if let Some(lifecycle) = writer_lifecycle.upgrade() {
+                lifecycle.stop();
+            }
         });
+        lifecycle.register_task(writer_task.abort_handle());
 
         // Reader task: sole owner of stdout. Routes responses to waiters,
         // folds publishDiagnostics into the store, answers server→client
@@ -159,6 +217,7 @@ impl LspClient {
             let progress_notify = progress_notify.clone();
             let outbound = out_tx.downgrade();
             let server_name = server.to_string();
+            let reader_lifecycle = Arc::downgrade(&lifecycle);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 loop {
@@ -185,22 +244,20 @@ impl LspClient {
                         }
                     }
                 }
-                // Fail every waiter so requests error instead of hanging.
-                let mut map = pending.lock().unwrap_or_else(|p| p.into_inner());
-                for (_, slot) in map.drain() {
-                    let _ = slot.send(Err("language server exited".into()));
+                // EOF and framing errors are terminal even if the server
+                // process remains alive and registry/callers retain the client.
+                if let Some(lifecycle) = reader_lifecycle.upgrade() {
+                    lifecycle.stop();
                 }
             })
         };
+        lifecycle.register_task(reader_task.abort_handle());
 
         let client = Self {
             server: server.to_string(),
             root: root.to_path_buf(),
             outbound: out_tx,
-            child: Mutex::new(Some(child)),
-            stopped: AtomicBool::new(false),
-            reader_task,
-            writer_task,
+            lifecycle,
             next_id: AtomicU64::new(1),
             pending,
             diagnostics,
@@ -244,12 +301,14 @@ impl LspClient {
     /// Best-effort protocol shutdown for reload, with a bounded kill fallback.
     /// Also stops clients still held by an in-flight tool call.
     pub async fn shutdown(&self) {
+        let _stop = StopOnDrop(self);
         const GRACE: Duration = Duration::from_secs(2);
         let _ = timeout(GRACE, self.request("shutdown", Value::Null)).await;
         let _ = self.notify("exit", Value::Null);
         let _ = timeout(GRACE, async {
             loop {
                 let exited = self
+                    .lifecycle
                     .child
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -262,26 +321,14 @@ impl LspClient {
             }
         })
         .await;
-        self.stop();
     }
 
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        // Drop the handle after signalling: Tokio then reaps the child even if
-        // an in-flight caller retains this client after reload.
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = child.start_kill();
-        }
-        self.reader_task.abort();
-        self.writer_task.abort();
-        // Aborting the reader skips its EOF cleanup; fail outstanding callers here.
-        for (_, slot) in self
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-        {
-            let _ = slot.send(Err("language server stopped".into()));
+    /// Shut down a removed registry batch. Guard every client before the first
+    /// await so cancellation also stops clients not yet visited by this loop.
+    pub async fn shutdown_all(clients: Vec<Arc<Self>>) {
+        let _stops: Vec<_> = clients.iter().map(|client| StopOnDrop(client)).collect();
+        for client in &clients {
+            client.shutdown().await;
         }
     }
 
@@ -293,7 +340,7 @@ impl LspClient {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             // Check under the registry lock so stop() cannot drain just before
             // a retained client registers a new waiter on the aborted reader.
-            if self.stopped.load(Ordering::SeqCst) {
+            if self.lifecycle.stopped.load(Ordering::SeqCst) {
                 return Err("language server stopped".into());
             }
             pending.insert(id, tx);
@@ -325,7 +372,7 @@ impl LspClient {
 
     /// Send a notification (no response expected).
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
-        if self.stopped.load(Ordering::SeqCst) {
+        if self.lifecycle.stopped.load(Ordering::SeqCst) {
             return Err(anyhow!("language server stopped"));
         }
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
@@ -467,7 +514,7 @@ impl LspClient {
 
 impl Drop for LspClient {
     fn drop(&mut self) {
-        self.stop();
+        self.lifecycle.stop();
     }
 }
 
@@ -671,6 +718,20 @@ pub fn known_extensions() -> &'static HashSet<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn terminal_cleanup_before_task_registration_aborts_late_task() {
+        let lifecycle = Lifecycle {
+            child: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Mutex::new(Vec::new()),
+        };
+        lifecycle.stop();
+        let task = tokio::spawn(std::future::pending::<()>());
+        lifecycle.register_task(task.abort_handle());
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn utf16_columns_round_trip() {
