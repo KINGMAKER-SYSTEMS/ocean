@@ -9,6 +9,11 @@ publish.workspace = true
 
 [features]
 default = []
+# Observation-only test seam for dependent crates. A `cfg(test)` item in this
+# crate is not compiled when a dependent crate builds its own tests, so
+# `PromptControl::room_reader_tool_names` is gated here instead and enabled
+# solely from dev-dependencies (never by a production build).
+test-observe = []
 # Legacy chromiumoxide/CDP browser backend. Default-off: without it the 19
 # `browser_*` tools keep their schemas but return `browser_host_unavailable`,
 # and no chromiumoxide enters the build graph.

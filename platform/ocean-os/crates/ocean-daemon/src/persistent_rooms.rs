@@ -15396,7 +15396,9 @@ env = { FIXTURE = "1" }
         //    a reserved name (`apply_admitted_room_tools` strips it from every
         //    ambient provider), so a turn whose control carries it proves the
         //    opaque admitted handle from `spawn_room_agent_turn` was attached.
-        let capture = wait_for_turn_capture("helper").expect("the convened turn was captured");
+        let capture = wait_for_turn_capture("helper")
+            .await
+            .expect("the convened turn was captured");
         assert!(
             capture
                 .room_reader_tools
