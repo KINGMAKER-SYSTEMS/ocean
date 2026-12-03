@@ -711,6 +711,9 @@ GET    /v1/models                         available models for a client picker
 GET    /v1/memory                         list retained long-term memories
 GET    /v1/lsp                            list language-server readiness for a workspace
 
+# Debug adapter snapshots
+POST   /v1/debug/{operation}              launch or attach using an opt-in profile { profile }, loopback and X-Ocean-Operator required
+
 # Settings
 GET    /v1/settings/yolo                  legacy boolean approval posture
 POST   /v1/settings/yolo                  legacy adapter { enabled: bool }

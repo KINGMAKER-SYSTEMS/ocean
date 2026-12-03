@@ -10,10 +10,65 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+## Debug adapter snapshots (OMP IDE04)
+
+`debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
+`POST /v1/debug/attach` operations, advertised as `POST /v1/debug/{operation}`
+in `GET /` and the [operator guide](../../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md#http-api-quick-reference).
+Both require the existing `X-Ocean-Operator` authority and a daemon bound to
+loopback with valid `OCEAN_DAP_PROFILES` at startup. Set that variable to a JSON
+array of up to eight profiles. Each profile fixes an operation, absolute adapter
+executable and working directory, optional adapter process arguments, and the
+adapter's launch or attach arguments in `target`. For example, a locally
+installed LLDB adapter can be configured with a profile of this form:
+
+```json
+[
+  {
+    "name": "demo-launch",
+    "adapter_id": "lldb",
+    "operation": "launch",
+    "executable": "/absolute/path/to/lldb-dap",
+    "cwd": "/absolute/path/to/demo",
+    "target": {"program": "/absolute/path/to/demo/app", "stopOnEntry": true}
+  }
+]
+```
+
+POST `{"profile":"demo-launch"}` to `/v1/debug/launch` with the operator header
+to request a DAP stack snapshot at the first stop. Use an explicitly configured
+`attach` profile for an adapter-specific target expected to stop on attach.
+Choose profiles for targets you control. Adapter installation and configuration
+are manual, and the adapter starts with a cleared environment. Request bodies
+accept only the profile name. Each call uses one stdio adapter, with one
+debug session per daemon, a five-second request deadline, a 30-second session
+deadline, and short disconnect and reap handling. A dropped caller or daemon
+shutdown cancels the session. After HTTP intake stops, shutdown waits up to
+three seconds for adapter teardown to release the session slot. Disconnect asks
+the adapter to terminate launched targets or detach from attached targets. On
+Unix, cleanup signals the owned process group before reaping the adapter, even
+if the leader has already exited. Linux and macOS detect leader exit without
+reaping it, including when helpers still hold the output pipes open. Target
+cleanup outside that group depends on the adapter.
+
+The response carries the DAP stack body and three separate capped streams
+for debuggee stdout, debuggee stderr, and adapter stderr. This API is intended
+for direct operator clients. It has no Room, model-tool, or Surface relay
+integration. Verify with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon debug_adapter::tests:: -- --test-threads=1`.
+The Unix HTTP fixtures use Python to exchange fixture messages and simulate an
+adapter helper surviving leader exit. They never launch or attach to a debug
+target.
+
 ## Local Contracts
 
 - `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
+- Structural edits are offered on token-bound Surface turns that advertise
+  preview support. The shared Surface
+  UI displays the runtime-owned preview and requires a click on its permission
+  card. Apply asks for a decision in every mode, scoped to the offered preview.
+  Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
   UUID and arm a registry-only terminal guard before advisory preparation.
@@ -212,7 +267,9 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - Product turns and legacy/call turns (legacy requests pin a session id before
   admission) take the shared non-blocking session operation lease before
   `TurnStarted`, invalidation, or request registration and retain it through
-  persistence plus terminal publication. The registry's exact terminal
+  persistence plus terminal publication. `AgentRuntime::prompt_with_lease`
+  saves the session's terminal outcome, including `max_turns`, before the
+  daemon publishes completion. The registry's exact terminal
   transition is authoritative for the agent-rail `TurnFinished`: a cancel race
   must publish `Cancelled` with no failure error even when the runtime result
   was res-derived as failed or completed, and an orphan guard that settles a

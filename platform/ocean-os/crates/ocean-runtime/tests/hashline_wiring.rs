@@ -45,6 +45,7 @@ async fn hashline_read_then_edit_roundtrip() {
         hashline: true,
         artifacts: false,
         code_intelligence: true,
+        structural_edits: false,
         command_output_minimization: false,
         mutation_sink: None,
     };
@@ -118,6 +119,7 @@ async fn stale_tag_rejection_hint_reflects_store_recognition() {
         hashline: true,
         artifacts: false,
         code_intelligence: true,
+        structural_edits: false,
         command_output_minimization: false,
         mutation_sink: None,
     };
@@ -202,6 +204,7 @@ async fn repeated_noop_hashline_edit_trips_the_loop_guard() {
         hashline: true,
         artifacts: false,
         code_intelligence: true,
+        structural_edits: false,
         command_output_minimization: false,
         mutation_sink: None,
     };
@@ -280,6 +283,7 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
         hashline: false,
         artifacts: false,
         code_intelligence: true,
+        structural_edits: false,
         command_output_minimization: false,
         mutation_sink: None,
     };

@@ -9,6 +9,22 @@ prerequisite (generic plugin quiescence and retirement of the old launch path,
 below) that is outside this plugin and not yet built. Reviewing or publishing
 this draft does not discharge it.
 
+## WK03 review-repair status
+
+The candidate plugin now writes schema-2 dispatch holds, publishes an accepted
+run and its journal acceptance atomically (for spawn and follow-up), and caps
+settled refusal records independently at 200. Accepted journal records are
+compacted to the current request per retained run on publication, bounding repeated
+follow-ups without deleting unresolved evidence. Unknown attempts remain held and
+are not replayed. These changes do not establish lifetime custody or discharge
+the host prerequisite below. Schema-1 loading, including `--check`, refuses
+without modifying state: adoption remains disabled until a producer fence and
+actual legacy-writer exit proof are available. Older writers do not cooperate
+with the proposed lock; manually changing the version is not a supported upgrade.
+No exactly-once or safe shared-writer claim is made by these repairs.
+
+The following proposal's current-facts baseline describes pre-WK03 `main`.
+
 ## Current facts and retained contracts
 
 `JsonStore` loads `runs.json` once at startup and every later write replaces
@@ -142,8 +158,10 @@ expose only controlled reasons and non-secret operation ids.
 ### Storage budgets and reserved publication space
 
 These are proposed schema-2 limits; schema 1 enforces only the field limits
-noted. `KiB` is 1,024 bytes and `MiB` 1,048,576 bytes. Size records with one
-canonical compact JSON encoding (UTF-8, `ensure_ascii=False`, sorted keys, one
+noted. A schema-1 structured run can carry a 24,000-byte raw reply and a result
+whose text field is at most 4,000 bytes. Both count toward the proposed encoded
+run and snapshot limits. `KiB` is 1,024 bytes and `MiB` is 1,048,576 bytes. Size
+records with one canonical compact JSON encoding (UTF-8, `ensure_ascii=False`, sorted keys, one
 trailing newline); escaped control characters count at their encoded size.
 Both decoded-field and encoded-record limits apply, and no field or history is
 silently shortened to fit. Refuse duplicate keys, non-finite numbers, invalid

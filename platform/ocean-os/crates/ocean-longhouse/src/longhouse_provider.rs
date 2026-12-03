@@ -323,6 +323,7 @@ mod tests {
             hashline: false,
             artifacts: false,
             code_intelligence: true,
+            structural_edits: false,
             command_output_minimization: false,
             mutation_sink: None,
         }

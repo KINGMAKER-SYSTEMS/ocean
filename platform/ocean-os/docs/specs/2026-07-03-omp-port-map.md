@@ -98,13 +98,18 @@ Source: `packages/coding-agent/src/tools/` · behavior contracts in `prompts/too
   per-command filters, TOML definitions, and a caller-owned raw-output artifact reference.
   Ocean M1 implements only a standalone fixed-filter library for cargo/git/gh/npm/npx/pytest;
   command capture and any artifact-backed integration remain a separate checkpoint.
-- **eval** — persistent kernels (IPython, JS VM, Ruby, Julia); state survives across calls AND
-  subagents; prelude: `tool.<name>(args)` re-enters session tools from code, `completion()`,
-  `parallel()`, `budget`. Heavy port; consider embedded deno/python later.
+- **eval** — OMP's persistent interpreter state and `tool.<name>(args)` bridge
+  informed [EX01's Python/JavaScript kernel protocol](2026-12-03-execution-kernel-protocol.md).
+  Ocean scopes state to one admitted session and language, with extension-owned
+  processes and callbacks admitted through the originating Ocean turn. EX01
+  supplies the wire and admission fixtures. The interpreter implementations and
+  permission-gated runtime dispatch remain EX02/EX03 work.
 - **job** — background lifecycle; results self-deliver on completion; `poll` blocks until any
   watched job or a steering message. **ssh** — remote exec, `ssh://` paths in read/write/grep.
 - **debug** — full DAP client (breakpoints/step/stack/variables/evaluate; gdb, lldb-dap,
-  debugpy, dlv). Moderate: DAP is JSON-RPC.
+  debugpy, dlv). IDE04 supplies [operator-only stdio stack snapshots](../../crates/ocean-daemon/AGENTS.md#debug-adapter-snapshots-omp-ide04)
+  using `ocean-dap`. Interactive debugging and client integration remain open.
+  DAP has its own request, response, and event envelope.
 
 ### Code intelligence — profile: tui/acp
 
@@ -364,6 +369,11 @@ Source: `packages/agent/` (loop, compaction primitives) + `packages/coding-agent
   wake turn, parked get revived. Concurrency: **per-provider semaphores around HTTP** (not
   per-spawn caps) so deep trees can't deadlock; spawn-policy gates depth. Port: IRC → bus
   topics per agent id + delivery policy; isolation → ocean-iso. Profile: tui/acp.
+  **WK01 implementation:** The [ocean-subagents plugin](../../plugins/ocean-subagents/README.md#worker-result-contract)
+  validates opt-in v1 results against a fixed schema after daemon completion and
+  retains a bounded raw reply. Text remains the default. This slice uses the
+  final assistant transcript row and leaves incremental yield, isolation and
+  worker messaging to later packages. See the [donor revision](../../NOTICE.md#oh-my-pi).
 - **Context assembler** — system prompt built per rebuild under a hard prep deadline with
   per-source `withDeadline` fallbacks (a slow repo scan never blocks startup): AGENTS.md
   walk-up (one per depth, `@`-imports expanded), skills, workspace tree (capped), rule
@@ -401,7 +411,7 @@ summary exists to keep the backlog honest.
 | W2 — TUI streaming | **Strong partial** | `shell/markdown.rs` implements prefix-freeze; `shell/diff.rs` has word-level inverse diffs; the composer has persisted history, Ctrl-R, a kill ring, mentions, and a fuzzy slash palette; tool drawers and a basic Kitty image viewer are live. | No append-only native-scrollback architecture, OMP theme-token/80-theme compatibility, full image protocol ladder/ImageBudget, or complete composer integration set. |
 | W3 — context economy | **Partial** | Artifact spill is live. `ocean-agent::compact_history` deterministically elides older tool bodies and `ocean-runtime::trim_to_context_window` provides the hard suffix bound. CT04 adds permission-gated checkpoint/rewind for eligible TUI/ACP turns with provider-only compaction for checkpoint-enabled sessions. `ocean-ast` implements structural summaries as a standalone crate. `ocean-minimizer` M1 implements fixed conservative filters as a standalone, dependency-free crate, and the reviewed M2 design freezes an explicit-Bash-argv, active-provider-only, turn-pinned-artifact boundary while raw events/checkpoints/session history remain authoritative. `ocean-walker` and `ocean-search` M1 implement standalone traversal and bounded typed trusted-root search without production wiring. | Minimizer M2 is not implemented or profile-wired. Live walker/search adoption remains pending and requires a separate path-authorization boundary. There is also no BM25 tool discovery, promote/prune/shake/summarize pipeline, protection matchers, live general AST-read wiring, or richer branch navigation. |
 | W4 — roles/catalog | **Partial** | Flat `[roles]`, per-turn model/advisor control, provider readiness, OAuth/API-key routing, retry, and cross-provider fallback are live. | No cycle-safe role aliases, thinking suffix grammar, per-role fallback, `tiny` role, path policy, configurable rich catalog, promotion target, or timed fallback cooldown/revert. |
-| W5 — code intelligence | **Substantial partial** | `ocean-lsp::LspProvider` is live with diagnostics, definition, references, hover, symbols, rename, and reload. Built-in grep supports Rust regex with literal fallback. The standalone `ocean-walker` traversal/cache and `ocean-search` bounded typed-search crates are implemented but unwired; search supports explicit cross-line mode. | No live walker-backed grep/glob adoption, mtime-ranked search, `ast_edit`, generic preview/resolve, rename-file/code-actions/raw request, or mutation-counter write-through diagnostics. |
+| W5 — code intelligence | **Substantial partial** | `ocean-lsp::LspProvider` is live with diagnostics, definition, references, hover, symbols, rename, and reload. Built-in grep supports Rust regex with literal fallback. The standalone `ocean-walker` traversal/cache and `ocean-search` bounded typed-search crates are implemented but unwired; search supports explicit cross-line mode. | IDE07 adds single-file Tree-sitter queries on code-intelligence-enabled bound turns and permission-gated preview/apply on token-bound Surface turns. Live walker-backed grep/glob adoption, mtime-ranked search, generic preview/resolve, rename-file/code-actions/raw request, and mutation-counter write-through diagnostics are pending. |
 | W6 — rules/TTSR | **Absent** | The profile names `stream_rules`; no runtime engine is wired. | Typed rule capability taxonomy, `rule://`, three-tier delivery, abort/rewind/inject, and a builtin pack remain unimplemented. |
 | W7 — orchestration | **Superseded in core** | Session-scoped todo plus `retain`/`recall` are live Ocean-shaped mechanisms. | General task/spawn/IRC/typed-yield orchestration is extension-owned under the current architecture. CoW isolation, reflect/hindsight, and plan mode need separately approved extension-facing designs rather than the original core placement. |
 

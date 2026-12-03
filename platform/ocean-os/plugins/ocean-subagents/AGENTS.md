@@ -25,7 +25,7 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 - No path may leave a run active once the daemon cannot finish it. The request registry is volatile, so an active run whose request is absent settles as `lost` from session truth after a short grace, and a cancel answered `ok:false` settles from daemon truth. A run settles even when its session cannot be read; a settled run with no output re-reads the session on later refreshes. A request list that is not a list is an error, never "no requests". The watchdog retries a failed attempt because plugins start before the daemon's listener binds, survives a malformed response, and is re-armed by `refresh` if it gave up; a run already `cancelling` is not cancelled again. A failed watchdog attempt records its error only when the run has none, so the reason a run was being cancelled survives a daemon restart.
 - A run becomes `cancelling` only on the daemon's exact acknowledgement: `ok` exactly `true`, the same `request_id`, and `state: cancelling`. `ok:false` is a refusal and settles from daemon truth; any other answer is an error that writes nothing, from both `cancel` and the watchdog. Cancellation errors, including failed registry reads during refusal reconciliation, never carry a daemon response body into tool replies or watchdog state.
 - Every lifecycle write that follows daemon I/O names the request it observed (`JsonStore.update(run_id, expect_request=...)`); the check and the write happen under the store lock, so a refresh, cancel acknowledgement, or watchdog result for a turn a follow-up has replaced writes nothing. A watchdog only ever cancels the request it was armed for. Daemon I/O stays outside the store lock.
-- Output is the latest turn's text only: the projection stops at the newest user row, so a run never reports an earlier turn's answer as its own.
+- Output is scoped to the latest turn. Text remains the default for new and existing runs. An opt-in `structured_v1` run validates its final assistant reply against the closed worker-result v1 schema after daemon completion. It stores the bounded raw reply and validation outcome in the same request-fenced update; accepted follow-ups inherit the format and clear the previous reply and result. Result fields are data only and confer no permissions.
 - `--check` reads state only; it must never start watchdogs or call the daemon.
 
 ## Work Guidance
@@ -39,9 +39,33 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 ## Verification
 
 - `python3 -m unittest plugins/ocean-subagents/test_ocean_subagents.py`
+- `python3 -B -m unittest plugins/ocean-subagents/test_ocean_subagents.py -k structured -k manifest` exercises WK01 without binding a listener.
 - `python3 plugins/ocean-subagents/test_wire.py`
 - `python3 -m py_compile plugins/ocean-subagents/ocean-subagents.py`
 - `sh -n plugins/ocean-subagents/install.sh`
+
+## Review repair — WK03 attempt 3
+
+- Accepted spawn replies include the plugin-local run id, and the watchdog is armed after run publication and dispatch settlement without requiring a lifecycle read.
+- Schema-1 adoption is disabled pending a host producer fence and proven legacy-writer exit; loading legacy state refuses without modifying it. A cooperating lock alone cannot fence older writers.
+- Regression checks cover returned identifiers and automatic timeout cancellation; current-schema watchdog fixtures include the required dispatch journal.
+
+## Review repair — WK03 attempt 4
+
+- Schema-1 startup and `--check` fail closed before daemon I/O; host quiescence remains unbuilt, with no migration override or shared-custody rollout claim.
+- Accepted spawn and send publish their run and accepted dispatch in one atomic snapshot, so restart cannot retain an extra prepared hold after publication. Unknown acknowledgements remain held and are never replayed.
+- Refusal settlement independently retains only the newest 200 refused records, even with zero runs; unresolved records are never pruned by this budget.
+- Regression coverage includes legacy refusal without state mutation, post-publication process-death injection for spawn and send, capacity release after restart/completion, and refusal-only retention.
+
+## Review repair — WK03 attempt 5
+
+- Publishing a follow-up compacts accepted journal records to the current request per retained run, independently of finished-run pruning. Prepared, attempting and unresolved holds are never compacted.
+- Regression coverage exercises ten follow-ups on one run, verifies the accepted-record bound after each publication and restart, and preserves every unresolved phase unchanged.
+
+## Conflict reconciliation — WK03 attempt 6
+
+- Durable dispatch preserves main's structured-result contract: spawn validates and persists the format, follow-ups inherit it and atomically clear prior parsed/raw results, and payload digests include the format.
+- Structured-result regression coverage checks accepted journal compaction and persisted result reset across restart.
 
 ## Child devlog Index
 

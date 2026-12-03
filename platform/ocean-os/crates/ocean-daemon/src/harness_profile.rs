@@ -73,6 +73,12 @@ impl HarnessProfile {
         }
     }
 
+    /// The shared Surface UI renders the exact permission preview and requires
+    /// a click. Other clients have automatic approvals or omit preview details.
+    pub fn structural_edits(self, can_preview: bool, has_decision_token: bool) -> bool {
+        self == Self::Web && can_preview && has_decision_token
+    }
+
     /// Return the effective gates applied to `PromptControl` for this turn.
     ///
     /// This matrix is behavior-compatible with the pre-reconciliation code:
@@ -103,6 +109,20 @@ impl HarnessProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_edits_require_the_surface_permission_ui() {
+        for client in ["surface-web", "surface-tauri", "surface-extension"] {
+            let profile = HarnessProfile::from_client_type(Some(client));
+            assert!(profile.structural_edits(true, true));
+            assert!(!profile.structural_edits(false, true));
+            assert!(!profile.structural_edits(true, false));
+        }
+        for client in ["tui", "cli", "acp-zed", "leo-voice", "room", ""] {
+            assert!(!HarnessProfile::from_client_type(Some(client)).structural_edits(true, true));
+        }
+        assert!(!HarnessProfile::from_client_type(None).structural_edits(true, true));
+    }
 
     #[test]
     fn known_client_types_map_table_driven() {

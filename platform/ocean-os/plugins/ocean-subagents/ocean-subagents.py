@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import http.client
 import json
 import os
 import secrets
+import stat
 import sys
 import tempfile
 import threading
@@ -20,10 +22,16 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+LEGACY_SCHEMA_VERSION = 1
 MAX_ACTIVE = 4
 MAX_RETAINED_RUNS = 200
+MAX_RETAINED_REFUSALS = 200
 MAX_OUTPUT_BYTES = 24_000
+MAX_RESULT_FIELD_BYTES = 4_000
+STRUCTURED_RESULT_FORMAT = "structured_v1"
+WORKER_RESULT_VERSION = 1
+WORKER_RESULT_FIELDS = {"success": "summary", "failure": "message"}
 MAX_TASK_BYTES = 64_000
 DEFAULT_TIMEOUT = 600
 MAX_TIMEOUT = 1800
@@ -34,6 +42,13 @@ WATCHDOG_ATTEMPTS = 6
 WATCHDOG_RETRY_SECONDS = 10
 WORKER_AGENT = "ocean-subagent-worker"
 SUBAGENT_TOOL_PREFIX = "plugin__ocean-subagents__"
+# The per-user state root has one writer at a time. A plugin process holds this
+# kernel lock for its whole life; a second process on the same root refuses
+# before it reads state or calls the daemon.
+CUSTODY_LOCK_NAME = ".custody.lock"
+# Dispatches whose outcome is unknown are held, not guessed or replayed. A hold
+# this old is reported as still unresolved; nothing clears it automatically.
+UNRESOLVED_NOTICE_AGE_SECONDS = 24 * 3600
 # Built-in tools every daemon build registers. The daemon keeps the full
 # toolset when an allowlist matches nothing, so the worker's allowlist must
 # name at least one of these for narrowing to be certain.
@@ -43,6 +58,15 @@ ALWAYS_PRESENT_TOOLS = frozenset(
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 ACTIVE_STATES = {"queued", "running", "waiting_for_permission", "cancelling"}
 TERMINAL_STATES = {"completed", "failed", "cancelled", "lost"}
+# Dispatch journal. One entry per child turn this plugin actually sent, kept
+# until superseded by a follow-up or retention prunes its run. Unresolved
+# evidence is never compacted. The daemon mints the request id and offers no
+# caller key to find it again, so the only truthful record of a lost
+# acknowledgement is the fact that something was sent.
+DISPATCH_PHASES = {"prepared", "attempting", "accepted", "unresolved"}
+UNRESOLVED_PHASES = {"prepared", "attempting", "unresolved"}
+MAX_DISPATCH_RESPONSE_BYTES = 16 * 1024
+DISPATCH_FORBIDDEN_STATES = ("429", "400", "409")
 LOST_ERROR = (
     "the daemon no longer tracks this turn (it restarted, or the finished turn aged out of "
     "its request registry); output is what the child wrote in this turn, if anything, and "
@@ -71,6 +95,11 @@ TOOLS = [
                 "model": {"type": "string", "description": "Optional Ocean model id or alias for this child turn. Omit to use the daemon's current model; a name the daemon cannot route fails the child turn."},
                 "thinking_level": {"type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Optional reasoning effort for this child. Omit to use the model's default."},
                 "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 1800, "description": "Elapsed-time ceiling; default 600 seconds."},
+                "result_format": {
+                    "type": "string",
+                    "enum": ["text", STRUCTURED_RESULT_FORMAT],
+                    "description": "Worker result format, inherited by follow-ups. Defaults to text.",
+                },
             },
             "required": ["task"],
         },
@@ -156,6 +185,20 @@ class PluginError(Exception):
     pass
 
 
+class DispatchRefused(PluginError):
+    """The daemon answered the dispatch without registering a turn.
+
+    Raised only for the statuses the daemon uses before it registers a request
+    (capacity, cwd/binding/project and session-busy refusals), so no request
+    was created and nothing can be running. Its message is the daemon's own
+    bounded refusal text and may be shown to the parent.
+    """
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -177,6 +220,17 @@ def bounded_text(value: Any, field: str, maximum: int, required: bool = True) ->
     return text
 
 
+def canonical_uuid(value: Any) -> str | None:
+    """The daemon's ids are canonical UUIDs. Anything else is not one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return None
+    return value if str(parsed) == value.lower() and value == str(parsed) else None
+
+
 def state_root() -> Path:
     configured = os.environ.get("OCEAN_SUBAGENT_STATE_DIR")
     if configured:
@@ -185,6 +239,110 @@ def state_root() -> Path:
     if xdg:
         return Path(xdg).expanduser() / "ocean/subagents"
     return Path.home() / ".local/state/ocean/subagents"
+
+
+def _same_object(left: os.stat_result, right: os.stat_result) -> bool:
+    return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _owner_only(stat_result: os.stat_result, label: str) -> None:
+    if stat_result.st_uid != os.getuid():
+        raise PluginError(f"subagent state {label} is not owned by this user")
+    if stat.S_IMODE(stat_result.st_mode) & 0o077:
+        raise PluginError(
+            f"subagent state {label} is accessible by other users; refusing shared custody"
+        )
+
+
+def _open_nofollow(path: str | Path, flags: int) -> int:
+    return os.open(path, flags | os.O_RDONLY | getattr(os, "O_CLOEXEC", 0), 0o600)
+
+
+def acquire_custody(root: Path) -> int:
+    """Take sole custody of the state root and return the held lock descriptor.
+
+    One root has one writer. The lock is a kernel `flock` on `.custody.lock`
+    that this process keeps until it exits, so a second plugin process on the
+    same root is refused here, before it reads state or calls the daemon. The
+    daemon may host more than one plugin process, and each keeps a cached copy
+    of every run; without this lock a later write from one process replaces the
+    file with its own cache and silently drops the other's runs.
+
+    Symlink and relative aliases of one directory are one root: the root is
+    resolved first and the lock taken on the resolved directory. The descriptor
+    is not inherited by children, and nothing here ever removes or recreates the
+    lock file to break contention.
+    """
+    if not hasattr(os, "flock") or os.open not in os.supports_dir_fd:
+        raise PluginError("subagent state custody is unsupported on this platform")
+    try:
+        # A missing root is created under the same private-mode rule it must
+        # keep. `resolve` follows symlink aliases so they share custody.
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        canonical = Path(os.path.realpath(root)).resolve(strict=True)
+    except OSError as error:
+        raise PluginError(f"subagent state root is unavailable: {error}") from error
+    if not canonical.is_dir():
+        raise PluginError("subagent state root is not a directory")
+    directory_fd = -1
+    try:
+        directory_fd = _open_nofollow(canonical, os.O_RDONLY | os.O_DIRECTORY)
+        directory_stat = os.fstat(directory_fd)
+        _owner_only(directory_stat, "root")
+        if not stat.S_ISDIR(directory_stat.st_mode):
+            raise PluginError("subagent state root is not a directory")
+        # The path the process was given must still be the directory that was
+        # just pinned; a root replaced in between is not adopted.
+        if not _same_object(directory_stat, os.stat(root, follow_symlinks=True)):
+            raise PluginError("subagent state root changed while custody was taken")
+        try:
+            lock_fd = os.open(
+                CUSTODY_LOCK_NAME,
+                os.O_RDWR
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | os.O_CREAT,
+                0o600,
+                dir_fd=directory_fd,
+            )
+        except FileExistsError as error:  # O_EXCL is not set; defensive only
+            raise PluginError("subagent state custody lock is unavailable") from error
+        try:
+            lock_stat = os.fstat(lock_fd)
+            _owner_only(lock_stat, "custody lock")
+            if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1:
+                raise PluginError("subagent state custody lock is not a regular private file")
+            if lock_stat.st_size:
+                raise PluginError("subagent state custody lock is not empty")
+            if not _same_object(lock_stat, os.stat(CUSTODY_LOCK_NAME, dir_fd=directory_fd)):
+                raise PluginError("subagent state custody lock changed while custody was taken")
+        except BaseException:
+            os.close(lock_fd)
+            raise
+        try:
+            os.flock(lock_fd, os.LOCK_EX | os.LOCK_NB)
+        except OSError as error:
+            os.close(lock_fd)
+            raise PluginError(ANOTHER_OWNER) from error
+    except BaseException:
+        if directory_fd >= 0:
+            os.close(directory_fd)
+        raise
+    # Only the lock descriptor is kept: it is what carries the kernel lock, and
+    # every store path is revalidated against it before a mutation.
+    os.close(directory_fd)
+    return lock_fd
+
+
+ANOTHER_OWNER = (
+    "another ocean-subagents process already owns this subagent state root; "
+    "this process will not read or change its runs"
+)
+UNKNOWN_DISPATCH = (
+    "the Ocean daemon's answer to this dispatch was lost or unreadable; the child turn may "
+    "or may not be running. Its outcome is held as unknown and will not be sent again. "
+    "Check the daemon's own request list before starting another turn for this work."
+)
 
 
 def default_cwd() -> str:
@@ -227,7 +385,7 @@ def validate_thinking_level(value: Any) -> str | None:
     return level
 
 
-def last_assistant_text(session: dict[str, Any]) -> str | None:
+def last_assistant_text(session: dict[str, Any], *, final_only: bool = False) -> str | None:
     """The newest assistant text of the latest turn.
 
     The scan stops at the newest user row. The daemon saves a turn's prompt
@@ -242,13 +400,71 @@ def last_assistant_text(session: dict[str, Any]) -> str | None:
             return None
         if row.get("role") == "assistant":
             text = row.get("text")
-            if isinstance(text, str) and text.strip():
-                encoded = text.strip().encode()
-                if len(encoded) > MAX_OUTPUT_BYTES:
-                    encoded = encoded[:MAX_OUTPUT_BYTES]
-                    text = encoded.decode(errors="ignore") + "\n[output truncated]"
+            if isinstance(text, str) and (final_only or text.strip()):
                 return text
+        if final_only:
+            # A trailing tool row cannot make an earlier assistant message
+            # the completed result.
+            return None
     return None
+
+
+def bounded_output(text: str) -> tuple[str, bool]:
+    # One character takes at least one UTF-8 byte. Encode only a bounded prefix.
+    encoded = text[: MAX_OUTPUT_BYTES + 1].encode()
+    if len(encoded) <= MAX_OUTPUT_BYTES:
+        return text, False
+    return encoded[:MAX_OUTPUT_BYTES].decode(errors="ignore"), True
+
+
+def strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def validate_worker_result(text: str | None, truncated: bool) -> dict[str, Any]:
+    def invalid(code: str) -> dict[str, Any]:
+        return {"version": WORKER_RESULT_VERSION, "kind": "validation_error", "code": code}
+
+    if truncated:
+        return invalid("output_too_large")
+    if text is None or not text.strip():
+        return invalid("missing_output")
+    try:
+        result = json.loads(text, object_pairs_hook=strict_object, parse_constant=reject_json_constant)
+    except ValueError:
+        return invalid("invalid_json")
+    except RecursionError:
+        return invalid("invalid_schema")
+    if not isinstance(result, dict):
+        return invalid("invalid_schema")
+    version = result.get("version")
+    if type(version) is not int:
+        return invalid("invalid_schema")
+    if version != WORKER_RESULT_VERSION:
+        return invalid("unsupported_version")
+
+    kind = result.get("kind")
+    field = WORKER_RESULT_FIELDS.get(kind) if isinstance(kind, str) else None
+    if field is None or result.keys() != {"version", "kind", field}:
+        return invalid("invalid_schema")
+    # The closed schema is flat. Every nested object or array is invalid.
+    value = result[field]
+    if not isinstance(value, str) or not value.strip():
+        return invalid("invalid_schema")
+    try:
+        size = len(value.encode())
+    except UnicodeEncodeError:
+        return invalid("invalid_schema")
+    if size > MAX_RESULT_FIELD_BYTES:
+        return invalid("invalid_schema")
+    return result
 
 
 class JsonStore:
@@ -256,7 +472,11 @@ class JsonStore:
         self.root = root
         self.path = root / "runs.json"
         self.lock = threading.RLock()
-        self.data: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "runs": {}}
+        self.data: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "runs": {},
+            "dispatches": {},
+        }
         self._load()
 
     def _load(self) -> None:
@@ -267,8 +487,20 @@ class JsonStore:
                 loaded = json.loads(self.path.read_text())
             except (OSError, json.JSONDecodeError) as error:
                 raise PluginError(f"subagent state is unreadable: {error}") from error
-            if loaded.get("schema_version") != SCHEMA_VERSION or not isinstance(
-                loaded.get("runs"), dict
+            if not isinstance(loaded, dict):
+                raise PluginError("unsupported subagent state schema")
+            if loaded.get("schema_version") == LEGACY_SCHEMA_VERSION:
+                # An old writer ignores the custody lock and can erase the
+                # journal from its cached schema-1 snapshot. No host producer
+                # fence / writer-exit proof exists yet, so do not adopt it.
+                raise PluginError(
+                    "schema-1 adoption is disabled until host quiescence and "
+                    "legacy writer exit are proven; state was not changed"
+                )
+            if loaded.get("schema_version") != SCHEMA_VERSION:
+                raise PluginError("unsupported subagent state schema")
+            if not isinstance(loaded.get("runs"), dict) or not isinstance(
+                loaded.get("dispatches"), dict
             ):
                 raise PluginError("unsupported subagent state schema")
             self.data = loaded
@@ -289,6 +521,18 @@ class JsonStore:
         with self.lock:
             return json.loads(json.dumps(list(self.data["runs"].values())))
 
+    def dispatches(self, phase: str | None = None) -> list[dict[str, Any]]:
+        with self.lock:
+            return json.loads(
+                json.dumps(
+                    [
+                        dispatch
+                        for dispatch in self.data["dispatches"].values()
+                        if phase is None or dispatch.get("phase") == phase
+                    ]
+                )
+            )
+
     def put(self, run: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             run = json.loads(json.dumps(run))
@@ -297,6 +541,25 @@ class JsonStore:
             self._prune_locked()
             self._write_locked()
             return json.loads(json.dumps(run))
+
+    def publish_accepted(
+        self, run: dict[str, Any], dispatch_id: str, expect_request: str | None = None
+    ) -> None:
+        """Publish the run and release its journal hold in one snapshot."""
+        with self.lock:
+            if expect_request is not None:
+                current = self.data["runs"].get(run["run_id"])
+                if current is None or current.get("request_id") != expect_request:
+                    raise PluginError("dispatch predecessor changed before publication")
+            run = json.loads(json.dumps(run))
+            run["updated_at"] = now_iso()
+            dispatch = self.data["dispatches"][dispatch_id]
+            dispatch.update(
+                phase="accepted", request_id=run["request_id"], updated_at=now_iso()
+            )
+            self.data["runs"][run["run_id"]] = run
+            self._prune_locked()
+            self._write_locked()
 
     def update(
         self, run_id: str, expect_request: str | None = None, **fields: Any
@@ -317,17 +580,59 @@ class JsonStore:
             self._write_locked()
             return json.loads(json.dumps(run))
 
+    def record_dispatch(self, dispatch: dict[str, Any]) -> None:
+        """Durably record a child turn before it is sent.
+
+        Written and fsynced ahead of the POST, so a crash at any later point
+        leaves proof that a turn may have reached the daemon. The exact request
+        id is only known from the acknowledgement, which may never arrive.
+        """
+        with self.lock:
+            self.data["dispatches"][dispatch["dispatch_id"]] = json.loads(json.dumps(dispatch))
+            self._write_locked()
+
+    def settle_dispatch(self, dispatch_id: str, **fields: Any) -> None:
+        """Record the outcome of a sent dispatch: its acknowledged ids, or a
+        durable unresolved hold."""
+        with self.lock:
+            dispatch = self.data["dispatches"].get(dispatch_id)
+            if dispatch is None:
+                return
+            dispatch.update(fields)
+            dispatch["updated_at"] = now_iso()
+            # Refusals have no run to trigger finished-run retention. Bound
+            # them separately without ever pruning unresolved evidence.
+            refused = sorted(
+                (item for item in self.data["dispatches"].values()
+                 if item.get("phase") == "refused"),
+                key=lambda item: item.get("updated_at", ""),
+            )
+            for item in refused[:max(0, len(refused) - MAX_RETAINED_REFUSALS)]:
+                del self.data["dispatches"][item["dispatch_id"]]
+            self._write_locked()
+
     def _prune_locked(self) -> None:
         """Drop the oldest finished runs beyond the retention bound. Active runs
-        are never pruned; a pruned run's child session stays in the daemon."""
+        are never pruned; a pruned run's child session stays in the daemon. The
+        journal keeps only the accepted record for each run's current request.
+        Unresolved dispatch evidence is never deleted."""
         runs = self.data["runs"]
+        dispatches = self.data["dispatches"]
         finished = [run for run in runs.values() if run.get("status") in TERMINAL_STATES]
         excess = len(finished) - MAX_RETAINED_RUNS
-        if excess <= 0:
-            return
         finished.sort(key=lambda run: str(run.get("finished_at") or run.get("updated_at") or ""))
-        for run in finished[:excess]:
+        for run in finished[:max(0, excess)]:
             del runs[run["run_id"]]
+        for dispatch_id, dispatch in list(dispatches.items()):
+            run = runs.get(dispatch.get("run_id"))
+            # Refusals have their own independent retention budget.
+            if dispatch.get("phase") in UNRESOLVED_PHASES or dispatch.get("phase") == "refused":
+                continue
+            if run is None or (
+                dispatch.get("phase") == "accepted"
+                and dispatch.get("request_id") != run.get("request_id")
+            ):
+                del dispatches[dispatch_id]
 
     def _write_locked(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -387,6 +692,56 @@ class DaemonClient:
             raise PluginError("Ocean daemon returned a non-object response")
         return value
 
+    def _post_once(self, path: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:
+        """Send one POST and return its status and decoded body.
+
+        Exactly one attempt, no redirects, no retry. A daemon that is down, a
+        reset connection or a timeout raises: none of them proves whether the
+        request arrived, and the caller treats that as unknown.
+        """
+        data = json.dumps(body).encode()
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            method="POST",
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+        )
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect())
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                raw = response.read(MAX_DISPATCH_RESPONSE_BYTES + 1)
+                status = response.status
+        except urllib.error.HTTPError as error:
+            # The status is the daemon's own answer. Its body may name the
+            # refusal, and is read below from the error, and bounded.
+            try:
+                raw = error.read(MAX_DISPATCH_RESPONSE_BYTES + 1)
+                status = error.code
+            except Exception:
+                raise PluginError(f"Ocean daemon HTTP {error.code}") from error
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as error:
+            raise PluginError(f"Ocean daemon unavailable: {error}") from error
+        return status, self._decode(status, raw)
+
+    @staticmethod
+    def _decode(status: int, raw: bytes) -> Any:
+        if len(raw) > MAX_DISPATCH_RESPONSE_BYTES:
+            raise PluginError(f"Ocean daemon HTTP {status}: oversized response")
+        try:
+            return json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise PluginError(f"Ocean daemon HTTP {status}: unreadable response") from error
+
     def start_turn(
         self,
         prompt: str,
@@ -399,25 +754,47 @@ class DaemonClient:
         payload: dict[str, Any] = {
             "prompt": prompt,
             "cwd": cwd,
+            "model_id": model,
+            "thinking_level": thinking_level,
+            "session_id": session_id,
             "client_type": "ocean-subagent",
             "agent": WORKER_AGENT,
             "advisor": {"enabled": False},
         }
-        if session_id:
-            payload["session_id"] = session_id
-        if model:
-            payload["model_id"] = model
-        if thinking_level:
-            payload["thinking_level"] = thinking_level
         if decision_token:
             payload["decision_token"] = decision_token
-        response = self.request("POST", "/v1/agent/turns", payload)
-        if not response.get("ok"):
-            raise PluginError(str(response.get("error") or "subagent turn was rejected"))
-        turn_id = response.get("turn_id")
-        returned_session = response.get("session_id")
-        if not isinstance(turn_id, str) or not isinstance(returned_session, str):
-            raise PluginError("subagent turn response omitted identifiers")
+        # Only set when given: the daemon distinguishes an omitted field from an
+        # empty one, and `test_spawn_is_real_child_turn_and_completion_returns_output`
+        # asserts an absent `thinking_level` reaches the daemon as absent.
+        payload = {key: value for key, value in payload.items() if value is not None}
+        # One attempt. The daemon's answer is the only evidence of what happened
+        # to this POST; a lost reply proves nothing either way.
+        status, response = self._post_once("/v1/agent/turns", payload, timeout=30)
+        if not isinstance(response, dict):
+            raise PluginError("Ocean daemon returned a non-object turn reply")
+        if status == 202 and response.get("ok") is True:
+            turn_id = canonical_uuid(response.get("turn_id"))
+            session = canonical_uuid(response.get("session_id"))
+            prefix = response.get("event_id_prefix")
+            if turn_id is None or session is None:
+                raise PluginError("subagent turn response omitted identifiers")
+            if response.get("status") != "running":
+                raise PluginError("subagent turn response did not confirm the turn is running")
+            if prefix != turn_id[:8]:
+                raise PluginError("subagent turn response carried a mismatched event prefix")
+            if session_id is not None and session != canonical_uuid(session_id):
+                raise PluginError("subagent turn response named another session")
+            if response.get("error"):
+                raise PluginError("subagent turn response carried an error")
+        elif status in (429, 400, 409) and response.get("ok") is False:
+            # The daemon refuses before it registers a request on exactly these
+            # branches, so nothing is running. 503 comes after registration and
+            # stays an unknown outcome.
+            raise DispatchRefused(
+                str(response.get("error") or "subagent turn was rejected")[:1000], status=status
+            )
+        else:
+            raise PluginError(UNKNOWN_DISPATCH)
         return response
 
     def request_status(self, request_id: str) -> dict[str, Any] | None:
@@ -434,9 +811,6 @@ class DaemonClient:
         quoted = urllib.parse.quote(session_id, safe="")
         session = self.request("GET", f"/v1/sessions/{quoted}").get("session")
         return session if isinstance(session, dict) else {}
-
-    def output(self, session_id: str) -> str | None:
-        return last_assistant_text(self.session_detail(session_id))
 
     def worker_agent(self) -> dict[str, Any]:
         quoted = urllib.parse.quote(WORKER_AGENT, safe="")
@@ -521,6 +895,31 @@ class Subagents:
             if run.get("status") in ACTIVE_STATES:
                 self._start_watchdog(run["run_id"])
 
+    def _held_dispatch(self, run_id: str) -> dict[str, Any] | None:
+        """The unresolved dispatch that holds this run, if any."""
+        return next(
+            (
+                dispatch
+                for dispatch in self.store.dispatches()
+                if dispatch.get("run_id") == run_id and dispatch.get("phase") in UNRESOLVED_PHASES
+            ),
+            None,
+        )
+
+    def _reconcile_held(self, run_id: str, dispatch: dict[str, Any]) -> dict[str, Any]:
+        """Reconcile one unresolved dispatch against the daemon.
+
+        An exact known request is observed: a terminal state settles the run,
+        and an absent request settles it as `lost` from session truth, as today.
+        A dispatch whose request id was never learned has no exact request to
+        observe. Absence proves nothing, so it stays held: it is never settled
+        from a guess, and never sent again.
+        """
+        request_id = dispatch.get("request_id")
+        if request_id is None:
+            return self._public(self.store.get(run_id))
+        return self.refresh(run_id)
+
     def _require_worker_profile(self) -> None:
         """Refuse to start a child unless the fixed worker profile resolves.
 
@@ -574,7 +973,9 @@ class Subagents:
     def _require_free_slot(self, starting: str | None = None) -> None:
         """Refuse a new child turn at the concurrency cap. Active runs are
         refreshed first so ones the daemon already finished or lost free their
-        slot. `starting` is the run about to begin a new turn, if any."""
+        slot. `starting` is the run about to begin a new turn, if any. An
+        unresolved dispatch holds a slot: the daemon may be running that turn
+        now, and a guess either way could overrun the approved ceiling."""
         for existing in self.store.all():
             if existing.get("status") in ACTIVE_STATES:
                 try:
@@ -586,50 +987,120 @@ class Subagents:
             for run in self.store.all()
             if run.get("status") in ACTIVE_STATES and run["run_id"] != starting
         ]
-        if len(active) >= MAX_ACTIVE:
+        held = [
+            dispatch
+            for dispatch in self.store.dispatches()
+            if dispatch.get("phase") in UNRESOLVED_PHASES and dispatch.get("run_id") != starting
+        ]
+        if len(active) + len(held) >= MAX_ACTIVE:
             raise PluginError(f"subagent concurrency limit reached ({MAX_ACTIVE})")
 
-    def _prompt(self, task: str, role: str) -> str:
-        return (
+    def _prompt(self, task: str, role: str, result_format: str) -> str:
+        prompt = (
             "You are a bounded Ocean subagent working for a parent Ocean session.\n"
             f"Role: {role}\n\n"
             f"Task:\n{task}\n\n"
             "Work directly on this task. Use only the tools exposed in this child session. "
             "Do not delegate, spawn subagents, or call ocean-subagent tools. Respect repository "
-            "instructions and normal permission gates. When finished, return a concise result "
-            "with evidence, changed files if any, verification performed, and residual risks."
+            "instructions and normal permission gates. "
+        )
+        if result_format == STRUCTURED_RESULT_FORMAT:
+            success = json.dumps(
+                {"version": WORKER_RESULT_VERSION, "kind": "success", "summary": "..."}
+            )
+            failure = json.dumps(
+                {"version": WORKER_RESULT_VERSION, "kind": "failure", "message": "..."}
+            )
+            return (
+                prompt + "Return exactly one JSON object, without Markdown fences or extra keys. "
+                f"For success use {success} and include evidence and verification in the summary. "
+                f"If you could not complete the task, use {failure} and explain why. "
+                f"Keep the summary or message within {MAX_RESULT_FIELD_BYTES} UTF-8 bytes."
+            )
+        return (
+            prompt + "When finished, return a concise result with evidence, changed files if any, "
+            "verification performed, and residual risks."
         )
 
-    def spawn(self, args: dict[str, Any]) -> dict[str, Any]:
-        task = bounded_text(args.get("task"), "task", MAX_TASK_BYTES)
-        role = bounded_text(args.get("role") or "general worker", "role", 200)
-        model = bounded_text(args.get("model"), "model", 200, required=False)
-        thinking_level = validate_thinking_level(args.get("thinking_level"))
-        cwd = validate_cwd(args.get("cwd"))
-        timeout_seconds = validate_timeout(args.get("timeout_seconds"))
-        assert task is not None and role is not None
-        with self.admission_lock:
-            self._require_free_slot()
-            self._require_worker_profile()
-            decision_token = secrets.token_urlsafe(48)
+    def _dispatch(self, kind: str, run: dict[str, Any] | None, **inputs: Any) -> dict[str, Any]:
+        """Send one child turn with a durable record at every step.
+
+        The dispatch is written and fsynced before the POST. A recognised
+        acknowledgement publishes the run and settles the dispatch as accepted.
+        A pre-registration refusal releases it: nothing was registered. Anything
+        else is unknown: the daemon may be running a turn whose id this plugin
+        never learned. That dispatch stays an occupied, unresolved hold. It is
+        never sent again, never settled from absence, and it holds a concurrency
+        slot until an exact terminal observation or an explicit operator
+        decision. This is at-least-once local metadata, not exactly-once.
+        """
+        run_id = run["run_id"] if run else str(uuid.uuid4())
+        dispatch_id = str(uuid.uuid4())
+        decision_token = secrets.token_urlsafe(48)
+        now = now_iso()
+        dispatch = {
+            "dispatch_id": dispatch_id,
+            "kind": kind,
+            "run_id": run_id,
+            "predecessor_request_id": run.get("request_id") if run else None,
+            "decision_token": decision_token,
+            "session_id": run.get("session_id") if run else None,
+            "payload_digest": self._payload_digest(kind, run, inputs),
+            "created_at": now,
+            "updated_at": now,
+            "phase": "prepared",
+            "request_id": None,
+        }
+        self.store.record_dispatch(dispatch)
+        try:
             response = self.client.start_turn(
-                self._prompt(task, role),
-                cwd,
-                model=model,
+                self._prompt(inputs["task"], inputs["role"], inputs.get("result_format", "text")),
+                inputs["cwd"],
+                session_id=dispatch["session_id"],
+                model=inputs.get("model"),
                 decision_token=decision_token,
-                thinking_level=thinking_level,
+                thinking_level=inputs.get("thinking_level"),
             )
+        except DispatchRefused as error:
+            # Registered nothing, so the hold is released once the refusal is
+            # durable.
+            self.store.settle_dispatch(
+                dispatch_id, phase="refused", error=str(error)[:2000], status=error.status
+            )
+            raise
+        except PluginError:
+            # Unknown outcome: the reply was lost, unreadable or contradictory.
+            # The dispatch stays exactly as it was prepared, as a durable hold
+            # that a successor also finds and keeps.
+            self.store.settle_dispatch(dispatch_id, phase="unresolved", error=UNKNOWN_DISPATCH)
+            raise PluginError(UNKNOWN_DISPATCH) from None
+        self._publish_accepted(dispatch, run, inputs, response)
+        self._start_watchdog(run_id)
+        return {**response, "run_id": run_id}
+
+    def _publish_accepted(
+        self,
+        dispatch: dict[str, Any],
+        run: dict[str, Any] | None,
+        inputs: dict[str, Any],
+        response: dict[str, Any],
+    ) -> None:
+        """Record an acknowledged turn as the run's own. An accepted spawn
+        creates the run; an accepted send replaces the finished predecessor's
+        current turn and appends its history, as before."""
+        if run is None:
             now = now_iso()
-            run = {
-                "run_id": str(uuid.uuid4()),
-                "task": task,
-                "role": role,
-                "cwd": cwd,
-                "model": model,
-                "thinking_level": thinking_level,
+            record = {
+                "run_id": dispatch["run_id"],
+                "task": inputs["task"],
+                "role": inputs["role"],
+                "cwd": inputs["cwd"],
+                "model": inputs.get("model"),
+                "thinking_level": inputs.get("thinking_level"),
                 "permission_id": None,
                 "reported_permission_id": None,
                 "status": "running",
+                "result_format": inputs.get("result_format", "text"),
                 "turn_id": response["turn_id"],
                 "request_id": response["turn_id"],
                 "session_id": response["session_id"],
@@ -639,8 +1110,8 @@ class Subagents:
                 "updated_at": now,
                 "started_at": now,
                 "finished_at": None,
-                "timeout_seconds": timeout_seconds,
-                "decision_token": decision_token,
+                "timeout_seconds": inputs.get("timeout_seconds"),
+                "decision_token": dispatch["decision_token"],
                 "turns": [
                     {
                         "turn_id": response["turn_id"],
@@ -649,9 +1120,78 @@ class Subagents:
                     }
                 ],
             }
-            self.store.put(run)
-            self._start_watchdog(run["run_id"])
-            return self._public(run)
+            self.store.publish_accepted(record, dispatch["dispatch_id"])
+            return
+        now = now_iso()
+        turns = list(run.get("turns", []))
+        turns.append(
+            {
+                "turn_id": response["turn_id"],
+                "request_id": response["turn_id"],
+                "started_at": now,
+            }
+        )
+        record = dict(run)
+        record.update(
+            task=inputs["task"],
+            status="running",
+            turn_id=response["turn_id"],
+            request_id=response["turn_id"],
+            output=None,
+            raw_output=None,
+            result=None,
+            error=None,
+            started_at=now,
+            finished_at=None,
+            decision_token=dispatch["decision_token"],
+            permission_id=None,
+            turns=turns,
+        )
+        self.store.publish_accepted(
+            record, dispatch["dispatch_id"], expect_request=run["request_id"]
+        )
+
+    @staticmethod
+    def _payload_digest(kind: str, run: dict[str, Any] | None, inputs: dict[str, Any]) -> str:
+        material = {
+            "kind": kind,
+            "cwd": inputs.get("cwd"),
+            "task": inputs.get("task"),
+            "role": inputs.get("role"),
+            "model": inputs.get("model"),
+            "thinking_level": inputs.get("thinking_level"),
+            "result_format": inputs.get("result_format", "text"),
+            "session_id": run.get("session_id") if run else None,
+        }
+        return hashlib.sha256(
+            json.dumps(material, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
+
+    def spawn(self, args: dict[str, Any]) -> dict[str, Any]:
+        task = bounded_text(args.get("task"), "task", MAX_TASK_BYTES)
+        role = bounded_text(args.get("role") or "general worker", "role", 200)
+        model = bounded_text(args.get("model"), "model", 200, required=False)
+        thinking_level = validate_thinking_level(args.get("thinking_level"))
+        result_format = args.get("result_format", "text")
+        if result_format not in ("text", STRUCTURED_RESULT_FORMAT):
+            raise PluginError(f"result_format must be text or {STRUCTURED_RESULT_FORMAT}")
+        cwd = validate_cwd(args.get("cwd"))
+        timeout_seconds = validate_timeout(args.get("timeout_seconds"))
+        assert task is not None and role is not None
+        with self.admission_lock:
+            self._require_free_slot()
+            self._require_worker_profile()
+            inputs = {
+                "task": task,
+                "role": role,
+                "cwd": cwd,
+                "model": model,
+                "thinking_level": thinking_level,
+                "result_format": result_format,
+                "timeout_seconds": timeout_seconds,
+            }
+            response = self._dispatch("spawn", None, **inputs)
+            return self._public(self.store.get(response["run_id"]))
 
     def refresh(self, run_id: str) -> dict[str, Any]:
         run_id = bounded_text(run_id, "run_id", 100)
@@ -661,12 +1201,14 @@ class Subagents:
             # A finished turn cannot change again; `send` starts a new one. A
             # run settled while its session could not be read may still have
             # output to collect.
-            if run["status"] in ("completed", "lost") and run.get("output") is None:
-                output = self._read_output(run)
-                if output is not None:
-                    run = self.store.update(
-                        run_id, expect_request=run["request_id"], output=output
-                    )
+            if run.get("result_format") == STRUCTURED_RESULT_FORMAT:
+                pending = run.get("raw_output") is None and run.get("result") is None
+            else:
+                pending = run["status"] in ("completed", "lost") and run.get("output") is None
+            if pending:
+                fields = self._read_output_fields(run, run["status"])
+                if fields:
+                    run = self.store.update(run_id, expect_request=run["request_id"], **fields)
             return self._public(run)
         # Re-arm the elapsed-time ceiling if an earlier watchdog gave up. A
         # cancellation already in flight is not asked for again on every poll.
@@ -692,19 +1234,47 @@ class Subagents:
             fields["error"] = self._failure_detail(str(message or "subagent turn failed"))
         if status in TERMINAL_STATES:
             fields["finished_at"] = request.get("finished_at") or now_iso()
+            if status == "completed" or run.get("result_format") == STRUCTURED_RESULT_FORMAT:
+                fields.update(self._read_output_fields(run, status))
         if status == "completed":
-            # A failed read settles the run anyway, releasing its slot; the
-            # output is collected by a later refresh.
-            fields["output"] = self._read_output(run)
             fields["error"] = None
         run = self.store.update(run_id, expect_request=run["request_id"], **fields)
         return self._public(run)
 
-    def _read_output(self, run: dict[str, Any]) -> str | None:
+    def _read_output_fields(self, run: dict[str, Any], status: str) -> dict[str, Any]:
         try:
-            return self.client.output(run["session_id"])
+            session = self.client.session_detail(run["session_id"])
         except PluginError:
-            return None
+            # Settle anyway and retry collection on a later refresh.
+            return {}
+        return self._output_fields(run, status, session)
+
+    @staticmethod
+    def _output_fields(
+        run: dict[str, Any], status: str, session: dict[str, Any]
+    ) -> dict[str, Any]:
+        if run.get("result_format") != STRUCTURED_RESULT_FORMAT:
+            text = last_assistant_text(session)
+            if text is None:
+                return {}
+            prefix, truncated = bounded_output(text.strip())
+            return {"output": prefix + "\n[output truncated]" if truncated else text}
+
+        completed = status == "completed"
+        final_text = last_assistant_text(session, final_only=True) if completed else None
+        # Keep earlier text from this turn for diagnostics if it ended on a
+        # tool row. Only the final assistant reply can validate as a result.
+        raw_text = final_text if final_text is not None else last_assistant_text(session)
+        prefix, truncated = bounded_output(raw_text) if raw_text is not None else (None, False)
+        fields: dict[str, Any] = {"result": None}
+        if completed:
+            fields["result"] = validate_worker_result(
+                prefix if final_text is not None else None,
+                final_text is not None and truncated,
+            )
+        if prefix is not None:
+            fields["raw_output"] = {"text": prefix, "truncated": truncated}
+        return fields
 
     def _settle_untracked(self, run: dict[str, Any], grace: bool = True) -> dict[str, Any]:
         """Settle an active run whose request the daemon no longer lists.
@@ -736,9 +1306,9 @@ class Subagents:
             expect_request=run["request_id"],
             status="lost",
             permission_id=None,
-            output=last_assistant_text(session),
             error=error[:2000],
             finished_at=now_iso(),
+            **self._output_fields(run, "lost", session),
         )
         return self._public(run)
 
@@ -799,40 +1369,15 @@ class Subagents:
             run = self.store.get(run_id)
             self._require_free_slot(starting=run_id)
             self._require_worker_profile()
-            decision_token = secrets.token_urlsafe(48)
-            response = self.client.start_turn(
-                self._prompt(message, run["role"]),
-                run["cwd"],
-                session_id=run["session_id"],
-                model=run.get("model"),
-                decision_token=decision_token,
-                thinking_level=run.get("thinking_level"),
+            if self._held_dispatch(run_id) is not None:
+                raise PluginError(UNKNOWN_DISPATCH)
+            self._dispatch(
+                "send", run, task=message, role=run["role"], cwd=run["cwd"],
+                model=run.get("model"), thinking_level=run.get("thinking_level"),
+                timeout_seconds=run.get("timeout_seconds"),
+                result_format=run.get("result_format", "text"),
             )
-            now = now_iso()
-            turns = run.get("turns", [])
-            turns.append(
-                {
-                    "turn_id": response["turn_id"],
-                    "request_id": response["turn_id"],
-                    "started_at": now,
-                }
-            )
-            run = self.store.update(
-                run_id,
-                task=message,
-                status="running",
-                turn_id=response["turn_id"],
-                request_id=response["turn_id"],
-                output=None,
-                error=None,
-                started_at=now,
-                finished_at=None,
-                decision_token=decision_token,
-                permission_id=None,
-                turns=turns,
-            )
-            self._start_watchdog(run_id)
-            return self._public(run)
+            return self._public(self.store.get(run_id))
 
     def permissions(self, args: dict[str, Any]) -> dict[str, Any]:
         run_id = bounded_text(args.get("run_id"), "run_id", 100)
@@ -1033,7 +1578,7 @@ class Subagents:
 
     @staticmethod
     def _public(run: dict[str, Any]) -> dict[str, Any]:
-        return {
+        public = {
             key: run.get(key)
             for key in (
                 "run_id",
@@ -1048,6 +1593,13 @@ class Subagents:
                 "finished_at",
             )
         }
+        if run.get("result_format") == STRUCTURED_RESULT_FORMAT:
+            public.update(
+                result_format=STRUCTURED_RESULT_FORMAT,
+                raw_output=run.get("raw_output"),
+                result=run.get("result") if run["status"] == "completed" else None,
+            )
+        return public
 
     def invoke(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(args, dict):

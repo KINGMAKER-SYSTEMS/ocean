@@ -448,6 +448,8 @@ fn search_dynamic_tools(
     .map_err(|error| format!("failed to encode search result: {error}"))
 }
 
+const TURN_LIMIT_NOTE: &str = "I reached the step limit for this turn.";
+
 pub struct AgentRun {
     pub messages: Vec<Message>,
     pub stopped_at_turn_limit: bool,
@@ -565,8 +567,7 @@ pub async fn run_agent_with_history(
 
     let mut session_allowed: HashSet<String> = HashSet::new();
     let mut turn: u32 = 0;
-    let mut stopped_at_turn_limit = false;
-    let mut stop_reason = "completed";
+    let mut stop_reason = None;
     let mut total_usage = ocean_protocol::Usage::default();
     // Zero is the protocol's unavailable-total sentinel. Once any completed
     // round lacks an authoritative provider total, the aggregate stays unknown
@@ -1020,32 +1021,11 @@ pub async fn run_agent_with_history(
             }
         }
 
-        let Some(msg) = final_message else {
+        let Some(mut msg) = final_message else {
             return Err(AgentError::Other(
                 "provider stream produced no terminal event".into(),
             ));
         };
-        let terminal_text = assistant_text(&msg);
-        if streamed_text.is_empty() && !terminal_text.is_empty() {
-            emit(
-                &events,
-                AgentEvent::TextDelta {
-                    session_id: sid.clone(),
-                    delta: terminal_text,
-                },
-            );
-        }
-
-        let assistant_message = Message::Assistant(msg.clone());
-        messages.push(assistant_message.clone());
-        emit(
-            &events,
-            AgentEvent::AssistantMessage {
-                session_id: sid.clone(),
-                message: assistant_message,
-            },
-        );
-
         let tool_calls: Vec<(String, String, Value)> = msg
             .content
             .iter()
@@ -1058,8 +1038,45 @@ pub async fn run_agent_with_history(
                 _ => None,
             })
             .collect();
+        let ends_without_tools = tool_calls.is_empty() || stop != StopReason::ToolUse;
+        let terminal_text = assistant_text(&msg);
+        let has_text = !terminal_text.trim().is_empty() || !streamed_text.trim().is_empty();
+        if streamed_text.is_empty() && !terminal_text.is_empty() {
+            emit(
+                &events,
+                AgentEvent::TextDelta {
+                    session_id: sid.clone(),
+                    delta: terminal_text,
+                },
+            );
+        }
+        if final_answer_round && ends_without_tools {
+            let note = if has_text {
+                format!("\n\n{TURN_LIMIT_NOTE}")
+            } else {
+                TURN_LIMIT_NOTE.to_string()
+            };
+            emit(
+                &events,
+                AgentEvent::TextDelta {
+                    session_id: sid.clone(),
+                    delta: note.clone(),
+                },
+            );
+            msg.content.push(Content::text(note));
+        }
 
-        if tool_calls.is_empty() || stop != StopReason::ToolUse {
+        let assistant_message = Message::Assistant(msg);
+        messages.push(assistant_message.clone());
+        emit(
+            &events,
+            AgentEvent::AssistantMessage {
+                session_id: sid.clone(),
+                message: assistant_message,
+            },
+        );
+
+        if ends_without_tools {
             // The turn is ending without executing tools. There is one hazard
             // here: the model may have *emitted* a complete tool_use block and
             // still stopped for a non-ToolUse reason — most commonly
@@ -1081,17 +1098,6 @@ pub async fn run_agent_with_history(
             for (id, name, _args) in &tool_calls {
                 messages.push(truncated_tool_use_result(id, name));
             }
-            stop_reason = if final_answer_round {
-                "max_turns"
-            } else {
-                match stop {
-                    StopReason::Stop => "completed",
-                    StopReason::Length => "provider_length",
-                    StopReason::Error => "provider_error",
-                    StopReason::Aborted => "cancelled",
-                    StopReason::ToolUse => "provider_tool_use_without_calls",
-                }
-            };
             emit(
                 &events,
                 AgentEvent::TurnEnd {
@@ -1102,9 +1108,20 @@ pub async fn run_agent_with_history(
             // The model is done, unless the operator steered while this round
             // ran: then run one more round so the message is answered rather
             // than dropped (delivered at the top of the loop).
-            if steering_waiting(config) {
+            if steering_waiting(config) && !final_answer_round {
                 continue 'outer;
             }
+            stop_reason = Some(if final_answer_round {
+                "max_turns"
+            } else {
+                match stop {
+                    StopReason::Stop => "completed",
+                    StopReason::Length => "provider_length",
+                    StopReason::Error => "provider_error",
+                    StopReason::Aborted => "cancelled",
+                    StopReason::ToolUse => "provider_tool_use_without_calls",
+                }
+            });
             break 'outer;
         }
 
@@ -1180,6 +1197,22 @@ pub async fn run_agent_with_history(
                 continue;
             }
             let tool_obj = tool_index.get(&name).cloned();
+            let explicit_preview = match tool_obj.as_ref() {
+                Some(tool) => tool.explicit_permission_preview(&args),
+                None => Ok(None),
+            };
+            let explicit_preview = match explicit_preview {
+                Ok(preview) => preview,
+                Err(content) => {
+                    gated.push(Gated::ReadyResult {
+                        id,
+                        name,
+                        content,
+                        is_error: true,
+                    });
+                    continue;
+                }
+            };
             let needs_perm = (context_tool || tool_obj.is_some())
                 && config.permission.should_check(
                     &name,
@@ -1190,11 +1223,17 @@ pub async fn run_agent_with_history(
                             .is_some_and(|tool| tool.requires_permission()),
                 )
                 && !session_allowed.contains(&name);
-            if needs_perm {
-                match config.permission.check(&name, &args).await {
+            if explicit_preview.is_some() || needs_perm {
+                let decision = match &explicit_preview {
+                    Some(preview) => config.permission.check_explicit(&name, preview).await,
+                    None => config.permission.check(&name, &args).await,
+                };
+                match decision {
                     PermissionDecision::Allow => {}
                     PermissionDecision::AllowSession => {
-                        session_allowed.insert(name.clone());
+                        if explicit_preview.is_none() {
+                            session_allowed.insert(name.clone());
+                        }
                     }
                     PermissionDecision::Deny { reason } => {
                         emit(
@@ -1515,7 +1554,7 @@ pub async fn run_agent_with_history(
         // A terminating tool ends the turn, unless the operator steered while
         // it ran: their message supersedes the stop.
         if any_terminate && !steering_waiting(config) {
-            stop_reason = "tool_terminated";
+            stop_reason = Some("tool_terminated");
             break;
         }
     }
@@ -1534,10 +1573,10 @@ pub async fn run_agent_with_history(
         }
     }
 
-    if turn >= config.max_turns && matches!(messages.last(), Some(Message::ToolResult(_))) {
-        stopped_at_turn_limit = true;
-        stop_reason = "max_turns";
-        let reply = tool_limit_fallback_reply(&messages);
+    let stopped_at_turn_limit =
+        stop_reason.is_none() && matches!(messages.last(), Some(Message::ToolResult(_)));
+    if stop_reason.is_none() {
+        let reply = tool_limit_fallback_reply(messages.last());
         emit(
             &events,
             AgentEvent::TextDelta {
@@ -1568,7 +1607,7 @@ pub async fn run_agent_with_history(
     Ok(AgentRun {
         messages,
         stopped_at_turn_limit,
-        stop_reason,
+        stop_reason: stop_reason.unwrap_or("max_turns"),
         usage: total_usage,
         context_tokens: latest_context_tokens,
     })
@@ -1922,14 +1961,9 @@ fn finalize_outcome(
     terminate
 }
 
-fn tool_limit_fallback_reply(messages: &[Message]) -> String {
-    let last_tool = messages.iter().rev().find_map(|message| match message {
-        Message::ToolResult(result) => Some(result),
-        _ => None,
-    });
-    let Some(result) = last_tool else {
-        return "I stopped after reaching the tool-call limit before producing a final reply."
-            .to_string();
+fn tool_limit_fallback_reply(last_message: Option<&Message>) -> String {
+    let Some(Message::ToolResult(result)) = last_message else {
+        return TURN_LIMIT_NOTE.to_string();
     };
     let mut text = result
         .content
@@ -1951,8 +1985,7 @@ fn tool_limit_fallback_reply(messages: &[Message]) -> String {
         text = "(tool returned no text output)".to_string();
     }
     format!(
-        "I stopped after reaching the tool-call limit before the model produced a final reply. \
-         Latest tool result from `{}`{}:\n{}",
+        "{TURN_LIMIT_NOTE} Latest tool result from `{}`{}:\n{}",
         result.tool_name,
         if result.is_error { " (error)" } else { "" },
         text
@@ -2347,8 +2380,8 @@ mod tests {
     fn tool_limit_fallback_preview_truncates_on_a_char_boundary() {
         // 1999 ASCII bytes then a 3-byte char straddling the 2000-byte limit.
         let text = format!("{}€tail", "a".repeat(1999));
-        let messages = vec![user("go"), tool_result("t1", &text)];
-        let reply = tool_limit_fallback_reply(&messages);
+        let result = tool_result("t1", &text);
+        let reply = tool_limit_fallback_reply(Some(&result));
         let preview = reply.split_once(":\n").expect("preview follows header").1;
         assert_eq!(preview, format!("{}…", "a".repeat(1999)));
     }

@@ -37,6 +37,8 @@ Approve the subagent plugin calls when Ocean asks. Child mutating tools remain s
 - `model` is passed to the daemon as given; omit it to use the daemon's current model. A name the daemon cannot route fails the child turn, and the failure lists the ready catalog ids. `send` reuses the run's model, so recover with a new `spawn`.
 - `thinking_level` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) sets the child's reasoning effort and is reused by `send`; omit it for the model's default.
 - State: `$OCEAN_SUBAGENT_STATE_DIR/runs.json`, `$XDG_STATE_HOME/ocean/subagents/runs.json`, or `~/.local/state/ocean/subagents/runs.json`. Inserting a run prunes finished history to the 200 most recently finished runs; terminal updates can temporarily exceed that count until the next insertion. Active runs are never pruned.
+- Schema-1 state adoption is disabled: startup (including `--check`) refuses without changing the snapshot until the host producer fence and legacy-writer exit proof exist. A legacy process ignores a new lock, so do not manually upgrade the schema or treat these repairs as custody rollout approval.
+- Dispatch journal: accepted runs and journal acceptance share one atomic publication. Unknown acknowledgements retain capacity across restart and are never replayed. Accepted records are compacted to the current request per retained run when publishing a follow-up; unresolved holds are never compacted. Pre-registration refusals retain at most the newest 200 records independently of run retention.
 - Daemon URL: `$OCEAN_DAEMON_URL`, default `http://127.0.0.1:4780`.
 - Child default cwd: `$OCEAN_SUBAGENT_DEFAULT_CWD`, otherwise `$HOME`; callers should normally pass their workspace path.
 - The daemon launches plugins with a cleared environment (only `PATH` and the plugin directory as cwd), so the three variables above apply when the plugin is started by hand or by a host that sets them. A daemon-launched plugin uses the defaults, including the default daemon URL.
@@ -47,7 +49,23 @@ Approve the subagent plugin calls when Ocean asks. Child mutating tools remain s
 
 This is at-least-once local lifecycle metadata around daemon-owned turns. The daemon remains authoritative for execution and session state.
 
-Admission, request fencing and state writes are per plugin process. Two plugin processes sharing one state root can overwrite each other's runs, and a turn the daemon accepted whose reply was lost is not tracked. [`CUSTODY.md`](CUSTODY.md) proposes single-owner custody and durable holds for unknown dispatches; it is a proposal only and changes nothing above.
+Admission, request fencing and state writes are per plugin process. Two plugin processes sharing one state root can overwrite each other's runs, but lost acknowledgements now retain durable unresolved capacity holds. [`CUSTODY.md`](CUSTODY.md) proposes single-owner custody and durable holds for unknown dispatches; host-side quiescence and legacy-writer retirement remain unbuilt, so shared custody and schema-1 adoption are not enabled.
+
+## Worker result contract
+
+Pass `result_format: "structured_v1"` to `spawn` to opt in for that run and its follow-ups. Omit it or pass `"text"` to keep the existing `output` field and text behavior.
+
+For a structured run, `status` and `wait` return the daemon lifecycle `status` alongside `result` and `raw_output`. After daemon completion, the plugin checks the final assistant reply as one JSON object with exactly the fields in one of these variants.
+
+| Kind | Result object |
+| --- | --- |
+| Worker success | `{"version":1,"kind":"success","summary":"Verified result"}` |
+| Worker failure | `{"version":1,"kind":"failure","message":"Could not finish the task"}` |
+| Plugin validation error | `{"version":1,"kind":"validation_error","code":"invalid_schema"}` |
+
+The worker may supply success or failure. Both require a nonblank UTF-8 string of at most 4,000 bytes. Validation error codes are `missing_output`, `invalid_json`, `unsupported_version`, `invalid_schema` and `output_too_large`. The validator rejects duplicate keys, nested values, unknown fields and Markdown fences. Worker failure and validation failure leave the daemon lifecycle status at `completed`. Lost, cancelled and daemon-failed turns may have partial raw output and have a null `result`.
+
+The raw reply is an inline artifact in `runs.json` and the tool reply, with `text` and a `truncated` flag. The plugin preserves whitespace and retains at most 24,000 UTF-8 bytes, cutting at a character boundary. If the turn ends on a tool row, the artifact can contain earlier assistant text from that turn for diagnosis. The artifact follows the run's existing retention and is replaced on an accepted follow-up. If a terminal session read fails, a later poll can collect the reply. Worker results are data and supply no tool arguments, approvals or execution authority.
 
 ## Verify
 

@@ -385,6 +385,7 @@ mod tests {
             hashline: false,
             code_intelligence: true,
             artifacts: false,
+            structural_edits: false,
             command_output_minimization: false,
             mutation_sink: None,
         };
@@ -410,6 +411,7 @@ mod tests {
             hashline: false,
             code_intelligence: true,
             artifacts: false,
+            structural_edits: false,
             command_output_minimization: false,
             mutation_sink: None,
         };

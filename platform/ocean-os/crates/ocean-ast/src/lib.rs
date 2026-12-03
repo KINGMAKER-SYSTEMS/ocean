@@ -25,7 +25,9 @@
 //! languages Ocean ingests.
 
 mod lang;
+mod query;
 mod summary;
 
 pub use lang::Lang;
+pub use query::{query_targets, validate_syntax};
 pub use summary::{summarize_code, SegmentKind, Summary, SummaryOptions, SummarySegment};

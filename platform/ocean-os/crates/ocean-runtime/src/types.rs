@@ -302,6 +302,14 @@ pub trait PermissionPolicy: Send + Sync {
     }
 
     async fn check(&self, tool_name: &str, args: &Value) -> PermissionDecision;
+
+    /// Ask the operator for this exact action. Static or bypass policies must
+    /// fail closed unless they implement a real explicit decision path.
+    async fn check_explicit(&self, _tool_name: &str, _preview: &Value) -> PermissionDecision {
+        PermissionDecision::Deny {
+            reason: "this action requires explicit operator approval".into(),
+        }
+    }
 }
 
 /// Always-allow policy — useful for tests and non-interactive runs.
@@ -332,6 +340,11 @@ pub trait AgentTool: Send + Sync + Any {
     /// tools (`bash`, `write`, `edit`) return `true`.
     fn requires_permission(&self) -> bool {
         false
+    }
+    /// Supply a one-use, tool-owned preview for explicit approval. It replaces
+    /// model arguments in the permission prompt only.
+    fn explicit_permission_preview(&self, _args: &Value) -> Result<Option<Value>, String> {
+        Ok(None)
     }
     /// How this tool may be scheduled against its batch-mates. Defaults to
     /// [`Concurrency::Exclusive`] (the safe default — a tool runs alone unless it
@@ -528,7 +541,7 @@ pub struct AgentConfig {
 impl AgentConfig {
     /// Default total per-turn deadline when `turn_timeout_secs` is `None`.
     pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 300;
-    pub const DEFAULT_MAX_TURNS: u32 = 32;
+    pub const DEFAULT_MAX_TURNS: u32 = 200;
 
     pub fn new(model: Model, system_prompt: impl Into<String>) -> Self {
         Self {

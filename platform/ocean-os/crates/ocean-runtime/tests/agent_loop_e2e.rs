@@ -625,16 +625,14 @@ async fn final_round_after_tool_result_disables_tools_and_forces_reply() {
     assert_eq!(run.stop_reason, "max_turns");
     assert!(*provider.saw_empty_tools.lock().unwrap());
     assert!(!run.stopped_at_turn_limit);
-    let last_text = run
-        .messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            Message::Assistant(a) => a.content.iter().find_map(|c| c.as_text()),
-            _ => None,
-        })
-        .expect("final assistant text");
-    assert_eq!(last_text, "final answer");
+    let Some(Message::Assistant(reply)) = run.messages.last() else {
+        panic!("expected a final assistant reply");
+    };
+    let text: String = reply.content.iter().filter_map(Content::as_text).collect();
+    assert_eq!(
+        text,
+        "final answer\n\nI reached the step limit for this turn."
+    );
 }
 
 #[tokio::test]
@@ -2052,4 +2050,168 @@ async fn kimi_k3_final_synthesis_retains_history_declarations_with_tool_choice_n
     assert_eq!(dynamic_declaration_names(final_context), vec![vec!["echo"]]);
     assert_eq!(final_context.dynamic_tool_declarations[0].before_message, 3);
     assert_eq!(final_context.tool_choice, ocean_protocol::ToolChoice::None);
+}
+
+#[tokio::test]
+async fn ast_edit_uses_the_current_turn_and_exact_operator_approval() {
+    use ocean_runtime::capability::{BuiltinProvider, CapabilityRegistry, SessionContext};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    struct CodemodProvider(AtomicUsize);
+    #[async_trait]
+    impl Provider for CodemodProvider {
+        async fn stream(
+            &self,
+            _: &Model,
+            context: &Context,
+            _: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            let event = match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => done(
+                    vec![tool_call(
+                        "preview",
+                        "ast_edit",
+                        json!({
+                            "path": "example.rs",
+                            "query": "(function_item name: (identifier) @target)",
+                            "replacement": "new"
+                        }),
+                    )],
+                    StopReason::ToolUse,
+                ),
+                1 => {
+                    let Some(Message::ToolResult(preview)) = context.messages.last() else {
+                        panic!("missing preview result");
+                    };
+                    assert!(!preview.is_error);
+                    let Content::Text { text } = &preview.content[0] else {
+                        panic!("expected a text preview");
+                    };
+                    let info: Value = serde_json::from_str(text).unwrap();
+                    done(
+                        vec![tool_call(
+                            "apply",
+                            "ast_edit_apply",
+                            json!({
+                                "preview_id": info["preview_id"],
+                                "changes": "fake model-supplied approval content"
+                            }),
+                        )],
+                        StopReason::ToolUse,
+                    )
+                }
+                _ => done(vec![Content::text("finished")], StopReason::Stop),
+            };
+            Ok(Box::pin(stream::iter([Ok(event)])))
+        }
+    }
+
+    struct Operator {
+        action: &'static str,
+        path: PathBuf,
+        cancel: CancellationToken,
+        approvals: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PermissionPolicy for Operator {
+        fn should_check(&self, _: &str, _: &Value, _: bool) -> bool {
+            false
+        }
+
+        async fn check(&self, _: &str, _: &Value) -> PermissionDecision {
+            panic!("ordinary permission cannot approve a codemod");
+        }
+
+        async fn check_explicit(&self, tool_name: &str, preview: &Value) -> PermissionDecision {
+            self.approvals.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(tool_name, "ast_edit_apply");
+            assert_eq!(preview["path"], "example.rs");
+            assert_eq!(preview["replacement_count"], 1);
+            assert_eq!(preview["changes"][0]["before"], "old");
+            assert_eq!(preview["changes"][0]["after"], "new");
+            assert_eq!(std::fs::read_to_string(&self.path).unwrap(), "fn old() {}");
+            match self.action {
+                "deny" => PermissionDecision::Deny {
+                    reason: "operator rejected".into(),
+                },
+                "cancel" => {
+                    self.cancel.cancel();
+                    PermissionDecision::Allow
+                }
+                "stale" => {
+                    std::fs::write(&self.path, "fn out_of_band() {}").unwrap();
+                    PermissionDecision::Allow
+                }
+                _ => PermissionDecision::AllowSession,
+            }
+        }
+    }
+
+    for (action, expected) in [
+        ("allow", "fn new() {}"),
+        ("deny", "fn old() {}"),
+        ("cancel", "fn old() {}"),
+        ("stale", "fn out_of_band() {}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.rs");
+        std::fs::write(&path, "fn old() {}").unwrap();
+        let cancel = CancellationToken::new();
+        let operator = Arc::new(Operator {
+            action,
+            path: path.clone(),
+            cancel: cancel.clone(),
+            approvals: AtomicUsize::new(0),
+        });
+        let registry = CapabilityRegistry::new(vec![Arc::new(BuiltinProvider::new())]);
+        let ctx = SessionContext {
+            cwd: dir.path().to_owned(),
+            session_id: Some("fixture".into()),
+            artifacts: true,
+            structural_edits: true,
+            ..Default::default()
+        };
+        let query_only = registry
+            .tools_for_session(&SessionContext {
+                structural_edits: false,
+                ..ctx.clone()
+            })
+            .await;
+        assert!(query_only.iter().any(|tool| tool.name() == "ast_grep"));
+        assert!(query_only
+            .iter()
+            .all(|tool| !tool.name().starts_with("ast_edit")));
+        let tools = registry.tools_for_session(&ctx).await;
+        let mut config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "fixture")
+            .with_provider(Arc::new(CodemodProvider(AtomicUsize::new(0))))
+            .with_tools(tools)
+            .with_permission(operator.clone());
+        config.stream_options.cancel = Some(cancel);
+        let run = ocean_runtime::run_agent(&config, user("structural edit"), None).await;
+        if action == "cancel" {
+            assert!(matches!(run, Err(ocean_runtime::AgentError::Cancelled)));
+        } else {
+            let run = run.unwrap();
+            assert_no_orphan_tool_use(&run.messages);
+            let applied = run
+                .messages
+                .iter()
+                .find_map(|message| match message {
+                    Message::ToolResult(result) if result.tool_call_id == "apply" => Some(result),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(applied.is_error, action != "allow");
+            if action == "stale" {
+                assert!(
+                    matches!(&applied.content[0], Content::Text { text } if text.contains("stale structural preview"))
+                );
+            }
+        }
+        assert_eq!(operator.approvals.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected, "{action}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }
