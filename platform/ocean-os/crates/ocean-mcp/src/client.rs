@@ -311,7 +311,7 @@ impl McpClient {
 
     /// Fire a notification (no id, no response expected). Still routed through
     /// the I/O task so it can't interleave with a concurrent request's write;
-    /// awaits the write ack (HTTP acknowledges background POST submission).
+    /// awaits completion (HTTP acknowledges the bounded notification POST).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<()> {
         let note = Notification::new(method, params);
         let line = serde_json::to_string(&note)?;
@@ -350,21 +350,15 @@ fn spawn_io_task(
                         let _ = transport.close().await;
                         break;
                     };
-                    let res = transport.send_with_timeout(&out.line, out.timeout).await;
-                    match out.ack {
-                        Some(ack) => {
-                            let _ = ack.send(res);
-                        }
-                        None => {
-                            if let Err(e) = res {
-                                // A request's write failed. The line is opaque
-                                // here, so we can't map it back to a specific id;
-                                // log it and let the waiting request surface a
-                                // timeout. Rare — stdin writes fail only on a dead
-                                // child, which also closes recv and ends the task.
-                                tracing::warn!(error = %e, "MCP transport write failed");
-                            }
-                        }
+                    let res = match out.ack {
+                        Some(ack) => transport.send_with_ack(&out.line, out.timeout, ack).await,
+                        None => transport.send_with_timeout(&out.line, out.timeout).await,
+                    };
+                    if let Err(e) = res {
+                        // Returned send failures retain the existing logging path;
+                        // notification completion also carries
+                        // the error to its caller through the acknowledgement.
+                        tracing::warn!(error = %e, "MCP transport write failed");
                     }
                 }
 
