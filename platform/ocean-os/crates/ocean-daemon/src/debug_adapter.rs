@@ -1,7 +1,7 @@
 //! Execution-tier debug snapshots. Only startup profiles can name adapter
 //! executables, working directories, or targets.
 
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use axum::{
     body::to_bytes,
@@ -260,7 +260,7 @@ async fn supervise(
         biased;
         () = cancel.cancelled() => Err(Error::Canceled),
         result = timeout(SESSION_TIMEOUT, inspect(profile, client)) => result.unwrap_or(Err(Error::Timeout)),
-        _ = child.wait() => Err(Error::Ended),
+        _ = observe_adapter_exit(child) => Err(Error::Ended),
     };
     let terminate = profile.operation == Operation::Launch;
     let result = if result.is_ok() {
@@ -276,15 +276,64 @@ async fn supervise(
         let _ = client.send_disconnect(terminate, DISCONNECT_GRACE).await;
         result
     };
-    if !matches!(timeout(DISCONNECT_GRACE, child.wait()).await, Ok(Ok(_))) {
-        #[cfg(unix)]
-        if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-            // We created this process group and still own its unreaped leader.
+    let exit = timeout(DISCONNECT_GRACE, observe_adapter_exit(child)).await;
+    #[cfg(unix)]
+    if !matches!(exit, Ok(Err(_))) {
+        if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+            // SAFETY: we spawned this process group and have not reaped its
+            // leader. The numeric group ID still belongs to this session.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
+    }
+    if cfg!(unix) || !matches!(exit, Ok(Ok(()))) {
         let _ = child.kill().await;
     }
     result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn observe_adapter_exit(child: &mut Child) -> io::Result<()> {
+    let Some(pid) = child.id().and_then(|pid| libc::id_t::try_from(pid).ok()) else {
+        return Ok(());
+    };
+    loop {
+        match adapter_exited(pid) {
+            Ok(true) => return Ok(()),
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => return Err(error),
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn adapter_exited(pid: libc::id_t) -> io::Result<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: info points to writable siginfo storage. WNOWAIT lets us
+    // observe exit without releasing the PID that anchors the group.
+    let status = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: waitid succeeded. The zeroed PID indicates no exit.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+async fn observe_adapter_exit(_child: &mut Child) -> io::Result<()> {
+    // Retain the leader through cleanup even without an exit observer.
+    std::future::pending().await
+}
+
+#[cfg(not(unix))]
+async fn observe_adapter_exit(child: &mut Child) -> io::Result<()> {
+    child.wait().await.map(|_| ())
 }
 
 async fn inspect(
@@ -343,7 +392,7 @@ mod tests {
     // This adapter only exchanges fixture messages. Even attach mode never
     // opens, launches or signals a debug target.
     const ADAPTER: &str = r#"
-import json, pathlib, sys
+import fcntl, json, os, pathlib, sys, time
 
 operation, behavior = sys.argv[1:]
 inp = sys.stdin.buffer
@@ -379,6 +428,14 @@ start = read(operation)
 assert start['arguments'] == {'fixtureTarget': 'owned'}
 if behavior == 'exit':
     sys.exit(0)
+if behavior == 'exit-with-helper':
+    helper_lock = open('helper.lock', 'w')
+    fcntl.flock(helper_lock, fcntl.LOCK_EX)
+    if os.fork() == 0:
+        # Keep the group and both output pipes alive after the leader exits.
+        time.sleep(12)
+        os._exit(0)
+    os._exit(1)
 if behavior == 'stall':
     pathlib.Path('started').touch()
 else:
@@ -495,6 +552,32 @@ respond(disconnect)
             assert_eq!(output["adapter_stderr_truncated"], true);
             assert!(tmp.path().join("disconnected").exists());
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn debug_routes_kill_adapter_group_after_leader_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, app) = fixture(&tmp, "launch", "exit-with-helper");
+        let (status, body) = request(app, "launch", KEY, PROFILE).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"], "debug_adapter_ended");
+
+        let lock = std::fs::File::open(tmp.path().join("helper.lock")).unwrap();
+        // The fixture helper holds the inherited lock until it exits. Check the
+        // lock rather than a PID, which could name a zombie or be reused.
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match fs2::FileExt::try_lock_shared(&lock) {
+                    Ok(()) => break,
+                    Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("adapter helper survived teardown");
+        assert_eq!(state.debug_adapters.slot.available_permits(), 1);
     }
 
     #[tokio::test]

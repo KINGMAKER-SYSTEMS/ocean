@@ -44,17 +44,20 @@ accept only the profile name. Each call uses one stdio adapter, with one
 debug session per daemon, a five-second request deadline, a 30-second session
 deadline, and short disconnect and reap handling. A dropped caller or daemon
 shutdown cancels the session. Disconnect asks the adapter to terminate launched
-targets or detach from attached targets. Forced cleanup kills the adapter and
-on Unix its process group while the leader is still owned. Target cleanup
-outside that group depends on the adapter.
+targets or detach from attached targets. On Unix, cleanup signals the owned
+process group before reaping the adapter, even if the leader has already
+exited. Linux and macOS detect leader exit without reaping it, including when
+helpers still hold the output pipes open. Target cleanup outside that group
+depends on the adapter.
 
 The response carries the DAP stack body and three separate capped streams
 for debuggee stdout, debuggee stderr, and adapter stderr. This API is intended
 for direct operator clients. It has no Room, model-tool, or Surface relay
 integration. Verify with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon debug_adapter::tests:: -- --test-threads=1`.
-The Unix HTTP fixtures use a Python subprocess that exchanges fixture messages
-and never launches or attaches to a debug target.
+The Unix HTTP fixtures use Python to exchange fixture messages and simulate an
+adapter helper surviving leader exit. They never launch or attach to a debug
+target.
 
 ## Local Contracts
 
