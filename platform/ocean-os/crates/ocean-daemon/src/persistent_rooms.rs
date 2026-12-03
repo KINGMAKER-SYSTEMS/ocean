@@ -932,6 +932,11 @@ struct RoomTurnCapture {
         Vec<ocean_agent::agentdir::SubprocessCapability>,
     )>,
     extra_tools: Vec<String>,
+    /// Reserved names on the control that only an opaque admitted handle can
+    /// supply (`room_history` and the two `room_resources` readers). An ambient
+    /// provider can never contribute one: `apply_admitted_room_tools` strips
+    /// them first and appends them back only from the handle.
+    room_reader_tools: Vec<String>,
 }
 
 #[cfg(test)]
@@ -946,6 +951,7 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         model: control.agent_model.clone(),
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
+        room_reader_tools: control.room_reader_tool_names(),
     };
     match ROOM_TURN_CAPTURES.lock() {
         Ok(mut captures) => captures.push(capture),
@@ -15240,5 +15246,160 @@ env = { FIXTURE = "1" }
             .messages
             .iter()
             .any(|message| message.seq == older.seq && message.body == "older user fact"));
+    }
+
+    /// Issue #557, the "preserve the admitted `room_history` path" half. A
+    /// binding authorized with `context_policy = room_history` and convened
+    /// through the real [`spawn_room_agent_turn`] gets the reserved
+    /// `room_history` tool on its turn (the policy, not a grant, is what opens
+    /// it), and a message seeded BEFORE the turn is readable through the same
+    /// authorized page the tool's backend reads. An operator proving a feed
+    /// "really lands in authorized history" relies on exactly this path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_history_policy_turn_keeps_the_admitted_history_path() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::isolated_room_fixture_state(&tmp);
+        clear_turn_captures();
+        let key = RoomKey::new("history-policy-turn");
+        let total = state.turn_limiter.available_permits();
+
+        // Same fixture as `admitted_execution_fixture`, but authorized with
+        // the `room_history` context policy.
+        let agents = tmp.path().join("agents");
+        write_agent_fixture(&agents, "helper", "", None);
+        std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+        create_mention_room(&state, &key);
+        join_human(&state, &key);
+        with_rooms(&state, |store| {
+            store.add_agent_participant_with_owner(
+                &key,
+                RoomParticipant {
+                    id: "helper".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Helper".into(),
+                },
+                "human",
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        authorize_room_agent_fixture(
+            &state,
+            &key,
+            "helper",
+            ActivationPolicy::Mention,
+            ContextPolicy::RoomHistory,
+        );
+
+        // A seeded row, written as a normal human post, well before the turn.
+        let seeded = append_room_message(
+            &state,
+            &key,
+            "human",
+            RoomParticipantKind::Human,
+            RoomMessageKind::Message,
+            "SMS from +15550100101: is the invoice paid?",
+        )
+        .unwrap();
+
+        let (admission, permit) = room_agent_authority::admit_room_agent(
+            &state,
+            &key,
+            "helper",
+            "helper",
+            AdmissionTrigger::Mention,
+        )
+        .await
+        .expect("a room_history binding is admitted");
+        assert_eq!(admission.context_policy, ContextPolicy::RoomHistory);
+
+        let trigger = append_room_message(
+            &state,
+            &key,
+            "human",
+            RoomParticipantKind::Human,
+            RoomMessageKind::Message,
+            "@helper what did the text say?",
+        )
+        .unwrap();
+        let queued = spawn_room_agent_turn(
+            state.clone(),
+            admission,
+            permit,
+            RoomParticipant {
+                id: "helper".into(),
+                kind: RoomParticipantKind::Agent,
+                display_name: "Helper".into(),
+            },
+            trigger.seq,
+            None,
+            Uuid::new_v4(),
+            None,
+            None,
+        )
+        .await
+        .expect("the room_history turn queues");
+        wait_for_room_terminal(&state, queued.request_id, total).await;
+
+        // 1. The admitted reader reached the turn's control. `room_history` is
+        //    a reserved name (`apply_admitted_room_tools` strips it from every
+        //    ambient provider), so a turn whose control carries it proves the
+        //    opaque admitted handle from `spawn_room_agent_turn` was attached.
+        let capture = wait_for_turn_capture("helper").expect("the convened turn was captured");
+        assert!(
+            capture
+                .room_reader_tools
+                .iter()
+                .any(|tool| tool == "room_history"),
+            "room_history is missing from the admitted turn: {:?}",
+            capture.room_reader_tools
+        );
+
+        // 2. The seeded row is in the authorized history page this turn's
+        //    binding may read, exactly as posted.
+        let page = with_rooms(&state, |store| {
+            store.authorized_room_history_page(&key, "helper", 1, None, 25)
+        })
+        .unwrap();
+        let row = page
+            .messages
+            .iter()
+            .find(|message| message.seq == seeded.seq)
+            .expect("the seeded post is in authorized room history");
+        assert_eq!(row.body, "SMS from +15550100101: is the invoice paid?");
+        assert_eq!(row.author_kind, RoomParticipantKind::Human);
+
+        // 3. A suspended binding loses that same page: authority is checked
+        //    at read time, not only at admission.
+        with_rooms(&state, |store| {
+            store.set_room_agent_binding_status(
+                &key,
+                "helper",
+                ocean_store::SetAgentBindingStatusInput {
+                    status: ocean_store::AgentBindingStatus::Suspended,
+                    actor: "operator:fixture".into(),
+                    decision_id: "history-policy-suspend".into(),
+                    request_digest: "sha256:history-policy-suspend".into(),
+                },
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        assert!(with_rooms(&state, |store| {
+            store.authorized_room_history_page(&key, "helper", 1, None, 25)
+        })
+        .is_err());
+
+        clear_turn_captures();
+        assert_eq!(state.turn_limiter.available_permits(), total);
     }
 }

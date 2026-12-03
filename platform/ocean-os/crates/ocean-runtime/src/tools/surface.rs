@@ -144,6 +144,7 @@ impl AgentTool for SurfacePatchTool {
             details: result,
             terminate: false,
             side_effects: vec![ToolSideEffect::SurfacePatch { canvas_id, patches }],
+            ..Default::default()
         })
     }
 }
