@@ -6,6 +6,8 @@ use ocean_core::{
 };
 use std::io::{IsTerminal, Write};
 
+mod room_direct;
+
 /// How the CLI answers a daemon `PermissionRequest` when it is NOT attached to
 /// an interactive terminal (piped / CI). In a TTY the operator is prompted
 /// directly and this mode is ignored.
@@ -138,6 +140,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Cmd {
     Health,
+    /// Connect directly to an ordering daemon with a pinned mTLS identity.
+    RoomDirect(room_direct::DirectRoom),
     Prompt {
         prompt: Vec<String>,
         /// Auto-approve all tool calls daemon-side (sets the legacy `yolo` bit on
@@ -514,6 +518,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let client = reqwest::Client::new();
     match cli.cmd {
+        Cmd::RoomDirect(args) => room_direct::run(args).await?,
         Cmd::Health => {
             let res: HealthResponse = client
                 .get(format!("{}/health", cli.url))

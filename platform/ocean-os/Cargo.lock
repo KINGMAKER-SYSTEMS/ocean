@@ -3471,12 +3471,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
  "ocean-agent",
  "ocean-core",
  "reqwest 0.12.28",
+ "rustls",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
