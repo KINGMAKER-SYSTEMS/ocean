@@ -36,11 +36,13 @@ mechanisms from the MIT-licensed Oh My Pi project:
 
 Affected areas include hashline editing, LSP/code-intelligence behavior,
 structural code summaries, OAuth and provider behavior, filesystem walking and
-search, command-output minimization, runtime retry/tool scheduling, and
-selected TUI history, diff, and Markdown interaction patterns. Narrow donor
-paths and exclusions are recorded in source headers and crate-local notices
-where available, especially under `ocean-minimizer`, `ocean-walker`, and
-`ocean-search`.
+search, command-output minimization, runtime retry/tool scheduling, selected
+TUI history, diff, and Markdown interaction patterns, and the shared-session
+authority model (view/control links, host-only session mutation, guest command
+scoping) adapted from `packages/wire` into `ocean-agent-sdk::shared_session`.
+Narrow donor paths and exclusions are recorded in source headers and
+crate-local notices where available, especially under `ocean-minimizer`,
+`ocean-walker`, and `ocean-search`.
 
 ## inertia-tui
 

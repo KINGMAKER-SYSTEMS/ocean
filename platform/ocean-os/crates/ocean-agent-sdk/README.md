@@ -86,6 +86,7 @@ legacy event rail and uses `ocean-core` types, **not** the types in this crate.
 | [`AgentSessionId`], [`AgentTurnId`], [`ToolCallId`] | UUID newtypes that thread through every payload. |
 | [`AgentTurnStatus`] | `queued` / `running` / `completed` / `failed` / `cancelled`. |
 | [`extension_lifecycle`] | Strict, metadata-only `ocean.extension.service` v1 handshake/control/event DTOs plus bounded NDJSON encode/decode. It owns no transport or execution. |
+| [`shared_session`] | Shared-session authority (OMP MP01): `view`/`control` grants, a disclosure policy, the three-command `GuestCommand` allowlist, and `Authority::evaluate`, the host-side gate every `GuestFrame` passes before it can reach a session. It owns no transport, relay or route. |
 
 It re-exports [`ThinkingLevel`] from `ocean-protocol` so you can set
 `AgentTurnRequest::thinking_level` without depending on the protocol crate
@@ -239,6 +240,13 @@ can't answer.
 ## Crate facts
 
 - **Name / version:** `ocean-agent-sdk` `0.1.0`.
+- **Shared sessions:** a guest holds a grant, never a session. `view` renders what
+  the disclosure policy allows and sends nothing; `control` may additionally send
+  `prompt`, `steer` and `cancel`, bounded by the policy's `allowed_commands` and
+  fenced to the exact live turn. No guest frame can carry a session id, a tool
+  approval or a model change, and a frame that does not decode is refused
+  `malformed`. The evaluator is pure; the daemon route that calls it is separate
+  work. Contracts: `../docs/specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`.
 - **Depends on** `ocean-protocol` (for the re-exported `ThinkingLevel`),
   `serde` / `serde_json`, `semver`, `chrono`, `uuid`. It has **no** HTTP client and **no**
   runtime dependency — it is pure data types. Native-extension lifecycle wire
@@ -258,5 +266,6 @@ can't answer.
 [`ToolCallId`]: src/lib.rs
 [`AgentTurnStatus`]: src/lib.rs
 [`extension_lifecycle`]: src/extension_lifecycle.rs
+[`shared_session`]: src/shared_session.rs
 [`ThinkingLevel`]: https://docs.rs/ocean-protocol
 [`ocean_core::PermissionDecisionRequest`]: ../ocean-core/src/lib.rs
