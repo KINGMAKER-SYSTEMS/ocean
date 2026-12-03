@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{instrument, Instrument};
 
+use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
@@ -47,20 +48,22 @@ impl ProviderOverrides {
     /// loop sent before M2.
     fn provider_messages(&self, messages: &[Message], kept: &[usize]) -> Vec<Message> {
         kept.iter()
-            .map(|&ordinal| {
-                let message = &messages[ordinal];
-                match (message, self.by_ordinal.get(&ordinal)) {
-                    (Message::ToolResult(result), Some((expected_id, projection)))
-                        if result.tool_call_id == *expected_id =>
-                    {
-                        let mut projected = result.clone();
-                        projected.content = cap_tool_content(projection.content.clone());
-                        Message::ToolResult(projected)
-                    }
-                    _ => message.clone(),
-                }
-            })
+            .map(|&ordinal| self.provider_message(messages, ordinal))
             .collect()
+    }
+
+    fn provider_message(&self, messages: &[Message], ordinal: usize) -> Message {
+        let message = &messages[ordinal];
+        match (message, self.by_ordinal.get(&ordinal)) {
+            (Message::ToolResult(result), Some((expected_id, projection)))
+                if result.tool_call_id == *expected_id =>
+            {
+                let mut projected = result.clone();
+                projected.content = cap_tool_content(projection.content.clone());
+                Message::ToolResult(projected)
+            }
+            _ => message.clone(),
+        }
     }
 }
 
@@ -517,6 +520,11 @@ pub async fn run_agent_with_history(
         .map(|t| crate::types::tool_def(t.as_ref()))
         .collect();
     let reserved_search_collision = tool_index.contains_key(DYNAMIC_SEARCH_TOOL);
+    let checkpoint_tools = config.checkpoint_tools
+        && !tool_index.contains_key(CHECKPOINT)
+        && !tool_index.contains_key(REWIND);
+    let mut open_checkpoint = OpenCheckpoint::default();
+    let mut context_history = config.context_history.clone();
     if config.model.supports_dynamic_tools() && reserved_search_collision {
         return Err(AgentError::Other(format!(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"
@@ -539,7 +547,10 @@ pub async fn run_agent_with_history(
         );
     let discovery = kimi_declarations || top_level_discovery;
     let mut loaded_state = if kimi_declarations {
-        reconstruct_loaded_dynamic_tools(&messages, &tool_defs)
+        let projected = context_history
+            .has_projection()
+            .then(|| context_history.project(&messages));
+        reconstruct_loaded_dynamic_tools(projected.as_deref().unwrap_or(&messages), &tool_defs)
     } else {
         LoadedDynamicTools::default()
     };
@@ -587,7 +598,7 @@ pub async fn run_agent_with_history(
         // a pre-stream failover re-runs this loop from the original history,
         // so a message drained into the failed attempt would be lost.
         if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
-            emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages);
+            emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
         }
 
         turn += 1;
@@ -636,7 +647,7 @@ pub async fn run_agent_with_history(
         } else {
             config.system_prompt.clone()
         };
-        let round_tools = if final_answer_round {
+        let mut round_tools = if final_answer_round {
             Vec::new()
         } else if kimi_declarations {
             vec![search_tool_def()]
@@ -658,32 +669,48 @@ pub async fn run_agent_with_history(
         } else {
             tool_defs.clone()
         };
+        if checkpoint_tools && !final_answer_round {
+            round_tools.extend(context_checkpoint::definitions());
+        }
+        let projected = context_history.has_projection().then(|| {
+            context_history.project_with(&messages, |index| {
+                provider_overrides.provider_message(&messages, index)
+            })
+        });
+        let provider_history = projected
+            .as_ref()
+            .map_or(messages.as_slice(), |history| history.messages.as_slice());
         let mut kept = trim_indices_to_context_window(
-            &messages,
+            provider_history,
             &system_prompt,
             config.model.context_window,
             config.model.max_tokens,
         );
-        if config.model.provider == "glm"
-            && !kept
-                .iter()
-                .any(|&index| matches!(&messages[index], Message::User { .. }))
-        {
+        if config.model.provider == "glm" {
             // Preserve the most recent real user instruction when a long tool
             // loop outlasts it. Large inputs fall back to the wire continuation
             // so a whole old prompt cannot expand the trimmed suffix arbitrarily.
-            if let Some(index) = messages
-                .iter()
-                .rposition(|message| matches!(message, Message::User { .. }))
-            {
-                if estimate_tokens_json(&messages[index])
-                    <= (config.model.context_window as usize / 20)
-                {
-                    kept.insert(0, index);
-                }
+            let latest_operator_input = match &projected {
+                Some(history) => history.latest_operator_input,
+                None => provider_history
+                    .iter()
+                    .rposition(|message| matches!(message, Message::User { .. })),
+            };
+            if let Some(index) = latest_operator_input.filter(|index| {
+                !kept.contains(index)
+                    && estimate_tokens_json(&provider_history[*index])
+                        <= config.model.context_window as usize / 20
+            }) {
+                kept.insert(0, index);
             }
         }
-        let trimmed_messages = provider_overrides.provider_messages(&messages, &kept);
+        let trimmed_messages = match &projected {
+            Some(_) => kept
+                .iter()
+                .map(|&index| provider_history[index].clone())
+                .collect(),
+            None => provider_overrides.provider_messages(&messages, &kept),
+        };
         let dynamic_tool_declarations = if kimi_declarations {
             dynamic_declarations_for_messages(&trimmed_messages, &loaded_state, &tool_defs)
         } else {
@@ -1071,7 +1098,7 @@ pub async fn run_agent_with_history(
                     session_id: sid.clone(),
                 },
             );
-            emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages);
+            emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
             // The model is done, unless the operator steered while this round
             // ran: then run one more round so the message is answered rather
             // than dropped (delivered at the top of the loop).
@@ -1106,6 +1133,7 @@ pub async fn run_agent_with_history(
         // paired with a `ToolExecutionEnd`.
 
         // Phase 1 — permission gate, in order.
+        let singleton = tool_calls.len() == 1;
         let mut gated: Vec<Gated> = Vec::with_capacity(tool_calls.len());
         for (id, name, args) in tool_calls {
             if discovery && !offered_this_round.contains(&name) {
@@ -1140,15 +1168,27 @@ pub async fn run_agent_with_history(
                 });
                 continue;
             }
+            let context_tool = checkpoint_tools && matches!(name.as_str(), CHECKPOINT | REWIND);
+            if context_tool && !singleton {
+                gated.push(Gated::ReadyResult {
+                    id,
+                    name,
+                    content: "checkpoint and rewind must each be the only tool call in their batch"
+                        .into(),
+                    is_error: true,
+                });
+                continue;
+            }
             let tool_obj = tool_index.get(&name).cloned();
-            let needs_perm = tool_obj
-                .as_ref()
-                .map(|tool| {
-                    config
-                        .permission
-                        .should_check(&name, &args, tool.requires_permission())
-                })
-                .unwrap_or(false)
+            let needs_perm = (context_tool || tool_obj.is_some())
+                && config.permission.should_check(
+                    &name,
+                    &args,
+                    context_tool
+                        || tool_obj
+                            .as_ref()
+                            .is_some_and(|tool| tool.requires_permission()),
+                )
                 && !session_allowed.contains(&name);
             if needs_perm {
                 match config.permission.check(&name, &args).await {
@@ -1186,6 +1226,7 @@ pub async fn run_agent_with_history(
         // Phase 2 — execute in original order, fanning out consecutive Shared
         // runs into one concurrent segment each.
         let mut any_terminate = false;
+        let mut context_change = None;
         let mut i = 0usize;
         while i < gated.len() {
             // Ready slots never execute. Permission denials and synthetic
@@ -1216,6 +1257,40 @@ pub async fn run_agent_with_history(
                         is_error: *is_error,
                         timestamp: ocean_protocol::now_ms(),
                     }));
+                    i += 1;
+                    continue;
+                }
+                Gated::Run { id, name, args, .. }
+                    if checkpoint_tools
+                        && matches!(name.as_str(), CHECKPOINT | REWIND)
+                        && !is_cancelled(config) =>
+                {
+                    emit(
+                        &events,
+                        AgentEvent::ToolExecutionStart {
+                            session_id: sid.clone(),
+                            tool_call_id: id.clone(),
+                            tool_name: name.clone(),
+                            args: args.clone(),
+                        },
+                    );
+                    let (text, is_error) = match open_checkpoint.execute(name, args, &messages) {
+                        Ok((text, change)) => {
+                            context_change = Some(change);
+                            (text, false)
+                        }
+                        Err(error) => (error.into(), true),
+                    };
+                    let outcome = Outcome {
+                        content: vec![Content::text(text)],
+                        is_error,
+                        terminate: false,
+                        side_effects: Vec::new(),
+                        details: Value::Null,
+                        projection: None,
+                    };
+                    emit_outcome_events(&events, &sid, id, name, &outcome);
+                    finalize_outcome(&mut messages, &mut provider_overrides, id, name, outcome);
                     i += 1;
                     continue;
                 }
@@ -1382,7 +1457,7 @@ pub async fn run_agent_with_history(
                         session_id: sid.clone(),
                     },
                 );
-                emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages);
+                emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
                 return Err(AgentError::Cancelled);
             }
         }
@@ -1392,7 +1467,16 @@ pub async fn run_agent_with_history(
                 session_id: sid.clone(),
             },
         );
-        emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages);
+        if let Some(ContextChange::Rewound(rewind)) = &context_change {
+            context_history.record_rewind(rewind.clone());
+        }
+        emit_turn_checkpoint(
+            &events,
+            &sid,
+            &messages,
+            &mut checkpointed_messages,
+            context_change,
+        );
         // A terminating tool ends the turn, unless the operator steered while
         // it ran: their message supersedes the stop.
         if any_terminate && !steering_waiting(config) {
@@ -1436,7 +1520,7 @@ pub async fn run_agent_with_history(
             error_message: None,
             timestamp: ocean_protocol::now_ms(),
         }));
-        emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages);
+        emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
     }
 
     emit(
@@ -2053,6 +2137,7 @@ fn emit_turn_checkpoint(
     session_id: &Option<String>,
     messages: &[Message],
     checkpointed_messages: &mut usize,
+    context_change: Option<ContextChange>,
 ) {
     if *checkpointed_messages >= messages.len() {
         return;
@@ -2064,6 +2149,7 @@ fn emit_turn_checkpoint(
         AgentEvent::TurnCheckpoint {
             session_id: session_id.clone(),
             messages: delta,
+            context_change,
         },
     );
 }
