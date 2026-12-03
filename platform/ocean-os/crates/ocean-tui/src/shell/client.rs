@@ -20,8 +20,8 @@ use ocean_agent_sdk::{
 };
 use ocean_core::{
     CompactResponse, EventEnvelope, HealthResponse, PermissionDecision, PermissionDecisionRequest,
-    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, RequestId,
-    SessionSyncResponse,
+    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
+    PermissionsResponse, RequestId, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -489,35 +489,86 @@ impl DaemonClient {
     /// decisions ride here, not on the agent stream), forwarding each decoded
     /// `EventEnvelope` onto the action channel. Fire-and-forget task.
     pub fn spawn_global_event_stream(&self, actions: mpsc::UnboundedSender<Action>) {
-        let http = self.http.clone();
-        let url = format!("{}/v1/events", self.base);
+        let client = self.clone();
         tokio::spawn(async move {
-            loop {
-                let req = http
-                    .get(&url)
-                    .timeout(std::time::Duration::from_secs(60 * 60 * 24 * 365));
+            let mut last_event_id = None;
+            let mut reconnecting = false;
+            while !actions.is_closed() {
+                let req = client.global_event_request(last_event_id.as_deref());
                 let resp = match req.send().await.and_then(|r| r.error_for_status()) {
                     Ok(r) => r,
                     Err(_) => {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        reconnecting = true;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                         continue; // self-heal: permissions must keep flowing
                     }
                 };
+                if reconnecting {
+                    // Subscribe first so live events crossing the snapshot seam
+                    // are queued for delivery after the snapshot.
+                    client.reconcile_permissions(&actions).await;
+                }
+                reconnecting = true;
                 let mut stream = resp.bytes_stream();
                 let mut buf = Vec::new();
-                while let Some(chunk) = stream.next().await {
+                loop {
+                    let chunk = tokio::select! {
+                        _ = actions.closed() => return,
+                        chunk = stream.next() => chunk,
+                    };
+                    let Some(chunk) = chunk else { break };
                     let Ok(bytes) = chunk else { break };
                     buf.extend_from_slice(&bytes);
                     while let Some(frame) = take_sse_frame(&mut buf) {
-                        if let Some(env) = parse_sse_data::<EventEnvelope>(&frame) {
-                            let _ = actions.send(Action::OceanEvent(Box::new(env)));
+                        match parse_global_event_frame(&frame, &mut last_event_id) {
+                            GlobalEventFrame::Event(env) => {
+                                if actions.send(Action::OceanEvent(env)).is_err() {
+                                    return;
+                                }
+                            }
+                            GlobalEventFrame::Lagged => {
+                                client.reconcile_permissions(&actions).await
+                            }
+                            GlobalEventFrame::Ignore => {}
                         }
                     }
                 }
                 // Dropped: brief backoff, then resubscribe.
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
+    }
+
+    fn global_event_request(&self, last_event_id: Option<&str>) -> reqwest::RequestBuilder {
+        let req = self
+            .http
+            .get(format!("{}/v1/events", self.base))
+            .timeout(Duration::from_secs(60 * 60 * 24 * 365));
+        match last_event_id {
+            Some(id) => req.header("Last-Event-ID", id),
+            None => req,
+        }
+    }
+
+    async fn reconcile_permissions(&self, actions: &mpsc::UnboundedSender<Action>) {
+        let result = async {
+            self.http
+                .get(format!("{}/v1/permissions", self.base))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<PermissionsResponse>()
+                .await
+        }
+        .await;
+        match result {
+            Ok(response) if response.ok => {
+                let _ = actions.send(Action::PendingPermissions(response.permissions));
+            }
+            Ok(_) => tracing::warn!("daemon rejected pending permission reconciliation"),
+            Err(error) => tracing::warn!(%error, "pending permission reconciliation failed"),
+        }
     }
 
     /// Reload a synchronized, identity-checked session baseline. This is the
@@ -1412,6 +1463,26 @@ fn parse_sse_event(frame: &str) -> Option<&str> {
     })
 }
 
+enum GlobalEventFrame {
+    Event(Box<EventEnvelope>),
+    Lagged,
+    Ignore,
+}
+
+fn parse_global_event_frame(frame: &str, last_event_id: &mut Option<String>) -> GlobalEventFrame {
+    if let Some(id) = parse_sse_id(frame) {
+        *last_event_id = Some(id);
+    }
+    if let Some(env) = parse_sse_data(frame) {
+        GlobalEventFrame::Event(Box::new(env))
+    } else if parse_sse_event(frame) == Some("error") {
+        // The daemon's transport error has no envelope and leaves SSE open.
+        GlobalEventFrame::Lagged
+    } else {
+        GlobalEventFrame::Ignore
+    }
+}
+
 enum ObservatoryFrame {
     KeepAlive,
     Event(Box<ObservatoryEventEnvelope>),
@@ -1470,6 +1541,67 @@ fn parse_sse_frame(frame: &str) -> Option<AgentTurnEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_permission_stream_resumes_from_last_frame_id() {
+        let client = DaemonClient::new("http://127.0.0.1:4780").expect("client");
+        let initial = client
+            .global_event_request(None)
+            .build()
+            .expect("initial request");
+        assert!(!initial.headers().contains_key("last-event-id"));
+
+        let mut last_event_id = None;
+        let id = uuid::Uuid::from_u128(308);
+        // An id-only frame still advances the SSE cursor.
+        assert!(matches!(
+            parse_global_event_frame(&format!("id: {id}"), &mut last_event_id),
+            GlobalEventFrame::Ignore
+        ));
+        assert!(matches!(
+            parse_global_event_frame(": keep-alive", &mut last_event_id),
+            GlobalEventFrame::Ignore
+        ));
+        let reconnect = client
+            .global_event_request(last_event_id.as_deref())
+            .build()
+            .expect("reconnect request");
+        assert_eq!(
+            reconnect.headers()["last-event-id"].to_str().unwrap(),
+            id.to_string()
+        );
+    }
+
+    #[test]
+    fn global_permission_stream_distinguishes_lag_from_request_error() {
+        let envelope = EventEnvelope::new(ocean_core::OceanEvent::Error {
+            message: "request failed: accès refusé".into(),
+        });
+        let data = serde_json::to_string(&envelope).unwrap();
+        let frames = format!(
+            "id: {}\nevent: error\ndata: {data}\n\nevent: error\ndata: {{\"type\":\"error\",\"message\":\"event stream lagged by 1 events\"}}\n\n",
+            envelope.id
+        );
+        // A network chunk may end inside a UTF-8 character in the envelope.
+        let (first, second) = frames.as_bytes().split_at(frames.find('è').unwrap() + 1);
+        let mut buf = first.to_vec();
+        assert!(take_sse_frame(&mut buf).is_none());
+        buf.extend_from_slice(second);
+
+        let mut last_event_id = None;
+        let event_frame = take_sse_frame(&mut buf).expect("complete request error");
+        assert!(matches!(
+            parse_global_event_frame(&event_frame, &mut last_event_id),
+            GlobalEventFrame::Event(event) if *event == envelope
+        ));
+        let lag_frame = take_sse_frame(&mut buf).expect("complete lag notice");
+        assert!(matches!(
+            parse_global_event_frame(&lag_frame, &mut last_event_id),
+            GlobalEventFrame::Lagged
+        ));
+        assert_eq!(last_event_id, Some(envelope.id.to_string()));
+        assert!(buf.is_empty());
+    }
 
     #[test]
     fn only_pre_execution_4xx_statuses_are_rejections() {
