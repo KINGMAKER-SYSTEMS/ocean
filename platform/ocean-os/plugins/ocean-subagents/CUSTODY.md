@@ -9,6 +9,22 @@ prerequisite (generic plugin quiescence and retirement of the old launch path,
 below) that is outside this plugin and not yet built. Reviewing or publishing
 this draft does not discharge it.
 
+## WK03 review-repair status
+
+The candidate plugin now writes schema-2 dispatch holds, publishes an accepted
+run and its journal acceptance atomically (for spawn and follow-up), and caps
+settled refusal records independently at 200. Accepted journal records are
+compacted to the current request per retained run on publication, bounding repeated
+follow-ups without deleting unresolved evidence. Unknown attempts remain held and
+are not replayed. These changes do not establish lifetime custody or discharge
+the host prerequisite below. Schema-1 loading, including `--check`, refuses
+without modifying state: adoption remains disabled until a producer fence and
+actual legacy-writer exit proof are available. Older writers do not cooperate
+with the proposed lock; manually changing the version is not a supported upgrade.
+No exactly-once or safe shared-writer claim is made by these repairs.
+
+The following proposal's current-facts baseline describes pre-WK03 `main`.
+
 ## Current facts and retained contracts
 
 `JsonStore` loads `runs.json` once at startup and every later write replaces

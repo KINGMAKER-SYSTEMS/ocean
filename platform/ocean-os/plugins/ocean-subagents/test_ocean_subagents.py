@@ -494,6 +494,141 @@ class OceanSubagentTests(unittest.TestCase):
         live = [(tool["name"], tool["description"], tool["inputSchema"]) for tool in module.TOOLS]
         self.assertEqual(declared, live)
 
+    def test_spawn_returns_the_local_run_id_not_a_daemon_ack_field(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            manager = self.manager(root, daemon)
+            run = manager.spawn({"task": "identify this child", "cwd": root})
+            dispatch = manager.store.dispatches()[0]
+            self.assertEqual(run["run_id"], dispatch["run_id"])
+            self.assertEqual(run["turn_id"], dispatch["request_id"])
+            self.assertEqual(run["session_id"], daemon.requests[run["turn_id"]]["session_id"])
+            self.assertEqual(manager.store.get(run["run_id"])["request_id"], run["turn_id"])
+            self.assertEqual(len(daemon.payloads), 1)
+
+    def test_legacy_adoption_refuses_before_daemon_io_or_state_write(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            state = Path(root) / "state"
+            state.mkdir()
+            path = state / "runs.json"
+            original = json.dumps({"schema_version": 1, "runs": {}})
+            path.write_text(original)
+            with self.assertRaisesRegex(module.PluginError, "host quiescence"):
+                self.manager(root, daemon)
+            with mock.patch.dict(os.environ, {"OCEAN_SUBAGENT_STATE_DIR": str(state)}):
+                with self.assertRaisesRegex(module.PluginError, "host quiescence"):
+                    module.build_manager()
+                with self.assertRaisesRegex(module.PluginError, "host quiescence"):
+                    module.main(["--check"])
+            self.assertEqual(path.read_text(), original)
+            self.assertEqual(daemon.payloads, [])
+
+    def test_unknown_dispatch_hold_survives_reload(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            manager = self.manager(root, daemon)
+            daemon.turn_reply = (202, b"lost acknowledgement")
+            with self.assertRaises(module.PluginError):
+                manager.spawn({"task": "unknown outcome", "cwd": root})
+            dispatches = manager.store.dispatches()
+            self.assertEqual(dispatches[0]["phase"], "unresolved")
+            restarted = self.manager(root, daemon)
+            self.assertEqual(restarted.store.dispatches(), dispatches)
+            with mock.patch.object(module, "MAX_ACTIVE", 1):
+                with self.assertRaises(module.PluginError):
+                    restarted.spawn({"task": "must not replace unknown work", "cwd": root})
+            self.assertEqual(len(daemon.payloads), 1)
+
+    def test_accepted_publication_is_atomic_across_restart(self):
+        for follow_up in (False, True):
+            with self.subTest(follow_up=follow_up), tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+                manager = self.manager(root, daemon)
+                prior = None
+                if follow_up:
+                    prior = manager.spawn({"task": "predecessor", "cwd": root})
+                    daemon.complete(prior["turn_id"], "done")
+                    manager.refresh(prior["run_id"])
+                write = manager.store._write_locked
+
+                def die_after_publication():
+                    write()
+                    if any(run["status"] == "running" for run in manager.store.all()):
+                        raise SystemExit("simulated death after durable publication")
+
+                with mock.patch.object(manager.store, "_write_locked", side_effect=die_after_publication):
+                    with self.assertRaises(SystemExit):
+                        if follow_up:
+                            manager.send({"run_id": prior["run_id"], "message": "next"})
+                        else:
+                            manager.spawn({"task": "new", "cwd": root})
+                restarted = self.manager(root, daemon)
+                run = restarted.store.all()[0]
+                dispatch = next(item for item in restarted.store.dispatches()
+                                if item["request_id"] == run["request_id"])
+                self.assertEqual(dispatch["phase"], "accepted")
+                self.assertFalse(any(item["phase"] in module.UNRESOLVED_PHASES
+                                     for item in restarted.store.dispatches()))
+                daemon.complete(run["request_id"], "done")
+                restarted.refresh(run["run_id"])
+                with mock.patch.object(module, "MAX_ACTIVE", 1):
+                    restarted.spawn({"task": "capacity released", "cwd": root})
+
+    def test_follow_ups_compact_accepted_dispatches_and_preserve_holds(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            manager = self.manager(root, daemon)
+            run = manager.spawn({"task": "first", "cwd": root})
+            holds = [
+                {"dispatch_id": phase, "run_id": phase, "phase": phase}
+                for phase in sorted(module.UNRESOLVED_PHASES)
+            ]
+            for hold in holds:
+                manager.store.record_dispatch(hold)
+            refusal = {"dispatch_id": "refused", "run_id": "refused", "phase": "refused"}
+            manager.store.record_dispatch(refusal)
+            for number in range(10):
+                daemon.complete(run["turn_id"], "done")
+                manager.refresh(run["run_id"])
+                run = manager.send({"run_id": run["run_id"], "message": f"next {number}"})
+                accepted = manager.store.dispatches("accepted")
+                self.assertEqual(len(accepted), 1)
+                self.assertEqual(accepted[0]["request_id"], run["turn_id"])
+                self.assertEqual(len(manager.store.all()), 1)
+            restarted = self.manager(root, daemon)
+            self.assertCountEqual(restarted.store.dispatches(), manager.store.dispatches())
+            self.assertEqual(len(restarted.store.dispatches()), 2 + len(holds))
+            self.assertEqual(restarted.store.dispatches("refused"), [refusal])
+            for hold in holds:
+                self.assertEqual(restarted.store.dispatches(hold["phase"]), [hold])
+            self.assertEqual(len(daemon.payloads), 11)
+
+    def test_refusal_retention_is_bounded_without_run_insertions(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            manager = self.manager(root, daemon)
+            manager.store.record_dispatch({
+                "dispatch_id": "unknown", "run_id": "unknown", "phase": "unresolved"
+            })
+            daemon.turn_reply = (400, {"ok": False, "error": "refused"})
+            with mock.patch.object(module, "MAX_RETAINED_REFUSALS", 3):
+                for _ in range(10):
+                    with self.assertRaises(module.DispatchRefused):
+                        manager.spawn({"task": "refused", "cwd": root})
+            restarted = self.manager(root, daemon)
+            self.assertEqual(restarted.store.all(), [])
+            self.assertEqual(len(restarted.store.dispatches("refused")), 3)
+            self.assertEqual(len(restarted.store.dispatches("unresolved")), 1)
+
+    def test_spawn_enforces_timeout_without_a_lifecycle_read(self):
+        with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
+            manager = self.manager(root, daemon)
+            # Accelerate only the ceiling, leaving the real watchdog and
+            # daemon cancellation path intact; no parent refresh/list occurs.
+            with mock.patch.object(module, "validate_timeout", return_value=0.05):
+                run = manager.spawn({"task": "bounded child", "cwd": root})
+            self.assertTrue(wait_until(
+                lambda: manager.store.get(run["run_id"])["status"] == "cancelling"
+            ))
+            self.assertEqual(daemon.cancel_calls, [run["turn_id"]])
+            self.assertIn("elapsed-time ceiling", manager.store.get(run["run_id"])["error"])
+            self.assertTrue(wait_until(lambda: not manager.watchdogs))
+
     def test_spawn_is_real_child_turn_and_completion_returns_output(self):
         with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
             manager = self.manager(root, daemon)
@@ -539,6 +674,10 @@ class OceanSubagentTests(unittest.TestCase):
                 manager.invoke("spawn", dict(args, result_format="structured_v2"))
             client.start_turn.assert_not_called()
             run = manager.invoke("spawn", args)
+            self.assertEqual(manager.store.get(run["run_id"])["result_format"], "structured_v1")
+            accepted = manager.store.dispatches("accepted")
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(accepted[0]["request_id"], "first")
             prompt = client.start_turn.call_args.args[0]
             self.assertIn('"kind": "success"', prompt)
             self.assertIn("normal permission gates", prompt)
@@ -571,6 +710,13 @@ class OceanSubagentTests(unittest.TestCase):
             self.assertIsNone(followed["result"])
             self.assertIsNone(followed["raw_output"])
             self.assertEqual(followed["session_id"], run["session_id"])
+            persisted = module.JsonStore(state).get(run["run_id"])
+            self.assertEqual(persisted["result_format"], "structured_v1")
+            self.assertIsNone(persisted["result"])
+            self.assertIsNone(persisted["raw_output"])
+            accepted = reloaded.store.dispatches("accepted")
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(accepted[0]["request_id"], "second")
             follow_up_prompt = client.start_turn.call_args.args[0]
             self.assertIn('"kind": "failure"', follow_up_prompt)
             failure = {"version": 1, "kind": "failure", "message": "fixture unavailable"}
@@ -1515,12 +1661,14 @@ class OceanSubagentTests(unittest.TestCase):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:
                 manager = self.manager(root, daemon)
                 completed = self.completed_run(manager, root, daemon)
-                encoded = manager.store.path.read_bytes()
                 daemon.turn_reply = (202, reply)
                 with mock.patch.object(manager, "_start_watchdog") as watchdog:
                     with self.assertRaises(module.PluginError):
                         manager.send({"run_id": completed["run_id"], "message": "one explicit attempt"})
-                self.assertEqual(manager.store.path.read_bytes(), encoded)
+                # Run publication is unchanged, but the unknown attempt must
+                # now be durable even for a follow-up.
+                self.assertEqual(manager.store.get(completed["run_id"]), completed)
+                self.assertEqual(len(manager.store.dispatches("unresolved")), 1)
                 self.assertEqual(len(daemon.payloads), 2)
                 watchdog.assert_not_called()
                 daemon.turn_reply = None
@@ -1529,6 +1677,10 @@ class OceanSubagentTests(unittest.TestCase):
                 manager.list_runs({})
                 self.assertEqual(len(daemon.payloads), 2)
                 self.assertEqual(manager.store.get(completed["run_id"]), completed)
+                restarted = self.manager(root, daemon)
+                with self.assertRaisesRegex(module.PluginError, "held as unknown"):
+                    restarted.send({"run_id": completed["run_id"], "message": "no replay"})
+                self.assertEqual(len(daemon.payloads), 2)
 
     def overdue_run(self, root, request_id, session_id):
         state = Path(root) / "state"
@@ -1556,7 +1708,7 @@ class OceanSubagentTests(unittest.TestCase):
             "turns": [],
         }
         (state / "runs.json").write_text(
-            json.dumps({"schema_version": module.SCHEMA_VERSION, "runs": {run_id: run}})
+            json.dumps({"schema_version": module.SCHEMA_VERSION, "runs": {run_id: run}, "dispatches": {}})
         )
         return run_id
 

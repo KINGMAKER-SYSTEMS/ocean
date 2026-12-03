@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use ocean_runtime::capability::{CapabilityProvider, ProviderHealth, SessionContext, SharedTool};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
@@ -18,9 +19,12 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use tokio::time::Duration;
 
-use crate::client::{McpClient, McpToolDef};
+use crate::client::{McpClient, McpToolDef, McpUnavailable};
 use crate::config::{McpServerConfig, McpTransportKind};
 use crate::transport::{HttpTransport, StdioTransport};
+
+mod brave_search;
+pub use brave_search::{BraveSearchError, BraveSearchHit};
 
 /// Separator between the server name and the remote tool name in the namespaced
 /// id exposed to the agent. Double underscore matches the convention used by
@@ -31,7 +35,7 @@ const NS: &str = "__";
 /// atomically when the server announces `tools/list_changed`. Readers clone the
 /// inner `Arc` under a short read lock; the watcher swaps the whole `Arc` under
 /// a write lock — so an in-flight `tools()` call never observes a partial list.
-type ToolCache = Arc<RwLock<Arc<Vec<SharedTool>>>>;
+type ToolCache = Arc<RwLock<Arc<Vec<Arc<McpTool>>>>>;
 
 /// A provider backed by a single MCP server.
 pub struct McpProvider {
@@ -42,6 +46,7 @@ pub struct McpProvider {
     /// nothing).
     tools: ToolCache,
     health: ProviderHealth,
+    search_connection_error: BraveSearchError,
 }
 
 impl McpProvider {
@@ -58,11 +63,36 @@ impl McpProvider {
     where
         F: FnMut(&str) -> Option<String>,
     {
+        Self::connect_with_redirects(cfg, env_lookup, connect_timeout, true).await
+    }
+
+    /// Connect a configured search recipient without forwarding HTTP requests
+    /// to redirect destinations outside that configuration.
+    pub async fn connect_for_web_search<F>(
+        cfg: &McpServerConfig,
+        env_lookup: F,
+        connect_timeout: Duration,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        Self::connect_with_redirects(cfg, env_lookup, connect_timeout, false).await
+    }
+
+    async fn connect_with_redirects<F>(
+        cfg: &McpServerConfig,
+        env_lookup: F,
+        connect_timeout: Duration,
+        allow_redirects: bool,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
         let id = format!("mcp:{}", cfg.name);
 
         if !cfg.enabled {
             tracing::info!(server = %cfg.name, "MCP server disabled; skipping");
-            return Ok(Self::empty(id, ProviderHealth::Unavailable));
+            return Ok(Self::empty(id, BraveSearchError::Rejected));
         }
 
         if cfg.transport == McpTransportKind::Http {
@@ -72,18 +102,19 @@ impl McpProvider {
             // handshake + discovery the stdio path does — so an HTTP MCP server
             // actually contributes its tools instead of silently yielding none.
             let endpoint = cfg.command.clone().unwrap_or_default();
-            let transport = match HttpTransport::connect(&endpoint).await {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::error!(
-                        server = %cfg.name,
-                        endpoint = %endpoint,
-                        error = %e,
-                        "MCP HTTP endpoint is invalid; contributing no tools"
-                    );
-                    return Ok(Self::empty(id, ProviderHealth::Unavailable));
-                }
-            };
+            let transport =
+                match HttpTransport::connect_with_redirects(&endpoint, allow_redirects).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::error!(
+                            server = %cfg.name,
+                            endpoint = %endpoint,
+                            error = %e,
+                            "MCP HTTP endpoint is invalid; contributing no tools"
+                        );
+                        return Ok(Self::empty(id, BraveSearchError::Rejected));
+                    }
+                };
 
             // Best-effort, exactly like stdio: a server that fails to handshake
             // or list tools folds into an empty, Unavailable provider rather than
@@ -109,6 +140,7 @@ impl McpProvider {
                         id,
                         tools: cache,
                         health,
+                        search_connection_error: BraveSearchError::Unavailable,
                     });
                 }
                 Err(e) => {
@@ -118,7 +150,7 @@ impl McpProvider {
                         error = %e,
                         "MCP HTTP server unavailable; contributing no tools"
                     );
-                    return Ok(Self::empty(id, ProviderHealth::Unavailable));
+                    return Ok(Self::empty(id, brave_search::classify_mcp_error(&e)));
                 }
             }
         }
@@ -163,20 +195,27 @@ impl McpProvider {
                     id,
                     tools: cache,
                     health,
+                    search_connection_error: BraveSearchError::Unavailable,
                 })
             }
             Err(e) => {
                 tracing::warn!(server = %cfg.name, error = %e, "MCP server unavailable; contributing no tools");
-                Ok(Self::empty(id, ProviderHealth::Unavailable))
+                let failure = if missing.is_empty() {
+                    brave_search::classify_mcp_error(&e)
+                } else {
+                    BraveSearchError::Rejected
+                };
+                Ok(Self::empty(id, failure))
             }
         }
     }
 
-    fn empty(id: String, health: ProviderHealth) -> Self {
+    fn empty(id: String, search_connection_error: BraveSearchError) -> Self {
         Self {
             id,
             tools: Arc::new(RwLock::new(Arc::new(Vec::new()))),
-            health,
+            health: ProviderHealth::Unavailable,
+            search_connection_error,
         }
     }
 
@@ -191,7 +230,9 @@ impl McpProvider {
         env: &[(String, String)],
         connect_timeout: Duration,
     ) -> anyhow::Result<(Arc<McpClient>, Vec<McpToolDef>)> {
-        let transport = StdioTransport::spawn(command, args, env)?;
+        let transport = StdioTransport::spawn(command, args, env).context(McpUnavailable(
+            "MCP stdio server could not be started".into(),
+        ))?;
         Self::handshake(server_name, Box::new(transport), connect_timeout).await
     }
 
@@ -220,7 +261,7 @@ impl McpProvider {
             client.list_tools().await
         })
         .await
-        .map_err(|_| anyhow::anyhow!("MCP server `{server_name}` connect timed out"))??;
+        .with_context(|| format!("MCP server `{server_name}` connect timed out"))??;
 
         Ok((client, defs))
     }
@@ -233,17 +274,16 @@ fn build_tools(
     server_name: &str,
     defs: Vec<McpToolDef>,
     client: &Arc<McpClient>,
-) -> Vec<SharedTool> {
+) -> Vec<Arc<McpTool>> {
     defs.into_iter()
         .map(|def| {
-            let tool: SharedTool = Arc::new(McpTool {
+            Arc::new(McpTool {
                 namespaced_name: format!("mcp{NS}{server_name}{NS}{}", def.name),
                 remote_name: def.name,
                 description: def.description.unwrap_or_else(|| "MCP tool".to_string()),
                 parameters: normalize_schema(def.input_schema),
                 client: client.clone(),
-            });
-            tool
+            })
         })
         .collect()
 }
@@ -368,7 +408,11 @@ impl CapabilityProvider for McpProvider {
         // Clone the current snapshot's contents under a short read lock. Cloning
         // the `SharedTool` Arcs is cheap; the lock is released immediately.
         let snapshot = self.tools.read().await.clone();
-        (*snapshot).clone()
+        snapshot
+            .iter()
+            .cloned()
+            .map(|tool| tool as SharedTool)
+            .collect()
     }
 
     async fn health(&self) -> ProviderHealth {

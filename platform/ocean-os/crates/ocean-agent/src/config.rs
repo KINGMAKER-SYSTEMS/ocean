@@ -14,7 +14,7 @@
 //! it needs (`env = ["LINEAR_API_KEY"]`); the values are resolved from the
 //! daemon's process environment (loaded from `tools.env`) at spawn time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Context;
@@ -51,6 +51,9 @@ pub struct DaemonConfig {
     /// the offshore tool family is not registered (zero behavior change).
     #[serde(default)]
     pub offshore: Option<OffshoreSection>,
+    /// Opt-in ordered recipients for the permission-gated `web_search` tool.
+    #[serde(default)]
+    pub web_search: Option<WebSearchConfig>,
 }
 
 impl DaemonConfig {
@@ -73,6 +76,28 @@ impl DaemonConfig {
 pub struct McpSection {
     #[serde(default)]
     pub server: Vec<McpServerConfig>,
+}
+
+const MAX_SEARCH_PROVIDERS: usize = 3;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebSearchConfig {
+    pub providers: Vec<SearchProviderConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchProviderConfig {
+    pub name: String,
+    pub adapter: SearchAdapter,
+    pub server: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchAdapter {
+    BraveMcp,
 }
 
 /// The `[offshore]` table: the remote Ocean daemon the offshore tool family
@@ -178,7 +203,7 @@ impl DaemonConfig {
     /// it — instead of silently as a confusing per-tool "duplicate" warning at
     /// runtime, or an ambiguous namespaced tool name.
     fn validate(&self) -> anyhow::Result<()> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for s in &self.mcp.server {
             // Server names namespace tools as `mcp__<name>__<tool>`. Two servers
             // with the same name would collide and silently drop one's tools.
@@ -202,12 +227,42 @@ impl DaemonConfig {
                 );
             }
         }
+        if let Some(search) = &self.web_search {
+            if !(1..=MAX_SEARCH_PROVIDERS).contains(&search.providers.len()) {
+                anyhow::bail!("[web_search] requires 1 to {MAX_SEARCH_PROVIDERS} providers");
+            }
+            let mut names = HashSet::new();
+            let mut servers = HashSet::new();
+            for provider in &search.providers {
+                if !valid_search_name(&provider.name) || !valid_search_name(&provider.server) {
+                    anyhow::bail!("[web_search] provider and server names must be 1–64 ASCII letters, digits or hyphens");
+                }
+                if !names.insert(&provider.name) || !servers.insert(&provider.server) {
+                    anyhow::bail!("[web_search] provider and server names must each be unique");
+                }
+                let usable = self.mcp.server.iter().any(|server| {
+                    server.name == provider.server
+                        && server.enabled
+                        && server
+                            .command
+                            .as_ref()
+                            .is_some_and(|cmd| !cmd.trim().is_empty())
+                });
+                if !usable {
+                    anyhow::bail!("[web_search] provider `{}` requires an enabled, configured MCP server `{}`", provider.name, provider.server);
+                }
+            }
+        }
         if let Some(offshore) = &self.offshore {
             offshore.validate()?;
         }
         self.hooks.validate()?;
         Ok(())
     }
+}
+
+fn valid_search_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 #[cfg(test)]
@@ -219,6 +274,96 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ocean-cfg-none-{}", uuid::Uuid::new_v4()));
         let cfg = DaemonConfig::load(&dir).unwrap();
         assert!(cfg.mcp.server.is_empty());
+        assert!(cfg.web_search.is_none());
+    }
+
+    #[test]
+    fn web_search_configuration_resolves_named_instances_in_order() {
+        let cfg: DaemonConfig = toml::from_str(
+            r#"
+            [[mcp.server]]
+            name = "first"
+            command = "fixture"
+
+            [[mcp.server]]
+            name = "second"
+            command = "fixture"
+
+            [[web_search.providers]]
+            name = "primary"
+            adapter = "brave_mcp"
+            server = "second"
+
+            [[web_search.providers]]
+            name = "backup"
+            adapter = "brave_mcp"
+            server = "first"
+        "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let providers = cfg.web_search.unwrap().providers;
+        assert_eq!(providers[0].server, "second");
+        assert_eq!(providers[1].server, "first");
+        assert!(matches!(providers[1].adapter, SearchAdapter::BraveMcp));
+    }
+
+    #[test]
+    fn web_search_configuration_rejects_unbound_or_ambiguous_recipients() {
+        let cfg: DaemonConfig = toml::from_str(
+            r#"
+            [[mcp.server]]
+            name = "brave"
+            command = "fixture"
+
+            [[web_search.providers]]
+            name = "primary"
+            adapter = "brave_mcp"
+            server = "brave"
+        "#,
+        )
+        .unwrap();
+
+        for (edit, expected) in [
+            ("empty", "1 to 3 providers"),
+            ("too many", "1 to 3 providers"),
+            ("duplicate name", "unique"),
+            ("duplicate server", "unique"),
+            ("missing server", "enabled, configured MCP server"),
+            ("disabled server", "enabled, configured MCP server"),
+            ("missing command", "enabled, configured MCP server"),
+            ("bad name", "ASCII letters"),
+        ] {
+            let mut cfg = cfg.clone();
+            let providers = &mut cfg.web_search.as_mut().unwrap().providers;
+            match edit {
+                "empty" => providers.clear(),
+                "too many" => providers.resize(4, providers[0].clone()),
+                "duplicate name" => providers.push(SearchProviderConfig {
+                    server: "another".into(),
+                    ..providers[0].clone()
+                }),
+                "duplicate server" => providers.push(SearchProviderConfig {
+                    name: "backup".into(),
+                    ..providers[0].clone()
+                }),
+                "missing server" => providers[0].server = "unknown".into(),
+                "disabled server" => cfg.mcp.server[0].enabled = false,
+                "missing command" => cfg.mcp.server[0].command = None,
+                "bad name" => providers[0].name = "two words".into(),
+                _ => unreachable!(),
+            }
+            let error = cfg.validate().unwrap_err();
+            assert!(error.to_string().contains(expected), "{edit}: {error}");
+        }
+
+        let invalid = r#"
+            [[web_search.providers]]
+            name = "primary"
+            adapter = "automatic"
+            server = "brave"
+        "#;
+        assert!(toml::from_str::<DaemonConfig>(invalid).is_err());
     }
 
     #[test]

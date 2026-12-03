@@ -8,6 +8,7 @@ pub mod artifact_resource;
 pub(crate) mod ast_edit;
 pub mod bash;
 pub mod browser;
+pub mod citation;
 pub mod component;
 pub mod edit;
 pub mod glob_tool;

@@ -625,16 +625,14 @@ async fn final_round_after_tool_result_disables_tools_and_forces_reply() {
     assert_eq!(run.stop_reason, "max_turns");
     assert!(*provider.saw_empty_tools.lock().unwrap());
     assert!(!run.stopped_at_turn_limit);
-    let last_text = run
-        .messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            Message::Assistant(a) => a.content.iter().find_map(|c| c.as_text()),
-            _ => None,
-        })
-        .expect("final assistant text");
-    assert_eq!(last_text, "final answer");
+    let Some(Message::Assistant(reply)) = run.messages.last() else {
+        panic!("expected a final assistant reply");
+    };
+    let text: String = reply.content.iter().filter_map(Content::as_text).collect();
+    assert_eq!(
+        text,
+        "final answer\n\nI reached the step limit for this turn."
+    );
 }
 
 #[tokio::test]
