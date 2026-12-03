@@ -103,7 +103,11 @@ mod component_interaction;
 mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
 mod cross_site_write;
+/// Bounded DAP debug adapter snapshots (OMP IDE04) — `POST /v1/debug/{operation}`.
 mod debug_adapter;
+/// Grantable device actions: fixed argv over ssh to a registered device, per
+/// action grants on the room capability lane, capped and logged.
+mod device_actions;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.

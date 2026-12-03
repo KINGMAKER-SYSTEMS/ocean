@@ -937,6 +937,8 @@ struct RoomTurnCapture {
     /// provider can never contribute one: `apply_admitted_room_tools` strips
     /// them first and appends them back only from the handle.
     room_reader_tools: Vec<String>,
+    /// Whether the admitted turn was offered the grantable `device_action` tool.
+    device_action_tool: bool,
 }
 
 #[cfg(test)]
@@ -952,6 +954,7 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
         room_reader_tools: control.room_reader_tool_names(),
+        device_action_tool: control.has_device_action_tool(),
     };
     match ROOM_TURN_CAPTURES.lock() {
         Ok(mut captures) => captures.push(capture),
@@ -4205,15 +4208,32 @@ pub(super) async fn spawn_room_agent_turn(
         // Room tools post into this run's thread. Local rooms only: federated
         // threads are not writable yet. A scheduled wake has no thread, so its
         // one output is the turn's own top-level reply (#502).
-        let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
-            let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
-                state: state.clone(),
-                admission: admission.clone(),
-                session_id,
-                cancel: cancel.clone(),
-                thread_root: thread_root_seq,
-                tracker: tracker.clone(),
-            });
+        //
+        // Device actions (#526): one `device_action` tool when the admission
+        // holds a device grant the registry declares. It rides the same opaque
+        // handle as the room tools. A device attempt appends its own audit line
+        // to the room as a System message, which needs neither a thread root nor
+        // a run card, so a scheduled wake (no thread root) still gets the tool.
+        // A federated room exposes no device path: its threads are not
+        // writable yet, so an attempt there could not be recorded in the room.
+        let device_tool = federated_member_id
+            .is_none()
+            .then(|| crate::device_actions::admitted_device_tool(state.clone(), &admission));
+        let control = if federated_member_id.is_none() {
+            let room_turn_tools = thread_root
+                .map(|thread_root_seq| {
+                    crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
+                        state: state.clone(),
+                        admission: admission.clone(),
+                        session_id,
+                        cancel: cancel.clone(),
+                        thread_root: thread_root_seq,
+                        tracker: tracker.clone(),
+                    })
+                })
+                .unwrap_or_default();
+            let mut tools = room_turn_tools;
+            tools.extend(device_tool.flatten());
             match state.runtime.admit_room_turn_tools(&admission, tools) {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,

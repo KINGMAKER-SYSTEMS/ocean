@@ -78,6 +78,8 @@ ocean-providers.workspace = true
 ocean-runtime.workspace = true
 ocean-store.workspace = true
 moka.workspace = true
+# Device action argument rules: operator-declared regex per typed slot.
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
