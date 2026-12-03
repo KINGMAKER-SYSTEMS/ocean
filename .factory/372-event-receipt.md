@@ -1,3 +1,25 @@
+# Pending canonical ledger receipt — PR #372 / issue #370
+
+Canonical append deferred: this factory run permits changes only inside this
+isolated working copy and prohibits a worktree-local `events.md`. Append the
+lifecycle implementation evidence below to the canonical root ledger when its
+owner permits it, preserving existing ledger bytes and locks.
+
+- date: 2026-12-03
+- time: 03:52 UTC
+- agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol)
+- worktree: codex/issue370-lsp-cleanup
+- type: review correction
+- area: LSP lifecycle audit receipt (#372)
+- change: Move the newly introduced dated event into task scratch, as required
+  by root AGENTS.md when canonical ledger ownership is unavailable. Correct the
+  earlier claim that the root ledger policy was stale. No runtime changes.
+- validation: `cd platform/ocean-os && cargo xtask docs-check`;
+  `git diff --check`; focused receipt-policy assertions (canonical ledger bytes
+  unchanged, new dated receipt absent, implementation evidence retained).
+
+## Original implementation evidence (prior builder, not re-run in this attempt)
+
 _________________________________________________________________________________
 
 time: [01:11 EST] [12-02-26] (2026-12-02 06:11 UTC)
@@ -41,9 +63,9 @@ Validation on Mac mini, CARGO_BUILD_JOBS=1, previously idle PR342 target:
 
 Devlog pass: ocean-lsp/AGENTS.md records terminal/cancel cleanup custody and
 bounded batch shutdown. Parent guides and child indexes remain unchanged because
-ownership and directory structure did not change. New canonical immutable event
-follows explicit user instructions over stale legacy-ledger text; prior event
-files and events.md are untouched.
+ownership and directory structure did not change. Receipt publication is pending
+canonical ledger ownership; this task scratch is not a canonical event entry.
+Prior historical event files and events.md remain untouched.
 
 This is local implementation evidence, not independent review, hosted required
 checks, approval, merge, deployment or live verification. Root receives exclusive
