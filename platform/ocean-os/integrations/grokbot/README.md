@@ -47,8 +47,7 @@ Optional `workspace_roots` is a map of short root names to absolute directories,
 for example `{"dev": "/Users/you/dev", "home": "/Users/you"}`. Any git repository
 directly or nested under a root becomes a grantable workspace after the usual
 safety checks: the resolved path must stay inside that root, directory walks do
-not follow symlinks, and hidden directories, `Library`, caches and `node_modules`
-are skipped. Listing is bounded (up to 1000 workspaces). Names use the sanitized
+not follow symlinks, and hidden directories, `Library`, caches, `node_modules` and package bundles such as `.app` or `.logicx` are skipped. Walks are depth-bounded. Listing is bounded (up to 1000 workspaces). Names use the sanitized
 relative path and stay bare when that name is unique; otherwise they are prefixed
 with the root name (`dev/harbor`, `home/clawd`). When a path sits under more than
 one root, the most specific root wins. Explicit `workspaces` entries still work

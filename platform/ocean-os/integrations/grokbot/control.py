@@ -21,6 +21,11 @@ import uuid
 MAX_REPLY = 1024 * 1024
 MAX_WORKSPACES = 1000
 MAX_DISCOVERY_DIRS = 50000
+MAX_DISCOVERY_DEPTH = 8
+BUNDLE_DIR_SUFFIXES = (
+    '.app', '.bundle', '.framework', '.plugin', '.kext', '.lproj',
+    '.xcodeproj', '.xcworkspace', '.photoslibrary', '.logicx', '.scptd',
+)
 WORKSPACE_NAME_MAX = 240
 DEFAULT_MAX_ACTIVE = 16
 DEFAULT_MAX_TASKS = 2000
@@ -117,27 +122,37 @@ def discover_git_repos(root, limit):
         if visited > MAX_DISCOVERY_DIRS or len(found) >= limit:
             dirnames[:] = []
             break
-        keep = []
-        for name in dirnames:
-            child = Path(dirpath) / name
-            if name.startswith('.') or name.lower() in SKIP_DIR_NAMES or child.is_symlink():
-                continue
-            keep.append(name)
-        dirnames[:] = keep
+        try:
+            depth = len(Path(dirpath).resolve(strict=False).relative_to(root).parts)
+        except ValueError:
+            dirnames[:] = []
+            continue
         current = Path(dirpath)
         if current.is_symlink():
+            dirnames[:] = []
             continue
-        if not (current / '.git').exists():
+        # A git working tree is one grant; do not spend the walk budget inside it.
+        if (current / '.git').exists():
+            dirnames[:] = []
+            try:
+                resolved = current.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved.is_dir() and _inside(resolved, root):
+                found.append(resolved)
+                if len(found) >= limit:
+                    break
             continue
-        try:
-            resolved = current.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved.is_dir() or not _inside(resolved, root):
-            continue
-        found.append(resolved)
-        if len(found) >= limit:
-            break
+        keep = []
+        if depth < MAX_DISCOVERY_DEPTH:
+            for name in dirnames:
+                child = Path(dirpath) / name
+                lowered = name.lower()
+                if (name.startswith('.') or lowered in SKIP_DIR_NAMES or child.is_symlink()
+                        or lowered.endswith(BUNDLE_DIR_SUFFIXES)):
+                    continue
+                keep.append(name)
+        dirnames[:] = keep
     return found
 
 
