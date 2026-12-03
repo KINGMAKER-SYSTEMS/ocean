@@ -24,7 +24,8 @@ async fn start_client(root: &std::path::Path) -> LspClient {
 #[tokio::test]
 async fn handshake_open_and_diagnostics_flow() {
     let root = scratch("diag-café #100%");
-    let file = root.join("中文 #100%20?.rs");
+    // Keep reserved-character coverage without Windows-invalid filename characters.
+    let file = root.join("中文 #100%20.rs");
     std::fs::write(&file, "BUG here\nok\n").unwrap();
 
     let client = start_client(&root).await;

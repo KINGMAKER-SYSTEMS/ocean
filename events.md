@@ -3102,3 +3102,43 @@ tests were not rerun for this documentation-only correction.
 
 Release custody remains with the factory; this correction performs no push,
 PR mutation, merge, deployment or production credential changes.
+time: [23:57] [02-12-26] EST
+agent: [ocean-codex]
+worktree: [codex/issue349-lsp-fixture-paths]
+type: [review correction]
+area: [testing / devlog]
+
+Issue #349 / PR #350: moved the fixture portability receipt from the newly
+added events/2026-12-02-0415-issue349-lsp-fixture-paths.md into this canonical
+root ledger, as required by AGENTS.md. Removed only that PR-added dated file;
+existing ledger bytes, historical dated events, and locks are unchanged.
+
+Original work (aee3798a1fff239e250c4bdab1118c48f9d5548b): the rename-edit
+and fake-server diagnostics disk fixtures now use Unicode, spaces, hash and
+literal percent-escape text without question marks in actual filenames.
+Pure URI conversion and location-rendering tests retain question marks and
+explicit percent-encoding / exactly-once decoding assertions. Production
+code is unchanged. Original validation reported cargo test --locked -p
+ocean-lsp passing 18 unit and 2 integration tests, with the existing real
+rust-analyzer smoke test ignored; package formatting and diff checks passed.
+Native Windows execution was not performed and no CI matrix was added.
+
+Review correction changes documentation only; owning guides and indexes still
+accurately describe the unchanged fixture contract. Validation: Python ledger
+invariant checks verify an append-only events.md change, required receipt
+metadata, removal of only the PR-added dated receipt, unchanged historical
+events, and no source changes; git diff --check passed. LSP tests were not
+rerun for this ledger-only correction. No push, PR edit, merge, deployment,
+or live acceptance performed.
+
+_________________________________________________________________________________
+time: [00:45] [03-12-26] EST
+agent: [ocean-codex]
+worktree: [codex/issue349-lsp-fixture-paths]
+type: [conflict resolution]
+area: [devlog]
+
+Resolved the PR #350 append-only ledger conflict by retaining main's entries
+and then the PR fixture-portability receipt, with original bytes preserved.
+No source or fixture behavior changed during resolution.
+validation: python3 ledger invariant unittest (3 tests) passed; git diff --check passed.
