@@ -104,8 +104,15 @@ fn first_line_end(bytes: &[u8]) -> Option<usize> {
 /// the line length, on the runtime's worker thread). Each line reaches that
 /// parser once, complete, so its buffer never holds a partial line.
 ///
+/// Line ends follow the SSE grammar: LF, CR or CRLF, whichever comes first. A CR
+/// in the last position of a chunk is not a line end yet — the LF that would
+/// make it a CRLF may be the first byte of the next chunk — so it is held with
+/// the line until the next chunk's first byte settles it. At end of stream that
+/// CR is a line end on its own.
+///
 /// Each item carries the lines one upstream chunk settles; concatenated, the
-/// items are every byte through the last line end, and nothing after it.
+/// items are every byte through the last line end, and nothing after it. An
+/// unfinished line at end of stream is dropped, as the SSE parser would drop it.
 struct CompleteLines<S> {
     stream: S,
     /// Start of the unfinished line still in progress, none of it parsed yet.
@@ -139,7 +146,7 @@ impl<S> CompleteLines<S> {
             if let Some(first) = bytes.first() {
                 self.pending_cr = false;
                 line_ended = true;
-                if first == b'\n' {
+                if *first == b'\n' {
                     finished = 1;
                 }
             }
@@ -211,7 +218,6 @@ where
             }
         }
     }
-}
 
 /// A bidirectional line-delimited JSON channel to an MCP server.
 #[async_trait]
@@ -1222,10 +1228,12 @@ mod tests {
     #[tokio::test]
     async fn http_transport_accepts_long_sse_line_at_cap_limit() {
         // Boundary of the same path: a finished line exactly at the cap is not
-        // rejected, and still parses into its event.
-        let payload_len = MAX_MESSAGE_BYTES as usize - "data: \n".len();
+        // rejected, and still parses into its event. A line alone dispatches
+        // nothing; the blank line that terminates the event is the one byte the
+        // cap has left.
+        let payload_len = MAX_MESSAGE_BYTES as usize - "data: \n\n".len();
         let mut body = unfinished_sse_line(payload_len);
-        body.push(b'\n');
+        body.extend_from_slice(b"\n\n");
         let (result, mut transport) = send_fixture_reply(
             "200 OK",
             "text/event-stream",
