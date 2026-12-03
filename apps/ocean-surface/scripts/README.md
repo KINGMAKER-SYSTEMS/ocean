@@ -37,8 +37,8 @@ and [`run-tauri.sh`](../run-tauri.sh).
   `bash scripts/test-tauri-rooms.sh --validate` checks configuration and sources
   without starting a daemon or GUI; it requires Python 3, jq, curl, Trunk, Cargo,
   Git, tar and cmp. The default Stage0 mode builds and launches an isolated macOS
-  app and steals focus: use only a dedicated login/CI environment with the
-  explicit opt-in and daemon fixture described in the script.
+  app with the fixture endpoint supplied at launch. It steals focus and requires
+  a dedicated login or CI environment, the explicit opt-in, and the daemon fixture.
 - [`native-events.test.mjs`](native-events.test.mjs) —
   `node --test scripts/native-events.test.mjs` tests native event registration
   and cleanup using mocked Tauri APIs.

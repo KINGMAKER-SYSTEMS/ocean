@@ -346,11 +346,11 @@ ROOM_COUNT=$(curl --fail --silent "$DAEMON_URL/v1/rooms/persistent" | jq '[.room
 
 if ! (
   cd "$TMP_ROOT/web-src"
-  env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u SCCACHE_DIR \
+  env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u SCCACHE_DIR -u OCEAN_DAEMON_URL \
     HOME="$TMP_ROOT/home" CARGO_HOME="$TMP_ROOT/cargo-home" \
     CARGO_TARGET_DIR="$TMP_ROOT/web-target" \
     CARGO_NET_OFFLINE=true CARGO_BUILD_LOCKED=true XDG_CACHE_HOME="$TMP_ROOT/xdg-cache" \
-    PATH="$ISOLATED_TRUNK_TOOL_DIR:$PATH" OCEAN_DAEMON_URL="$DAEMON_URL" \
+    PATH="$ISOLATED_TRUNK_TOOL_DIR:$PATH" \
     trunk build --release --offline --locked \
     --dist "$TMP_ROOT/build-dist"
 ); then
@@ -359,11 +359,10 @@ fi
 WASM_FILE=$(find "$TMP_ROOT/build-dist" -type f -name '*.wasm' -print -quit)
 [[ -n "$WASM_FILE" ]] || fail "acceptance Trunk build produced no WASM"
 [[ $(od -An -tx1 -N4 "$WASM_FILE" | tr -d ' \n') == 0061736d ]] || fail "invalid WASM magic: $WASM_FILE"
-# Build-time presence of the random URL plus the later native app assertion
-# that exactly this unique seeded room rendered is the authoritative proof that
-# the acceptance webview routes only to the isolated daemon fixture.
-grep -aR -F "$DAEMON_URL" "$TMP_ROOT/build-dist" >/dev/null \
-  || fail "acceptance bundle does not contain its isolated random daemon endpoint"
+# The native shell supplies the fixture endpoint to the prebuilt bundle at launch.
+if grep -aF "$DAEMON_URL" "$WASM_FILE" >/dev/null; then
+  fail "acceptance bundle embeds its isolated random daemon endpoint"
+fi
 
 # Compile in a private crate copy so generate_context! reads a private config
 # and private frontendDist; the tracked acceptance-dist is never renamed/written.

@@ -32,12 +32,11 @@ behind a reviewed native Stage 0 run and are not implemented yet.
   `compile_error!`. Ordinary debug/release binaries carry neither the
   dependency nor the endpoint; production `run()` and the default capability
   are untouched.
-- `OCEAN_DAEMON_URL` is compiled into the WASM bundle, so the runner starts
-  and health-checks an isolated daemon first (explicit reviewed binary,
+- The runner health-checks an isolated daemon (explicit reviewed binary,
   neutral temporary cwd, `OCEAN_UNSUPERVISED=1`, random loopback port,
-  temporary config/DB, one seeded room via the public API), then performs a
-  fresh offline+locked Trunk build with exactly that URL and asserts the
-  built bundle contains it.
+  temporary config/DB, one seeded room via the public API). It builds the WASM
+  bundle without a daemon URL override and supplies the fixture URL to the
+  native shell through `OCEAN_DAEMON_URL` at launch.
 - Keyboard events are real macOS key codes sent through System Events at the
   asserted-frontmost acceptance PID — never plugin action synthesis — because
   a hidden WKWebView cannot prove native focus delivery. The acceptance

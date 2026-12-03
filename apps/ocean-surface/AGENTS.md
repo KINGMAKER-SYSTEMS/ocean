@@ -472,9 +472,11 @@ Web surface session UI:
   accumulated text with the authoritative done transcript. Keep this projection
   conversation-only (Planner has no chat transcript), and do not represent it as
   daemon-persisted history: a later session refresh remains authoritative.
-- Mount the Rooms workspace only after `daemon.endpoint_ready` confirms proxy
-  config or the host fallback has resolved. Its mount fetch must never race
-  bootstrap against an initial fallback daemon URL.
+- Resolve the native daemon endpoint before mounting either Surface view.
+  Same-origin `/api/config` can supply the proxy route. Otherwise `host.rs`
+  reads the shell's runtime `OCEAN_DAEMON_URL` endpoint over IPC. A failed
+  endpoint bootstrap stops native mounting. Rooms mounts after
+  `daemon.endpoint_ready` confirms endpoint resolution on all hosts.
 - Idle web/extension headers stay single-bar: project/session context may stay
   visible, but call/join affordances live behind overflow until intentionally
   opened or actively connected.

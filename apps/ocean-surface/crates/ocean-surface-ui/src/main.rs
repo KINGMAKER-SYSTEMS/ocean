@@ -51,6 +51,7 @@ mod workspace;
 mod workspace_browser;
 
 use app::App;
+use daemon::{Daemon, NativeBootstrap};
 use widget::{float_mode_active, FloatingApp};
 
 fn main() {
@@ -59,9 +60,27 @@ fn main() {
     // Boot provenance: which commit is this bundle? (`OCEAN_SURFACE_REV` is
     // embedded by build.rs; also forces per-commit dist hashes — see build.rs.)
     log::info!("ocean-surface {}", env!("OCEAN_SURFACE_REV"));
-    if float_mode_active() {
-        mount_to_body(FloatingApp);
+    if host::running_in_tauri() {
+        wasm_bindgen_futures::spawn_local(async {
+            match NativeBootstrap::resolve().await {
+                Some(bootstrap) => mount_surface(Some(bootstrap)),
+                None => mount_to_body(|| {
+                    view! { <p role="alert">"Could not load the daemon endpoint from Ocean Desktop."</p> }
+                }),
+            }
+        });
     } else {
-        mount_to_body(App);
+        mount_surface(None);
     }
+}
+
+fn mount_surface(native: Option<NativeBootstrap>) {
+    mount_to_body(move || {
+        let daemon = Daemon::new(native);
+        if float_mode_active() {
+            view! { <FloatingApp daemon=daemon /> }.into_any()
+        } else {
+            view! { <App daemon=daemon /> }.into_any()
+        }
+    });
 }
