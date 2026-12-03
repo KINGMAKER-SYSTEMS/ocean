@@ -6499,12 +6499,20 @@ mod tests {
             )?;
 
             // Hidden routine activity must not relight a read local room.
-            store.append_message(
+            store.append_room_agent_admission_audit(
                 &local,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                "[room agent output audit] kobe",
+                ocean_store::RoomAgentAdmissionAuditInput {
+                    admission_id: "admission-1".into(),
+                    agent_member_id: "kobe".into(),
+                    agent_package_id: "kobe".into(),
+                    approved_definition_digest: Some("sha256:def-1".into()),
+                    observed_definition_digest: "sha256:def-1".into(),
+                    generation: Some(1),
+                    operator_principal_id: Some("operator-1".into()),
+                    decision_id: Some("decision-1".into()),
+                    outcome: "admitted".into(),
+                    reason_code: "active_binding".into(),
+                },
                 Utc::now(),
             )?;
             assert_eq!(store.room_latest_durable_seq(&local)?, Some(1));

@@ -8135,6 +8135,7 @@ impl SqliteRoomStore {
 
     /// Latest conversation entry for room-list attention. Routine execution
     /// audits remain in the durable transcript but do not request attention.
+    /// Match the stored audit JSON and guard extraction for plain-text rows.
     /// SQL filters before LIMIT; no transcript is materialized in memory.
     pub fn room_latest_attention_seq(&self, key: &RoomKey) -> Result<Option<u64>> {
         if !self.room_exists(key)? {
@@ -8143,19 +8144,18 @@ impl SqliteRoomStore {
         self.conn
             .query_row(
                 "SELECT seq FROM messages WHERE room_id = ?1
-                 AND NOT (kind = 'system' AND (
-                    instr(body, 'auto-convene: ') = 1
-                    OR body IN (?2, ?3, ?4)
-                    OR substr(body, 1, length(?2) + 1) = ?2 || ' '
-                    OR substr(body, 1, length(?3) + 1) = ?3 || ' '
-                    OR substr(body, 1, length(?4) + 1) = ?4 || ' '
-                 )) ORDER BY seq DESC LIMIT 1",
-                params![
-                    key.as_str(),
-                    "[room agent bootstrap audit]",
-                    "[room agent admission audit]",
-                    "[room agent output audit]",
-                ],
+                 AND NOT CASE
+                    WHEN kind <> 'system' THEN 0
+                    WHEN instr(body, 'auto-convene: ') = 1 THEN 1
+                    WHEN author_kind <> 'system' OR NOT json_valid(body) THEN 0
+                    ELSE CASE json_extract(body, '$.type')
+                        WHEN 'room.agent.bootstrap' THEN 1
+                        WHEN 'room.agent.output' THEN 1
+                        WHEN 'room.agent.admission' THEN json_extract(body, '$.outcome') IS 'admitted'
+                        ELSE 0
+                    END
+                 END ORDER BY seq DESC LIMIT 1",
+                params![key.as_str()],
                 |row| row.get(0),
             )
             .optional()
@@ -15005,72 +15005,150 @@ mod tests {
     }
 
     #[test]
-    fn room_latest_attention_preserves_messages_and_failures_but_skips_routine_audits() {
+    fn room_latest_attention_skips_admitted_audits_but_keeps_refusals() {
         let mut s = store();
         let key = RoomKey::new("attention-filter");
         s.create(key.clone(), "Attention", None, now()).unwrap();
         assert_eq!(s.room_latest_attention_seq(&key).unwrap(), None);
-        for body in [
+        s.append_message(
+            &key,
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
             "auto-convene: kobe (on_mention)",
-            "[room agent bootstrap audit]",
-            "[room agent admission audit] kobe",
-            "[room agent output audit]",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(s.room_latest_attention_seq(&key).unwrap(), None);
+
+        let mut append_audit = |outcome: &str, reason_code: &str| {
+            s.append_room_agent_admission_audit(
+                &key,
+                RoomAgentAdmissionAuditInput {
+                    admission_id: format!("admission-{outcome}"),
+                    agent_member_id: "kobe".into(),
+                    agent_package_id: "kobe".into(),
+                    approved_definition_digest: Some("sha256:def-1".into()),
+                    observed_definition_digest: "sha256:def-1".into(),
+                    generation: Some(1),
+                    operator_principal_id: Some("operator-1".into()),
+                    decision_id: Some("dec-1".into()),
+                    outcome: outcome.into(),
+                    reason_code: reason_code.into(),
+                },
+                now(),
+            )
+            .unwrap()
+        };
+        let refused = append_audit("refused", "suspended");
+        let admitted = append_audit("admitted", "active_binding");
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(refused.seq)
+        );
+        assert_eq!(s.room_latest_durable_seq(&key).unwrap(), Some(admitted.seq));
+    }
+
+    #[test]
+    fn room_latest_attention_keeps_other_messages_and_system_rows() {
+        let mut s = store();
+        let key = RoomKey::new("attention-visible");
+        s.create(key.clone(), "Attention", None, now()).unwrap();
+        for (author_kind, kind, body) in [
+            (
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                r#"{"type":"room.agent.output"}"#,
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                "[room agent output audit]",
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                r#"{"type":"room.agent.authority"}"#,
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                r#"{"type":"room.agent.output""#,
+            ),
+            (RoomParticipantKind::System, RoomMessageKind::System, "{}"),
         ] {
-            s.append_message(
-                &key,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                body,
-                now(),
-            )
-            .unwrap();
-            assert_eq!(s.room_latest_attention_seq(&key).unwrap(), None);
-        }
-        assert_eq!(s.room_latest_durable_seq(&key).unwrap(), Some(3));
-        for (kind, body) in [
-            (RoomMessageKind::Message, "[room agent output audit]"),
-            (
-                RoomMessageKind::System,
-                "[room agent admission refused: suspended] kobe",
-            ),
-            (RoomMessageKind::System, "[room agent authority audit]"),
-            (
-                RoomMessageKind::System,
-                "auto-convene failed for kobe: turn_failed",
-            ),
-            (
-                RoomMessageKind::System,
-                "[room agent output audit]unexpected",
-            ),
-            (RoomMessageKind::System, "[ROOM AGENT OUTPUT AUDIT]"),
-        ] {
-            s.append_message(
-                &key,
-                "system",
-                RoomParticipantKind::System,
-                kind,
-                body,
-                now(),
-            )
-            .unwrap();
-            let visible = s.room_latest_durable_seq(&key).unwrap();
-            s.append_message(
-                &key,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                "[room agent output audit] kobe",
-                now(),
-            )
-            .unwrap();
-            assert_eq!(s.room_latest_attention_seq(&key).unwrap(), visible);
-            assert!(s.room_latest_durable_seq(&key).unwrap() > visible);
+            let message = s
+                .append_message(&key, "author", author_kind, kind, body, now())
+                .unwrap();
+            assert_eq!(
+                s.room_latest_attention_seq(&key).unwrap(),
+                Some(message.seq)
+            );
         }
         assert!(matches!(
             s.room_latest_attention_seq(&RoomKey::new("absent")),
             Err(RoomStoreError::UnknownRoom(_))
         ));
+    }
+
+    #[test]
+    fn room_latest_attention_skips_bootstrap_and_output_audits() {
+        let (mut s, key) = room_with_agent("kobe");
+        s.add_participant(&key, human("human-1", "Human One"), now())
+            .unwrap();
+        let bootstrap = s
+            .bootstrap_local_room_agent(
+                &key,
+                "human-1",
+                RoomParticipant {
+                    id: "new-agent".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "New Agent".into(),
+                },
+                "new-agent",
+                "operator-1",
+                now(),
+            )
+            .unwrap();
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(bootstrap.participant_message.unwrap().seq)
+        );
+        assert_eq!(
+            s.room_latest_durable_seq(&key).unwrap(),
+            Some(bootstrap.audit_message.unwrap().seq)
+        );
+
+        let (reply, output_audit) = s
+            .append_authorized_agent_reply(
+                &key,
+                "kobe",
+                1,
+                "admission-1",
+                "done",
+                now(),
+                None,
+                "session-1",
+                None,
+            )
+            .unwrap();
+        assert_eq!(s.room_latest_attention_seq(&key).unwrap(), Some(reply.seq));
+        assert_eq!(
+            s.room_latest_durable_seq(&key).unwrap(),
+            Some(output_audit.seq)
+        );
+
+        let (failure, failure_audit) = s
+            .append_authorized_agent_failure(&key, "kobe", 1, "admission-2", now(), "session-1")
+            .unwrap();
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(failure.seq)
+        );
+        assert_eq!(
+            s.room_latest_durable_seq(&key).unwrap(),
+            Some(failure_audit.seq)
+        );
     }
 
     #[test]
