@@ -31,6 +31,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- `src/tools/citation.rs` owns the shared source link type for tool output.
+  It bounds HTTP(S) URLs, preserves document anchors, and removes URL
+  credentials, query parameters and credential-bearing fragments.
 - IDE07 offers `ast_grep` for bound, code-intelligence-enabled turns with an
   absolute cwd. `ast_edit` and `ast_edit_apply` also require the daemon's
   explicit-preview client gate. Queries select Tree-sitter `@target` byte

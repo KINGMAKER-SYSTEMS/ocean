@@ -65,6 +65,8 @@ impl std::fmt::Display for RpcError {
     }
 }
 
+impl std::error::Error for RpcError {}
+
 /// A message read from the server. The stdio transport reads one JSON object
 /// per line; it may be a response to one of our requests (has `id`) or a
 /// server-initiated notification (has `method`, no `id`). We only act on

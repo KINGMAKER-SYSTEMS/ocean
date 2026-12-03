@@ -35,7 +35,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod config;
-pub use config::{DaemonConfig, McpSection, OffshoreSection};
+pub use config::{
+    DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, WebSearchConfig,
+};
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
 pub mod advisor_activity;
@@ -45,6 +47,7 @@ pub mod advisor_activity;
 pub mod agentdir;
 mod durable;
 mod memory_tools;
+mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
@@ -4182,6 +4185,7 @@ async fn build_capability_registry(
     // the var isn't already set. We log only how many keys were loaded — never
     // names or values.
     let file_env = load_tools_env(config_dir);
+    let mut search_servers = HashMap::new();
 
     for server in &cfg.mcp.server {
         let lookup = |name: &str| {
@@ -4189,8 +4193,26 @@ async fn build_capability_registry(
                 .ok()
                 .or_else(|| file_env.get(name).cloned())
         };
-        match ocean_mcp::McpProvider::connect(server, lookup, MCP_CONNECT_TIMEOUT).await {
-            Ok(provider) => providers.push(Arc::new(provider)),
+        let search_recipient = cfg.web_search.as_ref().is_some_and(|search| {
+            search
+                .providers
+                .iter()
+                .any(|target| target.server == server.name)
+        });
+        let connected = if search_recipient {
+            ocean_mcp::McpProvider::connect_for_web_search(server, lookup, MCP_CONNECT_TIMEOUT)
+                .await
+        } else {
+            ocean_mcp::McpProvider::connect(server, lookup, MCP_CONNECT_TIMEOUT).await
+        };
+        match connected {
+            Ok(provider) => {
+                let provider = Arc::new(provider);
+                if search_recipient {
+                    search_servers.insert(server.name.clone(), provider.clone());
+                }
+                providers.push(provider);
+            }
             Err(e) => {
                 // Connect only errors for an unusable *config* (e.g. stdio with
                 // no command); server-side failures are already folded into an
@@ -4198,6 +4220,12 @@ async fn build_capability_registry(
                 tracing::error!(server = %server.name, error = %e, "skipping misconfigured MCP server");
             }
         }
+    }
+    if let Some(search) = cfg.web_search {
+        providers.push(Arc::new(web_search::WebSearchProvider::new(
+            search,
+            search_servers,
+        )));
     }
 
     // Discover + register subprocess plugins, the same way MCP servers are
@@ -5125,6 +5153,8 @@ mod session;
 #[cfg(test)]
 mod tests {
     mod context_checkpoint;
+    #[cfg(unix)]
+    mod web_search;
 
     use super::*;
 

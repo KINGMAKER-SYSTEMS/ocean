@@ -185,6 +185,14 @@ impl Transport for StdioTransport {
         Ok(())
     }
 
+    async fn send_with_timeout(&mut self, json_line: &str, timeout: Duration) -> Result<()> {
+        // If a blocked write timed out partway through a frame, the client
+        // closes the connection instead of following it with another frame.
+        tokio::time::timeout(timeout, self.send(json_line))
+            .await
+            .context("MCP stdio write timed out")?
+    }
+
     async fn recv(&mut self) -> Result<Option<String>> {
         loop {
             // A complete line already buffered (possibly the tail of a previous
@@ -292,6 +300,13 @@ impl HttpTransport {
     /// dead endpoint surfaces there as a POST error, which folds into the
     /// provider's unavailable path.
     pub async fn connect(endpoint: &str) -> Result<Self, McpTransportError> {
+        Self::connect_with_redirects(endpoint, true).await
+    }
+
+    pub(crate) async fn connect_with_redirects(
+        endpoint: &str,
+        allow_redirects: bool,
+    ) -> Result<Self, McpTransportError> {
         let endpoint = endpoint.trim().to_string();
         if endpoint.is_empty() {
             return Err(McpTransportError::HttpConnectionFailed {
@@ -309,8 +324,11 @@ impl HttpTransport {
             });
         }
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+        if !allow_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        let client = builder
             .build()
             .map_err(|e| McpTransportError::HttpConnectionFailed {
                 endpoint: endpoint.clone(),
@@ -343,7 +361,9 @@ impl HttpTransport {
         self.posts.spawn(async move {
             let result = tokio::time::timeout(timeout, poster.post_line(&line))
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP HTTP POST timed out")));
+                .unwrap_or_else(|error| {
+                    Err(anyhow::Error::new(error).context("MCP HTTP POST timed out"))
+                });
             if let Some(ack) = ack {
                 let _ = ack.send(result);
                 return;
@@ -352,6 +372,7 @@ impl HttpTransport {
                 // A failed POST belongs only to its request, not every waiter
                 // sharing this transport. Route it through the same id registry.
                 let message = format!("{error:#}");
+                let status = http_failure_status(&error);
                 let id = serde_json::from_str::<serde_json::Value>(&line)
                     .ok()
                     .and_then(|v| v.get("id").cloned());
@@ -359,7 +380,8 @@ impl HttpTransport {
                     let _ = poster.inbound_tx.send(
                         serde_json::json!({
                             "jsonrpc": "2.0", "id": id,
-                            "error": { "code": -32603, "message": message }
+                            "error": { "code": -32603, "message": message,
+                                       "data": status.map(|status| serde_json::json!({"http_status": status})) }
                         })
                         .to_string(),
                     );
@@ -369,6 +391,26 @@ impl HttpTransport {
             }
         });
     }
+}
+
+#[derive(Debug)]
+struct HttpResponseStatus(reqwest::StatusCode);
+
+impl std::fmt::Display for HttpResponseStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MCP HTTP request failed with status {}", self.0)
+    }
+}
+
+pub(crate) fn http_failure_status(error: &anyhow::Error) -> Option<i64> {
+    if let Some(status) = error.downcast_ref::<HttpResponseStatus>() {
+        return Some(i64::from(status.0.as_u16()));
+    }
+    (error.is::<tokio::time::error::Elapsed>()
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body()))
+    .then_some(503)
 }
 
 impl HttpPoster {
@@ -402,22 +444,25 @@ impl HttpPoster {
         // A terminated session: the client must start a fresh one. We don't
         // auto-reinitialize mid-stream; fail the request visibly instead.
         if status == reqwest::StatusCode::NOT_FOUND {
-            bail!("MCP HTTP session was terminated by the server (404); request failed");
+            return Err(anyhow::anyhow!(
+                "MCP HTTP session was terminated by the server (404); request failed"
+            )
+            .context(HttpResponseStatus(status)));
         }
         if let Some(length) = resp.content_length() {
             check_response_size(length).map_err(|error| {
                 if status.is_success() {
                     error
                 } else {
-                    error.context(format!("MCP HTTP request failed with status {status}"))
+                    error.context(HttpResponseStatus(status))
                 }
             })?;
         }
         if !status.is_success() {
             let body = read_http_body(resp)
                 .await
-                .with_context(|| format!("MCP HTTP request failed with status {status}"))?;
-            bail!("MCP HTTP request failed with status {status}: {body}");
+                .with_context(|| HttpResponseStatus(status))?;
+            return Err(anyhow::anyhow!("{body}").context(HttpResponseStatus(status)));
         }
 
         // Capture (or refresh) the session id the server assigned. Per spec this
@@ -533,6 +578,25 @@ impl Transport for HttpTransport {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn http_failure_status_uses_transport_metadata() {
+        for status in [
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let error = anyhow::anyhow!("fixture response").context(HttpResponseStatus(status));
+            assert_eq!(
+                http_failure_status(&error),
+                Some(i64::from(status.as_u16()))
+            );
+        }
+        assert_eq!(
+            http_failure_status(&anyhow::anyhow!("fixture message says 503")),
+            None
+        );
+    }
 
     #[derive(Clone)]
     struct InitializeFixture {

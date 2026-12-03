@@ -7,6 +7,10 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 ## Ownership
 
 - The library owns MCP client transports and the runtime capability adapter.
+- `src/provider/brave_search.rs` adapts the configured `brave_web_search` tool
+  to bounded search hits and classifies errors without forwarding diagnostics.
+  HTTP connections selected as search recipients refuse redirects. Other MCP
+  connections use their existing redirect policy.
 - `src/bin/ocean_mcp.rs` owns the `ocean-mcp serve` stdio bridge and read-only
   `doctor` command. `src/bin/ocean_mcp/tests.rs` checks its daemon projections.
 - `fake_server` is a test fixture, not the user-facing server.
