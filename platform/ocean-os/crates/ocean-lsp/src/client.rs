@@ -70,6 +70,8 @@ type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
 /// before each document sync.
 #[derive(Default)]
 struct PublishedDiagnostics {
+    /// Latest document version queued while holding this store's lock.
+    synced_version: Option<i64>,
     diagnostics: Vec<Diagnostic>,
     fresh_since_sync: bool,
 }
@@ -393,13 +395,12 @@ impl LspClient {
         // Hold the store lock through queueing the sync so a fast publish cannot
         // race with invalidation. Keep the old value only as a timeout fallback.
         let mut store = self.diagnostics.lock().unwrap_or_else(|p| p.into_inner());
-        store
-            .entry(path.to_path_buf())
-            .or_default()
-            .fresh_since_sync = false;
+        let published = store.entry(path.to_path_buf()).or_default();
+        published.fresh_since_sync = false;
         match docs.get_mut(&path.to_path_buf()) {
             None => {
                 docs.insert(path.to_path_buf(), 1);
+                published.synced_version = Some(1);
                 drop(docs);
                 self.notify(
                     "textDocument/didOpen",
@@ -414,6 +415,7 @@ impl LspClient {
             Some(version) => {
                 *version += 1;
                 let v = *version;
+                published.synced_version = Some(v);
                 drop(docs);
                 self.notify(
                     "textDocument/didChange",
@@ -595,16 +597,22 @@ fn route_incoming(
                 .and_then(|d| d.as_array())
                 .map(|arr| arr.iter().filter_map(Diagnostic::from_lsp).collect())
                 .unwrap_or_default();
-            diagnostics
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(
-                    path,
-                    PublishedDiagnostics {
-                        diagnostics: diags,
-                        fresh_since_sync: true,
-                    },
-                );
+            let mut store = diagnostics.lock().unwrap_or_else(|p| p.into_inner());
+            let published = store.entry(path).or_default();
+            // A delayed reply to an earlier sync must not replace current or
+            // fallback diagnostics, nor satisfy the latest sync's waiter.
+            // Versionless servers retain the publish-after-sync behavior.
+            if let (Some(version), Some(synced)) = (
+                params.get("version").and_then(Value::as_i64),
+                published.synced_version,
+            ) {
+                if version < synced {
+                    return;
+                }
+            }
+            published.diagnostics = diags;
+            published.fresh_since_sync = true;
+            drop(store);
             diag_notify.notify_waiters();
         }
         // rust-analyzer's direct readiness signal (requires the
@@ -731,6 +739,143 @@ mod tests {
         let task = tokio::spawn(std::future::pending::<()>());
         lifecycle.register_task(task.abort_handle());
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    fn diagnostics_client(root: &Path) -> (LspClient, mpsc::UnboundedReceiver<String>) {
+        let (outbound, received) = mpsc::unbounded_channel();
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        (
+            LspClient {
+                server: "diagnostics-fixture".into(),
+                root: root.to_path_buf(),
+                outbound,
+                lifecycle: Arc::new(Lifecycle {
+                    child: Mutex::new(None),
+                    stopped: AtomicBool::new(false),
+                    pending: pending.clone(),
+                    tasks: Mutex::new(Vec::new()),
+                }),
+                next_id: AtomicU64::new(1),
+                pending,
+                diagnostics: Arc::new(Mutex::new(HashMap::new())),
+                diag_notify: Arc::new(Notify::new()),
+                progress: Arc::new(Mutex::new(Progress::default())),
+                progress_notify: Arc::new(Notify::new()),
+                open_docs: Mutex::new(HashMap::new()),
+            },
+            received,
+        )
+    }
+
+    fn publish(client: &LspClient, file: &Path, version: Option<i64>, message: Option<&str>) {
+        let diagnostics = message.map(|message| vec![json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+            "severity": 1, "message": message
+        })]).unwrap_or_default();
+        let mut params = json!({"uri": uri_for(file), "diagnostics": diagnostics});
+        if let Some(version) = version {
+            params["version"] = json!(version);
+        }
+        route_incoming(
+            &client.server,
+            json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": params}),
+            &client.pending,
+            &client.diagnostics,
+            &client.diag_notify,
+            &client.progress,
+            &client.progress_notify,
+            &client.outbound.downgrade(),
+        );
+    }
+
+    async fn synced_diagnostics_client(tag: &str) -> (LspClient, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("ocean-diagnostics-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "old\n").unwrap();
+        let (client, mut received) = diagnostics_client(&root);
+        client.ensure_open(&file).await.unwrap();
+        let open: Value = serde_json::from_str(&received.recv().await.unwrap()).unwrap();
+        assert_eq!(open["params"]["textDocument"]["version"], 1);
+        publish(&client, &file, Some(1), Some("cached fallback"));
+        std::fs::write(&file, "new\n").unwrap();
+        client.ensure_open(&file).await.unwrap();
+        let change: Value = serde_json::from_str(&received.recv().await.unwrap()).unwrap();
+        assert_eq!(change["params"]["textDocument"]["version"], 2);
+        // Keep the receiver alive through both real sync notifications above.
+        (client, file)
+    }
+
+    #[tokio::test]
+    async fn diagnostics_older_publish_preserves_cache_and_waits_for_timeout() {
+        let (client, file) = synced_diagnostics_client("stale").await;
+        publish(&client, &file, Some(1), Some("late stale result"));
+        let wait = Duration::from_millis(30);
+        let started = tokio::time::Instant::now();
+        let diagnostics = client.wait_for_diagnostics(&file, wait).await;
+        let elapsed = started.elapsed();
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        assert!(elapsed >= wait, "stale version returned after {elapsed:?}");
+        assert_eq!(diagnostics[0].message, "cached fallback");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_current_publish_arriving_before_wait_is_fresh() {
+        let (client, file) = synced_diagnostics_client("current").await;
+        publish(&client, &file, Some(2), Some("current result"));
+        publish(&client, &file, Some(1), Some("late stale result"));
+        let diagnostics = timeout(
+            Duration::from_millis(100),
+            client.wait_for_diagnostics(&file, Duration::from_secs(1)),
+        )
+        .await
+        .expect("fresh publish must return before fallback timeout");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        assert_eq!(diagnostics[0].message, "current result");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_current_empty_publish_wakes_waiter_and_stays_empty() {
+        let (client, file) = synced_diagnostics_client("empty").await;
+        let waiter = client.wait_for_diagnostics(&file, Duration::from_secs(1));
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("cached result returned before new publish"),
+            _ = tokio::task::yield_now() => {}
+        }
+        publish(&client, &file, Some(2), None);
+        assert!(timeout(Duration::from_millis(100), &mut waiter)
+            .await
+            .unwrap()
+            .is_empty());
+        publish(&client, &file, Some(1), Some("late stale error"));
+        let diagnostics = client.diagnostics_for(&file);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        assert!(
+            diagnostics.is_empty(),
+            "older errors must not replace a current empty result"
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_versionless_publish_remains_accepted() {
+        let (client, file) = synced_diagnostics_client("versionless").await;
+        publish(&client, &file, None, Some("versionless result"));
+        let diagnostics = timeout(
+            Duration::from_millis(100),
+            client.wait_for_diagnostics(&file, Duration::from_secs(1)),
+        )
+        .await
+        .expect("fresh publish must return before fallback timeout");
+        assert_eq!(diagnostics[0].message, "versionless result");
+        publish(&client, &file, None, None);
+        assert!(client
+            .wait_for_diagnostics(&file, Duration::ZERO)
+            .await
+            .is_empty());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -3036,3 +3036,69 @@ area: [docs]
 
 Moved the #360 compaction-source receipt (events/2026-12-02-0455-issue360-compaction-source.md) into this canonical ledger on Codex PR #362 review, which flagged the new dated event file against root AGENTS.md. The dated file is removed; its content is preserved as the entry above. Existing ledger bytes, historical dated events/ files and locks are unchanged.
 validation: `cd platform/ocean-os && cargo test --locked -p ocean-agent --lib compact_` — 17 passed, 0 failed (re-run after this ledger repair; no Rust source changed); `cargo xtask docs-check` — PASS (31 packages, 168 active Markdown files, 194 local links). `git diff --check` passed. Earlier bytes of events.md verified byte-identical to the pre-change file.
+
+_________________________________________________________________________________
+time: [03:55 UTC] [03-12-26]
+agent: [ocean-codex]
+worktree: [codex/issue368-diagnostic-version]
+type: [bug fix] [review correction]: Reject stale-version LSP diagnostics receipt
+area: [backend] [testing] [docs]
+
+Issue #368 was read back as OPEN before implementation. Work starts from pinned
+canonical main ce12c9c6dc124d7b20014b6f0835fbb07430e4ec, after external issue264 /
+PR369 lifecycle ownership completed and its changes merged. Those lifecycle
+changes remain intact; no other owner's worktree or frozen branch was edited.
+
+Document sync now records its version in the existing locked diagnostics entry
+before queuing didOpen/didChange. Incoming versioned diagnostics older than that
+sync are discarded without replacing cached results, marking freshness or waking
+waiters. Versionless servers keep their existing behavior. The same diagnostics
+lock protects both the sync version and publication state, with no additional
+lock or reverse acquisition. Cached fallback, fresh empty results and early
+publishes remain supported.
+
+Four deterministic route-level fixtures exercise actual ensure_open version1
+then version2 messages. Against unmodified production main, the stale wait and
+both current-result preservation assertions fail (3 failed / 1 versionless
+control passed); the stale publish returned after 7.834 microseconds instead of
+the 30ms fallback deadline. The repaired suite checks stale-cache retention until
+timeout, current early results, an empty current publish waking a registered
+waiter, rejection of late stale errors, and versionless nonempty/empty results.
+The early/current and versionless checks require return before fallback timeout.
+
+Prior implementation validation reported by the original builder (not rerun for
+this documentation-only correction), on Mac mini with jobs1, released PR342
+target cache, absolute absent synthetic auth/config paths, and inherited HOME:
+- cargo test --locked -p ocean-lsp: 24 unit +9 integration tests passed; one
+  existing real_rust_analyzer_smoke test ignored; zero doctests.
+- rustfmt --edition 2021 --check on client.rs: passed.
+- git diff --check: passed.
+Logs: /tmp/ocean-issue368/baseline.log and /tmp/ocean-issue368/final.log.
+These are source/fixture checks, not real-server or deployed acceptance.
+Issue #370 separately tracks reader-EOF and cancelled-shutdown lifecycle
+findings; this diagnostics repair does not resolve or prove those paths.
+
+Prior pending receipt incorporated from
+pending-review367-issue368-20261202T0550.md:
+PR367 exact d6b6961b020a9143408177730983c4e3b3a9e1e1 received source
+ACK6145428838 and detached 23-test success (one ignored), recorded by verification
+comment7336341571. The inherited version1-after-version2 reproduction failed in
+4.25 microseconds with versionless compatibility passing. Issue368 was created,
+read back and factory:skip assigned; implementation waited for the external264
+owner to finish. No root merge, deployment or live outcome was claimed.
+
+The original devlog pass updated the nearest ocean-lsp diagnostics contract.
+Parent ownership, crate index and child boundaries are unchanged.
+
+PR #371 review correction: moved the receipt introduced by this PR from
+events/2026-12-02-0600-issue368-diagnostic-version.md to this canonical root
+ledger, as required by AGENTS.md. Earlier ledger bytes and historical dated
+events are preserved. No runtime code changed.
+
+validation: python3 inline unittest ledger checks — 3 passed (existing ledger
+prefix unchanged, receipt present with required metadata, no newly added dated
+event files); git diff --check passed. No CI test failure was supplied; runtime
+tests were not rerun for this documentation-only correction.
+
+Release custody remains with the factory; this correction performs no push,
+PR mutation, merge, deployment or production credential changes.

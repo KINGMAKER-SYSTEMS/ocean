@@ -23,7 +23,7 @@ the workspace's own language servers, registered through the same
 - A fresh server must be settled via `wait_quiescent` before its first real query — rust-analyzer answers `null` mid-indexing. Trust `experimental/serverStatus quiescent:true` when offered; otherwise require the `$/progress` active count to hold at zero for the settle window.
 - Server→client requests MUST be answered (`workspace/configuration` gets one null per asked item) — rust-analyzer stalls its startup pipeline on an unanswered `window/workDoneProgress/create`.
 - File URIs use `url::Url` filesystem conversion: preserve Unicode, reserved characters and native path bytes, and decode percent escapes exactly once. All outgoing paths must be absolute. Regression coverage includes diagnostics lookup, location rendering and rename edits for encoded paths.
-- Document sync invalidates cached diagnostic freshness before queueing `didOpen`/`didChange`; waits require a subsequent publish (including empty publishes), with cached diagnostics used only on timeout. Register notification waiters before checking freshness to avoid lost wakeups.
+- Document sync records its version and invalidates cached diagnostic freshness before queueing `didOpen`/`didChange`; waits require a subsequent publish (including empty publishes), with cached diagnostics used only on timeout. Reject publishes carrying a version older than the last sync before replacing cached results or marking them fresh; versionless publishes remain supported. Keep the sync version and publication state under the same diagnostics lock. Register notification waiters before checking freshness to avoid lost wakeups.
 - The diagnostics ledger is session-scoped: dedupe must never bleed across sessions.
 - `rename` with `apply:true` reads and stages every file before writing any: overlapping edits, reversed ranges, out-of-range lines, unreadable files, and file create/rename/delete resource ops are refused without changing files. Repeated entries for the same decoded path apply in order to its staged text, including changed coordinates; each target is committed and re-synced once in first-seen order, with an aggregate applied-edit count. Distinct paths are not canonicalized or resolved as filesystem aliases. Commit-time I/O failures report the failed path and all already-written paths; writes are not rolled back.
 
@@ -35,6 +35,7 @@ the workspace's own language servers, registered through the same
 ## Verification
 
 - `cargo test -p ocean-lsp`
+- `cargo test -p ocean-lsp --lib client::tests` — focused client regressions, including lifecycle cleanup and diagnostic version freshness. The diagnostics fixture shares pending requests with `Lifecycle`, matching production ownership.
 - `cargo test -p ocean-lsp -- --ignored` (needs rust-analyzer on PATH)
 - `cargo check --workspace`
 
