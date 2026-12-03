@@ -168,12 +168,19 @@ on crash (`KeepAlive`) and starts it at login/reboot (`RunAtLoad`).
 ops/install-ocean-daemon.sh
 ```
 
-This requires `main`, builds the daemon (release), copies the plist into
-`~/Library/LaunchAgents/`, then bootstraps + enables + kickstarts the job.
-Idempotent — safe to re-run after a pull/rebuild. (Equivalent manual steps:
-`cp deploy/dev.risingtides.ocean-daemon.plist ~/Library/LaunchAgents/` then
-`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.risingtides.ocean-daemon.plist`
-and `launchctl enable gui/$(id -u)/dev.risingtides.ocean-daemon`.)
+This requires `main`, builds the daemon (release), renders the plist's
+`__OCEAN_HOME__` placeholders, copies it into `~/Library/LaunchAgents/`, then
+bootstraps + kickstarts the job. Idempotent — safe to re-run after a
+pull/rebuild.
+
+There are no equivalent manual steps. The tracked
+`deploy/dev.risingtides.ocean-daemon.plist` is a **template**: its program
+path, working directory and `PATH` contain `__OCEAN_HOME__` placeholders that
+only `install-ocean-daemon.sh` renders, and it execs a launcher and binary
+that only the script promotes into `~/.local/libexec/ocean-daemon/`. Copying
+the template straight into `~/Library/LaunchAgents/` and bootstrapping it
+execs a non-existent `__OCEAN_HOME__/.local/libexec/ocean-daemon/launch.sh`
+and crash-loops under `KeepAlive`.
 
 The installer and both launchd `PATH` values (plist and `deploy/ocean-daemon.sh`)
 put `~/.cargo/bin` first — rustup's proxies — and never a direct
