@@ -1211,7 +1211,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod direct_tls_admission_tests {
     use super::*;
-    use ocean_core::{RoomParticipant, RoomParticipantKind};
+    use ocean_core::{RoomMessageKind, RoomParticipant, RoomParticipantKind};
     use ocean_store::RoomStore;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1297,7 +1297,13 @@ mod direct_tls_admission_tests {
         };
         let configure = |store: &mut ocean_store::SqliteRoomStore| {
             store
-                .create(room.clone(), "Shared", None, chrono::Utc::now())
+                .create_in_workspace(
+                    room.clone(),
+                    "Shared",
+                    Some("/PRIVATE_WORKSPACE".into()),
+                    None,
+                    chrono::Utc::now(),
+                )
                 .unwrap();
             store
                 .add_participant(&room, person.clone(), chrono::Utc::now())
@@ -1307,6 +1313,31 @@ mod direct_tls_admission_tests {
                 .unwrap();
             store
                 .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+                .unwrap();
+            store.append_message_threaded(&room, "system", RoomParticipantKind::System, RoomMessageKind::System,
+                r#"{"type":"room.agent.authority","operator_principal":"PRIVATE_AUDIT","decision_id":"PRIVATE_DECISION"}"#,
+                chrono::Utc::now(), None, Some("PRIVATE_SESSION")).unwrap();
+            for index in 0..40 {
+                store
+                    .append_message(
+                        &room,
+                        "alice",
+                        RoomParticipantKind::Human,
+                        RoomMessageKind::Message,
+                        &format!("row-{index}:{}", "x".repeat(20_000)),
+                        chrono::Utc::now(),
+                    )
+                    .unwrap();
+            }
+            let quarantined = RoomKey::new("quarantined");
+            store
+                .create(quarantined.clone(), "Quarantined", None, chrono::Utc::now())
+                .unwrap();
+            store
+                .add_participant(&quarantined, person.clone(), chrono::Utc::now())
+                .unwrap();
+            store
+                .configure_room_replication(&quarantined, "nodekey:owner", true)
                 .unwrap();
             store
                 .provision_room_replica(
@@ -1368,6 +1399,13 @@ mod direct_tls_admission_tests {
         )
         .unwrap();
         configure(&mut exclusive);
+        rusqlite::Connection::open(temp.path().join("rooms-exclusive.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO room_ordering_legacy_quarantine(room_id) VALUES('quarantined')",
+                [],
+            )
+            .unwrap();
         *state.rooms.lock().unwrap() = exclusive;
         assert!(controlled_request(
             &alice,
@@ -1383,10 +1421,52 @@ mod direct_tls_admission_tests {
         assert!(request(&alice, &server_pin, address, "GET", &probe, "")
             .await
             .starts_with("HTTP/1.1 404"));
+        for path in [
+            "/v1/rooms/persistent/shared",
+            "/v1/rooms/persistent/shared/transcript",
+            "/v1/rooms/persistent/shared/replication/transcript",
+        ] {
+            let response = request(&alice, &server_pin, address, "GET", path, "").await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+            for secret in [
+                "PRIVATE_WORKSPACE",
+                "PRIVATE_AUDIT",
+                "PRIVATE_DECISION",
+                "PRIVATE_SESSION",
+            ] {
+                assert!(!response.contains(secret), "private data in {path}");
+            }
+            assert!(
+                response.contains("[room agent authority audit]")
+                    && response.contains("\"has_more\":true")
+            );
+            let cursor: u64 = response
+                .split("\"next_seq\":")
+                .nth(1)
+                .unwrap()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap();
+            let continuation = request(
+                &alice,
+                &server_pin,
+                address,
+                "GET",
+                &format!("/v1/rooms/persistent/shared/transcript?after_seq={cursor}&limit=1"),
+                "",
+            )
+            .await;
+            assert!(
+                continuation.starts_with("HTTP/1.1 200")
+                    && continuation.contains("\"has_more\":true")
+            );
+            assert!(continuation.contains(&format!("\"seq\":{}", cursor + 1)));
+        }
         for (method, path) in [
             ("GET", "/v1/me"),
-            ("GET", "/v1/rooms/persistent/shared"),
-            ("GET", "/v1/rooms/persistent/shared/replication/transcript"),
+            ("GET", "/v1/rooms/persistent/quarantined"),
             ("POST", "/v1/rooms/persistent/shared/messages"),
             ("GET", "/v1/rooms/persistent/replica/replication/transcript"),
             ("GET", "/v1/rooms/persistent/shared/replication/submit"),
@@ -1458,16 +1538,29 @@ mod direct_tls_admission_tests {
             response.starts_with("HTTP/1.1 200") && response.contains("policy_denied"),
             "{response}"
         );
-        assert!(request(
-            &alice,
-            &server_pin,
-            address,
-            "GET",
-            "/v1/rooms/persistent/shared/events",
-            ""
-        )
+        let mut stream = alice
+            .connect(
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &server_pin,
+            )
+            .await
+            .unwrap();
+        stream.write_all(b"GET /v1/rooms/persistent/shared/events HTTP/1.1\r\nHost: localhost\r\nX-Test-Source: remote\r\n\r\n").await.unwrap();
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut buf = [0; 4096];
+            while !String::from_utf8_lossy(&output).contains("[room agent authority audit]") {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                output.extend_from_slice(&buf[..n]);
+            }
+        })
         .await
-        .starts_with("HTTP/1.1 403"));
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.starts_with("HTTP/1.1 200"));
+        assert!(!output.contains("PRIVATE_AUDIT") && !output.contains("PRIVATE_SESSION"));
         state
             .rooms
             .lock()

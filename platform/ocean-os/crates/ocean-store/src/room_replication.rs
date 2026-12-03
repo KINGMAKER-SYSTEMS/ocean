@@ -9,6 +9,54 @@ CREATE TABLE IF NOT EXISTS room_replication (
   ordering_node TEXT NOT NULL,
   local_role TEXT NOT NULL CHECK(local_role IN ('ordering','replica'))
 );
+CREATE TABLE IF NOT EXISTS room_ordering_legacy_quarantine (
+ room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS room_ordering_federated_history
+ON messages(room_id) WHERE federated IS NOT NULL;
+-- Ordering authority is local-only. Prevent a later Bedrock transition from
+-- invalidating an already issued read permit without passing its fence.
+CREATE TRIGGER IF NOT EXISTS ordering_local_access_insert
+BEFORE INSERT ON room_access
+WHEN NEW.state <> 'local' AND EXISTS (SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='ordering')
+BEGIN SELECT RAISE(ABORT, 'ordering room cannot become federated'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_local_access_update
+BEFORE UPDATE OF state, room_id ON room_access
+WHEN NEW.state <> 'local' AND EXISTS (SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='ordering')
+BEGIN SELECT RAISE(ABORT, 'ordering room cannot become federated'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_no_federation_insert
+BEFORE INSERT ON room_federation
+WHEN EXISTS (SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='ordering')
+BEGIN SELECT RAISE(ABORT, 'ordering room cannot gain federation credentials'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_no_federation_update
+BEFORE UPDATE OF room_id ON room_federation
+WHEN EXISTS (SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='ordering')
+BEGIN SELECT RAISE(ABORT, 'ordering room cannot gain federation credentials'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_reject_existing_federation
+BEFORE INSERT ON room_replication
+WHEN NEW.local_role='ordering' AND (
+ COALESCE((SELECT state FROM room_access WHERE room_id=NEW.room_id),'local') <> 'local'
+ OR EXISTS(SELECT 1 FROM room_federation WHERE room_id=NEW.room_id))
+BEGIN SELECT RAISE(ABORT, 'federated room cannot become ordering authority'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_reject_federated_history
+BEFORE INSERT ON room_replication
+WHEN NEW.local_role='ordering' AND EXISTS(SELECT 1 FROM messages WHERE room_id=NEW.room_id AND federated IS NOT NULL)
+BEGIN SELECT RAISE(ABORT, 'federated history requires explicit migration'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_no_federated_message_insert
+BEFORE INSERT ON messages
+WHEN NEW.federated IS NOT NULL AND EXISTS(SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='ordering')
+BEGIN SELECT RAISE(ABORT, 'ordering room cannot accept federated messages'); END;
+CREATE TRIGGER IF NOT EXISTS ordering_no_federated_message_update
+BEFORE UPDATE OF federated, room_id ON messages
+WHEN NEW.federated IS NOT NULL AND EXISTS(SELECT 1 FROM room_replication WHERE room_id=NEW.room_id AND local_role='ordering')
+BEGIN SELECT RAISE(ABORT, 'ordering room cannot accept federated messages'); END;
+-- Preserve a durable deny for preexisting conflicts even if an operator later
+-- clears the visible federation metadata. No automatic migration is implied.
+INSERT OR IGNORE INTO room_ordering_legacy_quarantine(room_id)
+SELECT p.room_id FROM room_replication p WHERE p.local_role='ordering' AND (
+ COALESCE((SELECT state FROM room_access WHERE room_id=p.room_id),'local') <> 'local'
+ OR EXISTS(SELECT 1 FROM room_federation WHERE room_id=p.room_id)
+ OR EXISTS(SELECT 1 FROM messages WHERE room_id=p.room_id AND federated IS NOT NULL));
 -- Access to imported state must remain held during a partial synchronization.
 CREATE TABLE IF NOT EXISTS room_replication_import_holds (
  room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
@@ -316,11 +364,7 @@ impl SqliteRoomStore {
         enrollment: &AuthorityEnrollment,
     ) -> Result<bool> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let ordering: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM room_replication WHERE room_id=?1 AND local_role='ordering')",
-            [room.as_str()],
-            |row| row.get(0),
-        )?;
+        let ordering = room_ordering_open::ordering_local_eligible_on(&tx, room)?;
         let valid = ordering
             && room_authority::lookup_on(&tx, &enrollment.certificate_sha256)?.as_ref()
                 == Some(enrollment)
@@ -1864,6 +1908,96 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordering_rooms_cannot_gain_federation_or_reactivate_legacy_conflicts() {
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let room = RoomKey::new("ordering");
+        let now = Utc::now();
+        store.create(room.clone(), "Ordering", None, now).unwrap();
+        store
+            .add_participant(
+                &room,
+                RoomParticipant {
+                    id: "alice".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Alice".into(),
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .configure_room_replication(&room, "nodekey:owner", true)
+            .unwrap();
+        let enrollment = store
+            .authority_enroll([1; 32], "nodekey:alice", 1, "alice")
+            .unwrap();
+        assert!(store.ordering_live_authority(&room, &enrollment).unwrap());
+        let mut access = store.room_access(&room).unwrap();
+        access.state = ocean_core::RoomAccessState::Live;
+        assert!(store.replace_room_access(&room, &access).is_err());
+        assert!(store
+            .install_room_credential(&room, "credential", "alice")
+            .is_err());
+        let meta = ocean_core::FederatedMessageMeta {
+            ledger_event_id: "event".into(),
+            global_sequence: 1,
+            source_id: "source".into(),
+            source_sequence: 1,
+            client_event_id: "client".into(),
+            origin_principal_id: "principal".into(),
+            origin_member_id: "alice".into(),
+        };
+        assert!(store
+            .append_federated_message(
+                &room,
+                "alice",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "captured sync",
+                &meta,
+                now
+            )
+            .is_err());
+        assert!(store
+            .conn
+            .execute(
+                "UPDATE messages SET federated='{}' WHERE room_id=?1",
+                [room.as_str()]
+            )
+            .is_err());
+
+        let former = RoomKey::new("former");
+        store.create(former.clone(), "Former", None, now).unwrap();
+        store
+            .append_federated_message(
+                &former,
+                "alice",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "historical",
+                &meta,
+                now,
+            )
+            .unwrap();
+        assert!(store
+            .configure_room_replication(&former, "nodekey:owner", true)
+            .is_err());
+
+        // Simulate a conflict persisted by a pre-guard release; migration must
+        // retain a deny even after the visible credential is removed.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER ordering_no_federation_insert")
+            .unwrap();
+        store
+            .install_room_credential(&room, "old", "alice")
+            .unwrap();
+        store.migrate_room_replication().unwrap();
+        assert!(!store.ordering_live_authority(&room, &enrollment).unwrap());
+        store.revoke_room_credential(&room).unwrap();
+        assert!(!store.ordering_live_authority(&room, &enrollment).unwrap());
+    }
 
     #[test]
     fn replica_import_hold_survives_restart_and_rejects_stale_finish() {

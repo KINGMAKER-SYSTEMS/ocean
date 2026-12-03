@@ -14,6 +14,28 @@ use ocean_core::RoomKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// A replica receives the member-safe transcript view, not the ordering
+/// daemon's raw local audit records. Preserve exact human attribution for
+/// durable receipt reconciliation; malformed legacy authors fail closed.
+pub(super) fn projected_replication_message(
+    message: ocean_core::RoomMessage,
+) -> anyhow::Result<ocean_core::RoomMessage> {
+    anyhow::ensure!(
+        message.federated.is_none(),
+        "federated transcript cannot be replicated"
+    );
+    let author = message.author_id.clone();
+    let kind = message.author_kind;
+    let mut projected = crate::persistent_rooms::projected_room_message(message);
+    anyhow::ensure!(
+        kind != ocean_core::RoomParticipantKind::Human || projected.author_id == author,
+        "human receipt author cannot be rendered exactly"
+    );
+    // Session IDs belong to the ordering daemon and are not replica authority.
+    projected.session_id = None;
+    Ok(projected)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Submission {
@@ -247,15 +269,24 @@ pub(crate) async fn transcript_authenticated(
     };
     let room = RoomKey::new(key);
     let result = with_rooms(&state, |store| {
-        store.authorized_replication_snapshot_bound(&room, &enrollment, page.after_seq)
+        store.ordering_room_page_bound(&room, &enrollment, page.after_seq)
     });
     match result {
-        Ok((name, roster, p)) => {
-            let response = json!({"ok":true,"name":name,"roster":roster,"messages":p.messages,"next_seq":p.next_seq,"has_more":p.has_more});
+        Ok(p) => {
+            let messages = match p
+                .messages
+                .into_iter()
+                .map(projected_replication_message)
+                .collect::<anyhow::Result<Vec<_>>>()
+            {
+                Ok(messages) => messages,
+                Err(_) => return StatusCode::CONFLICT.into_response(),
+            };
+            let response = json!({"ok":true,"name":p.room.name,"roster":p.room.participants,"messages":messages,"next_seq":p.next_seq,"has_more":p.has_more});
             let Ok(bytes) = serde_json::to_vec(&response) else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            if bytes.len() > MAX_REPLICATION_RESPONSE_BYTES {
+            if bytes.len() > 4 * 1024 * 1024 {
                 return StatusCode::PAYLOAD_TOO_LARGE.into_response();
             }
             let source = tokio_stream::iter([Ok::<_, std::convert::Infallible>(
@@ -285,8 +316,87 @@ pub(crate) async fn transcript_authenticated(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_core::{RoomParticipant, RoomParticipantKind};
+    use ocean_core::{RoomMessageKind, RoomParticipant, RoomParticipantKind};
     use ocean_store::RoomStore;
+
+    #[test]
+    fn projected_wire_preserves_sequence_and_exact_human_receipts() {
+        let room = RoomKey::new("shared");
+        let now = chrono::Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut ordering = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        ordering.create(room.clone(), "Shared", None, now).unwrap();
+        ordering.add_participant(&room, bob.clone(), now).unwrap();
+        ordering
+            .configure_room_replication(&room, "nodekey:owner", true)
+            .unwrap();
+        let mut replica = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "nodekey:owner", &[bob], now)
+            .unwrap();
+        replica
+            .enqueue_replica_message(&room, "nodekey:bob", "bob", 2, "event", "hello")
+            .unwrap();
+        let pending = replica.pending_replica_messages(&room).unwrap().remove(0);
+        let accepted = ordering
+            .submit_replicated_human_message(&room, "nodekey:bob", "bob", 2, "event", "hello", now)
+            .unwrap();
+        ordering.append_message(&room, "system", RoomParticipantKind::System, RoomMessageKind::System,
+            r#"{"type":"room.agent.authority","operator_principal":"PRIVATE_SENTINEL","decision_id":"PRIVATE_DECISION","capabilities":["PRIVATE_CAPABILITY"]}"#, now).unwrap();
+        let raw = ordering.transcript(&room, None).unwrap();
+        let projected: Vec<_> = raw
+            .iter()
+            .cloned()
+            .map(projected_replication_message)
+            .collect::<anyhow::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            projected.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            raw.iter().map(|m| m.seq).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            projected.iter().find(|m| m.seq == accepted.seq).unwrap(),
+            &accepted
+        );
+        let audit = projected.last().unwrap();
+        assert!(!audit.body.contains("PRIVATE_"));
+        assert_eq!(audit.body, "[room agent authority audit]");
+        for message in &projected {
+            assert!(replica
+                .ingest_replicated_room_message(&room, "nodekey:owner", message)
+                .unwrap());
+            assert!(!replica
+                .ingest_replicated_room_message(&room, "nodekey:owner", message)
+                .unwrap());
+        }
+        assert!(replica
+            .confirm_replica_message(&room, &pending, accepted.seq)
+            .unwrap());
+        // A replica that previously stored raw audit rows cannot silently
+        // rewrite its history to the new member-safe representation.
+        let mut legacy = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        legacy
+            .provision_room_replica(&room, "Shared", "nodekey:owner", &[bob], now)
+            .unwrap();
+        for message in &raw {
+            legacy
+                .ingest_replicated_room_message(&room, "nodekey:owner", message)
+                .unwrap();
+        }
+        assert!(legacy
+            .ingest_replicated_room_message(&room, "nodekey:owner", audit)
+            .is_err());
+        assert_eq!(legacy.transcript(&room, None).unwrap(), raw);
+    }
 
     #[tokio::test]
     async fn explicit_message_cancellation_resolves_accepted_or_rejected_exactly() {

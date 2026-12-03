@@ -181,6 +181,7 @@ mod room_federation;
 mod room_maintenance;
 mod room_operator;
 mod room_ordering_receipt;
+mod room_ordering_read;
 mod room_mutation_response;
 mod room_ordering_sse;
 mod room_permit;
@@ -792,6 +793,10 @@ fn remote_room_route_allowed(method: &axum::http::Method, path: &str) -> bool {
         (method.as_str(), path),
         ("POST", "/v1/rooms/persistent/{key}/replication/submit")
             | ("POST", "/v1/rooms/persistent/{key}/work")
+            | ("GET", "/v1/rooms/persistent/{key}")
+            | ("GET", "/v1/rooms/persistent/{key}/transcript")
+            | ("GET", "/v1/rooms/persistent/{key}/replication/transcript")
+            | ("GET", "/v1/rooms/persistent/{key}/events")
             | (
                 "GET",
                 "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}"
@@ -3437,7 +3442,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}",
-            get(room_get).patch(room_update),
+            get(room_ordering_read::get).patch(room_update),
         )
         .route("/v1/rooms/persistent/{key}/inspect", get(room_inspect))
         .route(
@@ -3576,7 +3581,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/transcript",
-            get(room_transcript),
+            get(room_ordering_read::transcript),
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/transcript",
@@ -27908,11 +27913,11 @@ mod tests {
             &json!({"BackendState":"Stopped"})
         )
         .is_err());
-        assert!(!remote_room_route_allowed(
+        assert!(remote_room_route_allowed(
             &Method::GET,
             "/v1/rooms/persistent/{key}/transcript"
         ));
-        assert!(!remote_room_route_allowed(
+        assert!(remote_room_route_allowed(
             &Method::GET,
             "/v1/rooms/persistent/{key}/replication/transcript"
         ));
@@ -27921,7 +27926,7 @@ mod tests {
             &Method::POST,
             "/v1/rooms/persistent/{key}/replication/submit"
         ));
-        assert!(!remote_room_route_allowed(
+        assert!(remote_room_route_allowed(
             &Method::GET,
             "/v1/rooms/persistent/{key}"
         ));

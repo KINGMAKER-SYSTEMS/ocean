@@ -104,7 +104,7 @@ pub(super) type RoomStoreHandle = Arc<Mutex<ocean_store::SqliteRoomStore>>;
 /// bounded channel for delivery.
 #[derive(Debug, Clone)]
 pub(super) struct RoomWakeHint {
-    room: RoomKey,
+    pub(super) room: RoomKey,
     seq: u64,
 }
 

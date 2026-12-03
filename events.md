@@ -3363,3 +3363,13 @@ area: [backend]: Revocation recovery
 
 Added a test-only active-token read guard and serialized release that drains same-certificate connections before committing. Focused store delivery tests passed 9/9 and real TLS release tests 2/2, including active-read cancellation and replay denial. These pieces are not registered in production and do not prove an adversarial replica drained. Updated daemon and store devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:38] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Project and bound ordering-room reads
+area: [backend]: Room privacy and replication
+
+Added transaction-authorized bounded room pages and human-safe audit/session projection for ordering open, transcripts and SSE. Ordering authority now denies federated history and retains quarantine for legacy conflicts. Independent review found no additional concrete blocker under supported-writer and connection-fence assumptions. Actual production-router TLS regression passed 1/1 with privacy sentinels, pagination, quarantine and revoke; route contracts 8/8, bind 1/1, SSE 4/4, open 1/1, helper 6/6, quarantine and projected replay tests passed. Restored only these bounded ordering reads; replica access remains denied and no two-node acceptance was claimed. Updated daemon/store devlogs and design; no child index changed.
+_________________________________________________________________________________

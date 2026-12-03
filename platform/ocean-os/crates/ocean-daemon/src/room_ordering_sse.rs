@@ -12,12 +12,10 @@ use axum::{
 use ocean_core::RoomKey;
 use ocean_store::AuthorityEnrollment;
 use std::convert::Infallible;
-use tokio_stream::StreamExt;
 
 use crate::{
     persistent_rooms::{
-        projected_room_message, room_events, room_events_error, room_message_tail, room_resume_seq,
-        RoomEventsQuery,
+        room_events, room_events_error, room_resume_seq, with_rooms, RoomEventsQuery,
     },
     room_tls::RoomConnectionInfo,
     AppState, SSE_KEEPALIVE_INTERVAL,
@@ -27,16 +25,9 @@ fn current_authority(state: &AppState, room: &RoomKey, enrollment: &AuthorityEnr
     let Ok(store) = state.rooms.lock() else {
         return false;
     };
-    matches!(store.room_replication_config(room), Ok(Some((_, true))))
-        && store
-            .authority_lookup(&enrollment.certificate_sha256)
-            .ok()
-            .flatten()
-            .as_ref()
-            == Some(enrollment)
-        && store
-            .authority_room_member(room, &enrollment.member_id)
-            .unwrap_or(false)
+    store
+        .ordering_live_authority(room, enrollment)
+        .unwrap_or(false)
 }
 
 pub(crate) async fn events(
@@ -114,15 +105,31 @@ pub(crate) async fn events(
         }
     };
     // Subscribe before replay so the durable transcript closes wake/replay gaps.
-    let hints = state.room_wakes.subscribe();
-    let source = room_message_tail(state.clone(), room.clone(), resume, hints, None).map(
-        |message| -> Result<Event, Infallible> {
-            let seq = message.seq.to_string();
-            let data = serde_json::to_string(&projected_room_message(message))
-                .expect("RoomMessage serializable");
-            Ok(Event::default().id(seq).event("room_message").data(data))
-        },
-    );
+    let mut hints = state.room_wakes.subscribe();
+    let source_state = state.clone();
+    let source_room = room.clone();
+    let source_enrollment = enrollment.clone();
+    let source = async_stream::stream! {
+        let mut cursor = resume;
+        'tail: loop {
+            let Ok(page) = with_rooms(&source_state, |store| store.ordering_room_page_bound(&source_room, &source_enrollment, cursor)) else { break };
+            for message in page.messages {
+                let Ok(message) = crate::room_replication::projected_replication_message(message) else { break 'tail };
+                cursor = Some(message.seq);
+                let seq = message.seq.to_string();
+                let Ok(data) = serde_json::to_string(&message) else { break 'tail };
+                yield Ok::<_, Infallible>(Event::default().id(seq).event("room_message").data(data));
+            }
+            if page.has_more { continue; }
+            loop {
+                match hints.recv().await {
+                    Ok(hint) if hint.room != source_room => continue,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break 'tail,
+                }
+            }
+        }
+    };
     let source = crate::sse_until_shutdown(source, state.shutdown.clone());
     let stream = crate::room_permit::guarded_stream(source, permit, move || {
         current_authority(&state, &room, &enrollment)
@@ -136,7 +143,7 @@ pub(crate) async fn events(
 mod tests {
     use super::*;
     use axum::{routing::get, Router};
-    use ocean_core::{RoomParticipant, RoomParticipantKind};
+    use ocean_core::{RoomMessageKind, RoomParticipant, RoomParticipantKind};
     use ocean_store::RoomStore;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -167,6 +174,18 @@ mod tests {
                 .unwrap();
             store
                 .configure_room_replication(&room, "nodekey:bob", true)
+                .unwrap();
+            store
+                .append_message_threaded(
+                    &room,
+                    "system",
+                    RoomParticipantKind::System,
+                    RoomMessageKind::System,
+                    r#"{"type":"room.agent.authority","operator_principal":"PRIVATE_AUDIT"}"#,
+                    chrono::Utc::now(),
+                    None,
+                    Some("PRIVATE_SESSION"),
+                )
                 .unwrap();
             store
                 .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
@@ -206,13 +225,19 @@ mod tests {
         };
         let mut client = connect().await;
         let mut buf = [0u8; 2048];
-        let read = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(std::str::from_utf8(&buf[..read])
-            .unwrap()
-            .starts_with("HTTP/1.1 200"));
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !String::from_utf8_lossy(&output).contains("[room agent authority audit]") {
+                let read = client.read(&mut buf).await.unwrap();
+                assert!(read > 0);
+                output.extend_from_slice(&buf[..read]);
+            }
+        })
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.starts_with("HTTP/1.1 200"));
+        assert!(!output.contains("PRIVATE_AUDIT") && !output.contains("PRIVATE_SESSION"));
         state
             .rooms
             .lock()
@@ -245,6 +270,179 @@ mod tests {
             .unwrap()
             .starts_with("HTTP/1.1 403"));
         drop((client, retry));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_legacy_row_ends_sse_without_exposing_it() {
+        let (_dir, alice, bob, alice_pin, bob_pin) = crate::room_tls::tests::fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("oversized");
+        let enrollment = {
+            let mut store = state.rooms.lock().unwrap();
+            store
+                .create(room.clone(), "Shared", None, chrono::Utc::now())
+                .unwrap();
+            store
+                .add_participant(
+                    &room,
+                    RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            store
+                .configure_room_replication(&room, "nodekey:bob", true)
+                .unwrap();
+            store
+                .append_message(
+                    &room,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    RoomMessageKind::Message,
+                    &format!("OVERSIZED_SENTINEL{}", "x".repeat(600_000)),
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            store
+                .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+                .unwrap()
+        };
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = crate::room_tls::RoomTlsListener::new(tcp, bob);
+        let app = Router::new()
+            .route("/v1/rooms/persistent/{key}/events", get(events))
+            .with_state(state)
+            .layer(Extension(enrollment));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = alice
+            .connect(
+                TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
+        client.write_all(b"GET /v1/rooms/persistent/oversized/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(!response.contains("OVERSIZED_SENTINEL") && !response.contains("room_message"));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrelated_room_wake_does_not_query_the_store() {
+        let (_dir, alice, bob, alice_pin, bob_pin) = crate::room_tls::tests::fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let path = temp.path().join("wake.db");
+        let room = RoomKey::new("shared");
+        let (enrollment, message) = {
+            let mut store = ocean_store::SqliteRoomStore::open(&path).unwrap();
+            store
+                .create(room.clone(), "Shared", None, chrono::Utc::now())
+                .unwrap();
+            store
+                .add_participant(
+                    &room,
+                    RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            store
+                .configure_room_replication(&room, "nodekey:bob", true)
+                .unwrap();
+            let enrollment = store
+                .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+                .unwrap();
+            let message = store.transcript(&room, None).unwrap().remove(0);
+            *state.rooms.lock().unwrap() = store;
+            (enrollment, message)
+        };
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let listener = crate::room_tls::RoomTlsListener::new(tcp, bob);
+        let app = Router::new()
+            .route("/v1/rooms/persistent/{key}/events", get(events))
+            .with_state(state.clone())
+            .layer(Extension(enrollment));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = alice
+            .connect(
+                TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
+        client
+            .write_all(
+                b"GET /v1/rooms/persistent/shared/events HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut buf = [0; 2048];
+            while !String::from_utf8_lossy(&output).contains("room_message") {
+                let n = client.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                output.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Hold a SQLite writer lock. An unnecessary catch-up query would block
+        // under the shared store mutex, which lets this test observe it.
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        crate::persistent_rooms::publish_room_wake(&state, &RoomKey::new("other"), &message);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            state.rooms.try_lock().is_ok(),
+            "unrelated wake queried the store"
+        );
+        crate::persistent_rooms::publish_room_wake(&state, &room, &message);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while state.rooms.try_lock().is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("matching wake did not query the store");
+        blocker.execute_batch("COMMIT").unwrap();
         server.abort();
     }
 
