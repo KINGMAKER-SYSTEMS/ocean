@@ -85,6 +85,12 @@ default LAN/tailnet bind. For trusted localhost diagnostics only, bind
 `127.0.0.1` and set `OCEAN_SURFACE_AUTH=off`. Direct `cargo tauri dev` does not
 rebuild `dist/`; use `run-tauri.sh` whenever freshness matters.
 
+`smoke.sh` supports macOS system Bash 3.2, including nounset with absent or
+incomplete proxy credentials. Its optional curl arguments must preserve credential
+boundaries without adding empty arguments. Run `node scripts/surface-scripts.test.mjs`
+for source contracts and isolated execution with synthetic command shims; this
+check does not establish live provider or deployed acceptance.
+
 The public proxy login contract is username/password to an HttpOnly,
 SameSite=Strict session cookie. Ordinary browsers and devices must not be
 rejected by Origin, Host, forwarded-header, Cloudflare Access, Tailscale, or

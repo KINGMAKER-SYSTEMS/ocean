@@ -76,7 +76,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
 ## Work Guidance
 
 - Native status checks are `Build Ocean` and `Build Surface`.
-- Append history to the canonical repository-root `events.md` under the root ledger contract.
+- Record history in a new canonical repository-root `events/YYYY-MM-DD-HHMM-<branch-slug>.md` entry before final head review and checks; existing entries and legacy `events.md` remain frozen.
 
 ## Verification
 

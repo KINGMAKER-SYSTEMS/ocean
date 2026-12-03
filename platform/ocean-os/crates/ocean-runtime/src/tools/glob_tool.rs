@@ -88,20 +88,58 @@ fn expand_pattern(
     } else {
         match_pattern
     };
-    let matcher =
-        glob::Pattern::new(match_pattern).map_err(|e| format!("glob {display_pattern}: {e}"))?;
+    // Normalize only separators and "." for matching; never resolve ".." or
+    // canonicalize a wildcard/symlink path. Keep the literal prefix for output.
+    let normalize = |path: &std::path::Path| {
+        path.components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+    };
+    let normalized_pattern = normalize(std::path::Path::new(match_pattern));
+    let matcher = glob::Pattern::new(&normalized_pattern.to_string_lossy())
+        .map_err(|e| format!("glob {display_pattern}: {e}"))?;
+    let wildcard = pattern.find(['*', '?', '[']);
+    let prefix_end = wildcard.map(|at| {
+        pattern[..at]
+            .rfind(std::path::is_separator)
+            .map_or(0, |separator| separator + 1)
+    });
+    let prefix = &pattern[..prefix_end.unwrap_or(pattern.len())];
     let mut root = PathBuf::new();
-    let mut remaining = 0;
-    let mut recursive = false;
-    for component in std::path::Path::new(pattern).components() {
-        let text = component.as_os_str().to_string_lossy();
-        if remaining > 0 || text.contains(['*', '?', '[']) {
-            remaining += 1;
-            recursive |= text == "**";
-        } else {
-            root.push(component);
+    for component in std::path::Path::new(prefix)
+        .components()
+        .take_while(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        root.push(component);
+    }
+    // Preserve interior "." components in displayed paths, as glob::glob does,
+    // while folding repeated/trailing separators.
+    let anchor_len = root.as_os_str().len();
+    for part in prefix[anchor_len..]
+        .split(std::path::is_separator)
+        .filter(|part| !part.is_empty())
+    {
+        if root == std::path::Path::new(".") {
+            root.clear();
+        }
+        root.push(part);
+    }
+    // glob::glob omits a leading "./" in relative wildcard results.
+    if prefix_end.is_some() {
+        while let Ok(relative) = root.strip_prefix(".") {
+            root = relative.to_path_buf();
         }
     }
+    let tail = &pattern[prefix_end.unwrap_or(pattern.len())..];
+    let remaining = std::path::Path::new(tail).components().count();
+    let recursive = std::path::Path::new(tail)
+        .components()
+        .any(|component| component.as_os_str() == "**");
     let options = glob::MatchOptions {
         require_literal_separator: true,
         ..Default::default()
@@ -111,12 +149,22 @@ fn expand_pattern(
     let mut pending = vec![(root, 0)];
     while let Some((path, depth)) = pending.pop() {
         control.check()?;
+        // An empty relative prefix means process cwd, but returned paths stay
+        // relative without an added "./".
+        let lookup = if path.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            path.as_path()
+        };
         // symlink_metadata preserves dangling symlinks as glob matches.
-        if std::fs::symlink_metadata(&path).is_err() {
+        if std::fs::symlink_metadata(lookup).is_err() {
             continue;
         }
-        let is_dir = path.is_dir();
-        if matcher.matches_path_with(&path, options) && (!directories_only || is_dir) {
+        let is_dir = lookup.is_dir();
+        if !path.as_os_str().is_empty()
+            && matcher.matches_path_with(&normalize(&path), options)
+            && (!directories_only || is_dir)
+        {
             if count >= max {
                 buf.push_str(&format!("... (truncated at {max})\n"));
                 break;
@@ -125,14 +173,14 @@ fn expand_pattern(
             count += 1;
         }
         if is_dir && (recursive || depth < remaining) {
-            let Ok(entries) = std::fs::read_dir(&path) else {
+            let Ok(entries) = std::fs::read_dir(lookup) else {
                 continue;
             };
             let mut children = Vec::new();
             for entry in entries {
                 control.check()?;
                 if let Ok(entry) = entry {
-                    children.push(entry.path());
+                    children.push(path.join(entry.file_name()));
                 }
             }
             control.check()?;
@@ -150,6 +198,102 @@ mod tests {
     use crate::types::AgentTool;
     use serde_json::json;
     use uuid::Uuid;
+
+    async fn assert_glob_matches_legacy(tool: GlobTool, supplied: &str, resolved: &str) {
+        let expected = glob::glob(resolved)
+            .unwrap()
+            .flatten()
+            .map(|path| format!("{}\n", path.display()))
+            .collect::<String>();
+        let expected = if expected.is_empty() {
+            "(no matches)".to_string()
+        } else {
+            expected
+        };
+        let result = tool
+            .execute("fixture", json!({"pattern": supplied}))
+            .await
+            .unwrap();
+        assert_eq!(result.content[0].as_text().unwrap(), expected, "{supplied}");
+    }
+
+    #[test]
+    fn glob_patterns_unbound_use_process_cwd() {
+        const CHILD: &str = "OCEAN_GLOB_CWD_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                for pattern in [
+                    "*.rs",
+                    "**/*.rs",
+                    "./*.rs",
+                    "./**/*.rs",
+                    "src//*.rs",
+                    "*",
+                    "**",
+                    "**/",
+                    ".",
+                    "./",
+                    "",
+                ] {
+                    assert_glob_matches_legacy(GlobTool::new(), pattern, pattern).await;
+                }
+            });
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("ocean-glob-patterns-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.as_path().join("src")).unwrap();
+        std::fs::write(root.as_path().join("main.rs"), "fixture").unwrap();
+        std::fs::write(root.as_path().join("src/lib.rs"), "fixture").unwrap();
+        std::fs::write(root.as_path().join("src/[x].rs"), "fixture").unwrap();
+        // Set cwd only in a child process; parallel tests retain their own cwd.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::glob_tool::tests::glob_patterns_unbound_use_process_cwd",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .current_dir(root.as_path())
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn glob_patterns_normalized_bound_paths() {
+        let root = std::env::temp_dir().join(format!("ocean-glob-patterns-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.as_path().join("src")).unwrap();
+        std::fs::write(root.as_path().join("src/lib.rs"), "fixture").unwrap();
+        std::fs::write(root.as_path().join("src/[x].rs"), "fixture").unwrap();
+        for pattern in [
+            "./src/*.rs",
+            "src//*.rs",
+            "./src//*.rs",
+            "src/./*.rs",
+            "src/../src/*.rs",
+            "src/[l]ib.rs",
+            "src/.",
+            "src/./",
+            "src/[[]x].rs",
+        ] {
+            let resolved = root.as_path().join(pattern).to_string_lossy().into_owned();
+            assert_glob_matches_legacy(
+                GlobTool::for_cwd(root.as_path().to_path_buf()),
+                pattern,
+                &resolved,
+            )
+            .await;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn controlled_glob_matches_existing_glob_semantics() {

@@ -516,9 +516,10 @@ mod tests {
             resolve_dest(Some(PathBuf::from("/work/repo").as_path()), "sibling/clone").unwrap(),
             "/work/repo/sibling/clone"
         );
+        // Path joining preserves the trailing "."; no filesystem normalization is needed.
         assert_eq!(
             resolve_dest(Some(PathBuf::from("/work/repo").as_path()), ".").unwrap(),
-            "/work/repo"
+            "/work/repo/."
         );
         // No session cwd → a relative dest fails closed instead of resolving
         // against the daemon process cwd (the historical bug).

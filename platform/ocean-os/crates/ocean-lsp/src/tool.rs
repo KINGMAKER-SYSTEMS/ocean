@@ -670,7 +670,8 @@ mod tests {
     async fn apply_edits_rewrites_disk_last_first() {
         let dir = std::env::temp_dir().join(format!("ocean-lsp-apply-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("café #100%20?.rs");
+        // Disk-backed fixtures also need filenames accepted by Windows.
+        let file = dir.join("café #100%20.rs");
         std::fs::write(&file, "fn foo() {}\nfoo();\n").unwrap();
         // Rename both `foo`s → `bar` through a server WorkspaceEdit URI.
         let uri = uri_for(&file);
