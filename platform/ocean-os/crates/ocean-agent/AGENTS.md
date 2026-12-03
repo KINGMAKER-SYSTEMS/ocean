@@ -26,6 +26,13 @@ transcripts by session id.
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production
   assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
+- `src/web_search.rs` registers one permission-gated search tool only when
+  `[[web_search.providers]]` names one to three distinct configured MCP servers
+  in operator order. It uses normal exact-name and Room admission. Admitting
+  the search tool grants its configured destinations; `mcp:<server>` continues
+  to admit that server's namespaced tools. Validate with
+  `cargo test --locked -p ocean-agent --lib tests::web_search::` and
+  `cargo test --locked -p ocean-agent --lib config::tests::`.
 
 - Persist the latest terminal turn outcome under the same session operation lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round budget. Store the failure classification without retaining raw provider error text. Verify with `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.

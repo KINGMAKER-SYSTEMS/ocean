@@ -107,6 +107,9 @@ The workspace currently contains 32 Rust packages.
 ## Non-default Members
 
 - `ocean-ast` is built transitively through `ocean-runtime` for structural queries and edit previews. Its standalone summary API has no live read tool. Run its summary tests explicitly with `cargo test -p ocean-ast`.
+- `ocean-agent` assembles opt-in `web_search`, `ocean-mcp` owns the Brave MCP
+  adapter, and `ocean-runtime` owns source citations. The registered-tool
+  fixture is `cargo test --locked -p ocean-agent --lib tests::web_search::`.
 - `ocean-board` is a pure transcript projector. Daemon and TUI already compile it as a dependency, so it has no separate default-member entry. Validate its wire fixtures with `cargo test -p ocean-board`.
 - `ocean-minimizer` is a standalone, dependency-free M1 library and is not yet wired into command capture or a harness profile. It stays outside `default-members` so ordinary builds do not imply live minimization; validate it explicitly or through `--workspace`.
 - `ocean-walker` is a standalone M1 traversal/cache library used by standalone `ocean-search` but not wired into live runtime grep/glob. It stays outside `default-members` so ordinary builds do not imply production filesystem-tool adoption; validate it explicitly or through `--workspace`.

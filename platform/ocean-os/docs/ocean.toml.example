@@ -22,6 +22,17 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-brave-search"]
 env = ["BRAVE_API_KEY"]
 
+# Opt in to `web_search` by naming 1–3 distinct configured MCP servers in
+# fallback order. For another Brave instance, add another enabled
+# [[mcp.server]] and another [[web_search.providers]] with its own name.
+# The query goes to the first recipient and advances only on unavailability,
+# rate limits or malformed replies. A successful empty reply stops the search.
+# The tool requests runtime permission and uses the normal turn admissions.
+# [[web_search.providers]]
+# name = "primary"
+# adapter = "brave_mcp"
+# server = "brave"
+
 [[mcp.server]]
 name = "linear"
 command = "npx"
