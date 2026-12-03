@@ -297,7 +297,7 @@ fn default_allowed_origins() -> Vec<String> {
 
 /// Read the key, or create it with owner-only permissions on first run.
 #[cfg(any(unix, windows))]
-fn read_or_create_key(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_or_create_key(path: &Path) -> std::io::Result<String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => return read_existing_private_key(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -316,7 +316,7 @@ fn read_or_create_key(path: &Path) -> std::io::Result<String> {
 /// Supporting such a platform requires an equivalent native verifier; a plain
 /// regular-file check is not an authorization boundary.
 #[cfg(not(any(unix, windows)))]
-fn read_or_create_key(_path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_or_create_key(_path: &Path) -> std::io::Result<String> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "operator key security verification is unavailable on this platform",
@@ -422,7 +422,7 @@ fn fingerprint(secret: &str) -> String {
 
 /// Length-independent comparison. Compares lengths first because that is not
 /// the secret, then diffs every byte without early exit.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

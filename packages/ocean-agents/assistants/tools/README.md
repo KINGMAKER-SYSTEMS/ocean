@@ -48,7 +48,7 @@ python3 assistants/tools/compose_profile.py SLACK --write
 # Verify ONE published file is current with its sources
 python3 assistants/tools/compose_profile.py --check SLACK
 
-# Verify EVERY surface (manual drift check) — no surface argument
+# Verify EVERY surface (the CI / pre-commit drift gate) — no surface argument
 python3 assistants/tools/compose_profile.py --check
 ```
 
@@ -56,15 +56,10 @@ python3 assistants/tools/compose_profile.py --check
 Edit the sources (`_shared/system.md`, `_base/<SURFACE>/*.md`) and re-run with
 `--write`, then commit both. `--check` (no surface) checks all surfaces, fails on
 drift, and also fails any published file that is empty or missing — the daemon loads
-that file at turn time, so it must never go blank.
-
-The drift check is **manual** in the monorepo. From the repository root, run
-`make -C packages/ocean-agents assistants-check` before committing profile changes.
-The component-local `.pre-commit-config.yaml` and
-`.github/workflows/assistants-compose-check.yml` are historical standalone-repository
-configs, not active gates: pre-commit does not discover this nested config by
-default, and GitHub only loads workflows from the repository root. Routine root
-CI is build-only and does not check generated-profile drift.
+that file at turn time, so it must never go blank. The gate runs three ways, all
+active: as a pre-commit hook (`.pre-commit-config.yaml`), via `make assistants-check`,
+and in CI — `.github/workflows/assistants-compose-check.yml` runs the same `--check`
+on every push/PR (activated in OCEAN-327).
 
 > **When ocean-os ships runtime composition** (the parked symlink-vs-resolver), the
 > daemon will compose `_shared` + `_base/<SURFACE>` + `<agent>/<SURFACE>` itself and

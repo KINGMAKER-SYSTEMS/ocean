@@ -45,6 +45,12 @@ This child contract governs current architecture, operations, cross-repository r
   cross-repository Rooms finish-line contract. It records member-visible,
   executable acceptance criteria and remaining ownership across Ocean OS,
   Surface, and Bedrock; it authorizes no implementation by itself.
+- `MULTIPLAYER_OCEAN.md` is Johnny's 2026-12-01 direction for tailnet rooms
+  and the in-daemon factory. The operator authorized Phase 1 implementation;
+  its implementation-status note distinguishes completed primitives from the
+  missing host, transport, execution, and live acceptance evidence. Do not
+  treat the design or partial code as proof of a working two-node room.
+- `MULTIPLAYER_OCEAN_ACCEPTANCE.md`, `multiplayer-phase1-rehearsal.sh`, and `multiplayer-two-daemon.py` distinguish fake-peer tests and isolated two-process certificate evidence from real two-machine acceptance. The Python harness uses only disposable children/config/keys; verify its safety helpers with `python3 docs/test_multiplayer_two_daemon.py` and run the candidate command in the acceptance guide. No installed or supervised daemon is touched.
 
 ## Proposed A3b amendment boundary
 

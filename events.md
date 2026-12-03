@@ -2963,46 +2963,323 @@ area: [runtime tools]
 
 Covered EditTool rejection guards in crates/ocean-runtime/tests/tools_smoke.rs with tempfile tests: identical old/new strings (with and without replace_all=true) return the identical-strings diagnostic, a missing old_string returns the not-found diagnostic, and a repeated old_string without replace_all returns the occurs-N-times diagnostic — each leaving file bytes unchanged. replace_all=true replaces every repeated occurrence and reports the correct replacement count.
 validation: cargo test -p ocean-runtime --test tools_smoke edit_ — 5 passed, 0 failed (targeted command from the issue). cargo test -p ocean-runtime — full crate suite passed. rustfmt --check clean for tests/tools_smoke.rs; pre-existing fmt drift in agent_loop.rs left untouched.
-_________________________________________________________________________________
-time: [02:34] [02-12-26]
-agent: [Ocean ocean-glm]
-worktree: [factory/256-call-lane-tts-has-no-timeout-a-s-5eac08]
-type: [bug fix]
-area: [call lane]
-
-Bounded the call-lane TTS step (#256): XaiTtsSynth::with_voice (crates/ocean-call/src/tts_xai.rs) now builds its reqwest client with connect_timeout(10s) + timeout(60s), mirroring the batch STT client, so a stalled xAI TTS POST can no longer park send()/bytes() forever; and run_answer (crates/ocean-call/src/session_task.rs) races Voice::speak against a new SPEAK_TIMEOUT (default 90s, env OCEAN_CALL_SPEAK_TIMEOUT_MS via turn_timeout, non-disabling fallback preserved) so a wedged synth or playback is logged and skipped — CallAgentSpoke still fires and the cooldown still starts, so the call loop always reaches CallEnded. On expiry the reply is skipped like a failed synth.
-validation: cargo test -p ocean-call — 157 passed, 0 failed (was 156; new regression hung_tts_speak_times_out_and_call_still_ends uses a HangingVoice whose speak sleeps 60s and asserts the call still brackets cleanly under an outer 5s guard). cargo check -p ocean-call --features xai-tts and --tests --features xai-tts compile clean. cargo fmt --check -p ocean-call clean.
-_________________________________________________________________________________
-time: [04:08] [02-12-26]
-agent: [Ocean ocean-glm]
-worktree: [factory/149-runtime-investigate-health-and-r-b47677]
-type: [bug report] [investigation]
-area: [runtime] [daemon health]
-
-Investigated #149 (daemon health/readiness 8s/12s loopback timeouts at 2026-10-21 20:19-20:20 UTC under host saturation). No restart, deployment, configuration change, or code repair was performed; process 2471 and all external work were left untouched. Findings: (1) Host pressure subsided on its own (load 4.64/9.67/13.52 vs 243.82/108.36/68.83 then; CPU ~55% idle) — capacity recovered without interrupting active turns; /metrics reports ocean_turns_in_flight 3, so the workload owner is ordinary concurrent user turns, not a factory builder or runaway daemon task. (2) Both endpoints rechecked clean: GET /health 200 in 0.54-0.59ms and GET /ready 200 in 0.98-1.27ms, serving revision 8a081d920e53 (fa78f8b36ea8 in the report was the pre-incident value; the binary moved during the intervening window and now reports the current rev — the endpoints themselves verifiably serve again, so the unverifiable-revision condition is closed). (3) A 2s `sample` of the daemon (bounded, read-only) taken while healthy shows no deadlock: main thread and all tokio workers parked in condvar waits; the only CPU-heavy frame is a tokio blocking-pool thread inside `ocean_runtime::tools::glob_tool` → `glob::fill_todo` (opendir/readdir/stat loop, i.e. GlobTool::execute walking a filesystem tree under its 30s WalkControl budget). That is the same shape as the incident's saturation: GlobTool/grep-class `spawn_blocking` walks consume OS scheduler time under a saturated host and, combined with 3 in-flight multi-round turns, starved the async reactor enough to delay loopback /health and /ready past 8/12s while the process stayed alive and the Surface proxy (its own process) still returned 200. Evidence matches host saturation, not a daemon defect; no persistent failure remains and no blocking path needs a scoped repair now. (4) Product margins to keep distinct from this receipt: health recovery, source fix, deployment, and client acceptance are separate; per AGENTS.md deployment/restart requires its own authority. Recheck command for future incidents: curl -w time_total against /health and /ready on 127.0.0.1:4780.
-validation: Read-only live checks only — no source changed. curl GET /health and GET /ready: both 200, 0.000537s/0.000975s then 0.000593s/0.001269s on a second sample minutes apart; /metrics ocean_turns_in_flight stable at 3 across 3 samples; `sample` 2s of PID 2471 captured bounded stack evidence; git status clean; cargo xtask docs-check PASS (31 packages, 168 active Markdown files, 194 local links) — ledger-only change.
 
 _________________________________________________________________________________
-time: [04:45] [02-12-26] America/New_York
-agent: [Ocean ocean-glm]
-worktree: [factory/55-release-verify-supervised-daemon-e46daf]
-type: [release verification] [issue #55]
-area: [release] [runtime] [daemon health]
+time: [20:36] [01-12-26]
+agent: [Cursor cloud agent] [Grok 4.7]
+worktree: [cursor/multiplayer-ocean-design-2930]
+type: [design]
+area: [docs] [rooms]
 
-Verified the supervised daemon's provenance and health against canonical main for issue #55, read-only: no install, restart, merge, or workflow change was attempted, so merge, deployment, and live-verification status remain separate. Findings against the issue's acceptance list:
+Proposed multiplayer Ocean in platform/ocean-os/docs/MULTIPLAYER_OCEAN.md: coworker rooms on the existing daemon, Tailscale as later enrollment and placement, the private factory kept as a deterministic client, a leased shared folder on top of Phase 2 grants, and Cursor as a harness client. Indexed from docs/README.md, docs/AGENTS.md, and ROADMAP.md. Authorizes no implementation.
+validation: cargo xtask docs-check and git diff --check, docs only.
 
-(1) Both observed gap revisions are confirmed unresolvable through the public repository commit API (0abb558179af and 1bd1bc37636e both 404/422), but both were since replaced: local /health and /ready (Risings-Mac-mini, 127.0.0.1:4780, PID 2471, up since Nov 25) and smaths-mini over SSH both serve rev 8a081d920e53, which resolves to canonical commit 8a081d920e53d45162963495246a4d5bf49a23f2 — merge commit of merged PR #196 (merged 2026-11-13 22:37:44Z, Build Ocean workflow run 37522464477-style check "Build" conclusion success on that exact SHA). lsof proves PID 2471 executes the immutable installed artifact ~/.local/libexec/ocean-daemon/ocean-daemon-8a081d920e53d45162963495246a4d5bf49a23f2 (current symlink points there on both hosts), the installed launcher is byte-identical to current main's deploy/ocean-daemon.sh, the installed plist lints OK, and launchd reports state=running with last exit "never exited". So the missing-provenance condition is closed on both hosts; the running revision is a real, healthy canonical merge commit — but it is 75 commits behind origin/main (c4714d8f), not the tip the issue's acceptance expects.
+_________________________________________________________________________________
+time: [20:41] [01-12-26]
+agent: [Cursor cloud agent] [Grok 4.7]
+worktree: [cursor/multiplayer-ocean-design-2930]
+type: [design]
+area: [docs] [rooms]
 
-(2) Issue #54 was closed 2026-10-10 with a full audit reconciliation: the historical PR #49 merge happened while review enforcement was off, and review enforcement (level 2, stale dismissal, last-push approval, enforce_admins) was restored 2026-10-06 20:37:33Z. But fresh read-back shows the review gate has REGRESSED again: classic branch protection returns required_pull_request_reviews: null, enforce_admins: false, and the only active branch ruleset is the org-level "Automatic Copilot code review" (24697323, copilot review, no approval requirement). Consequently PR #196 (the deployed rev) merged with only two COMMENTED reviews and no approval record, and main-tip PR #387 likewise has reviewDecision empty with only a COMMENTED Copilot review. Per the issue's first acceptance bullet ("Resolve the outstanding review-policy discrepancy in #54 before promoting code whose merge lacks an approval record"), this is a NEW unresolved review-policy discrepancy: the #54 closure was superseded by a later protection change. The locally built release verification below therefore does NOT promote code; no restart was performed.
+Rewrote platform/ocean-os/docs/MULTIPLAYER_OCEAN.md to Johnny's direction. The factory becomes in-process ocean-factory. Tailscale authenticates room routes, syncs coworker daemons, and places jobs from phase 1, and replaces Bedrock as room transport. Phase 1 is two tailnet coworkers and one dispatched job. Indexed blurbs in docs/README.md, docs/AGENTS.md, and ROADMAP.md updated. Docs only.
+validation: cargo xtask docs-check and git diff --check.
 
-(3) On build capacity and host support: local free disk is now 41 GiB (issue observed 858 MiB) and smaths-mini 40 GiB (issue observed 3.8 GiB), both above the 4 GiB heavy-build threshold. The local host is a supported macOS Apple-Silicon host (Mac16,10, 32 GiB RAM) with the complete rust toolchain in PATH. linux-mini remains unreachable (ssh: Could not resolve hostname linux-mini), but it is not needed: a supported host with adequate capacity exists.
+_________________________________________________________________________________
+time: [15:56] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [frontend]
 
-(4) On room/session schema compatibility between the running revision and current main: ocean-store is byte-identical between 8a081d92 and main tip (git diff empty over crates/ocean-store), so the rooms.db schema (verified live, 31 tables, user_version 0) is exactly what current main's migrations produce; ocean-agent's Session gains two additive Option fields (last_turn_status, last_turn_error) with serde defaults, so existing session JSON files load unchanged. Migration is open-only and additive — compatible both directions.
+Added a read-only room board to Surface's existing details drawer. Factory jobs are not connected to the board.
+validation: cargo build -p ocean-surface-ui, cargo test -p ocean-surface-ui, and trunk build passed; no rendered live acceptance.
 
-(5) On rollback/recovery availability: the installer's rollback path is exercised by the fixture suite (14 tests OK, including rollback_failure and promote-not-ready scenarios that restore the previous release selection and prove the previous rev healthy again), and both hosts retain the two prior immutable artifacts (7da18318, fa78f8b3) under ~/.local/libexec/ocean-daemon/ for manual recovery. The installer's quiet-intake preflight is active and currently REFUSES to run: ocean_turns_in_flight is 2 with two running turns (one is this agent's own session 683337e7), and a restart now would be self-terminating and would destroy the other active session. The installer also correctly refuses this factory worktree (not a clean detached origin/main checkout).
+_________________________________________________________________________________
+time: [16:14] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
 
-(6) Why no restart to exact main tip was attempted, per the issue's own constraints: (a) the issue's acceptance requires promoting only after resolving the review-policy discrepancy, which finding (2) shows is un-resolved in current state (main-tip PR #387 and deployed-rev PR #196 both lack approval records while the gate is off); (b) the daemon is actively serving this verification session and another live session, so a restart would violate the quiet-intake gate and the operator's separate-deployment authority; (c) AGENTS.md requires deployment/restart to carry its own authority not present in this run.
+Added partial multiplayer foundations: fail-closed tailnet room authentication, a restricted room-only listener, durable ordering and factory queue primitives, fake-transport dispatch, isolated public checkout, and a CI evaluator. Replica sync, factory execution, a real canary merge, and two-node acceptance remain incomplete. Legacy room routes have documented restrictions.
+validation: cargo build -p ocean-daemon -p ocean-store -p ocean-factory passed; cargo test for those crates passed (1090 daemon, 317 store, 10 factory); cargo xtask docs-check and git diff --check passed. No installed binaries or live services changed.
 
-Net: the provenance gap in the issue's body is closed (both daemons provably run canonical main merge commit 8a081d920e53, healthy, with immutable-artifact lineage, identical launcher, and rollback artifacts retained), but the issue's promotion path is blocked by a re-opened review-policy discrepancy that requires repository-administrator action outside this run's scope, plus a live quiet-intake window that does not exist right now. Recommended operator sequence once the review gate is restored: (i) restore required_pull_request_reviews (1 approval, stale dismissal, last-push approval, enforce_admins) as #54's closure recorded; (ii) obtain an independent approval for the current main-tip head; (iii) coordinate a quiet intake window; (iv) run ./ops/install-ocean-daemon.sh from a clean detached origin/main checkout; (v) read back /health and /ready at the exact expected revision and record the result here.
+_________________________________________________________________________________
+time: [16:54] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
 
-validation: Read-only live and repository checks; no source changed except this ledger entry. curl GET /health and /ready on 127.0.0.1:4780: both 200 (sub-millisecond) serving rev 8a081d920e53; smaths-mini SSH read-back same rev and same immutable artifact; gh api commit lookups (0abb558179af and 1bd1bc37636e 422 not found; 8a081d920e53 resolves; PR #196 mergeCommit exact match); gh api branches/main/protection read-back (review gate null); lsof -p 2471 txt mapping; git diff 8a081d92..origin/main --stat over ocean-store/ocean-daemon/ocean-agent; sqlite3 read-only schema inspection; python3 ops/test_install_ocean_daemon.py — 14 tests OK (rollback/recovery fixture coverage); cargo test -p ocean-store --locked — 307 passed, 0 failed; cargo xtask docs-check — PASS (31 packages, 168 active Markdown files, 194 local links); git diff --check clean.
+Factory job creation, claim, and settlement now append bot-authored board events atomically with the job transition. Exact retries and refused transitions add no event; result comments are bounded. Replica and daemon activation remain separate work.
+validation: cargo test -p ocean-store factory_jobs:: -- --test-threads=1 (7 passed); git diff --check for changed paths passed.
+
+_________________________________________________________________________________
+time: [16:56] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
+
+Added an unwired fast-forward canary Git gate with an expected-base lease and conservative required-check evaluation, plus a local Cursor SDK sidecar with offline contract tests. The gate relies on non-bypass GitHub credentials and server-side protections; it does not guard a later PR head change. Neither adapter is activated for production execution.
+validation: cargo test -p ocean-factory github_merge::tests (8 passed, including a disposable bare remote); Cursor sidecar npm tests (4 passed); no live Cursor call or canary push.
+
+_________________________________________________________________________________
+time: [16:59] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend]
+
+Added policy-bound authenticated factory intake, ordering-node replication snapshots, explicitly configured replica synchronization and live enrollment-file reload. Replica local reads and writes remain denied pending per-request freshness; the dispatcher and production worker transport remain inactive. Added a fake-peer rehearsal and acceptance procedure, plus bounded replication responses.
+validation: cargo build passed; targeted store replication (3), live enrollment (1), bounded response (1), factory intake (2), and offline rehearsal passed. Full crate and Surface tests remain in progress. No installed binaries changed.
+
+_________________________________________________________________________________
+time: [17:01] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]
+area: [backend] [frontend]
+
+Reserved factory board cards for the factory Bot in daemon and TUI projections, added descriptor-based Claude/Codex adapter protocols whose production runner remains unavailable, corrected the route inventory baseline, and clarified replica configuration and limitations.
+validation: targeted daemon and TUI board spoof tests, factory harness tests, and the corrected route contract passed. Full integrated validation is running. No provider invocation or installed binary changes.
+
+_________________________________________________________________________________
+time: [17:07] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [bug report]
+area: [testing]
+
+Updated docs-check to skip generated node_modules trees at any depth while continuing to inspect adjacent project documentation, so installing the Cursor SDK does not make documentation validation depend on third-party README links.
+validation: targeted xtask fixture passed; cargo xtask docs-check passed with the installed SDK dependencies present (32 packages, 169 Markdown files, 207 links).
+
+_________________________________________________________________________________
+time: [17:07] [01-12-26]
+agent: [Codex] [GPT-6]
+worktree: [multiplayer-phase1]
+type: [handoff]
+area: [testing] [writing]
+
+Updated PHASE1_REPORT.md with the current implementation, safety limits, remaining work and acceptance procedure. Phase 1 is not complete; no real two-node job, live canary, or provider execution was performed. The root devlog contract is unchanged because this handoff records status rather than a new durable rule.
+validation: cargo build; daemon 1,096, store 319 and factory 15 tests; Surface 1,111 unit tests and integration suites; docs-check; TUI check and release build; Cursor sidecar tests/typecheck; and offline rehearsal all passed. Installed Ocean binaries were not touched.
+
+_________________________________________________________________________________
+time:  [17:13] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Tailnet room authentication
+area: [backend]: Connection identity and macOS LocalAPI
+
+Held remote room admission and replication closed because LocalAPI WhoIs resolves the current network map rather than proving a TCP flow's node key. Outbound requests now connect before checking the peer and refuse to send without a provider that proves connection binding. Added macOS Tailscale CLI LocalAPI discovery. On this tailnet the signed identity-token endpoint returned HTTP 503, not enabled for tailnet. Validation: daemon tailnet tests 6 passed; room replication tests 4 passed; macOS LocalAPI status succeeded.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:14] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Factory dispatch and confinement foundations
+area: [backend]: Queue fairness and uncertain work
+
+Added an unhosted serial dispatcher that skips jobs lacking eligible capacity and retains an in-flight claim on cancellation. Added an offline macOS Seatbelt profile and adversarial fixture; it is not a production runner. Validation: 4 dispatch tests and 1 sandbox test passed, including path, inherited descriptor, TCP and Unix socket denials. Authenticated execution and credential custody remain unimplemented.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:14] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Factory canary merge gate
+area: [backend]: Credential identity and compare-and-swap
+
+Hardened the unhosted gate with distinct pinned push and policy-inspector credentials, verified user identities and push role, expected job head, policy checks, and a rechecked PR before the expected-base lease. Validation: 10 gate tests passed. A local bare remote with a check-enforcing hook advanced 1813be5625f81b6e3cc5812f22121c8e7aa89109 to 4fea0efe3e3cd511d32ba976851c2fb3802e1d15, rejected a stale lease and rejected unchecked 168efd7e35fd0c690522f18b7cbba2a50db362d7. This was not hosted protection or a factory job receipt; the required non-bypass push credential is unavailable.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:18] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Factory dispatcher fairness
+area: [review]: Definitively unavailable workers
+
+Independent review found that a worker advertising capacity but returning unavailable could repeatedly starve later jobs. Added a five-second per-job cooldown for definitive unavailable results; uncertain running claims are never replayed. Clarified that the offline sandbox fixture's descriptor cleanup is not a production launcher. Validation: 6 dispatch tests and 1 sandbox test passed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:18] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Canary check authority
+area: [review]: Required status provenance
+
+Independent review found that an unbound status context could be forged by a write-capable actor and that check state could change between PR reads. The production GitHub runner now refuses merges without a verifier proving check source and push-credential authority, and the gate rechecks strict success on the second PR read. Validation: 11 focused gate tests passed. Production merging remains disabled until check provenance and strict success at push can be verified.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:20] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [handoff]: Multiplayer acceptance smoke
+area: [testing]: Candidate daemons and tailnet denial
+
+Two candidate daemons on the mini used isolated configurations and databases and both returned 200 for health. Unenrolled room requests returned 401 locally and from smaths-air over its verified SSH connection. Only the two owned test processes were stopped. The server was offline; the Air had about 111 MiB free and could not support a separate build. The smoke does not prove shared-room or two-node acceptance. cargo build passed; daemon/store/factory tests passed 1098/319/20, then latest factory passed 23; Surface tests passed; docs-check and Cursor sidecar tests/typecheck passed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:23] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Exact-head CI evidence
+area: [testing]: Required check provenance
+
+Added a standalone verifier for complete bounded check-suite and run inventories on the exact observed commit, requiring successful app-bound contexts. Validation: 13 focused merge-gate tests passed. The helper is not a live GitHub adapter or proof of push credential authority; production merging remains held closed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:27] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Replica work and factory boundaries
+area: [backend]: Durable intake, checkout, result bounds
+
+Added a durable replica-work outbox with exact retries, receipt validation and restart/revocation tests using fake transport; production replica routes and network remain held closed. Checkout retains its parent descriptor to detect changed reservations at clone completion, without claiming race-safe launch. Worker summaries over 16 KiB leave the claim running and append no event. Validation: daemon replication 5, store replication 4, store factory 8, checkout 4 and sandbox 1 tests passed. Production transport, credential custody and worker execution remain unfinished.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:28] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Oversized factory result handling
+area: [review]: Dispatch loop availability
+
+Classified oversized worker replies as uncertain before settlement, preserving the running claim while allowing later jobs to proceed. Actual store errors still stop the loop. Validation: 7 focused dispatch tests passed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:38] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica submission review repairs
+area: [backend]: Rebinding, replay and retention
+
+Bound queued member identity at sender and ordering handler, added transactional immutable event-type receipts and local deduplication tombstones, and refused ambiguous legacy replay and mixed message/work batches. Closed-room cuts now delete replica pending and completed records atomically, including rollback on injected failure. Focused validation passed: store replication 5, retention 1, daemon replication 6 and factory route 2. Mixed-batch recovery, post-confirmation receipt return and synchronized enrollment/policy revocation remain unresolved; remote access remains held closed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:51] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica principal rebinding
+area: [backend]: Durable tailnet user identity
+
+Bound queued and ordering submissions to node key, Tailscale user ID and room member in transactional principal receipts. Raw queues are checked before roster filtering, including entries beyond the delivery page; legacy rows without a principal fail closed. Closed-room cut removes principal data with rollback coverage. Focused validation passed: store replication 6, atomic intake 2, retention 1, daemon replication 6 and factory route 2. Remote transport and client intake remain held; mixed queues, old receipt recovery and enrollment/policy commit fences remain open.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [17:56] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [handoff]: Phase 1 validation and remaining blockers
+area: [testing]: Final build, suites and acceptance report
+
+On implementation head 5f7d43d6, cargo build and full daemon/store/factory tests passed (1100/323/27), as did Surface, Cursor sidecar, docs-check and component rehearsal. A prior heavily loaded run failed eight deadline-bound daemon tests; each passed individually and the later full run passed. Two isolated mini daemons returned healthy and denied room requests, including a direct Air request. Phase 1 remains incomplete: connection-bound identity, immediate revocation, production execution, protected hosted canary and shared-room two-node acceptance are not proved. Updated PHASE1_REPORT.md and the acceptance guide. Devlog pass: root and docs AGENTS.md contracts and child indexes were unchanged because ownership and workflow boundaries did not change.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [18:25] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Ordered replica submissions and durable receipts
+area: [backend]: Replica recovery
+
+Added a transactional shared ordering sequence for new message and work submissions, retained original work receipts and replica confirmation receipts, and kept legacy mixed queues without order evidence closed for recovery. Focused store replication tests passed 7/7, factory receipt test 1/1, and daemon replication tests 6/6. Replica client admission and authoritative revocation remain closed. Updated the owning store and daemon devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [18:31] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Connection-bound certificate enrollment
+area: [backend]: Room authority
+
+Added direct mutual TLS handshake and exact certificate pinning, durable operator-managed certificate enrollment with non-reused generations, and a generation and roster check in the human-message append transaction. The mTLS listener, tailnet lookup, store authority and enrollment handler focused tests passed. Remote access remains denied while other reads, mutations, SSE and replica freshness lack the same fence. Updated the design and owning devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [18:49] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica transport and revocation fences
+area: [backend]: Authorization and recovery
+
+Added outbound certificate-pinned mTLS, transactional certificate and factory-policy checks, durable exact rejection receipts, and cancellation/drain permits with socket shutdown. Pending certificate and rule revocations survive restart and remain denied until finalized. Focused replication 9/9, factory 3/3, authority 6/6, enrollment 3/3, permit 6/6 and real stalled mTLS stream tests passed. Replica clients, roster-writer fencing and general remote admission remain closed. Updated daemon and store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [19:26] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Replica client retry identity
+area: [frontend]: Durable message intent
+
+Added capability-gated client event IDs with durable per-tab intents, exact receipt matching, terminal tombstones and orphan recovery; legacy daemons keep their prior request shape. Full Surface UI tests passed (1,112 unit tests plus integration suites), the WASM compile and Node retry tests passed. Trunk asset generation remains under investigation because offline wasm-bindgen 0.2.122 was unavailable. The capability is not advertised until server authorization and receipt routing are safe. Updated the Surface devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [19:39] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Bind replica client receipts to content
+area: [frontend]: Durable message intent
+
+Required the authoritative receipt body digest as well as the event ID before consuming a replica message result. The digest mismatch test and full Surface suite passed (1,112 unit tests plus integrations), and Trunk built the updated UI offline with the checkout-local toolchain. Updated the Surface devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:03] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica import and revocation boundaries
+area: [backend]: Room authority and recovery
+
+Added generation-bound replica import and settlement, durable import and roster/close/retirement holds, exact cancellation and status primitives, scoped proxy credential handling, and a certificate-bound ordering SSE handler. Focused store replication passed 18/18 and daemon replication 13/13; permit 8/8, tailnet 9/9, ordering SSE 2/2, route contract 8/8, remote-permit 5/5, proxy 2/2, and roster/close/retirement checks passed. A full store library run passed 343/343 before later edits. Scoped local sessions return 503 and remote/replica access remains denied: store ownership, live response fencing and the lease timing assumption remain unresolved. Updated owning devlogs and route documentation; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:14] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Multiplayer Room store ownership
+area: [backend]: Authority fence
+
+Added a separate inode-keyed cooperative ownership lock to file-backed Room stores; multiplayer startup requires exclusive ownership while ordinary supported opens share the lock. Six store tests passed for contention, SQLite operation, aliases, restart and child-process exit; the daemon startup selector test passed. Older binaries, raw SQLite and malicious same-user lock manipulation do not participate, so this is not proof of complete writer exclusion. Updated daemon and store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:24] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Ordering-served replica reads
+area: [backend]: Fresh room data and receipts
+
+Added a direct pinned-mTLS ordering conduit for replica snapshot and SSE reads, guarded through response production, and an ordering-side exact receipt query bound to principal and body digest. Real TLS conduit snapshot/SSE/revoke/reconnect test passed; receipt store 2/2, receipt handler 1/1 and route contracts 8/8 passed. Replica config dispatch and two-daemon behavior remain unproved; remote and scoped-loopback gates stay closed. Updated daemon/store devlogs and route documentation; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:34] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica intake and response fencing
+area: [backend]: Room delivery
+
+Added certificate-generation-bound non-authoritative replica message intents and direct ordering receipt forwarding. Submit, cancellation and work receipts now retain the actual socket permit through body delivery. Focused replica conduit/intake tests passed 3/3, bound-intent store test 1/1, mutation delivery race 1/1 across three paths, factory tests 3/3, replication handler tests 3/3 and router contracts 8/8. Ordering and replica admission gates remain closed pending an exact allowlist and end-to-end freshness proof. Updated daemon/store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:52] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Hold revocation through transport delivery
+area: [backend]: Room authorization
+
+Bound response permits to the accepted TLS I/O lifetime, added permanent retired-certificate DER pin tombstones and durable delivery reservations that block authority reductions until exact release. The full store library suite passed 362/362; reservation tests passed 4/4, test-only pending-revoke mTLS release 1/1, TLS 6/6 including a slow reader, permits 8/8, ordering SSE 2/2, mutation and receipt 1/1 each, and replication handler tests 3/3. Previously deleted certificate pins cannot be reconstructed, release acknowledges a cooperative replica, and the release endpoint and all remote admission remain closed. Updated owning devlogs; no child index changed.
+_________________________________________________________________________________
