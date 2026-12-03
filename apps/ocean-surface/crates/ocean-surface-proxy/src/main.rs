@@ -2451,7 +2451,10 @@ async fn proxy_observatory(State(state): State<Arc<AppState>>, req: Request) -> 
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let upstream_headers = response.headers().clone();
-    let body = response.bytes().await.unwrap_or_default();
+    let body = match read_daemon_body(response).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     let mut response = (status, body).into_response();
     for name in [
         header::CONTENT_TYPE,
