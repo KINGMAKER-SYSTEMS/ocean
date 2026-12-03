@@ -220,7 +220,7 @@ fn RoomAgentSettingsPanel(rooms: Rooms, open: RwSignal<bool>) -> impl IntoView {
         let Some(key) = rooms.open_key.get_untracked() else {
             return;
         };
-        let base = rooms.url.get_untracked();
+        let base = rooms.base();
         instructions.set(String::new());
         model.set(String::new());
         error.set(None);
@@ -248,7 +248,7 @@ fn RoomAgentSettingsPanel(rooms: Rooms, open: RwSignal<bool>) -> impl IntoView {
         else {
             return;
         };
-        let base = rooms.url.get_untracked();
+        let base = rooms.base();
         let body = settings_from_fields(&instructions.get_untracked(), &model.get_untracked());
         saving.set(true);
         error.set(None);

@@ -413,7 +413,7 @@ impl RoomCloseState {
 
     /// Fire the close for the open room.
     fn fire(&self, rooms: Rooms) {
-        if self.in_flight.get_untracked() {
+        if self.in_flight.get_untracked() || !rooms.local_room_access_allowed() {
             return;
         }
         let Some(key) = rooms.open_key.get_untracked().filter(|key| !key.is_empty()) else {

@@ -275,8 +275,8 @@ fn both_attach_controls_take_the_local_store_gate_not_the_composers() {
     let composer_module = page_module(COMPOSER);
     assert!(
         composer_module
-            .contains("disabled=move || !access_allows_writes(rooms.access.get().as_ref())"),
-        "the message input keeps the composer's own gate"
+            .contains("disabled=move || !rooms.local_room_access_reactive() || !access_allows_writes(rooms.access.get().as_ref())"),
+        "the message input keeps the peer gate and closes for direct rooms"
     );
     assert!(
         composer_module.contains("upload_control_enabled("),

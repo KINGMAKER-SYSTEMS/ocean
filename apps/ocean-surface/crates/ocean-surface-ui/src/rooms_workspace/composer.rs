@@ -154,7 +154,7 @@ pub(super) fn ChannelComposer(
 ) -> impl IntoView {
     let can_attach = move || {
         upload_control_enabled(
-            attach_allowed.get(),
+            attach_allowed.get() && rooms.local_room_access_reactive(),
             attachments.uploading.get(),
             rooms.open_key.get().as_deref(),
         )
@@ -209,7 +209,7 @@ pub(super) fn ChannelComposer(
                     on:input=move |ev| mention.on_input(composer, &ev)
                     on:keydown=move |ev| mention.on_keydown(rooms, composer, &ev)
                     on:blur=move |_| mention.ctx.set(None)
-                    disabled=move || !access_allows_writes(rooms.access.get().as_ref())
+                    disabled=move || !rooms.local_room_access_reactive() || !access_allows_writes(rooms.access.get().as_ref())
                 />
                 {mention.popup(rooms, composer, "rooms-mention-listbox", "rooms-mention-opt-")}
                 <button
@@ -218,6 +218,7 @@ pub(super) fn ChannelComposer(
                     disabled=move || {
                         send_in_flight.get()
                             || composer.get().trim().is_empty()
+                            || !rooms.local_room_access_reactive()
                             || !access_allows_writes(rooms.access.get().as_ref())
                     }
                 >

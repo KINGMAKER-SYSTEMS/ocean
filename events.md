@@ -3543,3 +3543,13 @@ area: [backend]: Client transport
 
 Factored the direct pinned mTLS Room transport into a shared non-published crate and added a typed main-window-only Tauri bridge with owner-controlled target/principal, certificate pin and bounded cancelable SSE lifecycle. Shared client tests passed 3/3, CLI 16/16 and native Tauri library 124/124. UI integration is not in this checkpoint and no real webview or two-node acceptance is claimed; browser proxy and local Unix listener remain unavailable. Updated workspace index and Surface/native devlogs.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:04] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Native direct Room read integration
+area: [frontend]: Room client transport
+
+Connected the configured native Room to the typed direct mTLS host for bounded open, transcript and SSE, with stream cancellation and local-room fallback fencing. Direct message, thread and attachment controls remain disabled until safe trigger execution is available. Final Surface suite passed 1,115 unit tests and all integration groups; final Trunk bundle passed. Native Tauri 124/124 and shared-client/CLI focused suites passed in the preceding checkpoint. No real webview, two-node acceptance, browser proxy or live worker is claimed. Updated the Surface devlog; no child index changed.
+_________________________________________________________________________________

@@ -813,6 +813,9 @@ pub struct Rooms {
     pub rooms_loading: RwSignal<bool>,
     /// Error from the latest room-list request, if that request failed.
     pub rooms_error: RwSignal<Option<String>>,
+    /// Native direct target, selected only from the owner-controlled config.
+    direct_room: RwSignal<Option<crate::host::DirectRoomInfo>>,
+    direct_checked: RwSignal<bool>,
     /// Monotonic ticket ensuring only the latest overlapping list request may
     /// publish list/loading/error state.
     list_request_ticket: RwSignal<u64>,
@@ -1020,6 +1023,8 @@ impl Rooms {
             rooms_loaded: RwSignal::new(false),
             rooms_loading: RwSignal::new(false),
             rooms_error: RwSignal::new(None),
+            direct_room: RwSignal::new(None),
+            direct_checked: RwSignal::new(cfg!(test) || !crate::host::running_in_tauri()),
             list_request_ticket: RwSignal::new(0),
             list_paging: RwSignal::new(RoomListPaging::default()),
             rooms_loading_more: RwSignal::new(false),
@@ -1073,9 +1078,35 @@ impl Rooms {
         }
     }
 
-    fn base(&self) -> String {
+    pub(crate) fn base(&self) -> String {
+        // Until the fixed native config is resolved, and for a selected direct
+        // room, legacy HTTP paths must never fall through to a same-named local
+        // room. Unsupported native operations fail locally instead.
+        if !self.direct_checked.get_untracked() || self.direct_room.get_untracked().is_some() {
+            return "http://[invalid-direct-room".into();
+        }
         self.url.get_untracked().trim_end_matches('/').to_string()
     }
+    pub(crate) fn draft_origin(&self) -> String {
+        match self.direct_room.get() {
+            Some(info) => format!("direct:{}", info.authority_id),
+            None if !self.direct_checked.get() => "direct:unresolved".into(),
+            None => self.url.get(),
+        }
+    }
+
+    pub(crate) fn local_room_access_reactive(&self) -> bool {
+        self.direct_checked.get() && self.direct_room.get().is_none()
+    }
+
+    pub(crate) fn local_room_access_allowed(&self) -> bool {
+        self.direct_checked.try_get_untracked() == Some(true)
+            && self
+                .direct_room
+                .try_get_untracked()
+                .is_some_and(|room| room.is_none())
+    }
+
     /// Reactive projection used by the workspace to suppress its empty state
     /// until snapshot replay has reached the live room tail.
     pub fn transcript_tail_is_live(&self) -> bool {
@@ -1140,7 +1171,9 @@ impl Rooms {
     }
 
     fn consent_dispatch_is_current(&self, request: &ConsentRequest) -> bool {
-        self.consent_request_is_current(request) && self.consent_gate_ready()
+        self.consent_request_is_current(request)
+            && self.consent_gate_ready()
+            && self.local_room_access_allowed()
     }
 
     fn finish_bootstrap_latch(&self, request: &ConsentRequest) {
@@ -1156,6 +1189,9 @@ impl Rooms {
     }
 
     fn admit_consent_action(&self) -> bool {
+        if !self.local_room_access_allowed() {
+            return false;
+        }
         self.sync_room_origin();
         let Some(state) = self.consent_cancels.try_get_untracked() else {
             return false;
@@ -1481,7 +1517,7 @@ impl Rooms {
         if should_skip_rooms_fetch(mode, self.rooms_loading.get_untracked()) {
             return;
         }
-        let base = self.base();
+        let base = self.url.get_untracked().trim_end_matches('/').to_string();
         let me = *self;
         let ticket = self.list_request_ticket.get_untracked().wrapping_add(1);
         self.list_request_ticket.set(ticket);
@@ -1492,21 +1528,51 @@ impl Rooms {
         let query = self
             .list_paging
             .with_untracked(|paging| paging.list_query());
+        let prior_direct = self.direct_room.get_untracked();
         spawn_local(async move {
-            let result = fetch_rooms_page(&rooms_list_url(&base, query.as_deref())).await;
+            let (result, direct, local_selected) = match crate::host::room_direct_info().await {
+                Ok(Some(info)) if prior_direct.as_ref().is_none_or(|prior| prior == &info) => {
+                    if !list_request_is_current(ticket, me.list_request_ticket.get_untracked()) {
+                        return;
+                    }
+                    me.direct_room.set(Some(info.clone()));
+                    me.direct_checked.set(true);
+                    (fetch_direct_room_list(&info).await, Some(info), false)
+                }
+                Ok(None) if prior_direct.is_none() => (
+                    fetch_rooms_page(&rooms_list_url(&base, query.as_deref())).await,
+                    None,
+                    true,
+                ),
+                _ => (
+                    Err("direct room configuration changed or is unavailable".into()),
+                    prior_direct,
+                    false,
+                ),
+            };
             let is_current =
                 list_request_is_current(ticket, me.list_request_ticket.get_untracked());
             finish_rooms_fetch(&me.rooms_loaded, &me.rooms_loading, mode, is_current);
             if !is_current {
                 return;
             }
+            if local_selected {
+                me.direct_checked.set(true);
+            }
             match result {
                 Ok(success) => {
                     // The daemon is reachable at this origin; load the owner
                     // identity if the mount-time fetch raced URL bootstrap.
-                    if me.identity_id.get_untracked().is_empty() {
+                    if let Some(info) = &direct {
+                        if me.identity_id.get_untracked() != info.member {
+                            me.identity_id
+                                .set(Box::leak(info.member.clone().into_boxed_str()));
+                        }
+                    } else if me.identity_id.get_untracked().is_empty() {
                         me.fetch_me();
                     }
+                    me.direct_room.set(direct);
+                    me.direct_checked.set(true);
                     me.list.set(success.rooms.clone());
                     me.read_summaries.update(|current| {
                         *current = merge_room_read_summaries(
@@ -1987,31 +2053,73 @@ impl Rooms {
 
         spawn_local(async move {
             let get_url = format!("{base}/v1/rooms/persistent/{}", encode(&key));
-            let result = match Request::get(&get_url).send().await {
-                Ok(resp) if resp.ok() => match resp.json::<RoomGetResponse>().await {
-                    Ok(r) if r.ok => Ok((
-                        r.room,
-                        OpenCatchUp::start(r.transcript, r.has_more, r.next_seq),
-                        r.access,
-                        r.replica_client_event_id,
-                    )),
-                    Ok(r) => Err(format!(
-                        "room load failed: {}",
-                        r.error.unwrap_or_else(|| "unknown error".into())
-                    )),
-                    Err(err) => Err(format!("room decode error: {err}")),
-                },
-                Ok(resp) => {
-                    let http_status = resp.status();
-                    match resp.json::<RoomErrorResponse>().await {
+            let direct = match crate::host::room_direct_info().await {
+                Ok(Some(info))
+                    if info.room == key
+                        && me
+                            .direct_room
+                            .get_untracked()
+                            .as_ref()
+                            .is_none_or(|prior| prior == &info) =>
+                {
+                    me.direct_room.set(Some(info));
+                    true
+                }
+                Ok(None) if me.direct_room.get_untracked().is_none() => false,
+                _ => {
+                    if me.room_is_current(generation_id, &key) {
+                        me.status
+                            .set("direct room configuration changed or is unavailable".into());
+                    }
+                    return;
+                }
+            };
+            let result = if direct {
+                match crate::host::room_direct_request(serde_json::json!({"kind":"open"})).await {
+                    Ok(bytes) => match serde_json::from_slice::<RoomGetResponse>(&bytes) {
+                        Ok(mut r) if r.ok && r.room.as_ref().is_some_and(|room| room.id == key) => {
+                            r.access.caller_member_id =
+                                me.direct_room.get_untracked().map(|info| info.member);
+                            Ok((
+                                r.room,
+                                OpenCatchUp::start(r.transcript, r.has_more, r.next_seq),
+                                r.access,
+                                false,
+                            ))
+                        }
+                        _ => Err("direct room response invalid".into()),
+                    },
+                    Err(error) => Err(error),
+                }
+            } else {
+                match Request::get(&get_url).send().await {
+                    Ok(resp) if resp.ok() => match resp.json::<RoomGetResponse>().await {
+                        Ok(r) if r.ok => Ok((
+                            r.room,
+                            OpenCatchUp::start(r.transcript, r.has_more, r.next_seq),
+                            r.access,
+                            r.replica_client_event_id,
+                        )),
                         Ok(r) => Err(format!(
                             "room load failed: {}",
-                            r.error.unwrap_or_else(|| format!("HTTP {http_status}"))
+                            r.error.unwrap_or_else(|| "unknown error".into())
                         )),
-                        Err(err) => Err(format!("room load failed: HTTP {http_status} ({err})")),
+                        Err(err) => Err(format!("room decode error: {err}")),
+                    },
+                    Ok(resp) => {
+                        let http_status = resp.status();
+                        match resp.json::<RoomErrorResponse>().await {
+                            Ok(r) => Err(format!(
+                                "room load failed: {}",
+                                r.error.unwrap_or_else(|| format!("HTTP {http_status}"))
+                            )),
+                            Err(err) => {
+                                Err(format!("room load failed: HTTP {http_status} ({err})"))
+                            }
+                        }
                     }
+                    Err(err) => Err(format!("room fetch error: {err}")),
                 }
-                Err(err) => Err(format!("room fetch error: {err}")),
             };
             if !me.room_is_current(generation_id, &key) {
                 return;
@@ -2022,7 +2130,7 @@ impl Rooms {
                     // Not polling: it ends at the first exhausted page and the
                     // SSE tail below stays the sole forward-ingest path.
                     while let Some(after_seq) = catch_up.next_after_seq() {
-                        let page = fetch_open_catch_up_page(&base, &key, after_seq).await;
+                        let page = fetch_open_catch_up_page(&base, &key, after_seq, direct).await;
                         if !me.room_is_current(generation_id, &key) {
                             return;
                         }
@@ -2052,8 +2160,10 @@ impl Rooms {
                         me.open_read_cursor.get_untracked().as_ref(),
                     );
                     me.status.set(String::new());
-                    me.fetch_agents();
-                    me.fetch_agent_bindings();
+                    if !direct {
+                        me.fetch_agents();
+                        me.fetch_agent_bindings();
+                    }
                     me.start_live_tail(key, generation_id);
                 }
                 Err(error) => me.status.set(error),
@@ -2745,6 +2855,9 @@ impl Rooms {
         body: String,
         thread_parent_seq: Option<u64>,
     ) -> Result<bool, String> {
+        if !self.local_room_access_allowed() {
+            return Err("direct room messages are unavailable".into());
+        }
         if !access_allows_writes(self.access.get_untracked().as_ref()) {
             return Err("message room access unavailable".into());
         }
@@ -2756,6 +2869,10 @@ impl Rooms {
             return Err("message room unavailable".into());
         };
         let base = self.base();
+        let direct = self.direct_room.get_untracked();
+        if direct.as_ref().is_some_and(|info| info.room != key) {
+            return Err("direct room configuration changed".into());
+        }
         let replica = self.replica_client_event_id.get_untracked();
         if replica {
             if self.replica_cleanup_pending.get_untracked() {
@@ -2772,7 +2889,11 @@ impl Rooms {
         let me = *self;
         let generation_id = self.generation.get_untracked();
         spawn_local(async move {
-            let storage_key = replica_send_key(&base, &key);
+            let storage_base = direct
+                .as_ref()
+                .map(|info| format!("direct:{}", info.authority_id))
+                .unwrap_or_else(|| base.clone());
+            let storage_key = replica_send_key(&storage_base, &key);
             let body_digest = sha256_hex(body.as_bytes());
             let sent_event = if replica {
                 let promise = reserve_replica_send(&storage_key, &body_digest);
@@ -2824,19 +2945,30 @@ impl Rooms {
                 thread_parent_seq,
             };
             let post_url = format!("{base}/v1/rooms/persistent/{}/messages", encode(&key));
-            let result = match Request::post(&post_url)
-                .header("content-type", "application/json")
-                .json(&payload)
-            {
-                Ok(req) => match req.send().await {
-                    Ok(resp) if resp.ok() => Ok(()),
-                    Ok(resp) => Err(format!(
-                        "message failed: {}",
-                        resp.text().await.unwrap_or_default()
-                    )),
-                    Err(err) => Err(format!("message post error: {err}")),
-                },
-                Err(err) => Err(format!("message encode error: {err}")),
+            let result = if direct.is_some() {
+                match sent_event.as_deref() {
+                    Some(event_id) => crate::host::room_direct_request(
+                        serde_json::json!({"kind":"submit","event_id":event_id,"body":body}),
+                    )
+                    .await
+                    .map(|_| ()),
+                    None => Err("direct room event ID unavailable".into()),
+                }
+            } else {
+                match Request::post(&post_url)
+                    .header("content-type", "application/json")
+                    .json(&payload)
+                {
+                    Ok(req) => match req.send().await {
+                        Ok(resp) if resp.ok() => Ok(()),
+                        Ok(resp) => Err(format!(
+                            "message failed: {}",
+                            resp.text().await.unwrap_or_default()
+                        )),
+                        Err(err) => Err(format!("message post error: {err}")),
+                    },
+                    Err(err) => Err(format!("message encode error: {err}")),
+                }
             };
             if !me.room_is_current(generation_id, &key) {
                 return;
@@ -2858,7 +2990,27 @@ impl Rooms {
                         encode(&key),
                         encode(&event_id)
                     );
-                    if let Ok(response) = Request::get(&url).send().await {
+                    if direct.is_some() {
+                        if let Ok(bytes) = crate::host::room_direct_request(
+                            serde_json::json!({"kind":"receipt","event_id":event_id}),
+                        )
+                        .await
+                        {
+                            if !me.room_is_current(generation_id, &key) {
+                                break;
+                            }
+                            if let Ok(receipt) = serde_json::from_slice::<ReplicaReceipt>(&bytes) {
+                                if let Some(state) =
+                                    verified_replica_receipt(&receipt, &event_id, &body_digest)
+                                {
+                                    me.replica_receipts.update(|receipts| {
+                                        receipts.insert(event_id.clone(), state);
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Ok(response) = Request::get(&url).send().await {
                         if !me.room_is_current(generation_id, &key) {
                             break;
                         }
@@ -2989,6 +3141,10 @@ impl Rooms {
     /// delivers each mutation's row and resumes from its own `after_seq` after
     /// a reconnect.
     fn start_live_tail(&self, key: String, generation_id: u64) {
+        if self.direct_room.get_untracked().is_some() {
+            self.start_native_live_tail(key, generation_id);
+            return;
+        }
         let me = *self;
         let base = self.base();
         let last_seq = RwSignal::new(last_transcript_seq(&self.transcript.get_untracked()));
@@ -3225,6 +3381,138 @@ impl Rooms {
                     break;
                 }
                 gloo_timers::future::TimeoutFuture::new(1_000).await;
+            }
+        });
+    }
+
+    fn start_native_live_tail(&self, key: String, generation_id: u64) {
+        use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+        let Some(direct) = self.direct_room.get_untracked() else {
+            return;
+        };
+        let me = *self;
+        spawn_local(async move {
+            let mut last = me
+                .transcript
+                .get_untracked()
+                .last()
+                .map(|message| message.seq);
+            while me.room_is_current(generation_id, &key) {
+                let Some(id) = web_sys::window()
+                    .and_then(|window| window.crypto().ok())
+                    .map(|crypto| crypto.random_uuid())
+                else {
+                    me.status.set("direct room stream unavailable".into());
+                    return;
+                };
+                let queue = Rc::new(RefCell::new((
+                    VecDeque::<crate::host::DirectRoomEvent>::new(),
+                    0usize,
+                    false,
+                )));
+                let received = queue.clone();
+                let expected_id = id.clone();
+                let Some(listener) = crate::host::room_direct_listen(move |event| {
+                    if event.stream_id != expected_id {
+                        return;
+                    }
+                    let mut queue = received.borrow_mut();
+                    let next = queue.1.saturating_add(event.bytes.len());
+                    if queue.0.len() >= 128 || next > 4 * 1024 * 1024 {
+                        queue.2 = true;
+                        return;
+                    }
+                    queue.1 = next;
+                    queue.0.push_back(event);
+                })
+                .await
+                else {
+                    me.status.set("direct room stream unavailable".into());
+                    return;
+                };
+                if !me.room_is_current(generation_id, &key) {
+                    drop(listener);
+                    return;
+                }
+                if crate::host::room_direct_events_start(&id, last, direct.generation)
+                    .await
+                    .is_err()
+                {
+                    crate::host::room_direct_events_cancel(&id).await;
+                    drop(listener);
+                    if me.room_is_current(generation_id, &key) {
+                        me.tail_state.set(TailState::Reconnecting);
+                    }
+                    gloo_timers::future::TimeoutFuture::new(1_000).await;
+                    continue;
+                }
+                let mut decoder = crate::room_direct_sse::Decoder::default();
+                let mut ended = false;
+                while me.room_is_current(generation_id, &key) && !ended {
+                    let (events, overflow) = {
+                        let mut queue = queue.borrow_mut();
+                        let events = queue.0.drain(..).collect::<Vec<_>>();
+                        queue.1 = 0;
+                        (events, queue.2)
+                    };
+                    if overflow {
+                        break;
+                    }
+                    for event in events {
+                        if event.kind == "open" {
+                            me.tail_state.set(TailState::Live);
+                            continue;
+                        }
+                        if event.kind != "data" {
+                            ended = true;
+                            break;
+                        }
+                        let Ok(frames) = decoder.push(&event.bytes) else {
+                            ended = true;
+                            break;
+                        };
+                        for (name, data) in frames {
+                            let Some(RoomTailFrame::Message(entry)) =
+                                decode_room_tail_frame(&name, &data, &key)
+                            else {
+                                ended = true;
+                                break;
+                            };
+                            if !me.room_is_current(generation_id, &key) {
+                                ended = true;
+                                break;
+                            }
+                            if last.is_some_and(|previous| entry.seq <= previous) {
+                                continue;
+                            }
+                            if last
+                                .is_some_and(|previous| previous.checked_add(1) != Some(entry.seq))
+                            {
+                                ended = true;
+                                break;
+                            }
+                            last = Some(entry.seq);
+                            me.transcript.update(|rows| rows.push(entry));
+                            update_open_summary_from_open_room(
+                                &me.read_summaries,
+                                Some(&key),
+                                &me.transcript.get_untracked(),
+                                me.access.get_untracked().as_ref(),
+                                me.open_read_cursor.get_untracked().as_ref(),
+                            );
+                            me.tail_state.set(TailState::Live);
+                        }
+                    }
+                    if !ended {
+                        gloo_timers::future::TimeoutFuture::new(100).await;
+                    }
+                }
+                crate::host::room_direct_events_cancel(&id).await;
+                drop(listener);
+                if me.room_is_current(generation_id, &key) {
+                    me.tail_state.set(TailState::Reconnecting);
+                    gloo_timers::future::TimeoutFuture::new(1_000).await;
+                }
             }
         });
     }
@@ -3557,6 +3845,9 @@ async fn send_owner_mutation(
     route: OwnerRoute<'_>,
     body: String,
 ) -> Result<OwnerReply, ()> {
+    if base == "http://[invalid-direct-room" {
+        return Err(());
+    }
     let (kind, room, target) = route.ids();
     if let Some(reply) =
         crate::host::room_owner_mutation(kind, Some(&room), Some(&target), &body).await
@@ -4128,7 +4419,24 @@ async fn fetch_open_catch_up_page(
     base: &str,
     key: &str,
     after_seq: u64,
+    direct: bool,
 ) -> Result<RoomTranscriptPageResponse, String> {
+    if direct {
+        if after_seq > 9_007_199_254_740_991 {
+            return Err("direct room sequence exceeds native IPC precision".into());
+        }
+        let bytes = crate::host::room_direct_request(
+            serde_json::json!({"kind":"transcript","after_seq":after_seq}),
+        )
+        .await?;
+        let page: RoomTranscriptPageResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| "direct transcript response invalid".to_string())?;
+        return if page.ok {
+            Ok(page)
+        } else {
+            Err("direct transcript unavailable".into())
+        };
+    }
     let url = format!(
         "{base}/v1/rooms/persistent/{}/transcript?after_seq={after_seq}&limit={OPEN_CATCH_UP_PAGE_LIMIT}",
         encode(key)
@@ -4145,6 +4453,24 @@ async fn fetch_open_catch_up_page(
         Ok(resp) => Err(format!("transcript page failed: HTTP {}", resp.status())),
         Err(err) => Err(format!("transcript page fetch error: {err}")),
     }
+}
+
+async fn fetch_direct_room_list(
+    info: &crate::host::DirectRoomInfo,
+) -> Result<RoomsListSuccess, String> {
+    let bytes = crate::host::room_direct_request(serde_json::json!({"kind":"open"})).await?;
+    let response: RoomGetResponse =
+        serde_json::from_slice(&bytes).map_err(|_| "direct room response invalid".to_string())?;
+    let room = response
+        .room
+        .filter(|room| response.ok && room.id == info.room)
+        .ok_or_else(|| "direct room unavailable".to_string())?;
+    Ok(RoomsListSuccess {
+        rooms: vec![room],
+        read_summaries: HashMap::new(),
+        has_more: false,
+        next_cursor: None,
+    })
 }
 
 /// One `GET /v1/rooms/persistent` page, decoded to the rail's shape. Shared
@@ -8427,6 +8753,34 @@ mod tests {
         rooms.open_key.set(Some("room".into()));
         rooms.generation.set(7);
         rooms
+    }
+
+    #[test]
+    fn direct_room_cannot_fall_through_to_local_room_authority() {
+        let owner = Owner::new();
+        owner.set();
+        let rooms = consent_retirement_rooms();
+        rooms.direct_checked.set(false);
+        assert!(!rooms.local_room_access_allowed());
+        assert!(!rooms.local_room_access_reactive());
+        assert_eq!(rooms.base(), "http://[invalid-direct-room");
+        rooms.direct_room.set(Some(crate::host::DirectRoomInfo {
+            room: "room".into(),
+            member: "alice".into(),
+            authority_id: "ab".repeat(32),
+            generation: 1,
+        }));
+        rooms.direct_checked.set(true);
+        assert!(!rooms.local_room_access_allowed());
+        assert!(!rooms.local_room_access_reactive());
+        assert_eq!(rooms.base(), "http://[invalid-direct-room");
+        assert_eq!(rooms.draft_origin(), format!("direct:{}", "ab".repeat(32)));
+        assert!(rooms.prepare_consent_action().is_none());
+        assert!(rooms.post_message("hello".into(), None).is_err());
+        rooms.direct_room.set(None);
+        assert!(rooms.local_room_access_allowed());
+        assert!(rooms.local_room_access_reactive());
+        assert_eq!(rooms.base(), "https://first.example");
     }
 
     #[test]

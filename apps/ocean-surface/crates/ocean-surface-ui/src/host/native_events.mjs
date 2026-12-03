@@ -32,3 +32,30 @@ export function listenNativeEvent(event, handler) {
   }
   return dispose;
 }
+
+// Room streams must not start until the native event subscription exists:
+// otherwise the first ordered frames can race event-listener registration.
+export async function listenNativeEventReady(event, handler) {
+  const internals = window.__TAURI_INTERNALS__;
+  let active = true;
+  const callbackId = internals.transformCallback((raw) => {
+    if (active) handler(raw.payload);
+  });
+  let eventId;
+  try {
+    eventId = await internals.invoke("plugin:event|listen", {
+      event, target: { kind: "Any" }, handler: callbackId,
+    });
+  } catch (error) {
+    internals.unregisterCallback(callbackId);
+    throw error;
+  }
+  return () => {
+    if (!active) return;
+    active = false;
+    internals.unregisterCallback(callbackId);
+    try {
+      Promise.resolve(internals.invoke("plugin:event|unlisten", { event, eventId })).catch(() => {});
+    } catch (_) {}
+  };
+}

@@ -159,7 +159,8 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
             return;
         }
         let Some(r) = run.get() else { return };
-        let base = rooms.url.get();
+        let _origin = rooms.url.get();
+        let base = rooms.base();
         let request_ticket = request_ticket.clone();
         spawn_local(async move {
             let result = crate::daemon::fetch_session_turns(&base, &r.session_id).await;
@@ -168,7 +169,7 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
                 return;
             }
             let current = run.get_untracked();
-            if rooms.url.get_untracked() != base
+            if rooms.base() != base
                 || !steps_request_is_current(
                     ticket,
                     latest,
@@ -209,7 +210,7 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
         let Some(key) = rooms.open_key.get_untracked() else {
             return;
         };
-        let base = rooms.url.get_untracked();
+        let base = rooms.base();
         let id = run_id.get_value();
         deciding.set(true);
         decide_error.set(None);
