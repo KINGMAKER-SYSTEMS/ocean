@@ -20,6 +20,7 @@ transcripts by session id.
 ## Local Contracts
 
 - `factory_prompt.rs` captures only checkout-root `AGENTS.md` and `CLAUDE.md` from a caller-verified directory descriptor, with no-follow/nonblocking opens, effective-owner and single-link regular-file checks, inode/change rechecks, and 64 KiB per-file / 96 KiB combined limits. Async callers must use a blocking worker and keep the checkout immutable. Unsupported platforms fail closed. This helper does not validate the lease or provide a restricted executor. Verify `cargo test -p ocean-agent factory_prompt`.
+- `factory_credential.rs` accepts one explicit non-Debug secret with bounded model/account identifiers and an exact official Anthropic, OpenAI API or Codex HTTPS route; mismatched provider, wire API, auth and account headers fail closed. It reads no environment and performs no model authorization or fallback; it does not prove provider entitlement, credential provenance, zeroization or egress security. It is a prerequisite only; the text-only executor is not production dispatch. Verify `cargo test -p ocean-agent factory_credential`.
 
 - Persist the latest terminal turn outcome under the same session operation lease. Store the failure classification without retaining raw provider error text.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.

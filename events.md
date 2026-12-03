@@ -3453,3 +3453,13 @@ area: [backend]: Execution isolation prerequisite
 
 Added descriptor-relative, no-follow capture of only checkout-root AGENTS.md and CLAUDE.md, with owner/link, inode, content and size checks. Focused adversarial tests passed 2/2 for ancestor exclusion, symlink, hardlink, FIFO, invalid UTF-8 and size failures. This is not an executor or checkout lease: it requires a verified immutable checkout, including absence checks, and remains unhosted. Updated the agent devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:09] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Explicit factory credential envelope
+area: [backend]: Execution isolation prerequisite
+
+Added a non-Debug, explicitly supplied credential envelope with bounded fields and exact official provider/API/auth route validation. Focused tests passed 2/2. This does not prove model authorization, entitlement, provenance, zeroization or egress security and does not host a worker. Updated the agent devlog; no child index changed.
+_________________________________________________________________________________
