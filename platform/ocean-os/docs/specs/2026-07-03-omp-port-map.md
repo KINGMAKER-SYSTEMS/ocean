@@ -37,7 +37,7 @@ live. New features then attach to a profile in one line.
 | `ocean-iso` (new, later) | CoW worktree isolation (APFS clonefile) for subagents | `crates/pi-iso` |
 | `ocean-daemon` (extend) | harness profiles, tool harness (output-meta, artifacts, bm25 discovery, resolve protocol), TTSR, compaction, checkpoint/rewind | `packages/coding-agent/src/{tools,session}` |
 | `ocean-agent` (extend) | models catalog (ocean.toml), role grammar v2, path-scoped policy, retry/fallback chains | `src/config/{model-registry,model-resolver,settings-schema}.ts` |
-| `ocean-context` (extend) | retain/recall/reflect memory verbs, session→mental-model reflection | `tools/memory-*.ts`, hindsight |
+| `ocean-context` (extend) | retain/recall and scoped memory edits in Ocean's SQLite store, future session→mental-model reflection | `tools/memory-*.ts`, hindsight |
 | `ocean-tui` (extend) | streaming markdown (prefix-freeze), diff cards, composer stack, theme tokens, status segments, image budget | `packages/tui/` + `modes/components/` |
 | `ocean-acp` (extend) | models as session config option, host-tool callback pattern | `src/modes/acp/` |
 
@@ -335,9 +335,13 @@ Source: `packages/agent/` (loop, compaction primitives) + `packages/coding-agent
   Profile: all.
 - **Checkpoint/rewind** — conversation-only context-cost tool: `checkpoint(goal)` marks;
   explore; `rewind(report)` → `branchWithSummary` (the session store is a **branching entry
-  tree** — exploration becomes a dead branch) → live context rebuilt with a rewind-report
-  message. Yield is blocked while a checkpoint is open. Port requires Ocean sessions to gain
-  branch links (entry id + parent). Profile: tui/acp.
+  tree**) → live context rebuilt with a rewind report. Ocean CT04 implements the
+  equivalent provider projection over ordered session rows. `checkpoint(goal)`
+  returns a turn-local ID. `rewind(checkpoint_id, report)` collapses completed
+  exploration batches, retaining user input and the report in active context.
+  Session history keeps the original calls and results, and tool side effects
+  remain in effect. The runtime offers the pair on eligible operator TUI/ACP
+  turns. Yield and worker orchestration are extension-owned.
 - **Compaction pipeline** — ordered: (1) **promote** to `contextPromotionTarget` sibling
   (ephemeral model switch, skips compaction entirely), (2) **prune** (drop old tool outputs,
   superseded-first, keep protectTokens recent), (3) **shake** (replace whole tool results +
@@ -395,7 +399,7 @@ summary exists to keep the backlog honest.
 | W0 — profile seam | **Reconciled partial** | `ocean-daemon::harness_profile` resolves per turn and exposes only the two effective gates carried into `PromptControl`: hashline edits and artifact spill. `acp-zed` is attributed explicitly with behavior equal to its prior CLI fallback. LSP/memory are documented as global; unwired stream-rule/rich-context/minimizer flags are gone. | New external surface classifications remain policy decisions (`surface-tauri` now shares the Web profile with the other Surface hosts). Future mechanisms join the seam only when they are actually wired. |
 | W1 — edit reliability | **Built** | `ocean-hashline`, session snapshots, `HashlineEditTool`, `NoopLoopGuard`, `SpillingTool`, and `artifact://` retrieval are live. | Output metadata is thinner than OMP's complete directional/range protocol, and the broader hashline dialect remains out of scope. |
 | W2 — TUI streaming | **Strong partial** | `shell/markdown.rs` implements prefix-freeze; `shell/diff.rs` has word-level inverse diffs; the composer has persisted history, Ctrl-R, a kill ring, mentions, and a fuzzy slash palette; tool drawers and a basic Kitty image viewer are live. | No append-only native-scrollback architecture, OMP theme-token/80-theme compatibility, full image protocol ladder/ImageBudget, or complete composer integration set. |
-| W3 — context economy | **Partial** | Artifact spill is live. `ocean-agent::compact_history` deterministically elides older tool bodies and `ocean-runtime::trim_to_context_window` provides the hard suffix bound. `ocean-ast` implements structural summaries as a standalone crate. `ocean-minimizer` M1 implements fixed conservative filters as a standalone, dependency-free crate, and the reviewed M2 design freezes an explicit-Bash-argv, active-provider-only, turn-pinned-artifact boundary while raw events/checkpoints/session history remain authoritative. `ocean-walker` and `ocean-search` M1 implement standalone traversal and bounded typed trusted-root search without production wiring. | Minimizer M2 is not implemented or profile-wired. Live walker/search adoption remains pending and requires a separate path-authorization boundary. There is also no BM25 tool discovery, promote/prune/shake/summarize pipeline, protection matchers, live general AST-read wiring, or conversational checkpoint/rewind. |
+| W3 — context economy | **Partial** | Artifact spill is live. `ocean-agent::compact_history` deterministically elides older tool bodies and `ocean-runtime::trim_to_context_window` provides the hard suffix bound. CT04 adds permission-gated checkpoint/rewind for eligible TUI/ACP turns with provider-only compaction for checkpoint-enabled sessions. `ocean-ast` implements structural summaries as a standalone crate. `ocean-minimizer` M1 implements fixed conservative filters as a standalone, dependency-free crate, and the reviewed M2 design freezes an explicit-Bash-argv, active-provider-only, turn-pinned-artifact boundary while raw events/checkpoints/session history remain authoritative. `ocean-walker` and `ocean-search` M1 implement standalone traversal and bounded typed trusted-root search without production wiring. | Minimizer M2 is not implemented or profile-wired. Live walker/search adoption remains pending and requires a separate path-authorization boundary. There is also no BM25 tool discovery, promote/prune/shake/summarize pipeline, protection matchers, live general AST-read wiring, or richer branch navigation. |
 | W4 — roles/catalog | **Partial** | Flat `[roles]`, per-turn model/advisor control, provider readiness, OAuth/API-key routing, retry, and cross-provider fallback are live. | No cycle-safe role aliases, thinking suffix grammar, per-role fallback, `tiny` role, path policy, configurable rich catalog, promotion target, or timed fallback cooldown/revert. |
 | W5 — code intelligence | **Substantial partial** | `ocean-lsp::LspProvider` is live with diagnostics, definition, references, hover, symbols, rename, and reload. Built-in grep supports Rust regex with literal fallback. The standalone `ocean-walker` traversal/cache and `ocean-search` bounded typed-search crates are implemented but unwired; search supports explicit cross-line mode. | No live walker-backed grep/glob adoption, mtime-ranked search, `ast_edit`, generic preview/resolve, rename-file/code-actions/raw request, or mutation-counter write-through diagnostics. |
 | W6 — rules/TTSR | **Absent** | The profile names `stream_rules`; no runtime engine is wired. | Typed rule capability taxonomy, `rule://`, three-tier delivery, abort/rewind/inject, and a builtin pack remain unimplemented. |
@@ -409,19 +413,27 @@ styled output of unchanged entries. The Ratatui workbench still handles
 wrapping, scrollback and selection, with native terminal scrollback listed
 as a separate W2 architecture gap.
 
-- W0 now names only its effective per-turn gates: hashline edits and artifact spill. LSP/memory
-  remain globally registered, and stream rules, rich context, and minimization are not advertised
-  until wired. The in-repo `acp-zed` emitter now resolves explicitly without changing its gates.
+- W0 now names only its effective per-turn gates: hashline edits and artifact spill.
+  LSP and scoped memory are independent of the profile. Stream rules, rich
+  context, and minimization remain unwired as profile capabilities. The
+  in-repo `acp-zed` emitter resolves explicitly with its existing gates.
 - `NoopLoopGuard` is wired into `hashline_edit`; it is no longer dead code.
 - Live runtime grep remains regex-first with literal fallback and does not consume the now-implemented standalone typed-search engine.
 - `ocean-lsp` is a live capability provider rather than a dormant profile flag.
-- `retain` and `recall` are live over the typed SQLite memory store; BM25 and `reflect` remain open.
+- CT01 adds ID-and-revision `memory_edit` (update, invalidate, forget) to Ocean's
+  SQLite `retain`/`recall` path. The runtime selects one registered project,
+  operator, or admitted Room partition per turn. Bedrock remains an optional
+  service. BM25 and `reflect` remain open.
 - W2 advanced materially: prefix-freeze, inverse diff cards, composer history/search/kill ring,
   slash discovery, expandable tool drawers, and basic Kitty image display are implemented.
 - Compaction is no longer only drop-oldest: old tool-result bodies are elided deterministically
   before the runtime's hard context-window trim. The richer OMP tiers remain absent.
 - The original W7 core destination is invalid. General orchestration must ship through extensions
   over generic permission-gated execution, cancellation, capability, and event/tool seams.
+- DX01 adds local `ocean-rs extension init` and `validate` to the existing
+  [`plugin.toml` and stdio authoring flow](../PLUGINS.md). The generated tool goes
+  through Ocean's existing permission-gated provider. Privileged service
+  lifecycle and package management remain governed by Stage A.
 - MP07 extends Ocean's existing operator steering inbox. The daemon accepts
   an optional `expected_turn_id` and compares it against the registered inbox
   while enqueueing. The same turn identity feeds the delivered/dropped ledger.
@@ -490,8 +502,8 @@ harness mechanisms rather than adding hidden commands.
 3. **W3 — context economy: partial.** The standalone minimizer M1 is built but unwired; M2 has
    a reviewed active-provider-only integration design but no implementation. The standalone walker
    and typed-search M1 crates are built but unwired; live grep/glob adoption remains a separate
-   authorization and parity checkpoint. Richer compaction/checkpoint behavior needs explicit
-   session and cache contracts.
+   authorization and parity checkpoint. CT04 supplies the operator checkpoint tools with
+   durable provenance. The richer automatic compaction pipeline is separate work.
 4. **W4 — roles v2 + models catalog: partial.** Current flat roles and provider catalog are stable
    compatibility surfaces; extend them additively rather than replacing them wholesale.
 5. **W5 — code intelligence: substantial partial.** Build on `ocean-lsp`; do not create a second

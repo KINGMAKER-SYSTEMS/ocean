@@ -48,6 +48,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   preserve transcript order and, for tool rounds, include the assistant tool-call
   message followed by every corresponding ordered `ToolResult`; never checkpoint
   an incomplete batch.
+- The `checkpoint` and `rewind` context tools require singleton batches and the
+  ordinary permission policy. A checkpoint ID belongs to one run and expires
+  on rewind or run end. A completed rewind accompanies its ordered tool round
+  in `TurnCheckpoint`. Provider projection retains intervening user messages
+  and the report. Session rows, pending steering, permission decisions, and
+  completed filesystem and tool effects retain their existing authority.
 - Mid-turn steering (`AgentConfig::steering`, `SteeringInbox`): at the top of
   every round after the first, the loop moves waiting messages into the
   transcript as user messages after the previous round's tool results, emits

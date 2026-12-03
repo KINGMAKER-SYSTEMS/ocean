@@ -20,6 +20,7 @@ This is the root devlog contract for the `ocean-os` repository. Every agent ente
 - Canonical workspace package/entry/test index: `crates/AGENTS.md`. Do not maintain a second crate inventory here.
 - After any meaningful change, do a devlog pass: update the nearest owning `AGENTS.md`, refresh affected child indexes, remove stale text, and append the work to the canonical monorepo-root `events.md` under the root ledger contract.
 - Project code is `MIT OR Apache-2.0`, copyright © 2026 Rising Tides. Preserve `NOTICE.md` and local donor notices; Ocean names, logos, and distinctive brand assets remain outside the open-source grants under `TRADEMARKS.md`.
+  The [Oh My Pi notices](NOTICE.md#oh-my-pi) record the pinned design references for CT01 memory editing and CT04 checkpoint and rewind.
 - Rust workspace packages are private distribution inputs, not crates.io releases: `[workspace.package] publish = false`, and every member must inherit it or set `publish = false` explicitly. `cargo xtask docs-check` enforces this for new members.
 
 ## Workspace Routing
@@ -72,6 +73,7 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 ### Fast edit loop
 
 - Run the nearest owning crate's narrow command from `crates/AGENTS.md` or its local contract.
+- QA01 evaluator changes: `python3 -B -m unittest discover -s ops -p test_ocean_eval.py`. The [Ops evaluator guide](ops/README.md#offline-coding-agent-evaluation) gives the disposable real-daemon smoke command. The runner uses a private repository and daemon profile, normal permission decisions, and a zero-cost provider allowlist.
 - Daemon installer changes: `bash -n ops/install-ocean-daemon.sh` and `PYTHONDONTWRITEBYTECODE=1 python3 ops/test_install_ocean_daemon.py`. Fixtures redirect only the copied script's home-path token, preserve process `HOME`, and substitute build/network/service commands inside a temporary tree; they never install, read auth, or operate live launchd. A real locked production-feature build and merged-revision runtime readback remain separate release checks.
 - Onboarding preparation: `ops/onboard-teammate.sh` and `ops/onboarding_files.py` install only the published package commands and prepare strict host identity. Python 3.11+ owns descriptor-anchored, no-follow atomic owner-only config writes; reject symlink, nonregular, foreign-owned and multiply-linked destinations. No service promotion, restart, federation activation, credential-file loader or MCP executable is supplied by this candidate. Identity projection requires PR41 in the installed daemon; configuration is not caller authentication. Verify with `bash -n ops/onboard-teammate.sh` and `PYTHONDONTWRITEBYTECODE=1 python3 ops/test_onboard_teammate.py`; fixtures preserve process HOME, redirect only copied home-path tokens, and mock all package/auth/platform commands.
   The package and registry mapping are `@kingmaker-systems/ocean` and
@@ -113,5 +115,6 @@ audit, MSRV, documentation or compatibility matrices as merge requirements.
 - `crates/` — canonical Rust workspace ownership/entry/test index and crate contracts → `crates/AGENTS.md`
 - `docs/` — architecture, operator documentation, active plans, and historical archive policy → `docs/AGENTS.md`
 - `integrations/` — distributable adapters for external host extension surfaces → `integrations/AGENTS.md`
+- `ops/` — daemon and TUI operations, local model configuration, and offline coding-agent evaluation → `ops/README.md`
 - `packaging/` — team distribution: npm wrapper package publishing prebuilt `ocean` + `ocean-daemon` binaries via the active monorepo tag-triggered workflow at `../../.github/workflows/release.yml`; the nested `.github/workflows/release.yml` remains for the original-repository migration → `packaging/AGENTS.md`
 - `plugins/` — distributable permission-gated Ocean subprocess tool plugins → `plugins/AGENTS.md`

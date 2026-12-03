@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Own typed provenance-bearing SQLite memory, operator and admitted Room
+Own typed provenance-bearing SQLite memory, operator, project and admitted Room
 partitions, schema compatibility, and ingest adapters.
 
 ## Ownership
@@ -10,6 +10,8 @@ partitions, schema compatibility, and ingest adapters.
 - Scope: `crates/ocean-memory/`; parent contracts: `../../AGENTS.md` and
   `../AGENTS.md`.
 - `src/lib.rs` owns memory vocabulary, scoped store authority and migration.
+- `src/lifecycle.rs` owns scoped text retention, recall projections and
+  explicit-ID edits.
 - `src/ingest.rs` owns existing evidence-to-memory ingestion.
 - `src/bin/ocean-memory-rollback.rs` owns the explicit offline legacy rollback
   command; it is not a daemon startup or installation hook.
@@ -19,6 +21,9 @@ partitions, schema compatibility, and ingest adapters.
 - Legacy `MemoryStore` APIs operate only in `operator:v1`. Operator IDs remain
   globally unique across owners; Room logical IDs are namespaced by partition
   and owner. Every read, list, count, search, write and delete retains that scope.
+- The runtime binds the project partition using the registered project UUID.
+  Project, operator and Room partitions each have their own owner-scoped
+  sequence. The offline rollback archives both project and Room rows.
 - A Room partition is minted only from typed `RoomMemoryAdmission` evidence,
   with exact UTF-8 byte-length key encoding and the fixed shared Room owner.
   Opaque scopes expose no caller-selected partition or Room setter. Disabled
@@ -31,9 +36,19 @@ partitions, schema compatibility, and ingest adapters.
   non-operator rows and restores the old single-ID schema transactionally;
   upgrading rehydrates the archive. The command requires `--offline-confirm`,
   an absolute existing regular database file, and every database user stopped.
-- This library stage supplies execution-context interfaces only. Daemon
-  admission and route activation are dependent work; the production Rooms
-  migration hold remains in place.
+- Edits compare the expected revision under an immediate transaction. Legacy
+  live rows start at revision 1. Edit revisions and the latest operation's
+  session UUID and time live in one metadata row per edited fact. Retention
+  records the originating session UUID in claim history. Edits preserve the
+  original sequence. Invalidation hides a fact, and forget clears its stored
+  text, evidence and history while preserving a tombstone and latest metadata.
+  A forgotten fact may still appear in previous transcripts or backups.
+- Explicit text retention and updates refuse recognizable raw credentials,
+  including common token formats, labeled values and private key material.
+  Free text can contain unlabeled secrets, and memory writes are distinct from
+  normal session transcript persistence.
+  New tool-facing facts are limited to 4,000 characters. Recall returns
+  bounded text and identifiers without including stored audit metadata.
 
 ## Work Guidance
 

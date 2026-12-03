@@ -1,0 +1,17 @@
+{
+  "revision": "9f0baddcd0a094e8f0f8e835d87947e14edb088c",
+  "cases": [
+    {
+      "id": "pass",
+      "prompt": "Replace answer.txt with the line ready.",
+      "write": {"path": "answer.txt", "content": "ready\n"},
+      "test": ["sh", "-ec", "grep -x ready answer.txt"]
+    },
+    {
+      "id": "intentional-failure",
+      "prompt": "Replace answer.txt with the line ready.",
+      "write": {"path": "answer.txt", "content": "wrong\n"},
+      "test": ["sh", "-ec", "grep -x ready answer.txt"]
+    }
+  ]
+}

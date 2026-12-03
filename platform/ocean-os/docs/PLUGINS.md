@@ -28,6 +28,39 @@
 Everything below is the detail behind those four steps, ending with a copy-paste
 walkthrough using the bundled example.
 
+## Scaffold a local tool plugin
+
+With the `ocean-rs` binary from the `ocean-cli` crate on your PATH, create the
+starter in a new project directory outside the daemon's plugin discovery roots:
+
+```bash
+ocean-rs extension init my-echo
+cd my-echo
+cargo build --target-dir target
+ocean-rs extension validate
+```
+
+`init NAME [PATH]` writes a standalone Cargo project, a `plugin.toml`, and an
+`echo` tool. It refuses existing destinations. Build is an explicit author
+step. The generated manifest points to the native debug binary at
+`target/debug/`. Update `entry` when using a different build layout or staging a
+release binary. Review the plugin before placing it in a discovery root.
+
+`validate [PATH]` defaults to the current directory. It uses the same manifest
+parser as discovery and checks unambiguous names, duplicate tool declarations,
+the top-level argument schema shape, and whether the entry is a regular file
+with execute bits on Unix. The check reads files and metadata locally. Use a
+separate stdio smoke test to exercise `list_tools` and `invoke_tool`.
+
+Ocean discovers the tool as `plugin__my-echo__echo`. Ocean's runtime owns tool
+call approval. Discovery launches the local executable to list its tools
+before any invocation approval.
+
+This workflow targets the shipped `plugin.toml` subprocess tool contract.
+The [`ocean-extension.toml` package and service lifecycle](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md)
+follows its own staged approval. The [A3b decisions](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md)
+still require operator rulings.
+
 ## Shipped plugin: Ocean Subagents
 
 `plugins/ocean-subagents/` is a working first-party plugin that exposes

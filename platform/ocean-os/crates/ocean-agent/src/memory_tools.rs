@@ -1,39 +1,21 @@
-//! `retain` / `recall` — the agent-facing memory verbs over `ocean-memory`.
-//!
-//! The port map's "cheapest win": the typed SQLite store existed but nothing
-//! wired it into the daemon, so no turn could remember anything across
-//! sessions. This provider registers two tools through the same capability
-//! seam as MCP/LSP:
-//!
-//! - `retain {text, kind?}` — persist one durable fact (operator scope).
-//! - `recall {query?, limit?}` — newest-first case-insensitive substring
-//!   search over retained memories (BM25 ranking is a later tier; the
-//!   substring filter runs inside SQLite — after the partition/owner
-//!   predicates, before the limit — so a query reaches older rows on a large
-//!   store instead of stopping after a fixed number of scanned rows).
-//!
-//! Storage discipline follows the crate's contract: sync `rusqlite` behind a
-//! `Mutex`, guard never held across an `.await`.
+//! Agent-facing local memory tools. Ocean binds the partition and session when
+//! assembling a turn; tool arguments supply only fact content or an ID and revision.
 
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ocean_context::{ClaimStatus, Provenance};
 use ocean_memory::{
-    room_memory_owner, Memory, MemoryId, MemoryKind, MemoryScope, MemoryStore, PrincipalId,
-    RoomMemoryAdmission, SessionMemoryScope, SqliteMemoryStore,
+    room_memory_owner, MemoryEdit, MemoryError, MemoryId, MemoryKind, MemoryStore, PrincipalId,
+    RoomMemoryAdmission, SessionMemoryScope, SqliteMemoryStore, MAX_FACT_CHARS, MAX_FACT_ID_BYTES,
 };
-use ocean_runtime::capability::{CapabilityProvider, ProviderHealth, SessionContext, SharedTool};
-use ocean_runtime::types::{AgentTool, AgentToolResult};
+use ocean_runtime::capability::SharedTool;
+use ocean_runtime::types::{AgentTool, AgentToolResult, Concurrency};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 /// Default (and max) matches returned.
 const RECALL_DEFAULT_LIMIT: usize = 8;
 const RECALL_MAX_LIMIT: usize = 25;
-/// Cap on one retained fact — memory is for durable FACTS, not dumps; anything
-/// bigger belongs in a file or artifact the fact can point at.
-const MAX_RETAIN_CHARS: usize = 4000;
-
 type SharedStore = Arc<Mutex<SqliteMemoryStore>>;
 
 /// One process-wide memory-store handle used to issue mutually exclusive
@@ -56,11 +38,19 @@ impl MemoryToolsFactory {
         })
     }
 
-    pub(crate) fn operator_provider(&self) -> MemoryToolsProvider {
-        MemoryToolsProvider {
+    pub(crate) fn local_tools(
+        &self,
+        scope: SessionMemoryScope,
+        session_id: Uuid,
+    ) -> Vec<SharedTool> {
+        MemoryToolContext {
             store: self.store.clone(),
             owner: PrincipalId::new("operator"),
+            scope,
+            session_id,
+            authority: None,
         }
+        .tools()
     }
 
     pub(crate) fn admit_room(
@@ -128,13 +118,15 @@ impl AdmittedRoomMemory {
         self
     }
 
-    pub(crate) fn tools(&self) -> Vec<SharedTool> {
-        scoped_tools(
-            self.store.clone(),
-            self.owner.clone(),
-            self.scope.clone(),
-            self.operation_authority.clone(),
-        )
+    pub(crate) fn tools(&self, session_id: Uuid) -> Vec<SharedTool> {
+        MemoryToolContext {
+            store: self.store.clone(),
+            owner: self.owner.clone(),
+            scope: self.scope.clone(),
+            session_id,
+            authority: self.operation_authority.clone(),
+        }
+        .tools()
     }
 }
 
@@ -170,6 +162,9 @@ pub fn list_memories(path: &std::path::Path, cap: usize) -> Vec<MemoryView> {
             break;
         }
         for mem in &page.memories {
+            if mem.id.0.len() > MAX_FACT_ID_BYTES {
+                continue;
+            }
             out.push(MemoryView {
                 id: mem.id.0.clone(),
                 kind: mem.kind.as_str().to_string(),
@@ -178,7 +173,9 @@ pub fn list_memories(path: &std::path::Path, cap: usize) -> Vec<MemoryView> {
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
-                    .to_string(),
+                    .chars()
+                    .take(MAX_FACT_CHARS)
+                    .collect(),
                 updated_at: mem.updated_at,
             });
             if out.len() >= cap {
@@ -193,267 +190,234 @@ pub fn list_memories(path: &std::path::Path, cap: usize) -> Vec<MemoryView> {
     out
 }
 
-pub struct MemoryToolsProvider {
-    store: SharedStore,
-    owner: PrincipalId,
+pub(crate) fn is_memory_tool(name: &str) -> bool {
+    matches!(name, "retain" | "recall" | "memory_edit")
 }
 
-impl MemoryToolsProvider {
-    #[cfg(test)]
-    fn in_memory() -> Self {
-        Self {
-            store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
-            owner: PrincipalId::new("operator"),
-        }
-    }
-}
-
-#[async_trait]
-impl CapabilityProvider for MemoryToolsProvider {
-    fn id(&self) -> &str {
-        "memory"
-    }
-
-    async fn tools(&self, _ctx: &SessionContext) -> Vec<SharedTool> {
-        vec![
-            Arc::new(RetainTool {
-                store: self.store.clone(),
-                owner: self.owner.clone(),
-                room_scope: None,
-                operation_authority: None,
-            }) as SharedTool,
-            Arc::new(RecallTool {
-                store: self.store.clone(),
-                owner: self.owner.clone(),
-                room_scope: None,
-                operation_authority: None,
-            }) as SharedTool,
-        ]
-    }
-
-    async fn health(&self) -> ProviderHealth {
-        ProviderHealth::Ready
-    }
-}
-
-fn scoped_tools(
+struct MemoryToolContext {
     store: SharedStore,
     owner: PrincipalId,
     scope: SessionMemoryScope,
-    operation_authority: Option<Arc<dyn RoomMemoryAuthority>>,
-) -> Vec<SharedTool> {
-    vec![
-        Arc::new(RetainTool {
-            store: store.clone(),
-            owner: owner.clone(),
-            room_scope: Some(scope.clone()),
-            operation_authority: operation_authority.clone(),
-        }) as SharedTool,
-        Arc::new(RecallTool {
-            store,
-            owner,
-            room_scope: Some(scope),
-            operation_authority,
-        }) as SharedTool,
-    ]
+    session_id: Uuid,
+    authority: Option<Arc<dyn RoomMemoryAuthority>>,
 }
 
-struct RetainTool {
-    store: SharedStore,
-    owner: PrincipalId,
-    room_scope: Option<SessionMemoryScope>,
-    operation_authority: Option<Arc<dyn RoomMemoryAuthority>>,
-}
-
-#[async_trait]
-impl AgentTool for RetainTool {
-    fn name(&self) -> &str {
-        "retain"
-    }
-    fn description(&self) -> &str {
-        if self.room_scope.is_some() {
-            "Persist one durable fact to this Room's shared memory. \
-             Use for stable Room decisions and context worth remembering — not transcripts or dumps. \
-             kind ∈ {fact, preference, relationship, event, skill} (default fact)."
-        } else {
-            "Persist one durable fact to long-term memory (survives across sessions). \
-             Use for stable facts, preferences, and decisions worth remembering — not transcripts or dumps. \
-             kind ∈ {fact, preference, relationship, event, skill} (default fact)."
-        }
-    }
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "The fact to remember, one self-contained sentence or two"},
-                "kind": {"type": "string", "enum": ["fact", "preference", "relationship", "event", "skill"]}
-            },
-            "required": ["text"]
-        })
-    }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
-        if let Some(authority) = &self.operation_authority {
-            authority
-                .authorize_operation()
-                .map_err(|error| error.code().to_string())?;
-        }
-        let text = args
-            .get("text")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("missing 'text'")?;
-        if text.chars().count() > MAX_RETAIN_CHARS {
-            return Err(format!(
-                "retain holds durable facts, not dumps — {MAX_RETAIN_CHARS} chars max \
-                 (write long content to a file and retain a pointer to it)"
-            ));
-        }
-        let kind = args
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .map(|k| match k {
-                "preference" => MemoryKind::Preference,
-                "relationship" => MemoryKind::Relationship,
-                "event" => MemoryKind::Event,
-                "skill" => MemoryKind::Skill,
-                _ => MemoryKind::Fact,
+impl MemoryToolContext {
+    fn tools(self) -> Vec<SharedTool> {
+        let ctx = Arc::new(self);
+        [MemoryVerb::Retain, MemoryVerb::Recall, MemoryVerb::Edit]
+            .into_iter()
+            .map(|verb| {
+                Arc::new(MemoryTool {
+                    ctx: ctx.clone(),
+                    verb,
+                }) as SharedTool
             })
-            .unwrap_or(MemoryKind::Fact);
-        let now = unix_secs();
-        let mem = Memory {
-            id: MemoryId::new(),
-            scope: MemoryScope::Operator,
-            owner: self.owner.clone(),
-            kind,
-            body: json!({ "text": text }),
-            provenance: Provenance {
-                anchors: Vec::new(),
-                tickets: Vec::new(),
-                commit_sha: String::new(),
-            },
-            trust: ClaimStatus::Asserted,
-            seq: 0, // store assigns
-            written_at: now,
-            updated_at: now,
-            history: Vec::new(),
-        };
-        let stored = {
-            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            // A mutex wait is before I/O. Revalidate once this guard is held;
-            // the callback never retains its Room-store guard across this wait.
-            if let Some(authority) = &self.operation_authority {
-                authority
-                    .authorize_operation()
-                    .map_err(|error| error.code().to_string())?;
-            }
-            match self.room_scope.as_ref() {
-                Some(scope) => store
-                    .scoped(scope, &self.owner)
-                    .and_then(|mut scoped| scoped.put(mem)),
-                None => store.put(mem),
-            }
-            .map_err(|e| format!("retain: {e:?}"))?
-        };
-        Ok(AgentToolResult::text(format!(
-            "retained ({}, seq {}): {}",
-            stored.kind.as_str(),
-            stored.seq,
-            text
-        )))
+            .collect()
     }
-}
 
-struct RecallTool {
-    store: SharedStore,
-    owner: PrincipalId,
-    room_scope: Option<SessionMemoryScope>,
-    operation_authority: Option<Arc<dyn RoomMemoryAuthority>>,
-}
-
-#[async_trait]
-impl AgentTool for RecallTool {
-    fn name(&self) -> &str {
-        "recall"
-    }
-    fn concurrency(&self) -> ocean_runtime::types::Concurrency {
-        ocean_runtime::types::Concurrency::Shared
-    }
-    fn description(&self) -> &str {
-        if self.room_scope.is_some() {
-            "Search this Room's shared memory (facts saved with `retain` in this Room only). \
-             Case-insensitive substring match, newest first. Empty query returns the most recent memories."
-        } else {
-            "Search long-term memory (facts saved with `retain`, across all sessions). \
-             Case-insensitive substring match, newest first. Empty query returns the most recent memories."
-        }
-    }
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Substring to match; empty/omitted = newest memories"},
-                "limit": {"type": "integer", "description": "Max results (default 8, max 25)"}
-            }
-        })
-    }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
-        if let Some(authority) = &self.operation_authority {
+    fn authorize(&self) -> Result<(), String> {
+        if let Some(authority) = &self.authority {
             authority
                 .authorize_operation()
                 .map_err(|error| error.code().to_string())?;
         }
-        let query = args
-            .get("query")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        let limit = args
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|l| (l as usize).clamp(1, RECALL_MAX_LIMIT))
-            .unwrap_or(RECALL_DEFAULT_LIMIT);
+        Ok(())
+    }
+}
 
-        let hits: Vec<Memory> = {
-            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            // A mutex wait is before I/O. Revalidate once this guard is held;
-            // the callback never retains its Room-store guard across this wait.
-            if let Some(authority) = &self.operation_authority {
-                authority
-                    .authorize_operation()
-                    .map_err(|error| error.code().to_string())?;
-            }
-            // The substring filter runs inside SQLite so the partition/owner
-            // predicates and the content match are inseparable, and the match
-            // happens before the limit: no bounded client-side page scan can
-            // hide older rows from a query.
-            match self.room_scope.as_ref() {
-                Some(scope) => store
-                    .scoped(scope, &self.owner)
-                    .and_then(|scoped| scoped.search(&query, Some(limit))),
-                None => store.search(&self.owner, &query, Some(limit)),
-            }
-            .map_err(|e| format!("recall: {e:?}"))?
-        };
+#[derive(Clone, Copy)]
+enum MemoryVerb {
+    Retain,
+    Recall,
+    Edit,
+}
 
-        if hits.is_empty() {
-            return Ok(AgentToolResult::text(if query.is_empty() {
-                "(no memories retained yet)".to_string()
-            } else {
-                format!("(no memories match {query:?})")
-            }));
+struct MemoryTool {
+    ctx: Arc<MemoryToolContext>,
+    verb: MemoryVerb,
+}
+
+#[async_trait]
+impl AgentTool for MemoryTool {
+    fn name(&self) -> &str {
+        match self.verb {
+            MemoryVerb::Retain => "retain",
+            MemoryVerb::Recall => "recall",
+            MemoryVerb::Edit => "memory_edit",
         }
-        let mut out = String::new();
-        for mem in &hits {
-            let text = mem
-                .body
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            out.push_str(&format!("[{} #{}] {}\n", mem.kind.as_str(), mem.seq, text));
+    }
+
+    fn description(&self) -> &str {
+        match self.verb {
+            MemoryVerb::Retain => "Save one durable fact in this turn's memory scope. Keep credentials out of memories. Returns an ID and revision.",
+            MemoryVerb::Recall => "Search this turn's retained facts by case-insensitive substring, newest first. An empty query returns recent facts. Results include IDs and revisions.",
+            MemoryVerb::Edit => "Update, invalidate, or forget a retained fact in this turn's memory scope using its exact ID and current revision. Update replaces the full text. Invalidate hides the fact from recall. Forget removes its stored content.",
         }
-        Ok(AgentToolResult::text(out))
+    }
+
+    fn requires_permission(&self) -> bool {
+        matches!(self.verb, MemoryVerb::Edit)
+    }
+
+    fn concurrency(&self) -> Concurrency {
+        match self.verb {
+            MemoryVerb::Recall => Concurrency::Shared,
+            MemoryVerb::Retain | MemoryVerb::Edit => Concurrency::Exclusive,
+        }
+    }
+
+    fn parameters(&self) -> Value {
+        match self.verb {
+            MemoryVerb::Retain => json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "One self-contained fact"},
+                    "kind": {"type": "string", "enum": ["fact", "preference", "relationship", "event", "skill"]}
+                },
+                "required": ["text"]
+            }),
+            MemoryVerb::Recall => json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Substring to match"},
+                    "limit": {"type": "integer", "description": "Max results (default 8, max 25)"}
+                }
+            }),
+            MemoryVerb::Edit => json!({
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["update", "invalidate", "forget"]},
+                    "id": {"type": "string", "description": "Exact ID returned by retain or recall"},
+                    "expected_revision": {"type": "integer", "minimum": 1},
+                    "text": {"type": "string", "description": "Complete replacement fact, required for update"}
+                },
+                "required": ["operation", "id", "expected_revision"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+        let ctx = &self.ctx;
+        ctx.authorize()?;
+        let mut store = ctx.store.lock().unwrap_or_else(|p| p.into_inner());
+        // Revalidate after the mutex wait and before any scoped SQLite operation.
+        ctx.authorize()?;
+        let mut scoped = store.scoped(&ctx.scope, &ctx.owner).map_err(memory_error)?;
+        match self.verb {
+            MemoryVerb::Retain => {
+                let text = args["text"].as_str().ok_or("missing 'text'")?;
+                let kind = match args["kind"].as_str() {
+                    Some("preference") => MemoryKind::Preference,
+                    Some("relationship") => MemoryKind::Relationship,
+                    Some("event") => MemoryKind::Event,
+                    Some("skill") => MemoryKind::Skill,
+                    _ => MemoryKind::Fact,
+                };
+                let fact = scoped
+                    .retain_fact(text, kind, ctx.session_id, unix_secs())
+                    .map_err(memory_error)?;
+                let mut result = AgentToolResult::text(format!(
+                    "retained ({}, seq {}, id {}, revision {}): {}",
+                    fact.kind.as_str(),
+                    fact.seq,
+                    fact.id,
+                    fact.revision,
+                    fact.text,
+                ));
+                result.details = json!({"id": fact.id, "revision": fact.revision});
+                Ok(result)
+            }
+            MemoryVerb::Recall => {
+                let query = args["query"].as_str().unwrap_or("").trim();
+                let limit = args["limit"]
+                    .as_u64()
+                    .map(|l| l.clamp(1, RECALL_MAX_LIMIT as u64) as usize)
+                    .unwrap_or(RECALL_DEFAULT_LIMIT);
+                let hits = scoped
+                    .recall_facts(&query.to_lowercase(), limit)
+                    .map_err(memory_error)?;
+                if hits.is_empty() {
+                    let message = if query.is_empty() {
+                        "(no memories retained yet)"
+                    } else {
+                        "(no memories match)"
+                    };
+                    return Ok(AgentToolResult::text(message.to_string()));
+                }
+                use std::fmt::Write as _;
+                let mut out = String::new();
+                for fact in &hits {
+                    let _ = writeln!(
+                        out,
+                        "[{} #{} id={:?} revision={}] {}{}",
+                        fact.kind.as_str(),
+                        fact.seq,
+                        fact.id.0,
+                        fact.revision,
+                        fact.text,
+                        if fact.truncated {
+                            " [preview truncated]"
+                        } else {
+                            ""
+                        },
+                    );
+                }
+                let mut result = AgentToolResult::text(out);
+                result.details = json!(hits
+                    .iter()
+                    .map(|fact| { json!({"id": fact.id, "revision": fact.revision}) })
+                    .collect::<Vec<_>>());
+                Ok(result)
+            }
+            MemoryVerb::Edit => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct EditArgs {
+                    operation: String,
+                    id: MemoryId,
+                    expected_revision: u64,
+                    text: Option<String>,
+                }
+                let edit: EditArgs =
+                    serde_json::from_value(args).map_err(|_| "invalid memory_edit arguments")?;
+                let action = match (edit.operation.as_str(), edit.text.as_deref()) {
+                    ("update", Some(text)) => MemoryEdit::Update(text),
+                    ("invalidate", None) => MemoryEdit::Invalidate,
+                    ("forget", None) => MemoryEdit::Forget,
+                    _ => return Err("invalid memory_edit operation or text".into()),
+                };
+                let revision = scoped
+                    .edit_fact(
+                        &edit.id,
+                        edit.expected_revision,
+                        action,
+                        ctx.session_id,
+                        unix_secs(),
+                    )
+                    .map_err(memory_error)?;
+                Ok(AgentToolResult::text(
+                    json!({
+                        "operation": edit.operation,
+                        "id": edit.id,
+                        "revision": revision,
+                    })
+                    .to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn memory_error(error: MemoryError) -> String {
+    match error {
+        MemoryError::NotFound => "memory_not_found".into(),
+        MemoryError::Conflict => "memory_revision_conflict".into(),
+        MemoryError::Credential => "memory_credential_refused".into(),
+        MemoryError::Disabled => "memory_disabled".into(),
+        MemoryError::BadInput(message) => message,
+        MemoryError::Db(_) | MemoryError::Encode(_) => "memory_storage_unavailable".into(),
     }
 }
 
@@ -478,8 +442,10 @@ mod tests {
 
     #[tokio::test]
     async fn retain_then_recall_round_trips() {
-        let provider = MemoryToolsProvider::in_memory();
-        let tools = provider.tools(&SessionContext::default()).await;
+        let factory = MemoryToolsFactory {
+            store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
+        };
+        let tools = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
         let retain = tools.iter().find(|t| t.name() == "retain").unwrap();
         let recall = tools.iter().find(|t| t.name() == "recall").unwrap();
 
@@ -533,14 +499,79 @@ mod tests {
 
     #[tokio::test]
     async fn retain_rejects_dumps() {
-        let provider = MemoryToolsProvider::in_memory();
-        let tools = provider.tools(&SessionContext::default()).await;
+        let factory = MemoryToolsFactory {
+            store: Arc::new(Mutex::new(SqliteMemoryStore::open_in_memory().unwrap())),
+        };
+        let tools = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
         let retain = tools.iter().find(|t| t.name() == "retain").unwrap();
         let err = retain
-            .execute("1", json!({ "text": "x".repeat(MAX_RETAIN_CHARS + 1) }))
+            .execute(
+                "1",
+                json!({ "text": "x".repeat(ocean_memory::MAX_FACT_CHARS + 1) }),
+            )
             .await
             .expect_err("oversized retain must be rejected");
         assert!(err.contains("durable facts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn memory_edit_uses_recalled_revision_and_refuses_out_of_scope_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory.sqlite");
+        let factory = MemoryToolsFactory::open(&path).unwrap();
+        let session_id = Uuid::new_v4();
+        let scope = SessionMemoryScope::for_project(Uuid::new_v4());
+        let tools = factory.local_tools(scope.clone(), session_id);
+        let retained = tools[0]
+            .execute("retain", json!({"text": "old decision"}))
+            .await
+            .unwrap();
+        let edit = &tools[2];
+        assert_eq!(edit.name(), "memory_edit");
+        assert!(edit.requires_permission());
+        let update = json!({
+            "operation": "update",
+            "id": retained.details["id"],
+            "expected_revision": retained.details["revision"],
+            "text": "current decision"
+        });
+        let room = factory
+            .admit_room(&TestAdmission("unrelated-room".into()))
+            .unwrap();
+        let operator = factory.local_tools(SessionMemoryScope::Operator, session_id);
+        for other in [operator, room.tools(session_id)] {
+            assert_eq!(
+                other[2].execute("edit", update.clone()).await.unwrap_err(),
+                "memory_not_found"
+            );
+        }
+        edit.execute("edit", update.clone()).await.unwrap();
+        assert_eq!(
+            edit.execute("edit", update).await.unwrap_err(),
+            "memory_revision_conflict"
+        );
+        let recalled = tools[1].execute("recall", json!({})).await.unwrap();
+        assert_eq!(recalled.details[0]["revision"], 2);
+        assert!(recalled.content[0]
+            .as_text()
+            .unwrap()
+            .contains("current decision"));
+        edit.execute(
+            "invalidate",
+            json!({
+                "operation": "invalidate", "id": recalled.details[0]["id"], "expected_revision": 2
+            }),
+        )
+        .await
+        .unwrap();
+        drop((tools, factory, room));
+        let factory = MemoryToolsFactory::open(&path).unwrap();
+        let reopened = factory.local_tools(scope, session_id);
+        let recalled = reopened[1].execute("recall", json!({})).await.unwrap();
+        assert!(recalled.content[0]
+            .as_text()
+            .unwrap()
+            .contains("no memories retained"));
     }
 
     #[tokio::test]
@@ -549,11 +580,9 @@ mod tests {
         let factory = MemoryToolsFactory::open(temp.path()).unwrap();
         let room_a = factory.admit_room(&TestAdmission("room-a".into())).unwrap();
         let room_b = factory.admit_room(&TestAdmission("room-b".into())).unwrap();
-        let operator = factory.operator_provider();
-
-        let operator_tools = operator.tools(&SessionContext::default()).await;
-        let tools_a = room_a.tools();
-        let tools_b = room_b.tools();
+        let operator_tools = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
+        let tools_a = room_a.tools(Uuid::new_v4());
+        let tools_b = room_b.tools(Uuid::new_v4());
 
         operator_tools
             .iter()
@@ -624,8 +653,8 @@ mod tests {
         let second = factory
             .admit_room(&TestAdmission("shared-room".into()))
             .unwrap();
-        let first_tools = first.tools();
-        let second_tools = second.tools();
+        let first_tools = first.tools(Uuid::new_v4());
+        let second_tools = second.tools(Uuid::new_v4());
 
         first_tools
             .iter()
@@ -676,7 +705,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools();
+        let tools = admitted.tools(Uuid::new_v4());
         // A refusal must complete while the store is deliberately unavailable.
         // Always release before joining/asserting, so a regression fails boundedly.
         let store = factory.store.clone();
@@ -705,9 +734,9 @@ mod tests {
         let results = early.expect("refused operations must not wait on the memory store");
         assert_eq!(
             results,
-            vec![Err("room_memory_authority_changed".into()); 2]
+            vec![Err("room_memory_authority_changed".into()); 3]
         );
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -723,7 +752,7 @@ mod tests {
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap()
             .with_operation_authority(authority.clone());
-        let tools = admitted.tools();
+        let tools = admitted.tools(Uuid::new_v4());
         tools[0]
             .execute("before", json!({"text":"room fact"}))
             .await
@@ -739,20 +768,20 @@ mod tests {
                 "room_memory_authority_changed"
             );
         }
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 6);
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
         // The unguarded opaque partition-only handle can inspect the synthetic
         // fixture after refusal; no refused retain row was added.
         let check = factory
             .admit_room(&TestAdmission("callback-room".into()))
             .unwrap();
-        let recalled = check.tools()[1].execute("verify", json!({})).await.unwrap();
+        let recalled = check.tools(Uuid::new_v4())[1]
+            .execute("verify", json!({}))
+            .await
+            .unwrap();
         let text = recalled.content[0].as_text().unwrap();
         assert!(text.contains("room fact"));
         assert!(!text.contains("revoked fact"));
-        let ordinary = factory
-            .operator_provider()
-            .tools(&SessionContext::default())
-            .await;
+        let ordinary = factory.local_tools(SessionMemoryScope::Operator, Uuid::new_v4());
         ordinary[0]
             .execute("operator", json!({"text":"operator fact"}))
             .await
@@ -763,7 +792,7 @@ mod tests {
             .unwrap()
             .contains("operator fact"));
         assert!(!recalled.content[0].as_text().unwrap().contains("room fact"));
-        assert_eq!(authority.calls.load(Ordering::SeqCst), 6);
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 7);
     }
 
     struct LockWaitAuthority {
@@ -790,7 +819,7 @@ mod tests {
     #[test]
     fn retain_and_recall_recheck_after_the_memory_lock_wait() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        for tool_index in [0, 1] {
+        for tool_index in [0, 1, 2] {
             let tmp = tempfile::NamedTempFile::new().unwrap();
             let factory = MemoryToolsFactory::open(tmp.path()).unwrap();
             let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
@@ -803,7 +832,7 @@ mod tests {
                 .admit_room(&TestAdmission("lock-wait-room".into()))
                 .unwrap()
                 .with_operation_authority(authority.clone());
-            let tool = admitted.tools().remove(tool_index);
+            let tool = admitted.tools(Uuid::new_v4()).remove(tool_index);
             let store = factory.store.clone();
             let held = store.lock().unwrap();
             let worker = std::thread::spawn(move || {
@@ -834,7 +863,7 @@ mod tests {
             let result = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(check.tools()[1].execute("verify", json!({})))
+                .block_on(check.tools(Uuid::new_v4())[1].execute("verify", json!({})))
                 .unwrap();
             assert!(!result.content[0]
                 .as_text()

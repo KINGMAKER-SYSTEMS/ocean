@@ -1,0 +1,11 @@
+blob
+mark :1
+data 8
+pending
+
+commit refs/heads/fixture
+committer Ocean QA <qa@example.invalid> 0 +0000
+data 18
+Ocean QA baseline
+M 100644 :1 answer.txt
+
