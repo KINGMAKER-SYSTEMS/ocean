@@ -5,10 +5,17 @@
 //! output is spilled to the session store → `read artifact://<id>` reads it back.
 //! Also proves the profile gate: with `artifacts: false`, output is byte-for-byte
 //! unchanged and `artifact://` does not resolve.
+//!
+//! Durable recovery (issue #517): a registry built with a durable artifact root
+//! writes every finalized spill through the real store, and a registry
+//! recreated against the same state after all handles are gone recovers the
+//! exact bytes — CRLF, trailing newlines and invalid UTF-8 included — while the
+//! same URI in another session, a legacy id and an expired body are refused.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use ocean_runtime::capability::{
     BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_HEAD_BYTES, SPILL_THRESHOLD_BYTES,
 };
@@ -63,6 +70,40 @@ impl CapabilityProvider for EchoProvider {
     }
 }
 
+/// A provider whose tool returns a text block from raw bytes, so a body that is
+/// not valid UTF-8 can be driven through the spill decorator the way a lossy
+/// decoder in a real tool would produce it.
+struct RawProvider {
+    payload: Vec<u8>,
+}
+#[async_trait]
+impl CapabilityProvider for RawProvider {
+    fn id(&self) -> &str {
+        "raw"
+    }
+    async fn tools(&self, _ctx: &SessionContext) -> Vec<Arc<dyn AgentTool>> {
+        struct Raw(Vec<u8>);
+        #[async_trait]
+        impl AgentTool for Raw {
+            fn name(&self) -> &str {
+                "raw"
+            }
+            fn description(&self) -> &str {
+                "raw"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+                Ok(AgentToolResult::text(
+                    String::from_utf8_lossy(&self.0).to_string(),
+                ))
+            }
+        }
+        vec![Arc::new(Raw(self.payload.clone()))]
+    }
+}
+
 fn spill_ctx(session: &str) -> SessionContext {
     SessionContext {
         cwd: std::env::temp_dir(),
@@ -85,6 +126,80 @@ async fn tool_named(
         .into_iter()
         .find(|t| t.name() == name)
         .unwrap_or_else(|| panic!("tool {name} present"))
+}
+
+/// Issue #517 durable fixture: write through the real registry, destroy every
+/// handle, recreate against the same state and recover exact bytes.
+fn durable_registry(root: &std::path::Path, payload: &str) -> CapabilityRegistry {
+    CapabilityRegistry::new(vec![
+        Arc::new(BuiltinProvider::with_artifact_state(root)),
+        Arc::new(EchoProvider {
+            payload: payload.to_string(),
+        }),
+    ])
+}
+
+fn spill_path(shown: &str) -> String {
+    format!(
+        "artifact://{}",
+        shown
+            .rsplit_once("read artifact://")
+            .and_then(|(_, rest)| rest.split(']').next())
+            .expect("artifact id in notice")
+    )
+}
+
+/// Decode one `[bytes …]` range result back to its exact bytes.
+fn decode_range(shown: &str) -> (usize, Vec<u8>) {
+    let (header, body) = shown.split_once('\n').expect("range header");
+    let body = body
+        .rsplit_once("[continue with byte_offset=")
+        .map_or(body, |(body, _)| body);
+    let start = header
+        .trim_start_matches("[bytes ")
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("range start");
+    if header.contains("content_encoding: base64") {
+        (
+            start,
+            base64::engine::general_purpose::STANDARD
+                .decode(body.trim_end_matches('\n'))
+                .expect("base64 body"),
+        )
+    } else {
+        (start, body.as_bytes().to_vec())
+    }
+}
+
+async fn read_bytes(read: &Arc<dyn AgentTool>, path: &str) -> Vec<u8> {
+    // A full byte-range read with no offset returns the whole body for small
+    // artifacts; page for larger ones.
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let out_text = body(
+            &read
+                .execute(
+                    "range",
+                    json!({ "path": path, "byte_offset": offset, "byte_limit": 4096 }),
+                )
+                .await
+                .expect("byte range read"),
+        );
+        let (start, bytes) = decode_range(&out_text);
+        assert_eq!(start as u64, offset, "range starts where it was asked");
+        out.extend_from_slice(&bytes);
+        match out_text.rsplit_once("[continue with byte_offset=") {
+            Some((_, rest)) => {
+                offset = rest.trim_end_matches("]\n").parse().expect("next offset");
+            }
+            None => break,
+        }
+    }
+    out
 }
 
 #[tokio::test]
@@ -141,11 +256,10 @@ async fn oversized_output_spills_and_reads_back() {
 
     // read artifact://<id> resolves the FULL output back, byte-for-byte.
     let read = tool_named(&registry, &ctx, "read").await;
-    let back = read
-        .execute("2", json!({ "path": format!("artifact://{id}") }))
-        .await
-        .expect("artifact read ok");
-    assert_eq!(body(&back), payload, "full output round-trips exactly");
+    assert_eq!(
+        read_bytes(&read, &format!("artifact://{id}")).await,
+        payload.as_bytes()
+    );
 
     // Offset/limit window the artifact by lines.
     let windowed = read
@@ -203,11 +317,11 @@ async fn restarted_provider_rejects_old_spill_links_after_new_spills() {
     for _ in 0..3 {
         let shown = body(&echo.execute("new", json!({})).await.unwrap());
         let path = shown.rsplit_once("read ").unwrap().1.trim_end_matches(']');
-        let result = read
-            .execute("current", json!({ "path": path }))
-            .await
-            .unwrap();
-        assert_eq!(body(&result), payload, "current links still round-trip");
+        assert_eq!(
+            read_bytes(&read, path).await,
+            payload.as_bytes(),
+            "current links still round-trip"
+        );
     }
     for path in old_paths
         .iter()
@@ -347,5 +461,292 @@ async fn profile_off_is_byte_identical_and_no_artifact_scheme() {
     assert!(
         !err.contains("artifact not found"),
         "off-profile must not consult the store, got: {err}"
+    );
+}
+
+// ---- issue #517: durable recovery across runtime restarts --------------------
+
+fn durable_ctx(session: &str) -> SessionContext {
+    spill_ctx(session)
+}
+
+#[tokio::test]
+async fn finalized_spills_recover_exact_bytes_after_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("state");
+    std::fs::create_dir_all(&root).unwrap();
+    let ctx = durable_ctx("session-a");
+
+    // CRLF, a trailing newline and plain lines: every byte must survive.
+    let crlf = format!(
+        "row one\r\nrow two\r\n{}",
+        "z".repeat(SPILL_THRESHOLD_BYTES)
+    );
+    let trailing = format!("{}\n\n\n", "t".repeat(SPILL_THRESHOLD_BYTES + 10));
+    let mut paths = Vec::new();
+    {
+        let registry = durable_registry(&root, &crlf);
+        let echo = tool_named(&registry, &ctx, "echo").await;
+        let shown = body(&echo.execute("1", json!({})).await.unwrap());
+        paths.push(spill_path(&shown));
+        drop(registry);
+        let registry = durable_registry(&root, &trailing);
+        let echo = tool_named(&registry, &ctx, "echo").await;
+        let shown = body(&echo.execute("2", json!({})).await.unwrap());
+        paths.push(spill_path(&shown));
+    } // Every provider, store and tool handle is gone: the restart boundary.
+
+    let registry = durable_registry(&root, "unused after restart");
+    let read = tool_named(&registry, &ctx, "read").await;
+    assert_eq!(
+        read_bytes(&read, &paths[0]).await,
+        crlf.as_bytes(),
+        "CRLF body is exact"
+    );
+    assert_eq!(
+        read_bytes(&read, &paths[1]).await,
+        trailing.as_bytes(),
+        "trailing newlines are exact"
+    );
+    // The legacy full read (no window) still returns the exact text.
+    let back = read
+        .execute("3", json!({ "path": &paths[0] }))
+        .await
+        .unwrap();
+    assert_eq!(body(&back).as_bytes(), crlf.as_bytes());
+
+    // New spills after the restart still round-trip and never alias old ids.
+    let fresh_payload = "fresh after restart\n".repeat(SPILL_THRESHOLD_BYTES);
+    let registry = durable_registry(&root, &fresh_payload);
+    let echo = tool_named(&registry, &ctx, "echo").await;
+    let shown = body(&echo.execute("4", json!({})).await.unwrap());
+    let fresh = spill_path(&shown);
+    assert!(!paths.contains(&fresh), "a new spill gets a new id");
+    let read = tool_named(&registry, &ctx, "read").await;
+    assert_eq!(read_bytes(&read, &fresh).await, fresh_payload.as_bytes());
+}
+
+#[tokio::test]
+async fn same_uri_in_another_session_is_refused_without_existence_leak() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("state");
+    let payload = "private session body\n".repeat(SPILL_THRESHOLD_BYTES / 10);
+    let path = {
+        let registry = durable_registry(&root, &payload);
+        let ctx = durable_ctx("owner-session");
+        let echo = tool_named(&registry, &ctx, "echo").await;
+        spill_path(&body(&echo.execute("1", json!({})).await.unwrap()))
+    };
+
+    // Another session in a fresh runtime shares the durable root but may not
+    // read the owner's artifact: same wording as any missing id.
+    let registry = durable_registry(&root, "x");
+    let other = durable_ctx("other-session");
+    let read = tool_named(&registry, &other, "read").await;
+    let error = read
+        .execute("2", json!({ "path": &path }))
+        .await
+        .unwrap_err();
+    assert_eq!(error, format!("artifact not found: {path}"));
+    // Byte-range reads fail identically: no oracle through the range path.
+    let error = read
+        .execute(
+            "3",
+            json!({ "path": &path, "byte_offset": 0, "byte_limit": 16 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, format!("artifact not found: {path}"));
+
+    // The owning session still recovers it.
+    let read = tool_named(&registry, &durable_ctx("owner-session"), "read").await;
+    assert_eq!(read_bytes(&read, &path).await, payload.as_bytes());
+}
+
+#[tokio::test]
+async fn legacy_ids_and_garbage_never_resolve_and_never_touch_disk() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("state");
+    let registry = durable_registry(&root, "x");
+    let read = tool_named(&registry, &durable_ctx("s-legacy"), "read").await;
+    for path in [
+        "artifact://a1",
+        "artifact://a2",
+        "artifact://a3",
+        "artifact://1",
+        "artifact://-",
+    ] {
+        let error = read
+            .execute("l", json!({ "path": path }))
+            .await
+            .unwrap_err();
+        assert_eq!(error, format!("artifact not found: {path}"));
+    }
+    // Traversal-shaped ids are URI errors before any path is built.
+    for bad in [
+        "artifact://../a1",
+        "artifact://a1/..",
+        "artifact://a1%2Fdiff",
+    ] {
+        let error = read.execute("t", json!({ "path": bad })).await.unwrap_err();
+        assert!(error.starts_with("resource URI"), "{bad} → {error}");
+    }
+    assert_eq!(
+        std::fs::read_dir(root.join("artifacts"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        0,
+        "refused references create no durable state"
+    );
+}
+
+#[tokio::test]
+async fn expired_and_missing_bodies_are_explicit() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("state");
+    let payload = "expiring body\n".repeat(SPILL_THRESHOLD_BYTES / 5);
+    let path = {
+        let registry = durable_registry(&root, &payload);
+        let ctx = durable_ctx("s-expire");
+        let echo = tool_named(&registry, &ctx, "echo").await;
+        spill_path(&body(&echo.execute("1", json!({})).await.unwrap()))
+    };
+
+    // A body past its retention horizon reports expired, not found.
+    let file = std::fs::read_dir(root.join("artifacts").join("s-expire"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(path.strip_prefix("artifact://").unwrap())
+        })
+        .expect("durable body on disk")
+        .path();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 24 * 3);
+    let stamped = std::fs::File::options().write(true).open(&file).unwrap();
+    stamped.set_modified(old).unwrap();
+    drop(stamped);
+
+    let retained = "retained body\n".repeat(SPILL_THRESHOLD_BYTES);
+    let retained_path = {
+        let registry = durable_registry(&root, &retained);
+        let echo = tool_named(&registry, &durable_ctx("s-expire"), "echo").await;
+        spill_path(&body(&echo.execute("retained", json!({})).await.unwrap()))
+    };
+    let registry = durable_registry(&root, "x");
+    let read = tool_named(&registry, &durable_ctx("s-expire"), "read").await;
+    assert_eq!(read_bytes(&read, &retained_path).await, retained.as_bytes());
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().len(),
+        0,
+        "expired payload removed"
+    );
+    let error = read
+        .execute("2", json!({ "path": &path }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        format!("artifact expired: {path} (past its retention horizon)")
+    );
+
+    // A deleted body is missing, explicitly.
+    let missing = "artifact://a0b1c2d3e4f5-999";
+    let error = read
+        .execute("3", json!({ "path": missing }))
+        .await
+        .unwrap_err();
+    assert_eq!(error, format!("artifact not found: {missing}"));
+}
+
+#[tokio::test]
+async fn binary_bytes_and_adjacent_ranges_reconstruct_exactly() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().join("state");
+    // Binary bytes, including NUL and a split multibyte UTF-8 char, padded over
+    // the threshold so the decorator spills it.
+    let mut raw_bytes: Vec<u8> = vec![0x00, 0xff, 0xfe, b'\n', 0xe2, 0x82, 0xac]; // €
+    raw_bytes.extend(std::iter::repeat_n(b'b', SPILL_THRESHOLD_BYTES + 100));
+    raw_bytes.extend_from_slice(b"\r\n\x7f");
+    let ctx = durable_ctx("s-binary");
+
+    let path = {
+        let registry = CapabilityRegistry::new(vec![
+            Arc::new(BuiltinProvider::with_artifact_state(&root)),
+            Arc::new(RawProvider {
+                payload: raw_bytes.clone(),
+            }),
+        ]);
+        let raw = tool_named(&registry, &ctx, "raw").await;
+        let shown = body(&raw.execute("1", json!({})).await.unwrap());
+        spill_path(&shown)
+    };
+    // The spill is the lossy text a real tool would have produced: the € is
+    // intact, the invalid bytes became U+FFFD. That text is what must round-trip.
+    let spilled = String::from_utf8_lossy(&raw_bytes).to_string();
+
+    let registry = durable_registry(&root, "x");
+    let read = tool_named(&registry, &ctx, "read").await;
+    assert_eq!(read_bytes(&read, &path).await, spilled.as_bytes());
+
+    // Adjacent byte ranges reconstruct the whole body with no gap or overlap,
+    // and a range splitting the multibyte character comes back base64-encoded
+    // and reversible.
+    let (a, b) = (7usize, 11usize);
+    let first = decode_range(&body(
+        &read
+            .execute(
+                "2",
+                json!({ "path": &path, "byte_offset": 4, "byte_limit": a }),
+            )
+            .await
+            .unwrap(),
+    ));
+    let second = decode_range(&body(
+        &read
+            .execute(
+                "3",
+                json!({ "path": &path, "byte_offset": 4 + a as u64, "byte_limit": b }),
+            )
+            .await
+            .unwrap(),
+    ));
+    let mut joined = first.1.clone();
+    joined.extend_from_slice(&second.1);
+    assert_eq!(&spilled.as_bytes()[4..4 + a + b], &joined[..]);
+    assert_eq!(first.0, 4);
+    assert_eq!(second.0, 4 + a);
+
+    // The split-character range is base64 and decodes to the exact bytes.
+    let shown = body(
+        &read
+            .execute(
+                "4",
+                json!({ "path": &path, "byte_offset": 4, "byte_limit": 2 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(shown.contains("content_encoding: base64"), "{shown}");
+    let (_, bytes) = decode_range(&shown);
+    assert_eq!(&bytes, &spilled.as_bytes()[4..6]);
+
+    // An artifact read is never re-spilled, and a range read of this large
+    // artifact does not mint a nested artifact either.
+    let registry = durable_registry(&root, "x");
+    let read = tool_named(&registry, &ctx, "read").await;
+    let shown = body(
+        &read
+            .execute(
+                "5",
+                json!({ "path": &path, "byte_offset": 0, "byte_limit": 1000 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        !shown.contains("full output: read artifact://"),
+        "a range read is never re-spilled"
     );
 }

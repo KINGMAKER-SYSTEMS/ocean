@@ -14,6 +14,7 @@ use crate::tools::resource_uri::{
     ResourceRegistry,
 };
 use crate::types::{AgentTool, AgentToolResult};
+use base64::Engine as _;
 
 /// Shared, session-scoped hashline snapshot store (W1). `read` records the
 /// files it shows the model here; `hashline_edit` reads them back for
@@ -46,6 +47,22 @@ const DEFAULT_LINE_LIMIT: usize = 2000;
 /// Max chars of a single line surfaced to the model. One minified-bundle line
 /// could previously put 100 KB+ into a single result row.
 const MAX_LINE_CHARS: usize = 2000;
+
+/// Largest artifact body returned by one unwindowed `read artifact://` call.
+/// Pre-fix, a full read returned the whole artifact and relied on the agent
+/// loop's transcript cap to truncate it, so the model could never reach the
+/// tail. Reads are now byte-bounded with an explicit continuation.
+// Reserve metadata space and allow worst-case base64 expansion below the
+// agent loop's 32-KiB transcript cap, including usize-sized range positions.
+pub const MAX_ARTIFACT_READ_BYTES: usize = (32 * 1024 - 256) / 4 * 3;
+
+/// Largest accepted byte range for one artifact read. The `limit` of a byte
+/// range is capped here so a hostile request cannot make the tool copy an
+/// unbounded slice; the continuation still covers the whole body.
+pub const MAX_ARTIFACT_RANGE_BYTES: usize = MAX_ARTIFACT_READ_BYTES;
+
+/// Alphabet of the reversible byte-slice encoding (`b64:` below).
+const RANGE_ENCODING: &str = "base64";
 
 pub struct ReadTool {
     cwd: Option<PathBuf>,
@@ -159,23 +176,71 @@ impl ReadTool {
             )) if uri.kind == ResourceKind::Artifact => {
                 Err(format!("artifact not found: {ARTIFACT_SCHEME}{}", uri.id))
             }
+            Err(ResourceFailure::Resolver(
+                uri,
+                crate::tools::resource_uri::ResolveError::Expired,
+            )) if uri.kind == ResourceKind::Artifact => Err(format!(
+                "artifact expired: {ARTIFACT_SCHEME}{} (past its retention horizon)",
+                uri.id
+            )),
             Err(failure) => Err(failure.to_string()),
         }
     }
 
-    /// Resolve an `artifact://<id>` path against the session store, applying
-    /// `offset`/`limit` as a 1-based line window. A read with neither returns the
-    /// artifact's exact bytes (the "nothing is lost" round-trip); a windowed read
-    /// returns the selected lines joined by `\n`, no line-number gutter — the
-    /// spilled bytes are tool output, not a file, so they're handed back verbatim.
+    /// Resolve an `artifact://<id>` path against the session store.
+    ///
+    /// Two window shapes, selected by the arguments:
+    ///
+    /// - **Byte range** (`byte_offset`/`byte_limit`): returns the exact bytes
+    ///   `[byte_offset, byte_offset + byte_limit)` of the artifact, losslessly,
+    ///   with `total_bytes` and the next `byte_offset` when more remain. This is
+    ///   the continuation path for large reads and the only shape that handles
+    ///   binary or split UTF-8 correctly.
+    /// - **Line window** (`offset`/`limit`, 1-based): legacy lines joined by
+    ///   `\n`, no gutter. Oversized windows return a bounded exact byte page
+    ///   from the selected starting line, with a byte continuation instead of
+    ///   a truncated line. Non-UTF-8 line windows are refused with a pointer
+    ///   to byte ranges, never silently corrupted.
+    ///
+    /// An unwindowed read is bounded at [`MAX_ARTIFACT_READ_BYTES`] with a
+    /// continuation; the model pages through the body instead of receiving a
+    /// transcript-capped blob whose tail it could never reach.
     fn read_artifact(
-        text: &str,
+        bytes: &[u8],
         offset: Option<usize>,
         limit: Option<usize>,
+        byte_offset: Option<u64>,
+        byte_limit: Option<u64>,
     ) -> Result<AgentToolResult, String> {
-        // Full read (no window): return the exact spilled bytes.
+        let total = bytes.len();
+        if byte_offset.is_some() || byte_limit.is_some() {
+            let start = byte_offset.unwrap_or(0).min(total as u64) as usize;
+            let span = byte_limit
+                .unwrap_or(MAX_ARTIFACT_RANGE_BYTES as u64)
+                .min(MAX_ARTIFACT_RANGE_BYTES as u64) as usize;
+            let end = start.saturating_add(span).min(total);
+            return Ok(byte_range_result(&bytes[start..end], start, total));
+        }
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                return Err(format!(
+                    "artifact is not valid UTF-8; read it with byte_offset/byte_limit \
+                     ({RANGE_ENCODING} encoded, reversible)"
+                ))
+            }
+        };
         if offset.is_none() && limit.is_none() {
-            return Ok(AgentToolResult::text(text.to_string()));
+            if total <= MAX_ARTIFACT_READ_BYTES {
+                // Small body: the exact spilled bytes, byte-for-byte.
+                return Ok(AgentToolResult::text(text.to_string()));
+            }
+            // Large body: a bounded prefix plus the continuation.
+            return Ok(byte_range_result(
+                &bytes[..MAX_ARTIFACT_READ_BYTES],
+                0,
+                total,
+            ));
         }
 
         let lines: Vec<&str> = text.lines().collect();
@@ -186,8 +251,60 @@ impl ReadTool {
         let end = limit
             .map(|l| std::cmp::min(start.saturating_add(l), lines.len()))
             .unwrap_or(lines.len());
-        Ok(AgentToolResult::text(lines[start..end].join("\n")))
+        let window = lines[start..end].join("\n");
+        if window.len() > MAX_ARTIFACT_READ_BYTES {
+            // Oversized legacy windows switch to exact bytes at the selected
+            // line's original position, so a long line is never stranded.
+            let byte_start = lines.get(start).map_or(total, |line| {
+                line.as_ptr() as usize - text.as_ptr() as usize
+            });
+            let byte_end = byte_start
+                .saturating_add(MAX_ARTIFACT_READ_BYTES)
+                .min(total);
+            return Ok(byte_range_result(
+                &bytes[byte_start..byte_end],
+                byte_start,
+                total,
+            ));
+        }
+        Ok(AgentToolResult::text(window))
     }
+}
+
+/// Render one exact byte slice of an artifact with its position and the
+/// continuation for the rest of the body.
+///
+/// Encoding, documented and reversible:
+///
+/// - A slice that is valid UTF-8 **and** carries no control characters other
+///   than `\n`, `\t` is returned as text in a `[bytes START-END of TOTAL]`
+///   envelope followed by `[continue with byte_offset=END]` when bytes remain.
+/// - Any other slice — binary, or a UTF-8 range that splits a multibyte
+///   character — is returned under `content_encoding: base64` as standard
+///   base64 (RFC 4648, with padding) of exactly `END - START` bytes. Decode
+///   with any base64 decoder to get the original bytes back; concatenating the
+///   decoded bodies of consecutive ranges reconstructs the artifact exactly.
+fn byte_range_result(slice: &[u8], start: usize, total: usize) -> AgentToolResult {
+    let end = start + slice.len();
+    let printable = std::str::from_utf8(slice).is_ok_and(|text| {
+        text.chars()
+            .all(|c| c == '\n' || c == '\t' || !c.is_control())
+    });
+    let mut buf = if printable {
+        format!(
+            "[bytes {start}-{end} of {total}]\n{}",
+            std::str::from_utf8(slice).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "[bytes {start}-{end} of {total} · content_encoding: {RANGE_ENCODING}]\n{}",
+            base64::engine::general_purpose::STANDARD.encode(slice)
+        )
+    };
+    if end < total {
+        buf.push_str(&format!("[continue with byte_offset={end}]\n"));
+    }
+    AgentToolResult::text(buf)
 }
 
 #[async_trait]
@@ -211,7 +328,9 @@ impl AgentTool for ReadTool {
             "properties": {
                 "path": {"type": "string", "description": "Absolute or relative path to the file"},
                 "offset": {"type": "integer", "description": "Line offset (1-based), optional"},
-                "limit": {"type": "integer", "description": "Max number of lines, optional"}
+                "limit": {"type": "integer", "description": "Max number of lines, optional"},
+                "byte_offset": {"type": "integer", "description": "Artifact reads only: exact byte offset of the range to return. Returns the raw bytes (base64 when not printable text) plus the next byte_offset; exclusive with offset/limit."},
+                "byte_limit": {"type": "integer", "description": "Artifact reads only: max bytes in the returned range (default and cap 24384; encoded pages fit the transcript boundary)."}
             },
             "required": ["path"]
         })
@@ -229,12 +348,25 @@ impl AgentTool for ReadTool {
             .get("limit")
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
+        let byte_offset = args.get("byte_offset").and_then(|v| v.as_u64());
+        let byte_limit = args.get("byte_limit").and_then(|v| v.as_u64());
 
         // Typed resource routing (RS01) precedes any I/O. A resource URI is
         // resolved by its registered authority here; a resource-shaped path is
         // never handed to the filesystem.
         if let Some(resolved) = self.route(path)? {
-            return Self::read_artifact(&resolved.content, offset, limit);
+            if (byte_offset.is_some() || byte_limit.is_some())
+                && (offset.is_some() || limit.is_some())
+            {
+                return Err("artifact read accepts a byte range or a line window, not both".into());
+            }
+            return Self::read_artifact(
+                resolved.exact_bytes(),
+                offset,
+                limit,
+                byte_offset,
+                byte_limit,
+            );
         }
 
         let display_path = path.to_string();
@@ -491,6 +623,63 @@ mod tests {
         let store = crate::artifacts::new_shared();
         let id = store.lock().unwrap().put("bash", body);
         (ReadTool::new().with_artifacts(store), id)
+    }
+
+    #[test]
+    fn artifact_pages_fit_transcript_and_reconstruct_exactly() {
+        for bytes in [
+            "x".repeat(100_000).into_bytes(),
+            "line\r\n".repeat(20_000).into_bytes(),
+            "€".repeat(40_000).into_bytes(),
+            vec![0xff; 100_000],
+        ] {
+            for unwindowed in [false, true] {
+                if unwindowed && std::str::from_utf8(&bytes).is_err() {
+                    continue;
+                }
+                let mut recovered = Vec::new();
+                while recovered.len() < bytes.len() {
+                    let start = recovered.len();
+                    let result = ReadTool::read_artifact(
+                        &bytes,
+                        None,
+                        None,
+                        (!unwindowed || start != 0).then_some(start as u64),
+                        (!unwindowed || start != 0).then_some(u64::MAX),
+                    )
+                    .unwrap();
+                    let shown = result.content[0].as_text().unwrap();
+                    assert!(shown.len() < 32 * 1024, "encoded page fits transcript");
+                    let (header, payload) = shown.split_once('\n').unwrap();
+                    let payload = payload
+                        .rsplit_once("[continue with byte_offset=")
+                        .map_or(payload, |(payload, _)| payload);
+                    let page = if header.contains("content_encoding: base64") {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(payload)
+                            .unwrap()
+                    } else {
+                        payload.as_bytes().to_vec()
+                    };
+                    assert!(!page.is_empty());
+                    recovered.extend_from_slice(&page);
+                    if recovered.len() < bytes.len() {
+                        assert!(shown.ends_with(&format!(
+                            "[continue with byte_offset={}]\n",
+                            recovered.len()
+                        )));
+                    }
+                }
+                assert_eq!(recovered, bytes);
+            }
+            if std::str::from_utf8(&bytes).is_ok() {
+                let result =
+                    ReadTool::read_artifact(&bytes, Some(1), Some(100_000), None, None).unwrap();
+                let shown = result.content[0].as_text().unwrap();
+                assert!(shown.len() < 32 * 1024);
+                assert!(shown.contains("[continue with byte_offset="));
+            }
+        }
     }
 
     /// Existing `artifact://<id>` references keep working through the typed
