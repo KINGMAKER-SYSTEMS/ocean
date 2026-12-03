@@ -87,4 +87,26 @@ class SetupTests(unittest.TestCase):
             with self.assertRaises(Refused): run.config(self.root)
 
 
+    def test_github_discovery_keys_default_and_validate(self):
+        self.initialize()
+        settings,_=run.config(self.root)
+        self.assertFalse(settings['github_discovery'])
+        self.assertEqual(settings['github_refresh_seconds'],0)
+        p=self.root/'config.json'
+        body=json.loads(p.read_text())
+        body.update({'github_discovery':True})
+        p.write_text(json.dumps(body)+'\n')
+        p.chmod(0o600)
+        settings,_=run.config(self.root)
+        self.assertTrue(settings['github_discovery'])
+        self.assertEqual(settings['github_refresh_seconds'],900)
+        for extra in [{'github_discovery':'yes'},{'github_refresh_seconds':-1},
+                      {'github_command':'gh'}]:
+            payload=dict(body)
+            payload.update(extra)
+            p.write_text(json.dumps(payload)+'\n')
+            p.chmod(0o600)
+            with self.assertRaises(Refused): run.config(self.root)
+
+
 if __name__=='__main__': unittest.main()

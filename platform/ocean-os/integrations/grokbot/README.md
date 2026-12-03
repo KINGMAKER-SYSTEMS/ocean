@@ -53,6 +53,27 @@ with the root name (`dev/harbor`, `home/clawd`). When a path sits under more tha
 one root, the most specific root wins. Explicit `workspaces` entries still work
 and keep their configured names if the same path is also discovered.
 
+Walks never enter `Desktop`, `Documents`, `Downloads`, or iCloud/CloudStorage
+paths, even if those names appear as a configured root or as a child of `$HOME`.
+Those directories have historically blocked `opendir` on some operator machines.
+
+Optional `github_discovery` (default false) makes GitHub the source of truth for
+which local checkouts to grant. When enabled, the gateway loads repositories the
+operator can access with `gh api --paginate` on `user/repos` (`affiliation=
+owner,collaborator,organization_member`) and caches the catalog as mode-0600
+`github-repos.json` under the state root. Only local git checkouts whose origin
+or any other remote maps to one of those GitHub repositories are granted.
+Workspaces are named after the GitHub repository (`harbor`); the owner is
+prefixed when two accessible repositories share a name (`kingmaker-systems/harbor`),
+and extra checkouts of the same repository get a worktree suffix (`harbor/feature`).
+The ordinary (non-worktree) checkout is preferred for the bare name. A stale
+catalog is reused if `gh` is unavailable. Discovery reruns at process start,
+on `run.py refresh` (which signals the running gateway with SIGHUP), and on an
+optional `github_refresh_seconds` interval (default 900 when discovery is on,
+or 0 to refresh only at start and on demand). An optional `github_command` may
+point at an absolute `gh` binary. A grant that still has an active managed task
+is kept until that task finishes, even if a refresh would otherwise drop it.
+
 Optional `max_active_tasks` (default 16) and `allow_shared_workspace` (default
 true) control concurrency. Optional `max_retained_tasks` (default 2000) and
 `max_retained_operations` (default 20000) raise the previous fixed retention
