@@ -22,6 +22,12 @@
 //!   unfinished body. The proxy is a `bytes_stream()` passthrough and never
 //!   decodes per chunk (#305 is the TUI's own reader, a different hop; this
 //!   proves the proxy is not a second offender behind it).
+//! - `frame_torn_after_its_delta_is_read_only_once_complete`: a frame whose
+//!   delta lands in one downstream chunk while its last fields arrive later is
+//!   read whole. HTTP chunk boundaries need not coincide with SSE frame
+//!   boundaries, so the fixture waits for a record's terminator before
+//!   decoding it: a torn prefix is never a false failure (dropped JSON) nor a
+//!   false pass (an id whose frame never finished).
 //! - `unknown_anchor_propagates_the_reset_required_gap_frame`: the typed
 //!   `reset_required:true` frame reaches the browser verbatim, ahead of the
 //!   live tail, inside the 200 `text/event-stream` response Surface's
@@ -70,8 +76,9 @@ struct DaemonFrame {
     session: &'static str,
     delta: &'static str,
     /// Byte offset in [`DaemonFrame::wire`] where the daemon's writer flushes
-    /// mid-frame, so the proxy receives the frame in two TCP writes.
-    split: Option<usize>,
+    /// mid-frame, and how long it then holds the rest back, so the proxy
+    /// receives the frame in two TCP writes — and, with a pause, in two reads.
+    split: Option<(usize, Duration)>,
 }
 
 fn frame(id: u32, session: &'static str, delta: &'static str) -> DaemonFrame {
@@ -104,13 +111,15 @@ impl DaemonFrame {
     }
 
     /// Write the frame the way the daemon's SSE encoder would, optionally
-    /// flushing mid-frame at `split`. Each chunk is flushed, so the split is
-    /// a real TCP write boundary for the proxy.
+    /// flushing mid-frame at `split` and holding the rest back for the pause.
+    /// Each piece is its own chunk and is flushed, so the split is a real TCP
+    /// write boundary for the proxy.
     async fn write(&self, socket: &mut TcpStream) -> std::io::Result<()> {
         let wire = self.wire();
         match self.split {
-            Some(at) => {
+            Some((at, pause)) => {
                 write_chunk(socket, &wire.as_bytes()[..at]).await?;
+                tokio::time::sleep(pause).await;
                 write_chunk(socket, &wire.as_bytes()[at..]).await
             }
             None => write_chunk(socket, wire.as_bytes()).await,
@@ -337,6 +346,13 @@ async fn spawn_daemon(
 /// until the peer goes away. Split UTF-8, streaming backpressure and
 /// disconnect cleanup are three properties of this one lane.
 async fn spawn_split_then_stall_daemon() -> Daemon {
+    spawn_one_torn_frame_then_stall_daemon(Duration::ZERO).await
+}
+
+/// The same one-frame lane, with the frame's tail held back for `pause` after
+/// the split is flushed. The proxy sees the torn prefix on its own, so the
+/// delta's end reaches the browser BEFORE the rest of its frame does.
+async fn spawn_one_torn_frame_then_stall_daemon(pause: Duration) -> Daemon {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(DaemonSeen::default());
@@ -349,7 +365,7 @@ async fn spawn_split_then_stall_daemon() -> Daemon {
                 return;
             }
             let mut first = frame(1, MINE, SPLIT_DELTA);
-            first.split = Some(first.wire().find('\u{2014}').expect("em dash") + 1);
+            first.split = Some((first.wire().find('\u{2014}').expect("em dash") + 1, pause));
             if first.write(&mut socket).await.is_err() {
                 return;
             }
@@ -465,27 +481,55 @@ impl Browser {
         self.body = dechunk(&self.raw);
     }
 
-    /// Read until `marker` is in the de-chunked event stream.
-    async fn read_until(&mut self, marker: impl AsRef<str>) {
-        let marker = marker.as_ref().as_bytes();
+    /// Read until the complete SSE record starting with `opening` — up to and
+    /// including its blank-line terminator — is in the de-chunked stream, and
+    /// return that record's bytes.
+    ///
+    /// A marker INSIDE a record (the end of a delta, a JSON field) is not a
+    /// delivery boundary: HTTP chunk boundaries need not line up with SSE
+    /// frame boundaries, so the bytes after the marker may still be in flight.
+    /// Waiting for the terminator is what lets the caller decode whole frames
+    /// — neither a torn record silently dropped by the decoder, nor an id
+    /// counted as delivered before its frame finished.
+    async fn read_frame(&mut self, opening: &str) -> &[u8] {
+        let opening = opening.as_bytes();
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !self.body.windows(marker.len()).any(|w| w == marker) {
+            loop {
+                if complete_frame(&self.body, opening).is_some() {
+                    break;
+                }
                 self.pump().await;
             }
         })
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "timed out waiting for {marker:?}; stream: {:?}",
+                "timed out waiting for a complete record starting {opening:?}; stream: {:?}",
                 String::from_utf8_lossy(&self.body)
             )
         });
+        complete_frame(&self.body, opening).expect("just checked")
     }
 }
 
-/// Decode the complete SSE frames in a de-chunked event stream. The stream is
+/// The first SSE record in `body` that starts with `opening` and has arrived
+/// in full, through its `\n\n` terminator. A record still arriving (no
+/// terminator yet) yields nothing.
+fn complete_frame<'a>(body: &'a [u8], opening: &[u8]) -> Option<&'a [u8]> {
+    let start = body.windows(opening.len()).position(|w| w == opening)?;
+    let record = &body[start..];
+    let end = record.windows(2).position(|w| w == b"\n\n")?;
+    Some(&record[..end + 2])
+}
+
+/// Decode the COMPLETE SSE frames in a de-chunked event stream. The stream is
 /// split on blank lines, so a frame still arriving (no terminator yet) is
 /// never decoded; keepalive comments carry no data and yield nothing.
+///
+/// Callers wait for a record's terminator first ([`Browser::read_frame`]), so
+/// a record with data but no terminator is a torn delivery and panics rather
+/// than being dropped silently — a decoder that skipped it would turn a real
+/// regression into a confusing assertion about the wrong frame.
 fn sse_frames(body: &[u8]) -> Vec<(String, String, String)> {
     assert!(
         std::str::from_utf8(body).is_ok(),
@@ -494,7 +538,7 @@ fn sse_frames(body: &[u8]) -> Vec<(String, String, String)> {
     );
     let text = String::from_utf8_lossy(body);
     let mut frames = Vec::new();
-    for frame in text.split("\n\n") {
+    for (frame, terminated) in sse_records(&text) {
         let mut id = String::new();
         let mut event = String::new();
         let mut data = String::new();
@@ -508,10 +552,30 @@ fn sse_frames(body: &[u8]) -> Vec<(String, String, String)> {
             }
         }
         if !data.is_empty() {
+            assert!(
+                terminated,
+                "a data record arrived without its blank-line terminator: {frame:?}"
+            );
             frames.push((id, event, data));
         }
     }
     frames
+}
+
+/// Split an event stream into records, each with whether its `\n\n`
+/// terminator has arrived. The text after the last terminator is a record
+/// still in flight.
+fn sse_records(text: &str) -> Vec<(&str, bool)> {
+    let mut rest = text;
+    let mut records = Vec::new();
+    while let Some(end) = rest.find("\n\n") {
+        records.push((&rest[..end], true));
+        rest = &rest[end + 2..];
+    }
+    if !rest.is_empty() {
+        records.push((rest, false));
+    }
+    records
 }
 
 /// Strip the HTTP response head and unwrap chunked transfer encoding. A chunk
@@ -566,11 +630,11 @@ async fn spawn_ledger_daemon() -> (
     (daemon, ledger, live)
 }
 
-/// A marker for the end of a frame whose delta is `delta`. `serde_json` emits
-/// object keys in sorted order (`delta`, `session_id`, `turn_id`, `type`), so
-/// a delta value is always followed by the next key.
-fn delta_end(delta: &str) -> String {
-    format!("{delta}\",\"session_id\"")
+/// The first line of the wire frame for envelope `id`: a record START, so
+/// waiting on it plus its terminator ([`Browser::read_frame`]) means "this
+/// frame has arrived whole".
+fn frame_start(id: u32) -> String {
+    format!("id: {:08x}-0000-4000-8000-000000000000", id)
 }
 
 /// Publish `frame` to the ledger and the live tail.
@@ -608,7 +672,7 @@ async fn scoped_resume_replays_exactly_the_missed_frames() {
     ] {
         emit(&ledger, &live, frame);
     }
-    first.read_until(delta_end("bravo")).await;
+    first.read_frame(&frame_start(3)).await;
     assert_eq!(
         ids(&sse_frames(&first.body)),
         vec![
@@ -636,7 +700,7 @@ async fn scoped_resume_replays_exactly_the_missed_frames() {
         &[cookie(), ("Last-Event-ID", anchor)],
     )
     .await;
-    resumed.read_until(delta_end("delta")).await;
+    resumed.read_frame(&frame_start(6)).await;
     assert_eq!(
         ids(&sse_frames(&resumed.body)),
         vec![
@@ -644,6 +708,12 @@ async fn scoped_resume_replays_exactly_the_missed_frames() {
             "00000006-0000-4000-8000-000000000000"
         ],
         "replay is strictly after the anchor and scoped: nothing missing, nothing duplicated"
+    );
+    let deltas = deltas(&sse_frames(&resumed.body));
+    assert_eq!(
+        deltas,
+        vec!["charlie ".to_string(), "delta".to_string()],
+        "every replayed frame is decoded whole: the anchor itself is not replayed"
     );
     let seen = daemon.seen.requests.lock().expect("seen");
     assert!(
@@ -667,12 +737,41 @@ async fn split_utf8_delta_survives_the_proxy_byte_stream() {
     // frame has to be delivered torn and before the response completes.
     let daemon = spawn_split_then_stall_daemon().await;
     let (mut browser, _) = Browser::connect(&daemon.url, scoped_target(), &[cookie()]).await;
-    browser.read_until(delta_end(SPLIT_DELTA)).await;
+    browser.read_frame(&frame_start(1)).await;
     let frames = sse_frames(&browser.body);
     assert_eq!(
         deltas(&frames),
         vec![SPLIT_DELTA.to_string()],
         "no U+FFFD: the split sequence reassembles byte-for-byte"
+    );
+    drop(browser);
+    wait_for_upstream_close(&daemon).await;
+}
+
+#[tokio::test]
+async fn frame_torn_after_its_delta_is_read_only_once_complete() {
+    // The daemon's delta for frame 1 lands in one chunk; its remaining fields
+    // and the blank-line terminator are held back for 400ms. The proxy sees
+    // the torn prefix on its own — the split is a real chunk boundary — so the
+    // delta's end reaches the browser well before the rest of the frame does.
+    // A reader that stopped at the delta would decode nothing (the record has
+    // no terminator yet) or, reading only ids, count a frame that never
+    // finished; this one waits for the terminator and reads the whole record.
+    let daemon = spawn_one_torn_frame_then_stall_daemon(Duration::from_millis(400)).await;
+    let (mut browser, status) = Browser::connect(&daemon.url, scoped_target(), &[cookie()]).await;
+    assert_eq!(status, 200);
+    let started = tokio::time::Instant::now();
+    let record = browser.read_frame(&frame_start(1)).await;
+    assert_eq!(
+        deltas(&sse_frames(record)),
+        vec![SPLIT_DELTA.to_string()],
+        "the held-back tail arrives and the frame decodes whole"
+    );
+    // The hold must have been real: a frame read before the pause could have
+    // elapsed would mean the proxy buffered the prefix until the tail came.
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the frame completed before the daemon released its tail"
     );
     drop(browser);
     wait_for_upstream_close(&daemon).await;
@@ -690,7 +789,7 @@ async fn unknown_anchor_propagates_the_reset_required_gap_frame() {
         ],
     )
     .await;
-    browser.read_until("\"reset_required\":true}").await;
+    browser.read_frame("event: error").await;
     let frames = sse_frames(&browser.body);
     assert_eq!(status, 200, "a reset frame is not a transport failure");
     let (id, event, data) = &frames[0];
@@ -712,7 +811,7 @@ async fn unknown_anchor_propagates_the_reset_required_gap_frame() {
     // The gap frame is ahead of the live tail: the next frame through the
     // proxy is live delivery, not a replay of unanchored history.
     emit(&ledger, &live, frame(9, MINE, "after-reset"));
-    browser.read_until(delta_end("after-reset")).await;
+    browser.read_frame(&frame_start(9)).await;
     assert_eq!(
         deltas(&sse_frames(&browser.body)),
         vec!["after-reset".to_string()],
@@ -731,12 +830,9 @@ async fn frames_flush_before_the_body_completes_and_disconnect_releases_the_upst
     let daemon = spawn_split_then_stall_daemon().await;
     let (mut browser, status) = Browser::connect(&daemon.url, scoped_target(), &[cookie()]).await;
     assert_eq!(status, 200);
-    tokio::time::timeout(
-        Duration::from_secs(3),
-        browser.read_until(delta_end(SPLIT_DELTA)),
-    )
-    .await
-    .expect("the proxy must stream a frame while the upstream body is unfinished");
+    tokio::time::timeout(Duration::from_secs(3), browser.read_frame(&frame_start(1)))
+        .await
+        .expect("the proxy must stream a frame while the upstream body is unfinished");
     assert_eq!(
         deltas(&sse_frames(&browser.body)),
         vec![SPLIT_DELTA.to_string()]
@@ -791,4 +887,21 @@ async fn browser_auth_is_never_forwarded_to_the_daemon() {
         "a forged Authorization never reaches the daemon"
     );
     drop(browser);
+}
+
+#[test]
+fn a_record_without_its_terminator_is_refused_not_dropped() {
+    // The decoder's half of the guard `Browser::read_frame` provides over the
+    // wire: a record that carries data but has not been terminated is a torn
+    // delivery. Dropping it (as a bare `split("\n\n")` would) turns a real
+    // regression into an assertion about the wrong frame; this panics.
+    let whole = frame(7, MINE, "whole").wire();
+    assert_eq!(
+        ids(&sse_frames(whole.as_bytes())),
+        vec!["00000007-0000-4000-8000-000000000000"]
+    );
+    let torn = &whole[..whole.len() - 2];
+    assert!(std::panic::catch_unwind(|| sse_frames(torn.as_bytes())).is_err());
+    // An unterminated keepalive comment carries no data, so it stays harmless.
+    assert!(sse_frames(b": ping\n").is_empty());
 }
