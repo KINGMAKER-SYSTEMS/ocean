@@ -78,6 +78,11 @@ at the principal audited MIT revision. Ocean's original Rust implementation
 uses the [Debug Adapter Protocol specification](https://github.com/microsoft/debug-adapter-protocol/blob/33b31f1f5243fc56bb531af1846974c383fe6877/specification.md)
 for stdio framing and startup sequencing. No donor source was copied.
 
+WK01 adapts opt-in validation of a worker's final text from
+[`packages/coding-agent/src/task/executor.ts` at the principal audited revision](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/task/executor.ts)
+under the MIT notice above. Ocean authored the closed versioned schema, raw
+reply retention and validation in its subagent plugin.
+
 Narrow donor paths and exclusions are recorded in source headers and
 crate-local notices where available, especially under `ocean-minimizer`,
 `ocean-walker`, and `ocean-search`.

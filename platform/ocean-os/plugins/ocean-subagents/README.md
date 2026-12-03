@@ -49,6 +49,22 @@ This is at-least-once local lifecycle metadata around daemon-owned turns. The da
 
 Admission, request fencing and state writes are per plugin process. Two plugin processes sharing one state root can overwrite each other's runs, and a turn the daemon accepted whose reply was lost is not tracked. [`CUSTODY.md`](CUSTODY.md) proposes single-owner custody and durable holds for unknown dispatches; it is a proposal only and changes nothing above.
 
+## Worker result contract
+
+Pass `result_format: "structured_v1"` to `spawn` to opt in for that run and its follow-ups. Omit it or pass `"text"` to keep the existing `output` field and text behavior.
+
+For a structured run, `status` and `wait` return the daemon lifecycle `status` alongside `result` and `raw_output`. After daemon completion, the plugin checks the final assistant reply as one JSON object with exactly the fields in one of these variants.
+
+| Kind | Result object |
+| --- | --- |
+| Worker success | `{"version":1,"kind":"success","summary":"Verified result"}` |
+| Worker failure | `{"version":1,"kind":"failure","message":"Could not finish the task"}` |
+| Plugin validation error | `{"version":1,"kind":"validation_error","code":"invalid_schema"}` |
+
+The worker may supply success or failure. Both require a nonblank UTF-8 string of at most 4,000 bytes. Validation error codes are `missing_output`, `invalid_json`, `unsupported_version`, `invalid_schema` and `output_too_large`. The validator rejects duplicate keys, nested values, unknown fields and Markdown fences. Worker failure and validation failure leave the daemon lifecycle status at `completed`. Lost, cancelled and daemon-failed turns may have partial raw output and have a null `result`.
+
+The raw reply is an inline artifact in `runs.json` and the tool reply, with `text` and a `truncated` flag. The plugin preserves whitespace and retains at most 24,000 UTF-8 bytes, cutting at a character boundary. If the turn ends on a tool row, the artifact can contain earlier assistant text from that turn for diagnosis. The artifact follows the run's existing retention and is replaced on an accepted follow-up. If a terminal session read fails, a later poll can collect the reply. Worker results are data and supply no tool arguments, approvals or execution authority.
+
 ## Verify
 
 ```bash
