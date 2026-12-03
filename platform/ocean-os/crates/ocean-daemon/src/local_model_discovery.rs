@@ -268,6 +268,7 @@ async fn fetch_tool_capable_models(
             .zip(capabilities)
             .filter(|(_, capabilities)| {
                 capabilities
+                    .as_ref()
                     .is_some_and(|known| known.iter().any(|capability| capability == "tools"))
             })
             .map(|(id, _)| id)
@@ -337,6 +338,16 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
     ) -> StubEndpoint {
+        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[]).await
+    }
+
+    /// A stub on `address`; `/api/show` never answers for `unreachable` models.
+    pub(crate) async fn stub_endpoint_on(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&[(&str, &[&str])]>,
+        unreachable: &[&str],
+    ) -> StubEndpoint {
         let list_requests = Arc::new(AtomicUsize::new(0));
         let show_requests = Arc::new(AtomicUsize::new(0));
         let listing = json!({
@@ -362,16 +373,19 @@ pub(super) mod tests {
                     )
                 })
                 .collect();
+            let unreachable: Vec<String> = unreachable.iter().map(|id| (*id).to_string()).collect();
             let counter = show_requests.clone();
             app = app.route(
                 "/api/show",
                 post(move |Json(body): Json<serde_json::Value>| {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let found = body["model"]
-                        .as_str()
-                        .and_then(|model| capabilities.get(model))
-                        .cloned();
+                    let model = body["model"].as_str().unwrap_or_default().to_string();
+                    let found = capabilities.get(&model).cloned();
                     async move {
+                        // A busy model never answers.
+                        if unreachable.contains(&model) {
+                            std::future::pending::<()>().await;
+                        }
                         match found {
                             Some(capabilities) => {
                                 Ok(Json(json!({"capabilities": capabilities, "details": {}})))
@@ -382,7 +396,7 @@ pub(super) mod tests {
                 }),
             );
         }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(address)
             .await
             .expect("bind stub endpoint");
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -394,6 +408,16 @@ pub(super) mod tests {
             list_requests,
             show_requests,
             server,
+        }
+    }
+
+    impl StubEndpoint {
+        /// The `host:port` this stub answers on.
+        pub(crate) fn address(&self) -> String {
+            self.base_url
+                .trim_start_matches("http://")
+                .trim_end_matches("/v1")
+                .to_string()
         }
     }
 
