@@ -463,6 +463,95 @@ pub(crate) async fn delivery_transcript(
     .await
 }
 
+/// Reservation-bound message stream. Neither this nor the receipt wrapper is
+/// registered on the production room listener yet.
+#[allow(dead_code)]
+pub(crate) async fn delivery_events(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<AuthorityEnrollment>>,
+    connection: Option<Extension<ConnectInfo<RoomConnectionInfo>>>,
+    Path(raw_room): Path<String>,
+    Json(request): Json<DeliveryTranscriptRequest>,
+) -> Response {
+    let (Some(Extension(enrollment)), Some(Extension(ConnectInfo(connection)))) =
+        (enrollment, connection)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let room = RoomKey::new(&raw_room);
+    let Some(_guard) = acquire_delivery_guard(
+        &state,
+        &peer,
+        &enrollment,
+        &connection,
+        &room,
+        &request.token,
+    )
+    .await
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(query) = serde_json::from_value::<crate::persistent_rooms::RoomEventsQuery>(
+        serde_json::json!({"after_seq": request.after_seq}),
+    ) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    crate::room_ordering_sse::events(
+        State(state),
+        Path(raw_room),
+        axum::extract::Query(query),
+        axum::http::HeaderMap::new(),
+        Some(Extension(enrollment)),
+        Some(Extension(ConnectInfo(connection))),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveryReceiptRequest {
+    token: String,
+    event_id: String,
+}
+
+#[allow(dead_code)]
+pub(crate) async fn delivery_receipt(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<AuthorityEnrollment>>,
+    connection: Option<Extension<ConnectInfo<RoomConnectionInfo>>>,
+    Path(raw_room): Path<String>,
+    Json(request): Json<DeliveryReceiptRequest>,
+) -> Response {
+    let (Some(Extension(enrollment)), Some(Extension(ConnectInfo(connection)))) =
+        (enrollment, connection)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let room = RoomKey::new(&raw_room);
+    let Some(_guard) = acquire_delivery_guard(
+        &state,
+        &peer,
+        &enrollment,
+        &connection,
+        &room,
+        &request.token,
+    )
+    .await
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    crate::room_ordering_receipt::get(
+        State(state),
+        Extension(peer),
+        Some(Extension(enrollment)),
+        Some(Extension(ConnectInfo(connection))),
+        Path((raw_room, request.event_id)),
+    )
+    .await
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -559,6 +648,7 @@ mod tests {
         ));
         let room = RoomKey::new("shared");
         let token = "ab".repeat(32);
+        let accepted_id = "12".repeat(32);
         let enrollment = {
             let mut store = state.rooms.lock().unwrap();
             store
@@ -591,12 +681,32 @@ mod tests {
             let alice = store
                 .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
                 .unwrap();
+            store
+                .submit_replicated_human_message_bound(
+                    &room,
+                    "nodekey:alice",
+                    "alice",
+                    1,
+                    &accepted_id,
+                    "accepted original",
+                    chrono::Utc::now(),
+                    &alice,
+                )
+                .unwrap();
             alice
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let listener = crate::room_tls::RoomTlsListener::new(listener, bob.clone());
         let app = Router::new()
+            .route(
+                "/v1/rooms/persistent/{key}/replication/delivery-events",
+                post(delivery_events),
+            )
+            .route(
+                "/v1/rooms/persistent/{key}/replication/delivery-receipt",
+                post(delivery_receipt),
+            )
             .route(
                 "/v1/rooms/persistent/{key}/replication/delivery-transcript",
                 post(delivery_transcript),
@@ -789,20 +899,35 @@ mod tests {
             .unwrap()
             .unwrap();
         let replica_app = Router::new().route(
-            "/snapshot",
+            "/read/{kind}",
             axum::routing::get({
                 let state = replica_state.clone();
                 let transport = transport.clone();
                 let room = room.clone();
                 let local = replica_local;
-                move |ConnectInfo(connection): ConnectInfo<RoomConnectionInfo>| {
+                let event_id = accepted_id.clone();
+                move |ConnectInfo(connection): ConnectInfo<RoomConnectionInfo>,
+                      Path(kind): Path<String>| {
                     let state = state.clone();
                     let transport = transport.clone();
                     let room = room.clone();
                     let local = local.clone();
+                    let event_id = event_id.clone();
                     async move {
-                        crate::room_replica_conduit::reserved_snapshot(
-                            state, transport, room, local, connection, None,
+                        let read = match kind.as_str() {
+                            "snapshot" => crate::room_replica_conduit::OrderingRead::Snapshot {
+                                after_seq: None,
+                            },
+                            "events" => crate::room_replica_conduit::OrderingRead::Events {
+                                after_seq: None,
+                            },
+                            "receipt" => {
+                                crate::room_replica_conduit::OrderingRead::Receipt { event_id }
+                            }
+                            _ => return StatusCode::NOT_FOUND.into_response(),
+                        };
+                        crate::room_replica_conduit::reserved_read(
+                            state, transport, room, local, connection, read,
                         )
                         .await
                         .unwrap_or_else(|error| panic!("reserved snapshot failed: {error:#}"))
@@ -827,7 +952,9 @@ mod tests {
             .await
             .unwrap();
         snapshot_client
-            .write_all(b"GET /snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"GET /read/snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
             .await
             .unwrap();
         let mut snapshot = Vec::new();
@@ -841,6 +968,108 @@ mod tests {
         let snapshot = std::str::from_utf8(&snapshot).unwrap();
         assert!(snapshot.starts_with("HTTP/1.1 200"));
         assert!(snapshot.contains("authoritative snapshot"));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if replica_state
+                    .rooms
+                    .lock()
+                    .unwrap()
+                    .pending_replica_deliveries()
+                    .unwrap()
+                    .len()
+                    == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut receipt_client = alice
+            .connect(
+                TcpStream::connect(replica_address).await.unwrap(),
+                "ocean-room.test".into(),
+                &alice_pin,
+            )
+            .await
+            .unwrap();
+        receipt_client
+            .write_all(
+                b"GET /read/receipt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut receipt = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            receipt_client.read_to_end(&mut receipt),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let receipt = std::str::from_utf8(&receipt).unwrap();
+        assert!(receipt.starts_with("HTTP/1.1 200"));
+        assert!(receipt.contains(&accepted_id));
+        assert!(receipt.contains("\"state\":\"accepted\""));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if replica_state
+                    .rooms
+                    .lock()
+                    .unwrap()
+                    .pending_replica_deliveries()
+                    .unwrap()
+                    .len()
+                    == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut events_client = alice
+            .connect(
+                TcpStream::connect(replica_address).await.unwrap(),
+                "ocean-room.test".into(),
+                &alice_pin,
+            )
+            .await
+            .unwrap();
+        events_client
+            .write_all(b"GET /read/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !events
+                .windows(b"authoritative snapshot".len())
+                .any(|window| window == b"authoritative snapshot")
+            {
+                let mut chunk = [0u8; 2048];
+                let count = events_client.read(&mut chunk).await.unwrap();
+                assert!(count > 0, "reserved SSE ended before replay");
+                events.extend_from_slice(&chunk[..count]);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(std::str::from_utf8(&events)
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            replica_state
+                .rooms
+                .lock()
+                .unwrap()
+                .pending_replica_deliveries()
+                .unwrap()
+                .len(),
+            2
+        );
+        drop(events_client);
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if replica_state

@@ -75,7 +75,7 @@ pub(crate) fn replica_room(state: &AppState, room: &RoomKey) -> Result<bool> {
     )
 }
 
-/// Experimental reservation-bound snapshot over two direct mTLS connections.
+/// Experimental reservation-bound reads over two direct mTLS connections.
 /// The caller must pass the very same accepted downstream socket on which its
 /// response will be sent. No production route calls this until the reserve,
 /// transcript, and pending-revoke release endpoints have been reviewed.
@@ -87,6 +87,34 @@ pub(crate) async fn reserved_snapshot(
     downstream: RoomConnectionInfo,
     after_seq: Option<u64>,
 ) -> Result<Response> {
+    reserved_read(
+        state,
+        transport,
+        room,
+        local,
+        downstream,
+        OrderingRead::Snapshot { after_seq },
+    )
+    .await
+}
+
+pub(crate) async fn reserved_read(
+    state: AppState,
+    transport: Arc<TailnetHttpTransport>,
+    room: RoomKey,
+    local: AuthorityEnrollment,
+    downstream: RoomConnectionInfo,
+    read: OrderingRead,
+) -> Result<Response> {
+    if let OrderingRead::Receipt { event_id } = &read {
+        ensure!(
+            event_id.len() == 64
+                && event_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid receipt identity"
+        );
+    }
     ensure!(
         downstream
             .certificate
@@ -150,16 +178,22 @@ pub(crate) async fn reserved_snapshot(
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(upstream))).await??;
         let driver = AbortOnDrop(tokio::spawn(async move { let _ = connection.await; }));
         let mut url = reqwest::Url::parse(&format!("http://{}/", transport.address))?;
+        let (action, payload, content_type, limit, streaming) = match &read {
+            OrderingRead::Snapshot { after_seq } => ("delivery-transcript", serde_json::json!({"token": item.token, "after_seq": after_seq}), "application/json", 4 * 1024 * 1024, false),
+            OrderingRead::Events { after_seq } => ("delivery-events", serde_json::json!({"token": item.token, "after_seq": after_seq}), "text/event-stream", MAX_FRAME_BYTES, true),
+            OrderingRead::Receipt { event_id } => ("delivery-receipt", serde_json::json!({"token": item.token, "event_id": event_id}), "application/json", 16 * 1024, false),
+        };
         url.path_segments_mut().map_err(|_| anyhow!("invalid ordering address"))?.extend([
-            "v1", "rooms", "persistent", room.as_str(), "replication", "delivery-transcript"
+            "v1", "rooms", "persistent", room.as_str(), "replication", action
         ]);
-        let body = serde_json::to_vec(&serde_json::json!({"token": item.token, "after_seq": after_seq}))?;
+        let body = serde_json::to_vec(&payload)?;
         let request = hyper::Request::builder().method(hyper::Method::POST).uri(url.path())
             .header(header::HOST, transport.address.to_string()).header(header::CONTENT_TYPE, "application/json")
             .header(header::CONNECTION, "close").body(Full::new(Bytes::from(body)))?;
         let response = tokio::time::timeout(CONNECT_TIMEOUT, sender.send_request(request)).await??;
-        ensure!(response.status() == StatusCode::OK, "ordering denied reserved snapshot");
-        ensure!(response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next() == Some("application/json")), "invalid ordering response type");
+        let status = response.status();
+        ensure!(status == StatusCode::OK || (matches!(&read, OrderingRead::Receipt { .. }) && status == StatusCode::NOT_FOUND), "ordering denied reserved read");
+        ensure!(response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next() == Some(content_type)), "invalid ordering response type");
         let mut upstream_body = response.into_body();
         let source = async_stream::stream! {
             let _driver = driver;
@@ -169,14 +203,14 @@ pub(crate) async fn reserved_snapshot(
                 let frame = match frame { Ok(frame) => frame, Err(error) => { yield Err(std::io::Error::other(error)); break; } };
                 let Ok(bytes) = frame.into_data() else { continue };
                 total = match total.checked_add(bytes.len()) { Some(total) => total, None => { yield Err(std::io::Error::other("ordering response size overflow")); break; } };
-                if total > 4 * 1024 * 1024 { yield Err(std::io::Error::other("ordering response exceeds size limit")); break; }
+                if bytes.len() > limit || (!streaming && total > limit) { yield Err(std::io::Error::other("ordering response exceeds size limit")); break; }
                 yield Ok::<Bytes, std::io::Error>(bytes);
             }
         };
         let protected = crate::room_permit::guarded_stream(source, permit, move || {
             with_rooms_handle(&state.rooms, |store| store.replica_live_authority(&room, &ordering, &local)).unwrap_or(false)
         });
-        Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/json")
+        Ok(Response::builder().status(status).header(header::CONTENT_TYPE, content_type)
             .header(header::CACHE_CONTROL, "no-store").header(header::CONNECTION, "close")
             .body(Body::from_stream(protected))?)
     }.await;

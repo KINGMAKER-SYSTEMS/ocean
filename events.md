@@ -3383,3 +3383,13 @@ area: [backend]: Revocation recovery
 
 Added an unregistered snapshot conduit that persists an exact obligation before contacting ordering, requests a token-bound projected transcript, and releases only after the accepted downstream TLS socket finishes. Focused daemon delivery tests passed 2/2, including separate stores and real downstream/ordering mTLS. Replica admission, SSE and receipts are not integrated with this protocol; no two-node acceptance or hostile-peer drain proof is claimed. Updated the daemon devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:46] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Reserved replica stream and receipt fixtures
+area: [backend]: Revocation recovery
+
+Extended the unregistered reservation protocol to snapshot, SSE and authoritative receipt reads. The focused daemon delivery suite passed 2/2 using real downstream and ordering TLS sockets and separate stores, including stream disconnect and durable cleanup. This is a cooperative same-host fixture; production replica and delivery routes remain closed and no two-node acceptance is claimed. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
