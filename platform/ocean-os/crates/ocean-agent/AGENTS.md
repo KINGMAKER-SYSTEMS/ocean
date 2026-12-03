@@ -274,7 +274,10 @@ transcripts by session id.
   provider credentials and routing as a normal turn; unpinned sessions use the
   current runtime selection. Summarizer requests pass through
   `trim_to_context_window`, reserving the system prompt and summary output
-  (`model.max_tokens / 4`); oversized tool arguments cannot bypass this trim.
+  (`model.max_tokens / 4`). If trimming would omit any source message,
+  refuse before provider dispatch and preserve the session bytes; a partial
+  suffix summary must never replace unsummarized history. Oversized tool
+  arguments are subject to the same refusal, not silent deletion.
   The protected window keeps at most 20 messages and at most 20% of the context
   window (always the newest message) and never begins on an orphan tool
   result. A fully-protected transcript is an `ok:true` no-op with no model

@@ -3646,3 +3646,33 @@ Verified the supervised daemon's provenance and health against canonical main fo
 Net: the provenance gap in the issue's body is closed (both daemons provably run canonical main merge commit 8a081d920e53, healthy, with immutable-artifact lineage, identical launcher, and rollback artifacts retained), but the issue's promotion path is blocked by a re-opened review-policy discrepancy that requires repository-administrator action outside this run's scope, plus a live quiet-intake window that does not exist right now. Recommended operator sequence once the review gate is restored: (i) restore required_pull_request_reviews (1 approval, stale dismissal, last-push approval, enforce_admins) as #54's closure recorded; (ii) obtain an independent approval for the current main-tip head; (iii) coordinate a quiet intake window; (iv) run ./ops/install-ocean-daemon.sh from a clean detached origin/main checkout; (v) read back /health and /ready at the exact expected revision and record the result here.
 
 validation: Read-only live and repository checks; no source changed except this ledger entry. curl GET /health and /ready on 127.0.0.1:4780: both 200 (sub-millisecond) serving rev 8a081d920e53; smaths-mini SSH read-back same rev and same immutable artifact; gh api commit lookups (0abb558179af and 1bd1bc37636e 422 not found; 8a081d920e53 resolves; PR #196 mergeCommit exact match); gh api branches/main/protection read-back (review gate null); lsof -p 2471 txt mapping; git diff 8a081d92..origin/main --stat over ocean-store/ocean-daemon/ocean-agent; sqlite3 read-only schema inspection; python3 ops/test_install_ocean_daemon.py — 14 tests OK (rollback/recovery fixture coverage); cargo test -p ocean-store --locked — 307 passed, 0 failed; cargo xtask docs-check — PASS (31 packages, 168 active Markdown files, 194 local links); git diff --check clean.
+_________________________________________________________________________________
+time: [23:55] [01-12-26] (2026-12-02 04:55 UTC)
+agent: [Codex] [GPT-6] [issue360 builder]
+worktree: [codex/issue360-compaction-source]
+type: [refactor] [handoff]
+area: [backend] [testing]
+
+Issue #360, based on canonical main `98dfb284841151e97f8597167414e1d6c9000b6a`, follows PR357's compaction request trimming.
+
+Reproduced both history-loss paths in isolated fixtures before the repair: an oversized newest message left only the summary instruction (one request message); partial coverage retained nine request messages but omitted older history. A synthetic provider returned nonempty text, and both operations reported success while changing the saved session bytes. This is fixture reproduction, not evidence of live history loss or deployment.
+
+Compaction now refuses before provider dispatch whenever context trimming removes any request message. The shared trim only removes messages, so equal counts establish complete source coverage. Refusal leaves saved bytes unchanged and reports zero elided messages. This is bounded safe refusal, not a chunked summarization implementation: oversized conversations may still require another way to reduce their source before compaction can succeed.
+
+Pinned model/provider credentials, output/system budget reservation, protected recent history, session locking and ordinary provider failure behavior remain. The fitting-success and provider-error fixtures now fit the summary budget so they continue exercising their intended paths. Synthetic compaction runtimes use isolated config and credential-file locations with process HOME unchanged.
+
+Validation on the Mac mini with Rust 1.97.0 and CARGO_BUILD_JOBS=1, using the coordinated idle PR342 target: baseline `cargo test --locked -p ocean-agent --lib compact_session_refuses_` had both new regressions fail with successful compaction and changed bytes; `cargo test --locked -p ocean-agent --lib compact_session` 11 passed; final `cargo test --locked -p ocean-agent --lib compact_` 17 passed, including protected-window/history checks and busy-session exclusion; `git diff --check` passed. Changed source formatting is clean; full-file rustfmt still reports one pre-existing unrelated assertion layout, confirmed identical after formatting this change, and that assertion remains untouched. Existing unused `session::detail` warning remains.
+
+Devlog pass: updated the ocean-agent compaction contract to require complete source coverage before dispatch/replacement. Parent guides and child indexes are unchanged because ownership and structure did not change. The receipt was first written as a dated `events/` file; it was moved into this canonical ledger on PR #362 review.
+
+No paid provider calls, live transcript mutation, push, PR creation, merge, deployment or live acceptance. Independent exact-head review, explicit approval and required builds remain release gates.
+
+_________________________________________________________________________________
+time: [22:48] [02-12-26]
+agent: [ocean-glm] [Ocean glm/glm-5.4] [factory run ocean-362-0bf111, attempt 1]
+worktree: [codex/issue360-compaction-source]
+type: [ledger repair] [review follow-up]
+area: [docs]
+
+Moved the #360 compaction-source receipt (events/2026-12-02-0455-issue360-compaction-source.md) into this canonical ledger on Codex PR #362 review, which flagged the new dated event file against root AGENTS.md. The dated file is removed; its content is preserved as the entry above. Existing ledger bytes, historical dated events/ files and locks are unchanged.
+validation: `cd platform/ocean-os && cargo test --locked -p ocean-agent --lib compact_` — 17 passed, 0 failed (re-run after this ledger repair; no Rust source changed); `cargo xtask docs-check` — PASS (31 packages, 168 active Markdown files, 194 local links). `git diff --check` passed. Earlier bytes of events.md verified byte-identical to the pre-change file.
