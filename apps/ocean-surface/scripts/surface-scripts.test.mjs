@@ -12,8 +12,9 @@
 //     are daemon-owned), and must preflight the credentials run-surface.sh
 //     requires instead of exec-ing into a guaranteed FATAL (#280).
 //
-// Source checks cover gauntlet contracts; disposable command shims below execute
-// the real smoke script without live-network or provider traffic.
+// Source checks cover smoke/gauntlet wiring; the real smoke script and finish.sh
+// also run with isolated command shims (and, for finish.sh, a sibling launch
+// stub), never live-network, provider traffic or live services.
 //
 // Run:  node scripts/surface-scripts.test.mjs
 
@@ -208,7 +209,8 @@ for (const [path, home] of [
 }
 
 
-// Execute the real script using disposable commands and synthetic credentials.
+// --- smoke.sh: execute with disposable commands and synthetic credentials ----
+
 const fixture = await mkdtemp(join(tmpdir(), 'ocean-smoke-auth-'));
 try {
   const bin = join(fixture, 'bin');
@@ -288,4 +290,78 @@ try {
   await rm(fixture, { recursive: true, force: true });
 }
 
-console.log('ALL PASS: Surface shell script contracts');
+// --- finish.sh: execute preflight without network, builds or a real launch --
+
+// Bash functions deliberately shadow curl/trunk even after finish.sh prepends
+// the real HOME/.cargo/bin. HOME itself stays unchanged, and the sibling launch
+// script is a disposable stub; no production program is run by these fixtures.
+const fixtureBash = process.env.OCEAN_TEST_BASH || '/bin/bash';
+const fixtureRoot = await mkdtemp(join(tmpdir(), 'ocean-finish-preflight-'));
+const failures = [];
+try {
+  await writeFile(join(fixtureRoot, 'finish.sh'), finish);
+  await writeFile(join(fixtureRoot, 'bash-env'), [
+    'curl() { printf "curl\\n" >> "$FIXTURE_LOG"; }',
+    'trunk() { printf "trunk\\n" >> "$FIXTURE_LOG"; }',
+    '',
+  ].join('\n'));
+  await writeFile(join(fixtureRoot, 'run-surface.sh'), [
+    '#!/bin/bash',
+    '[[ "$HOME" == "$FIXTURE_EXPECTED_HOME" ]] || exit 88',
+    'printf "launch\\n" >> "$FIXTURE_LOG"',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const cases = [
+    { name: 'unset', credentials: {}, admitted: false },
+    { name: 'empty', credentials: { OCEAN_SURFACE_USER: '', OCEAN_SURFACE_PASS: '' }, admitted: false },
+    { name: 'user only', credentials: { OCEAN_SURFACE_USER: 'fixture-user' }, admitted: false },
+    { name: 'password only', credentials: { OCEAN_SURFACE_PASS: 'fixture-pass' }, admitted: false },
+    { name: 'spaces', credentials: { OCEAN_SURFACE_USER: '   ', OCEAN_SURFACE_PASS: 'fixture-pass' }, admitted: false },
+    { name: 'tab user', credentials: { OCEAN_SURFACE_USER: '\t', OCEAN_SURFACE_PASS: 'fixture-pass' }, admitted: false },
+    { name: 'newline password', credentials: { OCEAN_SURFACE_USER: 'fixture-user', OCEAN_SURFACE_PASS: '\n' }, admitted: false },
+    { name: 'valid', credentials: { OCEAN_SURFACE_USER: 'fixture user', OCEAN_SURFACE_PASS: 'fixture pass' }, admitted: true },
+    { name: 'auth off IPv4 loopback', credentials: { OCEAN_SURFACE_AUTH: 'off', OCEAN_SURFACE_BIND: '127.0.0.1:18790' }, admitted: true },
+    { name: 'auth off IPv6 loopback', credentials: { OCEAN_SURFACE_AUTH: 'off', OCEAN_SURFACE_BIND: '[::1]:18790' }, admitted: true },
+    { name: 'auth off nonloopback', credentials: { OCEAN_SURFACE_AUTH: 'off', OCEAN_SURFACE_BIND: '0.0.0.0:18790' }, admitted: false, loopbackError: true },
+  ];
+  for (const [index, test] of cases.entries()) {
+    const log = join(fixtureRoot, 'calls-' + index);
+    const env = {
+      HOME: process.env.HOME,
+      PATH: '/usr/bin:/bin',
+      TMPDIR: fixtureRoot,
+      XDG_CONFIG_HOME: join(fixtureRoot, 'config'),
+      OCEAN_AUTH_FILE: join(fixtureRoot, 'absent-ocean-auth.json'),
+      OCEAN_CODEX_AUTH_FILE: join(fixtureRoot, 'absent-codex-auth.json'),
+      OCEAN_DAEMON_URL: 'http://127.0.0.1:1',
+      BASH_ENV: join(fixtureRoot, 'bash-env'),
+      FIXTURE_LOG: log,
+      FIXTURE_EXPECTED_HOME: process.env.HOME,
+      ...test.credentials,
+    };
+    const result = spawnSync(fixtureBash, [join(fixtureRoot, 'finish.sh')], {
+      env,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    const calls = (await readFile(log, 'utf8')).trim().split('\n');
+    try {
+      assert.ifError(result.error);
+      assert.equal(result.status, test.admitted ? 0 : 1, 'exit status');
+      assert.deepEqual(calls, test.admitted ? ['curl', 'trunk', 'launch'] : ['curl'], 'side effects');
+      assert.doesNotMatch(result.stderr, /unbound variable/, 'nounset must not replace preflight');
+      if (!test.admitted) {
+        assert.match(result.stdout, test.loopbackError
+          ? /allowed only with a loopback bind/
+          : /operator login is on, but .* are not both set/, 'actionable preflight');
+      }
+    } catch (error) {
+      failures.push(test.name + ': ' + error.message);
+    }
+  }
+  assert.deepEqual(failures, [], 'finish.sh executable preflight cases');
+} finally {
+  await rm(fixtureRoot, { recursive: true, force: true });
+}
+
+console.log('ALL PASS: Surface shell script contracts, actual smoke script and 11 finish preflight cases');
