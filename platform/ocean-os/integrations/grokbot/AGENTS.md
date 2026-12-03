@@ -18,11 +18,15 @@ agent runtime, core scheduler, or replacement for the subagent plugin.
 - Operator decision: inherit the daemon's permission policy, including an
   explicitly configured `skip_all`. Do not change global policy, add a separate
   permission ceiling, or claim the gateway makes native tools safer than Ocean.
-- One operator per private gateway state root/token; explicit workspace grants.
-  Listing/attachment is confined to exact granted cwd values. Existing sessions
-  retain their original permission owner; continuation gets a new bound token.
-- Four active managed tasks and one active managed task per canonical workspace.
+- One operator per private gateway state root/token; explicit workspace grants
+  and optional `workspace_roots` that discover git repositories under those
+  directories (symlink-safe, bounded). Listing/attachment is confined to
+  granted cwd values. Existing sessions retain their original permission owner;
+  continuation gets a new bound token.
+- Default 16 active managed tasks, configurable via `max_active_tasks`.
+  Multiple tasks may share a workspace unless `allow_shared_workspace` is false.
   These are client limits, not global runtime or subagent-fleet quotas.
+  Retention defaults are 2000 tasks and 20000 operation receipts, both configurable.
 - Persist operation keys/digests before dispatch. Unknown ACKs remain unresolved
   occupied holds, including after restart. Never automatically replay a dispatch
   or release an unidentified hold; this is not exactly-once execution.

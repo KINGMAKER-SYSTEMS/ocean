@@ -19,6 +19,28 @@ import urllib.request
 import uuid
 
 MAX_REPLY = 1024 * 1024
+MAX_WORKSPACES = 1000
+MAX_DISCOVERY_DIRS = 50000
+MAX_DISCOVERY_DEPTH = 8
+BUNDLE_DIR_SUFFIXES = (
+    '.app', '.bundle', '.framework', '.plugin', '.kext', '.lproj',
+    '.xcodeproj', '.xcworkspace', '.photoslibrary', '.logicx', '.scptd',
+)
+WORKSPACE_NAME_MAX = 240
+DEFAULT_MAX_ACTIVE = 16
+DEFAULT_MAX_TASKS = 2000
+DEFAULT_MAX_OPERATIONS = 20000
+DEFAULT_ALLOW_SHARED = True
+MAX_PAGE_COUNT = 65536
+WORKSPACE_NAME_RE = re.compile(r'[a-z][a-z0-9_-]{0,62}(?:/[a-z0-9][a-z0-9._-]{0,62}){0,15}$')
+ROOT_NAME_RE = re.compile(r'[a-z][a-z0-9_-]{0,47}$')
+SKIP_DIR_NAMES = frozenset({
+    'library', 'node_modules', '__pycache__', 'caches', 'deriveddata',
+    'trash', '.trash', 'vendor', 'venv', '.venv', '.tox', 'env',
+    'dist', 'build', 'target', 'coverage', '.next', '.turbo', '.cache',
+    'application support', 'containers', 'group containers',
+    'applications', 'music', 'movies', 'pictures', 'public',
+})
 ACTIVE = {'dispatching', 'unresolved', 'queued', 'running', 'waiting_for_permission', 'cancelling'}
 STATE_MAP = {'completed': 'completed', 'errored': 'failed', 'cancelled': 'cancelled',
              'queued': 'queued', 'running': 'running', 'waiting_for_permission': 'waiting_for_permission', 'cancelling': 'cancelling'}
@@ -43,6 +65,189 @@ def identifier(value):
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def workspace_name(value):
+    name = text(value, WORKSPACE_NAME_MAX)
+    if not WORKSPACE_NAME_RE.fullmatch(name) or any(part in ('.', '..') for part in name.split('/')):
+        raise Refused('invalid workspace grant')
+    return name
+
+
+def root_name(value):
+    if not isinstance(value, str) or not ROOT_NAME_RE.fullmatch(value):
+        raise Refused('invalid workspace root')
+    return value
+
+
+def _inside(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolved_dir(value):
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise Refused('invalid workspace grant')
+    path = Path(value).resolve(strict=True)
+    if not path.is_dir():
+        raise Refused('workspace grant must be a directory')
+    return path
+
+
+def sanitize_relpath(rel):
+    parts = []
+    for raw in Path(rel).parts:
+        s = re.sub(r'[^a-z0-9._-]+', '-', raw.lower()).strip('-._')
+        s = re.sub(r'-{2,}', '-', s)
+        if not s or s in ('.', '..') or not re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,62}', s):
+            continue
+        parts.append(s)
+    if not parts:
+        return None
+    name = '/'.join(parts)
+    if len(name) > WORKSPACE_NAME_MAX or not WORKSPACE_NAME_RE.fullmatch(name):
+        return None
+    return name
+
+
+def discover_git_repos(root, limit):
+    """Yield resolved git repositories under root, without leaving it."""
+    found = []
+    visited = 0
+    for dirpath, dirnames, _filenames in os.walk(root, topdown=True, followlinks=False):
+        visited += 1
+        if visited > MAX_DISCOVERY_DIRS or len(found) >= limit:
+            dirnames[:] = []
+            break
+        try:
+            depth = len(Path(dirpath).resolve(strict=False).relative_to(root).parts)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        current = Path(dirpath)
+        if current.is_symlink():
+            dirnames[:] = []
+            continue
+        # A git working tree is one grant; do not spend the walk budget inside it.
+        if (current / '.git').exists():
+            dirnames[:] = []
+            try:
+                resolved = current.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved.is_dir() and _inside(resolved, root):
+                found.append(resolved)
+                if len(found) >= limit:
+                    break
+            continue
+        keep = []
+        if depth < MAX_DISCOVERY_DEPTH:
+            for name in dirnames:
+                child = Path(dirpath) / name
+                lowered = name.lower()
+                if (name.startswith('.') or lowered in SKIP_DIR_NAMES or child.is_symlink()
+                        or lowered.endswith(BUNDLE_DIR_SUFFIXES)):
+                    continue
+                keep.append(name)
+        dirnames[:] = keep
+    return found
+
+
+def _most_specific_root(path, roots):
+    matches = [(name, root) for name, root in roots.items() if _inside(path, root)]
+    if not matches:
+        return None
+    matches.sort(key=lambda item: len(str(item[1])), reverse=True)
+    return matches[0]
+
+
+def build_workspace_map(workspaces, workspace_roots=None, max_workspaces=MAX_WORKSPACES):
+    if type(max_workspaces) is not int or not 1 <= max_workspaces <= MAX_WORKSPACES:
+        raise Refused('invalid workspace capacity')
+    if workspaces is None:
+        workspaces = {}
+    if not isinstance(workspaces, dict):
+        raise Refused('configure explicit workspace grants or workspace roots')
+    explicit = {}
+    for name, value in workspaces.items():
+        key = workspace_name(name)
+        if key in explicit:
+            raise Refused('invalid workspace grant')
+        explicit[key] = str(_resolved_dir(value))
+    if len(explicit) > max_workspaces:
+        raise Refused('configure at most %s workspace grants' % max_workspaces)
+
+    roots = {}
+    if workspace_roots is not None:
+        if not isinstance(workspace_roots, dict):
+            raise Refused('invalid workspace root')
+        for name, value in workspace_roots.items():
+            key = root_name(name)
+            if key in roots:
+                raise Refused('invalid workspace root')
+            roots[key] = _resolved_dir(value)
+
+    discovered = []
+    explicit_paths = set(explicit.values())
+    remaining = max(0, max_workspaces - len(explicit))
+    seen_paths = set(explicit_paths)
+    if roots and remaining:
+        # Walk every root, then assign each repo to the most specific root.
+        pool = []
+        per_root = remaining + len(explicit)  # generous per-root scan; cap later
+        for name, root in roots.items():
+            for repo in discover_git_repos(root, min(MAX_WORKSPACES, per_root)):
+                pool.append(repo)
+        for repo in pool:
+            path = str(repo)
+            if path in seen_paths:
+                continue
+            assigned = _most_specific_root(repo, roots)
+            if assigned is None:
+                continue
+            rname, rpath = assigned
+            try:
+                rel_raw = repo.relative_to(rpath)
+            except ValueError:
+                continue
+            # A root that is itself a repository is grantable under the root name.
+            rel = rname if rel_raw == Path('.') else sanitize_relpath(str(rel_raw))
+            if not rel:
+                continue
+            seen_paths.add(path)
+            discovered.append((rname, rel, path))
+
+    discovered.sort(key=lambda item: (item[0], item[1], item[2]))
+    bare_counts = {}
+    for _root, rel, _path in discovered:
+        bare_counts[rel] = bare_counts.get(rel, 0) + 1
+
+    result = dict(explicit)
+    used = set(result)
+    for rname, rel, path in discovered:
+        if len(result) >= max_workspaces:
+            break
+        prefixed = rname + '/' + rel
+        if bare_counts.get(rel, 0) == 1 and rel not in used:
+            name = rel
+        else:
+            name = prefixed
+        if name in used:
+            if prefixed not in used:
+                name = prefixed
+            else:
+                continue
+        if not WORKSPACE_NAME_RE.fullmatch(name):
+            continue
+        used.add(name)
+        result[name] = path
+
+    if not result:
+        raise Refused('configure at least one workspace grant or a workspace root with repositories')
+    return result
 
 
 class Daemon:
@@ -118,12 +323,20 @@ def custody(root):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, max_tasks=None, max_operations=None):
+        if max_tasks is None:
+            max_tasks = DEFAULT_MAX_TASKS
+        if max_operations is None:
+            max_operations = DEFAULT_MAX_OPERATIONS
+        if type(max_tasks) is not int or type(max_operations) is not int or not 1 <= max_tasks <= 100000 or not 1 <= max_operations <= 1000000:
+            raise Refused('invalid retention limits')
+        self.max_tasks = max_tasks
+        self.max_operations = max_operations
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=DELETE')
         self.db.execute('PRAGMA synchronous=FULL')
-        self.db.execute('PRAGMA max_page_count=4096')
+        self.db.execute('PRAGMA max_page_count=%d' % MAX_PAGE_COUNT)
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY, workspace TEXT NOT NULL, model TEXT NOT NULL,
@@ -165,11 +378,11 @@ class Store:
         return {'task_id': row['job_id'], 'status': 'unresolved', 'retry_dispatch': False}
 
     def reserve(self, key, digest, job, new):
-        if self.db.execute('SELECT count(*) FROM operations').fetchone()[0] >= 2000:
+        if self.db.execute('SELECT count(*) FROM operations').fetchone()[0] >= self.max_operations:
             raise Refused('operation retention limit reached; operator maintenance required')
         with self.db:
             if new:
-                if self.db.execute('SELECT count(*) FROM jobs').fetchone()[0] >= 200:
+                if self.db.execute('SELECT count(*) FROM jobs').fetchone()[0] >= self.max_tasks:
                     raise Refused('task retention limit reached; operator maintenance required')
                 self.db.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', tuple(job[k] for k in
                                 ('id','workspace','model','session_id','request_id','token','status','started','deadline','output','last_error','prompt_hash')))
@@ -184,23 +397,34 @@ class Store:
 
 
 class Controller:
-    def __init__(self, daemon, store, workspaces, agent=None, models=None, native_helper=None):
-        if not isinstance(workspaces, dict) or not workspaces or len(workspaces) > 32:
-            raise Refused('configure one to 32 explicit workspace grants')
-        self.workspaces = {}
-        for name, value in workspaces.items():
-            if not re.fullmatch(r'[a-z][a-z0-9_-]{0,47}', name) or not isinstance(value, str) or not Path(value).is_absolute():
-                raise Refused('invalid workspace grant')
-            path = Path(value).resolve(strict=True)
-            if not path.is_dir():
-                raise Refused('workspace grant must be a directory')
-            self.workspaces[name] = str(path)
+    def __init__(self, daemon, store, workspaces, agent=None, models=None, native_helper=None,
+                 workspace_roots=None, max_active_tasks=None, allow_shared_workspace=None,
+                 max_workspaces=None):
+        if max_active_tasks is None:
+            max_active_tasks = DEFAULT_MAX_ACTIVE
+        if allow_shared_workspace is None:
+            allow_shared_workspace = DEFAULT_ALLOW_SHARED
+        if max_workspaces is None:
+            max_workspaces = MAX_WORKSPACES
+        if type(max_active_tasks) is not int or not 1 <= max_active_tasks <= 256:
+            raise Refused('invalid max_active_tasks')
+        if type(allow_shared_workspace) is not bool:
+            raise Refused('invalid allow_shared_workspace')
+        self.workspaces = build_workspace_map(workspaces, workspace_roots, max_workspaces)
+        self.max_active_tasks = max_active_tasks
+        self.allow_shared_workspace = allow_shared_workspace
         self.daemon, self.store = daemon, store
         self.agent = text(agent, 100) if agent is not None else None
         self.allowed_models = set(models) if models is not None else None
         self.native_helper = self._helper(native_helper) if native_helper is not None else None
         self.lock = threading.RLock()
         self.stopped = threading.Event()
+
+    def _capacity(self, workspace, active):
+        if len(active) >= self.max_active_tasks:
+            raise Refused('gateway capacity reached')
+        if not self.allow_shared_workspace and any(self.workspaces.get(j['workspace'])==self.workspaces[workspace] for j in active):
+            raise Refused('workspace already occupied')
 
     @staticmethod
     def _helper(value):
@@ -220,7 +444,7 @@ class Controller:
         mode=args.get('mode','edit')
         if engine not in ('grok-build','cursor') or mode not in ('ask','edit'):
             raise Refused('unknown native engine or mode')
-        workspace=text(args.get('workspace'),48)
+        workspace=workspace_name(args.get('workspace'))
         if workspace not in self.workspaces: raise Refused('workspace is not granted')
         instruction=text(args.get('instruction'),8000)
         if len(instruction.encode('utf-8'))>8000 or '\0' in instruction or instruction.lstrip().startswith('-'):
@@ -345,7 +569,7 @@ class Controller:
                 workspace = current['workspace']
                 model = self._model(args.get('model') or current['model'])
             else:
-                workspace = text(args.get('workspace'),48)
+                workspace = workspace_name(args.get('workspace'))
                 current = None
                 model = self._model(args.get('model'))
             if workspace not in self.workspaces:
@@ -358,8 +582,7 @@ class Controller:
                     try: self.refresh(other['id'])
                     except Refused: pass
             active = [j for j in self.store.jobs() if j['status'] in ACTIVE]
-            if len(active)>=4 or any(self.workspaces.get(j['workspace'])==self.workspaces[workspace] for j in active):
-                raise Refused('gateway capacity or workspace already occupied')
+            self._capacity(workspace, active)
             if self.agent:
                 response = self.daemon.request('GET','/v1/agents/'+urllib.parse.quote(self.agent,safe=''))
                 if response.get('ok') is not True or not isinstance(response.get('agent'),dict):
@@ -421,7 +644,7 @@ class Controller:
             self._scope_session(job)
             message = text(args.get('instruction'),12000)
             with self.store.db:
-                if self.store.db.execute('SELECT count(*) FROM operations').fetchone()[0]>=2000:
+                if self.store.db.execute('SELECT count(*) FROM operations').fetchone()[0]>=self.store.max_operations:
                     raise Refused('operation retention limit reached')
                 self.store.db.execute('INSERT INTO operations VALUES (?,?,?,?,NULL)',(key,digest,job['id'],'attempting'))
             try:
@@ -462,7 +685,7 @@ class Controller:
     def attach(self,args):
         with self.lock:
             sid=identifier(args.get('session_id'))
-            workspace=text(args.get('workspace'),48)
+            workspace=workspace_name(args.get('workspace'))
             if workspace not in self.workspaces: raise Refused('workspace is not granted')
             if not any(r['session_id']==sid and r['workspace']==workspace for r in self.sessions()['sessions']):
                 raise Refused('session is outside granted workspace catalog')
@@ -474,8 +697,8 @@ class Controller:
             live=[r for r in rows if r.get('session_id')==sid and STATE_MAP.get(r.get('state')) in ACTIVE]
             if len(live)>1: raise Refused('ambiguous live session requests')
             active=[j for j in self.store.jobs() if j['status'] in ACTIVE]
-            if live and (len(active)>=4 or any(self.workspaces[j['workspace']]==self.workspaces[workspace] for j in active)):
-                raise Refused('gateway capacity or workspace occupied')
+            if live:
+                self._capacity(workspace, active)
             now=time.time()
             job={'id':str(uuid.uuid4()),'workspace':workspace,'model':'unselected',
                  'session_id':sid,'request_id':identifier(live[0]['request_id']) if live else None,
@@ -498,7 +721,7 @@ class Controller:
             if name=='ocean_models': return self.models()
             if name=='ocean_sessions': return self.sessions()
             if name=='ocean_session_attach': return self.attach(args)
-            if name=='ocean_workspaces': return {'workspaces':list(self.workspaces)}
+            if name=='ocean_workspaces': return {'workspaces':sorted(self.workspaces)}
             if name=='ocean_task_start': return self.submit(args)
             if name=='ocean_task_continue': return self.submit(args,True)
             if name=='ocean_task_status': return self.refresh(args.get('task_id'))
@@ -527,7 +750,7 @@ def tools(native_enabled=False):
         ('ocean_sessions','List existing session metadata only within explicit workspace grants.',{},[]),
         ('ocean_session_attach','Attach an authorized existing session for status, cancellation, steering and later continuation. Does not acquire original permission tokens.',{'workspace':{'type':'string'},'session_id':{'type':'string'}},['workspace','session_id']),
         ('ocean_models','List ready Ocean model routes; native CLI workers are not model routes.',{},[]),
-        ('ocean_workspaces','List operator-granted workspace names.',{},[]),
+        ('ocean_workspaces','List operator-granted workspace names, including repositories discovered under configured workspace roots.',{},[]),
         ('ocean_tasks','List this gateway operator\'s managed tasks.',{},[]),
         ('ocean_task_start','Start an ordinary Ocean session. Inherits Ocean tools and permission policy. Use its subagent tools to delegate further.',
          {'workspace':{'type':'string'},'model':{'type':'string'},'instruction':{'type':'string'},'operation_key':{'type':'string'},'timeout_seconds':{'type':'integer','minimum':30,'maximum':1800}},['workspace','model','instruction','operation_key']),

@@ -43,6 +43,21 @@ workspace implicitly. Configuration and the separate `connector.token` are mode
 an optional `models` array in private `config.json` narrows that list. An optional
 `agent` pins a named controller profile which must resolve before dispatch.
 
+Optional `workspace_roots` is a map of short root names to absolute directories,
+for example `{"dev": "/Users/you/dev", "home": "/Users/you"}`. Any git repository
+directly or nested under a root becomes a grantable workspace after the usual
+safety checks: the resolved path must stay inside that root, directory walks do
+not follow symlinks, and hidden directories, `Library`, caches, `node_modules` and package bundles such as `.app` or `.logicx` are skipped. Walks are depth-bounded. Listing is bounded (up to 1000 workspaces). Names use the sanitized
+relative path and stay bare when that name is unique; otherwise they are prefixed
+with the root name (`dev/harbor`, `home/clawd`). When a path sits under more than
+one root, the most specific root wins. Explicit `workspaces` entries still work
+and keep their configured names if the same path is also discovered.
+
+Optional `max_active_tasks` (default 16) and `allow_shared_workspace` (default
+true) control concurrency. Optional `max_retained_tasks` (default 2000) and
+`max_retained_operations` (default 20000) raise the previous fixed retention
+ceilings of 200 and 2000.
+
 The HTTP listener is `127.0.0.1:4792`. `/health` is only a minimal listener check,
 not a daemon health or account-readiness claim. `/mcp` requires its Bearer token.
 It implements bounded stateless Streamable HTTP JSON responses, initialization,
@@ -100,10 +115,7 @@ Use `deny` to refuse. The tuple is checked against current daemon truth; tokens
 never cross MCP. Attached foreign turns keep their original permission owner.
 With `skip_all`, no additional gateway approval layer is invented.
 
-Limits: four active managed tasks, one per canonical workspace, 30–1800 seconds
-per submitted turn, 200 retained tasks, 2000 operation receipts, bounded SQLite
-page budget, 128 KiB HTTP requests, 1 MiB daemon/transport replies and 12 KiB latest
-output. Terminal/history retention exhaustion refuses new work for operator
+Limits: 16 active managed tasks by default (configurable via `max_active_tasks`), multiple tasks in one workspace unless `allow_shared_workspace` is false, 30–1800 seconds per submitted turn, 2000 retained tasks and 20000 operation receipts by default (both configurable), bounded SQLite page budget, 128 KiB HTTP requests, 1 MiB daemon/transport replies and 12 KiB latest output. Terminal/history retention exhaustion refuses new work for operator
 maintenance; it never prunes live or unknown work. Deadline cancellation is
 best-effort and never equals confirmed completion. Restart reobserves known
 requests, retains unknown dispatches, and never starts a replacement turn.

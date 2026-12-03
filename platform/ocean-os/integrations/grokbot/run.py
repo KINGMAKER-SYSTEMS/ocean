@@ -12,7 +12,10 @@ import sys
 import threading
 import urllib.parse
 
-from control import Controller, Daemon, Refused, Store, canonical, custody, identifier, text
+from control import (
+    DEFAULT_MAX_ACTIVE, DEFAULT_MAX_OPERATIONS, DEFAULT_MAX_TASKS, ROOT_NAME_RE,
+    Controller, Daemon, Refused, Store, canonical, custody, identifier, text,
+)
 from transport import make_server
 
 
@@ -34,13 +37,47 @@ def write_new(path, body):
         f.write(body);f.flush();os.fsync(f.fileno())
 
 
+CONFIG_KEYS={'schema_version','daemon','workspaces','agent','models','port','native_helper',
+             'workspace_roots','max_active_tasks','allow_shared_workspace',
+             'max_retained_tasks','max_retained_operations'}
+
+
+def _optional_int(value, default, lo, hi):
+    if value is None:
+        return default
+    if type(value) is not int or not lo<=value<=hi:
+        raise Refused('invalid gateway configuration')
+    return value
+
+
+def _optional_bool(value, default):
+    if value is None:
+        return default
+    if type(value) is not bool:
+        raise Refused('invalid gateway configuration')
+    return value
+
+
 def config(root):
     from transport import unique, reject_constant
     result=json.loads(private_read(root/'config.json'),object_pairs_hook=unique,parse_constant=reject_constant)
-    if not isinstance(result,dict) or set(result)-{'schema_version','daemon','workspaces','agent','models','port','native_helper'} or result.get('schema_version')!=1:
+    if not isinstance(result,dict) or set(result)-CONFIG_KEYS or result.get('schema_version')!=1:
         raise Refused('invalid gateway configuration')
     if type(result.get('port')) is not int or not 1024<=result['port']<=65535:
         raise Refused('invalid gateway port')
+    if 'workspaces' in result and result['workspaces'] is not None and not isinstance(result['workspaces'],dict):
+        raise Refused('invalid gateway configuration')
+    roots=result.get('workspace_roots')
+    if roots is not None:
+        if not isinstance(roots,dict):
+            raise Refused('invalid gateway configuration')
+        for name,value in roots.items():
+            if not isinstance(name,str) or not ROOT_NAME_RE.fullmatch(name) or not isinstance(value,str) or not Path(value).is_absolute():
+                raise Refused('invalid gateway configuration')
+    result['max_active_tasks']=_optional_int(result.get('max_active_tasks'),DEFAULT_MAX_ACTIVE,1,256)
+    result['allow_shared_workspace']=_optional_bool(result.get('allow_shared_workspace'),True)
+    result['max_retained_tasks']=_optional_int(result.get('max_retained_tasks'),DEFAULT_MAX_TASKS,1,100000)
+    result['max_retained_operations']=_optional_int(result.get('max_retained_operations'),DEFAULT_MAX_OPERATIONS,1,1000000)
     token=private_read(root/'connector.token',1024).decode().strip()
     if len(token)<32 or not token.isascii() or any(c.isspace() for c in token):
         raise Refused('invalid connector credential')
@@ -92,8 +129,10 @@ def approve(root, args):
 def serve(root):
     settings,token=config(root)
     with custody(root) as path:
-        store=Store(path)
-        controller=Controller(Daemon(settings['daemon']),store,settings['workspaces'],settings.get('agent'),settings.get('models'),settings.get('native_helper'))
+        store=Store(path,settings['max_retained_tasks'],settings['max_retained_operations'])
+        controller=Controller(Daemon(settings['daemon']),store,settings.get('workspaces') or {},settings.get('agent'),settings.get('models'),settings.get('native_helper'),
+                              workspace_roots=settings.get('workspace_roots'),max_active_tasks=settings['max_active_tasks'],
+                              allow_shared_workspace=settings['allow_shared_workspace'])
         from control import tools
         server=make_server('127.0.0.1',settings['port'],token,tools(native_enabled=controller.native_helper is not None),controller.invoke)
         worker=threading.Thread(target=controller.watchdog,daemon=False)
@@ -137,7 +176,9 @@ def main(argv=None):
     elif args.action=='approve': approve(root,args)
     else:
         settings,_=config(root)
-        controller=Controller(Daemon(settings['daemon']),None,settings['workspaces'],settings.get('agent'),settings.get('models'),settings.get('native_helper'))
+        controller=Controller(Daemon(settings['daemon']),None,settings.get('workspaces') or {},settings.get('agent'),settings.get('models'),settings.get('native_helper'),
+                              workspace_roots=settings.get('workspace_roots'),max_active_tasks=settings['max_active_tasks'],
+                              allow_shared_workspace=settings['allow_shared_workspace'])
         health=controller.daemon.request('GET','/health')
         if health.get('ok') is not True: raise Refused('daemon unhealthy')
         print(json.dumps({'ok':True,'ready_models':len(controller.models()['models']),'granted_workspaces':list(controller.workspaces),'permission_policy':'inherited','transport':'loopback; HTTPS proxy and Grok Bot pairing are separate'}))
