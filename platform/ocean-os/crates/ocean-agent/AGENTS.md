@@ -20,6 +20,8 @@ transcripts by session id.
 ## Local Contracts
 
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
+- Agent passes the daemon-approved structural edit gate to the per-turn
+  capability registry before tool discovery and allowlist filtering.
 - Agent enables standard-route tool discovery after the profile, Room admission
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production

@@ -19,6 +19,12 @@ Do not put provider calls, agent reasoning, session storage, permission policy,
 or tool execution authority in this repo. Surface code should render state,
 collect intent, attach to sessions, and call the daemon.
 
+Surface advertises structural edit preview support on direct text turns.
+Operators decide these requests on the full permission card with the daemon's
+replacement preview. The Island attention row summarizes the request and keeps
+its approval controls on that card. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui permission_actions_require_focused_submitter_authority`.
+
 ## CI ownership
 
 Automatic monorepo checks are `Build Ocean` and `Build Surface`, owned by the

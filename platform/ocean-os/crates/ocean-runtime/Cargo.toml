@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 ocean-minimizer.workspace = true
+ocean-ast = { path = "../ocean-ast" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
@@ -30,7 +31,9 @@ regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 shell-words = "1"
+tempfile = "3"
 thiserror = "1"
 tokio.workspace = true
 tokio-util.workspace = true

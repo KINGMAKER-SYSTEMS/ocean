@@ -1180,6 +1180,22 @@ pub async fn run_agent_with_history(
                 continue;
             }
             let tool_obj = tool_index.get(&name).cloned();
+            let explicit_preview = match tool_obj.as_ref() {
+                Some(tool) => tool.explicit_permission_preview(&args),
+                None => Ok(None),
+            };
+            let explicit_preview = match explicit_preview {
+                Ok(preview) => preview,
+                Err(content) => {
+                    gated.push(Gated::ReadyResult {
+                        id,
+                        name,
+                        content,
+                        is_error: true,
+                    });
+                    continue;
+                }
+            };
             let needs_perm = (context_tool || tool_obj.is_some())
                 && config.permission.should_check(
                     &name,
@@ -1190,11 +1206,17 @@ pub async fn run_agent_with_history(
                             .is_some_and(|tool| tool.requires_permission()),
                 )
                 && !session_allowed.contains(&name);
-            if needs_perm {
-                match config.permission.check(&name, &args).await {
+            if explicit_preview.is_some() || needs_perm {
+                let decision = match &explicit_preview {
+                    Some(preview) => config.permission.check_explicit(&name, preview).await,
+                    None => config.permission.check(&name, &args).await,
+                };
+                match decision {
                     PermissionDecision::Allow => {}
                     PermissionDecision::AllowSession => {
-                        session_allowed.insert(name.clone());
+                        if explicit_preview.is_none() {
+                            session_allowed.insert(name.clone());
+                        }
                     }
                     PermissionDecision::Deny { reason } => {
                         emit(
