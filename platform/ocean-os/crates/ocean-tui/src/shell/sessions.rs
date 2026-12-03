@@ -1,7 +1,10 @@
 //! Ocean session discovery — harvested from CTRL's `sessions.rs` and stripped
-//! to Ocean only. Reads session records from `~/.config/ocean-rs/sessions/*/*.json`
-//! and surfaces the ones whose workspace/cwd falls under the current project
-//! root (main checkout or a worktree beneath it).
+//! to Ocean only. Reads session records the daemon persists under its config
+//! dir (`<config>/sessions/*/*.json`, resolved the same way the daemon resolves
+//! it: `OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → `~/.config/ocean-rs`,
+//! `USERPROFILE` on Windows, `./.ocean-rs` when no home resolves) and surfaces
+//! the ones whose workspace/cwd falls under the current project root (main
+//! checkout or a worktree beneath it).
 //!
 //! Pure filesystem reads, no daemon round-trip — this is the data behind the
 //! left session rail.
@@ -23,10 +26,6 @@ pub struct Session {
     pub branch: Option<String>,
     pub mtime: u64, // unix seconds
     pub path: PathBuf,
-}
-
-fn home() -> PathBuf {
-    std::env::var("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
 fn mtime_secs(p: &Path) -> u64 {
@@ -69,8 +68,11 @@ fn trim_title(s: &str) -> String {
 }
 
 fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
-    let base = home().join(".config/ocean-rs/sessions");
-    let Ok(dirs) = fs::read_dir(&base) else {
+    discover_in(root, &sessions_dir(), out);
+}
+
+fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
+    let Ok(dirs) = fs::read_dir(base) else {
         return;
     };
     for d in dirs.flatten() {
@@ -198,7 +200,7 @@ pub fn discover(root: &Path) -> Vec<Session> {
 /// Ocean workspace. Exact duplicate files choose the newest record; prefixes
 /// must identify one distinct session id.
 pub fn resolve(query: &str) -> Result<Session, String> {
-    resolve_in(&home().join(".config/ocean-rs/sessions"), query)
+    resolve_in(&sessions_dir(), query)
 }
 
 fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
@@ -265,6 +267,32 @@ fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
             matches.len()
         )),
     }
+}
+
+/// Daemon-aligned session store: the daemon's config dir (`OCEAN_CONFIG_DIR` →
+/// `XDG_CONFIG_HOME/ocean-rs` → HOME, or `USERPROFILE` on Windows →
+/// `./.ocean-rs`), then `sessions`. Reads the same records the daemon writes,
+/// so resume never depends on this process having `$HOME` set.
+pub fn sessions_dir() -> PathBuf {
+    sessions_dir_from(
+        std::env::var_os("OCEAN_CONFIG_DIR").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+/// [`sessions_dir`](fn@sessions_dir) over explicit environment values, so the
+/// precedence order is testable without mutating the process environment.
+pub fn sessions_dir_from(
+    ocean: Option<&std::ffi::OsStr>,
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    profile: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    ocean_providers::config_dir_from(ocean, xdg, home, profile)
+        .unwrap_or_else(|| PathBuf::from(".ocean-rs"))
+        .join("sessions")
 }
 
 pub fn sort_sessions(v: &mut [Session]) {
@@ -382,11 +410,11 @@ fn message_text(m: &serde_json::Value) -> String {
 
 /// Client-type flags the daemon stamps onto every user turn (see
 /// `ocean-agent`'s `surface_flag`, the single source of truth this mirrors:
-/// `TUI`, `BRWSR`, `WEB`, `GUI`, `CLI`, `VOX`, `ACP`, `SLACK`, `CNVS`, `MOBL`,
-/// and `?` for an unrecognised surface). Matched case-insensitively so
-/// `[tui]`/`[Tui]`/`[TUI]` are all caught.
-const CLIENT_TAGS: [&str; 11] = [
-    "tui", "brwsr", "web", "gui", "cli", "vox", "acp", "slack", "cnvs", "mobl", "?",
+/// `TUI`, `BRWSR`, `WEB`, `TAURI`, `GUI`, `CLI`, `VOX`, `ACP`, `SLACK`,
+/// `CNVS`, `MOBL`, and `?` for an unrecognised surface). Matched
+/// case-insensitively so `[tui]`/`[Tui]`/`[TUI]` are all caught.
+const CLIENT_TAGS: [&str; 12] = [
+    "tui", "brwsr", "web", "tauri", "gui", "cli", "vox", "acp", "slack", "cnvs", "mobl", "?",
 ];
 
 /// Strip a leading client-type tag (`[TUI]`, `[ACP]`, ...) the daemon writes
@@ -568,11 +596,190 @@ mod tests {
         );
     }
 
+    /// Defect: desktop-app sessions (`surface-tauri` → `[TAURI]`) showed the
+    /// raw tag in the rail because `CLIENT_TAGS` lacked `tauri`. Every flag
+    /// `ocean-agent::surface_flag` can emit must strip from both the rail title
+    /// and resumed history — keep this list in step with that taxonomy.
+    #[test]
+    fn rail_title_strips_every_surface_flag_including_tauri() {
+        for tag in [
+            "TUI", "BRWSR", "WEB", "TAURI", "GUI", "CLI", "VOX", "ACP", "SLACK", "CNVS", "MOBL",
+        ] {
+            assert_eq!(
+                ocean_clean_user_text(&format!("[{tag}] fix the session bug")).as_deref(),
+                Some("fix the session bug"),
+                "rail title kept the [{tag}] tag"
+            );
+            assert_eq!(
+                ocean_clean_user_text(&format!("[{tag}] notice\n\nreal body")).as_deref(),
+                Some("real body"),
+                "rail title mishandled the multi-line [{tag}] shape"
+            );
+        }
+        assert_eq!(
+            ocean_clean_user_text("[tauri] lower case desktop turn").as_deref(),
+            Some("lower case desktop turn")
+        );
+    }
+
     #[test]
     fn ignores_sessions_outside_the_project_root() {
         let root = PathBuf::from("/tmp/project-a");
         let v = json!({ "id": "x", "workspace_root": "/tmp/project-b", "messages": [] });
         assert!(ocean_session_from_value(&root, Path::new("/tmp/s.json"), &v).is_none());
+    }
+
+    /// Precedence is proved through injected values, never by mutating the
+    /// process environment: `HOME` is read concurrently by unlocked tests in
+    /// this binary (`app::tests::cd_expands_a_leading_tilde_against_home`,
+    /// `daemon_boot`, `offshore`), and the default multi-threaded runner would
+    /// let a set/restore race them.
+    fn os(text: String) -> std::ffi::OsString {
+        std::ffi::OsString::from(text)
+    }
+
+    fn fixture_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ocean-tui-config-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    /// Defect: discovery and `ocean <session-id>` resolve read
+    /// `$HOME/.config/ocean-rs/sessions` directly, so a daemon launched with
+    /// `OCEAN_CONFIG_DIR` or `XDG_CONFIG_HOME` set (the common case for a
+    /// second profile or a service account) had sessions the TUI could not
+    /// see — "session not found", or another profile's list. The TUI must read
+    /// the same store the daemon writes, through the shared resolver.
+    #[test]
+    fn sessions_dir_follows_the_daemon_config_dir_resolution() {
+        use std::ffi::OsStr;
+        // Native absolute paths: on Windows the resolver accepts only a
+        // `Path::is_absolute()` HOME (drive prefix + root), so a rooted
+        // `/fixture/home` literal would be skipped there in favour of
+        // `USERPROFILE`. `std::env::temp_dir()` is absolute on every platform.
+        let fixture = fixture_dir("precedence");
+        let text = |tail: &str| fixture.join(tail).to_string_lossy().into_owned();
+        let profile = os(text("ocean-profile"));
+        let xdg = os(text("xdg"));
+        let home = os(text("home"));
+        let other_profile = os(text("other-profile"));
+        let none: Option<&OsStr> = None;
+
+        assert_eq!(
+            sessions_dir_from(
+                Some(&profile),
+                Some(&xdg),
+                Some(&home),
+                Some(&other_profile)
+            ),
+            PathBuf::from(&profile).join("sessions"),
+            "OCEAN_CONFIG_DIR wins over XDG and HOME"
+        );
+        assert_eq!(
+            sessions_dir_from(none, Some(&xdg), Some(&home), Some(&other_profile)),
+            PathBuf::from(&xdg).join("ocean-rs").join("sessions"),
+            "XDG_CONFIG_HOME wins over HOME"
+        );
+        // USERPROFILE is pinned to a different absolute directory rather than
+        // omitted: an absolute HOME keeps the historical default on every
+        // platform instead of the runner's real profile deciding the path.
+        assert_eq!(
+            sessions_dir_from(none, none, Some(&home), Some(&other_profile)),
+            PathBuf::from(&home)
+                .join(".config")
+                .join("ocean-rs")
+                .join("sessions"),
+            "an absolute HOME keeps the historical default"
+        );
+
+        // No home at all: the daemon's `./.ocean-rs` fallback, never the
+        // relative `.config/ocean-rs/sessions` the old `HOME` join produced.
+        assert_eq!(
+            sessions_dir_from(none, none, none, none),
+            PathBuf::from(".ocean-rs/sessions")
+        );
+    }
+
+    /// Unix only: `USERPROFILE` is a Windows selection input. A profile
+    /// directory must never override the default on Unix, and with no HOME
+    /// there is no home fallback at all even if USERPROFILE is set.
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_sessions_dir_ignores_userprofile() {
+        use std::ffi::OsStr;
+        let profile = os(std::env::temp_dir()
+            .join("ocean-tui-config-profile")
+            .to_string_lossy()
+            .into_owned());
+        let none: Option<&OsStr> = None;
+        assert_eq!(
+            sessions_dir_from(none, None, None, Some(&profile)),
+            PathBuf::from(".ocean-rs/sessions"),
+            "USERPROFILE is a Windows-only input on Unix"
+        );
+    }
+
+    /// Windows only: the resolver refuses a HOME that is rooted but not
+    /// absolute (`Path::is_absolute()` needs a drive prefix), so such a HOME
+    /// yields to `USERPROFILE` rather than being selected.
+    #[cfg(windows)]
+    #[test]
+    fn windows_sessions_dir_falls_back_to_userprofile_without_an_absolute_home() {
+        let profile = std::env::temp_dir()
+            .join("ocean-tui-config-windows-profile")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            sessions_dir_from(
+                None,
+                None,
+                Some(std::ffi::OsStr::new("/fixture/home")),
+                Some(std::ffi::OsStr::new(&profile))
+            ),
+            PathBuf::from(&profile)
+                .join(".config")
+                .join("ocean-rs")
+                .join("sessions"),
+            "a rooted-but-not-absolute HOME yields to USERPROFILE"
+        );
+    }
+
+    /// End to end through the store readers: a session the daemon wrote under
+    /// an `OCEAN_CONFIG_DIR` profile is found by the picker's directory scan
+    /// and by `ocean <session-id>`'s resolver, with the desktop `[TAURI]` tag
+    /// stripped from the rail title. Both read the directory the shared
+    /// resolver picks for that profile; the process environment is untouched.
+    #[test]
+    fn discover_and_resolve_read_the_config_dir_the_daemon_uses() {
+        let root = fixture_dir("root");
+        fs::create_dir_all(&root).expect("create project root");
+        let profile = os(root.join("profile").to_string_lossy().into_owned());
+        let base = sessions_dir_from(Some(&profile), None, None, None);
+        assert_eq!(base, root.join("profile").join("sessions"));
+        fs::create_dir_all(base.join("bucket")).expect("create session bucket");
+        write_session(
+            &base,
+            "desktop.json",
+            "b1111111-1111-4111-8111-111111111111",
+            1_000,
+            "[TAURI] fix the resume picker",
+        );
+
+        let mut found = Vec::new();
+        discover_in(&root, &base, &mut found);
+        sort_sessions(&mut found);
+        assert_eq!(found.len(), 1, "picker missed the profile's session");
+        assert_eq!(found[0].title, "fix the resume picker");
+        let resolved = resolve_in(&base, "b1111111").expect("resolve reads the same store");
+        assert_eq!(resolved.id, "b1111111-1111-4111-8111-111111111111");
+        assert_eq!(resolved.title, "fix the resume picker");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Defect 4: the `[TUI]` client-type tag must be stripped from
@@ -594,6 +801,30 @@ mod tests {
         );
         // Untagged text is left untouched.
         assert_eq!(clean_history_text("no tag here"), "no tag here");
+    }
+
+    /// Defect: turns the desktop app starts are stamped `[TAURI]`, and that tag
+    /// leaked into resumed history because it was missing from `CLIENT_TAGS`.
+    /// Every flag `ocean-agent::surface_flag` can emit must strip.
+    #[test]
+    fn clean_history_text_strips_every_surface_flag_including_tauri() {
+        for tag in [
+            "TUI", "BRWSR", "WEB", "TAURI", "GUI", "CLI", "VOX", "ACP", "SLACK", "CNVS", "MOBL",
+        ] {
+            assert_eq!(
+                clean_history_text(&format!("[{tag}] desktop turn")),
+                "desktop turn",
+                "history kept the [{tag}] tag"
+            );
+            assert_eq!(
+                clean_history_text(&format!("[{tag}] notice\n\nreal body")),
+                "real body",
+                "history mishandled the multi-line [{tag}] shape"
+            );
+        }
+        assert_eq!(clean_history_text("[tauri] lower case"), "lower case");
+        // A user's own bracketed token is not a surface flag and must survive.
+        assert_eq!(clean_history_text("[TODO] not a flag"), "[TODO] not a flag");
     }
 
     #[test]

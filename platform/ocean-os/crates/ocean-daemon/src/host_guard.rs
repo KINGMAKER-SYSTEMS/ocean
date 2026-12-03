@@ -542,7 +542,7 @@ mod tests {
                 TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
-            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default())
+            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
                 .with_state(state);
 
             let fixture_parent = std::env::var("HOME").unwrap();
@@ -586,7 +586,7 @@ mod tests {
                 TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
-            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default())
+            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
                 .with_state(state);
             for method in [Method::GET, Method::OPTIONS, Method::POST, Method::DELETE] {
                 let (status, body) =
@@ -643,7 +643,7 @@ mod tests {
                 TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
-            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default())
+            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
                 .with_state(state);
             let long = format!("{}.example", "a".repeat(400));
             let (status, body) = send(&app, Method::GET, "/health", Some(&long)).await;
@@ -658,7 +658,7 @@ mod tests {
                 TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
-            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default())
+            let app = crate::app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
                 .with_state(state);
             let (status, _) = send(
                 &app,
@@ -681,7 +681,8 @@ mod tests {
                 "https://100.64.0.7:8790, https://[fd7a:115c:a1e0:0:0:0:0:7]:8790/",
             );
             let hosts = AllowedHosts::new("127.0.0.1:4780".parse().unwrap(), &origins, Vec::new());
-            let app = crate::app_router(BrowserOrigins::new(origins), hosts).with_state(state);
+            let app =
+                crate::app_router(BrowserOrigins::new(origins), hosts, true).with_state(state);
             for (origin, host, foreign_host) in [
                 (
                     "https://100.64.0.7:8790",

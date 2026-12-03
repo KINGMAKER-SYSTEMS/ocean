@@ -8,7 +8,9 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+# Only rustup's proxy directory: a direct toolchain bin would bypass the
+# platform/ocean-os/rust-toolchain.toml pin.
+export PATH="$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 
 git -C "$REPO" fetch origin main --quiet
 branch="$(git -C "$REPO" branch --show-current)"

@@ -103,9 +103,11 @@
     <string>/private/tmp/ocean-prompt-captures</string>
     -->
     <!-- launchd starts with a minimal PATH; give the launcher + daemon a sane
-         one (the daemon shells out to git/ripgrep/etc for tool calls). -->
+         one (the daemon shells out to git/ripgrep/etc for tool calls). Only
+         rustup's proxy directory is included so the rust-toolchain.toml pin
+         is honored; never a direct toolchain bin directory. -->
     <key>PATH</key>
-    <string>__OCEAN_HOME__/.rustup/toolchains/stable-aarch64-apple-darwin/bin:__OCEAN_HOME__/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>__OCEAN_HOME__/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <!-- OCEAN_BIND is intentionally unset: the binary defaults to
          127.0.0.1:4780, which is exactly what the hand-launched daemon used.
          OCEAN_ASSISTANTS_DIR is likewise unset (defaults to
