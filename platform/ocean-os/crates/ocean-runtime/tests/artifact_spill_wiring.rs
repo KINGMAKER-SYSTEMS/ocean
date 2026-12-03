@@ -220,12 +220,18 @@ async fn restarted_provider_rejects_old_spill_links_after_new_spills() {
 
 #[tokio::test]
 async fn oversized_first_line_keeps_the_continuation_at_line_one() {
-    // The first line alone exceeds the 16,000-byte preview budget, then a
-    // second line follows. A prefix of line 1 is not line 1: the continuation
-    // must stay at offset 1 so `read artifact://<id> offset=1` (no limit)
-    // returns the whole first line, and nothing may claim lines were shown.
-    let long_first = "x".repeat(SPILL_HEAD_BYTES + 4_000);
+    // The first line alone exceeds both the 16,000-byte preview budget and the
+    // 24,000-byte spill threshold (a payload under the threshold is never
+    // bounded at all), then a second line follows. A prefix of line 1 is not
+    // line 1: the continuation must stay at offset 1 so
+    // `read artifact://<id> offset=1` (no limit) returns the whole first line,
+    // and nothing may claim lines were shown.
+    let long_first = "x".repeat(SPILL_HEAD_BYTES.max(SPILL_THRESHOLD_BYTES) + 4_000);
     let payload = format!("{long_first}\nsecond line\n");
+    assert!(
+        payload.len() > SPILL_THRESHOLD_BYTES,
+        "fixture must cross the spill threshold to be bounded"
+    );
     let registry = CapabilityRegistry::new(vec![
         Arc::new(BuiltinProvider::new()),
         Arc::new(EchoProvider {

@@ -303,7 +303,13 @@ impl Truncation {
             total_lines: Some(total_lines),
             total_bytes: Some(total_bytes),
             shown_lines,
-            next_offset: (shown_end <= total_lines).then_some(shown_end),
+            // The window shows lines `1..=shown_lines`, so lines remain only
+            // while `shown_lines < total_lines`. Comparing the exclusive end
+            // (`shown_lines + 1`) against the total instead would report a
+            // continuation for an exact-fit window that shows everything, and
+            // saturate the end to `usize::MAX` into a bogus offset at the
+            // integer boundary.
+            next_offset: (shown_lines < total_lines).then_some(shown_end),
             recovery,
         }
     }
@@ -548,7 +554,14 @@ mod tests {
                 }
             }
         );
+        // The half-open window ends at `usize::MAX`, which is exactly one past
+        // the last line, so no line remains to advance to.
         assert_eq!(max.next_offset, None);
+
+        // A head that stops one line short of the end can still advance, and
+        // its continuation is the first unshown line, not the saturated bound.
+        let almost_all = Truncation::head(usize::MAX - 1, usize::MAX, usize::MAX, artifact("a1-7"));
+        assert_eq!(almost_all.next_offset, Some(usize::MAX));
 
         let tail = Truncation::tail(1, usize::MAX, usize::MAX, artifact("a1-7"));
         assert_eq!(
