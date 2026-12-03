@@ -86,6 +86,8 @@ fn merge_ranges(
 /// tag (read fusion); recording new content pushes a fresh version onto the
 /// front of the path history. Two distinct texts that collide on the short
 /// 4-hex tag are retained as separate versions.
+/// Cloning gives preflight callers an independent history and LRU view.
+#[derive(Clone)]
 pub struct SnapshotStore {
     max_bytes: usize,
     max_paths: usize,
@@ -126,6 +128,21 @@ impl SnapshotStore {
             recency: VecDeque::new(),
             counter: 0,
         }
+    }
+
+    /// Fork temporary patch-validation history without evicting recovery inputs.
+    ///
+    /// Session limits must not discard original or intermediate tags while a
+    /// single patch is still being validated. This private fork retains every
+    /// staged version until dropped; its extra memory scales with the patch.
+    /// Never publish it as the session store: record only committed writes in
+    /// the original, bounded store instead.
+    pub fn clone_for_preflight(&self) -> Self {
+        let mut fork = self.clone();
+        fork.max_paths = usize::MAX;
+        fork.max_versions_per_path = usize::MAX;
+        fork.max_bytes = usize::MAX;
+        fork
     }
 
     fn touch_recency(&mut self, key: &Path) {
