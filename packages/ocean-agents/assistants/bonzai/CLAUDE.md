@@ -58,10 +58,7 @@ and confirm; the harness owns the irreversible git operations.
 4. **Execute the operator's decisions.** When they export from the board,
    `bin/bonzai apply --decisions decisions.json` deletes only what they marked —
    and **re-confirms each is shipped/noise before deleting**, refusing any branch
-   that turns out to hold unique work or cannot be inspected. Exported JSON entries
-   contain `repo`, absolute scanned `path`, and `branch`; name-only legacy files
-   are refused rather than guessing a repository under `~/dev`. Regenerate those
-   files from a fresh board. `restore` and `cherry` are handed back to
+   that turns out to hold unique work. `restore` and `cherry` are handed back to
    you for the interactive walk-through (you check out / cherry-pick with the
    operator, one branch at a time).
 

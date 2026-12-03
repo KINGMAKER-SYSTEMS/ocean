@@ -220,10 +220,6 @@ pub enum AuthMethod {
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
-    /// Native CLI execution is disabled unless the agent checked an explicit
-    /// daemon-owned skip-all policy. Not inferred from tool schemas or API keys.
-    pub native_cli_authorized: bool,
-    pub native_cli_cwd: Option<std::path::PathBuf>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,
@@ -608,17 +604,6 @@ impl Model {
 /// Events emitted by streaming completions, matching `AssistantMessageEvent` in ocean-protocol.
 #[derive(Debug, Clone)]
 pub enum AssistantMessageEvent {
-    /// Observational native activity, never an Ocean tool execution request.
-    NativeToolStart {
-        id: String,
-        name: String,
-        arguments: Value,
-    },
-    NativeToolEnd {
-        id: String,
-        name: String,
-        is_error: bool,
-    },
     Start,
     TextStart {
         content_index: usize,

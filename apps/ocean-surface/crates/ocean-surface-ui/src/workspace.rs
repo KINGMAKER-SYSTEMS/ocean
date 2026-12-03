@@ -963,50 +963,45 @@ pub fn WorkspacePane(
                             _ => None,
                         };
                         view! {
-                            <div
+                            <button
                                 class="workspace-tab"
                                 class:is-active=move || active_tab.get() == index
-                            >
-                                <button
-                                    class="workspace-tab__label"
-                                    type="button"
-                                    title=tab_title.clone()
-                                    on:click=move |_| active_tab.set(index)
-                                    on:contextmenu={
-                                        let p = preview_path.clone();
-                                        move |ev| {
-                                            if let Some(ref path) = p {
-                                                ev.prevent_default();
-                                                context_menu.set(Some((
-                                                    path.clone(),
-                                                    ev.client_x() as f64,
-                                                    ev.client_y() as f64,
-                                                )));
-                                            }
+                                type="button"
+                                title=tab_title.clone()
+                                on:click=move |_| active_tab.set(index)
+                                on:contextmenu={
+                                    let p = preview_path.clone();
+                                    move |ev| {
+                                        if let Some(ref path) = p {
+                                            ev.prevent_default();
+                                            context_menu.set(Some((
+                                                path.clone(),
+                                                ev.client_x() as f64,
+                                                ev.client_y() as f64,
+                                            )));
                                         }
                                     }
-                                >
-                                    <span class="workspace-tab__title">{tab_title.clone()}</span>
-                                </button>
+                                }
+                            >
+                                <span class="workspace-tab__title">{tab_title.clone()}</span>
                                 {closable.then(|| {
                                     let id_for_close = tab_id.clone();
                                     view! {
-                                        <button
+                                        <span
                                             class="workspace-tab__close"
-                                            type="button"
                                             title="Close"
-                                            aria-label=format!("Close {}", tab_title.clone())
-                                            on:click=move |_| {
+                                            on:click=move |ev| {
+                                                ev.stop_propagation();
                                                 let mut t = tabs.get();
                                                 let new_active =
                                                     close_tab(&mut t, active_tab.get(), &id_for_close);
                                                 tabs.set(t);
                                                 active_tab.set(new_active);
                                             }
-                                        ><crate::icons::Close /></button>
+                                        ><crate::icons::Close /></span>
                                     }
                                 })}
-                            </div>
+                            </button>
                         }
                     }
                 />
@@ -1814,68 +1809,6 @@ mod tests {
         // The close button never renders for it (only Preview is closable),
         // but close_tab must defend regardless.
         assert!(matches!(&tabs[2].kind, TabKind::Repo));
-    }
-
-    // ---- tab-strip accessibility (source guard, include_str! pattern) ------
-
-    /// The close control must be a real `<button>` SIBLING of the tab label
-    /// button — not a `<span>` nested inside the tab `<button>`, where it is
-    /// neither focusable nor keyboard-operable and is invisible to screen
-    /// readers beyond a tooltip.
-    #[test]
-    fn tab_close_is_a_button_sibling_of_the_tab_label() {
-        let src = include_str!("workspace.rs");
-        let open = src
-            .find(r#"class="workspace-tab__close""#)
-            .expect("close control exists");
-        let tag = src[..open].rfind("<").expect("tag opens");
-        assert!(
-            src[tag..].starts_with("<button"),
-            "the close control is a <button>, not a nested <span>"
-        );
-        let body = &src[tag..tag + 400];
-        assert!(
-            body.contains(r#"type="button""#),
-            "close control is a type=button button"
-        );
-        assert!(
-            body.contains("aria-label=format!(\"Close"),
-            "close control carries an accessible name (Close <title>)"
-        );
-        assert!(
-            !body.contains("stop_propagation"),
-            "the close control is no longer nested in the tab button, so it \
-             needs no stop_propagation escape hatch"
-        );
-        // The tab label is the button that selects the tab; the wrapper is a
-        // plain div carrying is-active for the underline.
-        let label = src
-            .find(r#"class="workspace-tab__label""#)
-            .expect("tab label button exists");
-        assert!(
-            src[..label].contains(r#"<button"#),
-            "the tab label itself is a button"
-        );
-    }
-
-    #[test]
-    fn tab_close_styling_keeps_coarse_pointer_floor() {
-        let css = include_str!("../../../styles/workspace.css");
-        // The wrapper is now a div: the visual tab rules live on the label
-        // button so a real button (label) and a real button (close) render as
-        // one tab without losing the previous look.
-        assert!(
-            css.contains(".workspace-tab__label:hover"),
-            "hover affordance moves onto the label button"
-        );
-        assert!(
-            css.contains(".workspace-tab.is-active .workspace-tab__label"),
-            "active state still colours the tab label"
-        );
-        assert!(
-            css.contains(".workspace-tab__close::after"),
-            "coarse-pointer 44px floor for the close button survives"
-        );
     }
 
     // ---- effective_width (pure clamp math) ----

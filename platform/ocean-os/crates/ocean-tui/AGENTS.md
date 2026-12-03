@@ -95,6 +95,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
    `App::dispatch` and component `update`s consume them. No state mutation
    outside that path, no components reaching into `App` internals.
 
+- The room board reserves `factory:` card ids for events authored by the exact `ocean-factory` Bot. Preserve author kind through hydration and the live tail; ordinary cards retain their existing behavior.
+
 ## Work Guidance
 
 - Sessions, Files, the session-component tray, and Terminal use the shared
