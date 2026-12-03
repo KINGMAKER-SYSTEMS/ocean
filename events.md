@@ -3160,3 +3160,108 @@ Known scoped limitation, separately tracked in issue #358: a temporary exact-out
 Validation (builder, Mac mini, Rust 1.97.0, CARGO_BUILD_JOBS=1): cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests: 4 passed; tools::walk_control::tests: 3 passed (owner drop, async timeout, exhausted budget); tools::grep::tests: 1 passed; rustfmt --edition 2021 --check and git diff --check passed. Both new regression fixtures fail on the baseline with no matches.
 
 Validation (this repair, PR #359 review fix): re-ran cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests — 4 passed; git diff --check passed; events.md is append-only (earlier bytes unchanged, verified by hash). Docs/ledger-only change; no runtime code changed.
+
+_________________________________________________________________________________
+time: [02:18] [03-12-26] America/New_York
+agent: [codex] [factory run ocean-228-acf393, attempt 1]
+worktree: [swarm200/bugs/agent-tool-result-validation]
+type: [review follow-up]
+area: [docs] [plugin transport]
+
+Moved PR #228's two branch-added dated receipts into the canonical root ledger.
+The reconciliation and recovery receipts below preserve their original wording,
+including prior validation results and handoff notes.
+
+> time: [12:13] [01-12-26] America/New_York (17:13 UTC)
+> agent: [Codex desktop] [factory release coordinator]
+> worktree: [codex/factory-pr228-dec1]
+> type: [refactor] [handoff]
+> area: [backend] [testing] [review]
+>
+> Reconciled PR #228 onto canonical main af8eb605e882814360df82549c28326e247184e4, retaining the original PR head b26f8e18968b47d54e0cfc7a0cf41db8dfd3afd4 and main as parents. The heartbeat's explicit immutable-history contract governs this reconciliation: canonical legacy events.md and all existing dated events remain unchanged. Original PR-only legacy additions are preserved verbatim below.
+>
+> The original bypass claim was not reproduced and is not the justification for this change: main's take(MAX_MESSAGE_BYTES + 1 - pending.len()) already bounds normal recv input before newline/EOF extraction. The added helper independently enforces the first buffered frame's byte limit before extraction and at EOF, providing a defensive boundary if buffering changes. Updated the source comment and placed the stable plugin contract under the owning crates devlog Work Guidance instead of a PR completion note. Parent ownership and child indexes are unchanged.
+>
+> Added four Unix subprocess receive fixtures covering exact-limit newline plus a following frame, exact-limit EOF delivered once, oversized newline rejection, and oversized EOF rejection. A helper fixture verifies a valid first frame is not rejected solely because a later buffered frame is oversized; that later frame is rejected when reached. Fixtures emit finite synthetic bytes with bounded receive deadlines and child cleanup. These normal receive cases pin existing protected behavior, not a demonstrated bypass on main.
+>
+> Validation on the Mac mini: cargo build --locked -p ocean-plugin --example ocean-example-plugin passed, satisfying the existing example-test prerequisite. cargo test --locked -p ocean-plugin passed all 32 tests (21 unit, 3 example integration, 8 plugin integration). Formatting and git diff --check passed. No CI, dependency, provider, runtime service or credential changes. Independent final-head review and fresh required hosted checks follow this receipt. Maintainer approval remains required under #54/#90; no merge, deployment or live product acceptance is claimed. PR226 and PR227 remain frozen under root release custody.
+>
+> Original PR-only legacy receipts, preserved verbatim as historical text; their bypass claim is superseded by the source finding above:
+> ```text
+>
+> _________________________________________________________________________________
+> time: [18:49] [21-11-26]
+> agent: [swarm200 bugs]
+> worktree: [swarm200/bugs/agent-tool-result-validation]
+> type: [bug fix]
+> area: [backend]
+>
+> Bound ocean-plugin stdio frames before extracting complete lines, preventing an oversized newline-terminated or EOF-delimited message from bypassing the 16 MiB limit. Added regression coverage for complete, partial, and exact-limit frames.
+> validation: cargo test -p ocean-plugin transport::tests (3 passed); cargo test -p ocean-plugin (unit tests passed; example e2e blocked by pre-existing target-path lookup)
+>
+> _________________________________________________________________________________
+> time: [15:32] [22-11-26]
+> agent: [Ocean finish-ocean-prs]
+> worktree: [swarm200/bugs/agent-tool-result-validation]
+> type: [bug fix]
+> area: [docs]
+>
+> Completed PR #228 devlog receipt. Plugin stdio transport checks the first buffered frame before extracting a complete line, including EOF-delimited frames; the payload cap is 16 MiB. Validate with `cargo test --locked -p ocean-plugin transport::tests`.
+> validation: Reviewed PR diff against main and existing successful applicable CI; git diff --check passed. Documentation-only follow-up; no runtime code changed.
+>
+> ```
+
+> _________________________________________________________________________________
+>
+> time: [03:32 EST] [12-02-26] (2026-12-02 08:32 UTC)
+> agent: [Codex] [PR228 recovery builder]
+> worktree: [codex/pr228-recovery]
+> type: [handoff], [refactor]: public PR #228 conflict recovery
+> area: [backend], [testing]: plugin frame boundaries
+>
+> Re-read public PR #228 at frozen head
+> 576986a34a82a39af91dc51acdd043de9a59ee07, then merged freshly fetched canonical
+> main a7e751a92e2e620d5770efa7a01be0e6f352beba in an isolated factory worktree.
+> The sole merge conflict was the crates/AGENTS.md Work Guidance insertion.
+> Resolution preserves the plugin 16 MiB frame contract alongside main's CLI
+> base-URL and heartbeat replay contracts. Plugin transport source and tests are
+> byte-identical to the prior frozen PR head; all canonical main source changes
+> are retained.
+>
+> This remains defensive extraction hardening and boundary coverage, not a claim
+> that normal bounded reads had an independently reproduced size-limit bypass.
+> Exact-limit newline/EOF acceptance, oversized newline/EOF refusal, and first-
+> frame independence from trailing buffered bytes retain their previous semantics.
+>
+> Validation after root handed off the sole compilation lane, CARGO_BUILD_JOBS=1,
+> using the confirmed idle PR342 target:
+> - cargo build --locked -p ocean-plugin --example ocean-example-plugin: passed.
+> - cargo test --locked -p ocean-plugin: 32 passed (21 unit, 3 example integration,
+>   8 plugin integration); no ignored tests.
+> - Changed-file rustfmt --edition 2021 --check and net git diff --check against
+>   pinned main passed. No unresolved conflict entries remain.
+> - Programmatic comparison verified both parents' dated event files unchanged,
+>   legacy events.md equal to canonical main, and plugin transport equal to the
+>   previous PR head. Before this entry, the net change against main was exactly
+>   the original PR's source, owning-guide addition and historical dated event.
+> - Logs: /tmp/ocean-pr228-example.log and /tmp/ocean-pr228-tests.log.
+> - At validation start Mini capacity was 47 GiB free, load 31.52; only the scoped
+>   jobs1 lane ran. Tests use finite local plugin fixtures, not paid providers or
+>   live daemon state. Process HOME and credential/config paths were unchanged.
+>
+> Devlog pass: resolved nearest owning crates/AGENTS.md by retaining both contracts.
+> Parent guides and child indexes remain unchanged because scope and structure did
+> not change. Existing events and legacy events.md were not edited; this new
+> immutable canonical entry follows the user's explicit event contract.
+>
+> This is local merge preparation and validation. Independent exact-head review,
+> required hosted builds and explicit maintainer approval holds still apply.
+> No push, merge to canonical main, deployment or live verification is claimed.
+> Root receives exclusive release custody after the frozen merge-head handoff.
+> _________________________________________________________________________________
+
+validation: `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-build-scope.py`
+passed all 7 tests. From `platform/ocean-os`, `cargo run --locked --offline
+-p xtask -- docs-check` passed (31 packages, 168 active Markdown files, 194
+local links). `git diff --check` passed. Compared against the PR merge base
+and verified the earlier ledger bytes and historical dated files are intact.
