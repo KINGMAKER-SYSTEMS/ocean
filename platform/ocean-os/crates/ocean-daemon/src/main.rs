@@ -103,6 +103,7 @@ mod component_interaction;
 mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
 mod cross_site_write;
+mod debug_adapter;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.
@@ -340,6 +341,7 @@ struct AppState {
     /// In-memory record of provider OAuth login attempts for the
     /// `/v1/auth/providers*` routes; see [`provider_auth`].
     provider_logins: Arc<provider_auth::ProviderLogins>,
+    debug_adapters: Arc<debug_adapter::Adapters>,
     /// Attachment BYTES live beside `rooms.db` so a moved OCEAN_DB_PATH
     /// carries a room's files with its metadata. Per-room subdirectories are
     /// created lazily on first upload.
@@ -865,6 +867,7 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route(
             "/v1/settings/yolo",
             get(yolo_setting_get).post(yolo_setting_set),
@@ -1230,6 +1233,11 @@ async fn main() -> anyhow::Result<()> {
         room_maintenance_config,
         room_maintenance,
         provider_logins: Arc::default(),
+        debug_adapters: Arc::new(if addr.ip().is_loopback() {
+            debug_adapter::Adapters::from_env()
+        } else {
+            debug_adapter::Adapters::default()
+        }),
         room_wakes,
         room_access_wakes,
         room_read_cursor_wakes,
@@ -15575,6 +15583,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -18217,6 +18226,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -18895,6 +18905,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -21163,6 +21174,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
