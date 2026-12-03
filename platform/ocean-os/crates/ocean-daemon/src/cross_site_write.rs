@@ -409,6 +409,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state.clone());
 
@@ -463,6 +464,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state);
             for (uri, content_type, body) in [
@@ -491,6 +493,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state.clone());
             let uri = "/v1/rooms/persistent/csrf-room/participants/alice";
@@ -529,6 +532,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state);
             let response = app
@@ -564,6 +568,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state.clone());
             let (status, body) = send(&app, Method::DELETE, LEAVE, &[], Body::empty()).await;
@@ -583,6 +588,7 @@ mod tests {
                 let app = crate::app_router(
                     BrowserOrigins::default(),
                     crate::host_guard::AllowedHosts::default(),
+                    true,
                 )
                 .with_state(state.clone());
                 let (status, body) = send(
@@ -611,6 +617,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state.clone());
             // Exactly what reqwest sends for `.json(&body)`: a content type,
@@ -652,6 +659,7 @@ mod tests {
             let app = crate::app_router(
                 BrowserOrigins::default(),
                 crate::host_guard::AllowedHosts::default(),
+                true,
             )
             .with_state(state);
             let (status, _) = send(

@@ -1962,6 +1962,7 @@ mod tests {
         crate::app_router(
             crate::cors::BrowserOrigins::default(),
             crate::host_guard::AllowedHosts::default(),
+            true,
         )
         .with_state(state)
         .layer(Extension(service))

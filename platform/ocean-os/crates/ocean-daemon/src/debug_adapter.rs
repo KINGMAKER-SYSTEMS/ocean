@@ -474,8 +474,8 @@ respond(disconnect)
             "target":{"fixtureTarget":"owned"}
         }]);
         state.debug_adapters = Arc::new(Adapters::parse(&profiles.to_string()).unwrap());
-        let app =
-            crate::app_router(Default::default(), Default::default()).with_state(state.clone());
+        let app = crate::app_router(Default::default(), Default::default(), true)
+            .with_state(state.clone());
         (state, app)
     }
 
@@ -528,7 +528,7 @@ respond(disconnect)
             StatusCode::BAD_REQUEST
         );
         state.debug_adapters = Arc::default();
-        let app = crate::app_router(Default::default(), Default::default()).with_state(state);
+        let app = crate::app_router(Default::default(), Default::default(), true).with_state(state);
         assert_eq!(
             request(app, "attach", KEY, PROFILE).await.1["error"],
             "debug_unavailable"
