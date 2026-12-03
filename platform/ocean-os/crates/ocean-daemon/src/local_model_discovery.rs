@@ -241,19 +241,33 @@ async fn fetch_tool_capable_models(
             break;
         }
         while let Some(joined) = lookups.join_next().await {
-            // A model whose lookup did not answer is left out: without its
-            // capabilities it cannot be offered as tool-capable.
-            if let Ok((index, Capabilities::Known(known))) = joined {
-                capabilities[index] = Some(known);
+            match joined {
+                Ok((index, Capabilities::Known(known))) => capabilities[index] = Some(known),
+                // A dropped task means nothing was learned about this model.
+                Ok(_) | Err(_) => {}
             }
         }
+    }
+    // A listing is only a proof of what the endpoint serves once every model
+    // has been asked. A model whose lookup did not complete is unknown, not
+    // absent: a partial list stored as a success would be served as a veto
+    // against a tool-capable model for as long as it is cached, and would
+    // replace the complete listing below. Fail the refresh instead, so the
+    // last good listing stands and the endpoint is asked again shortly.
+    if capabilities.iter().any(Option::is_none) {
+        tracing::debug!(
+            provider = source.provider.as_str(),
+            base_url = %source.base_url,
+            unknown = capabilities.iter().filter(|known| known.is_none()).count(),
+            "local model discovery left models unverified; keeping the last good listing"
+        );
+        return None;
     }
     Some(
         ids.into_iter()
             .zip(capabilities)
             .filter(|(_, capabilities)| {
                 capabilities
-                    .as_ref()
                     .is_some_and(|known| known.iter().any(|capability| capability == "tools"))
             })
             .map(|(id, _)| id)
