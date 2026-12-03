@@ -75,6 +75,117 @@ pub(crate) fn replica_room(state: &AppState, room: &RoomKey) -> Result<bool> {
     )
 }
 
+/// Experimental reservation-bound snapshot over two direct mTLS connections.
+/// The caller must pass the very same accepted downstream socket on which its
+/// response will be sent. No production route calls this until the reserve,
+/// transcript, and pending-revoke release endpoints have been reviewed.
+pub(crate) async fn reserved_snapshot(
+    state: AppState,
+    transport: Arc<TailnetHttpTransport>,
+    room: RoomKey,
+    local: AuthorityEnrollment,
+    downstream: RoomConnectionInfo,
+    after_seq: Option<u64>,
+) -> Result<Response> {
+    ensure!(
+        downstream
+            .certificate
+            .as_ref()
+            .is_some_and(|pin| pin.as_bytes() == &local.certificate_sha256),
+        "downstream identity mismatch"
+    );
+    let closer = downstream
+        .closer
+        .clone()
+        .ok_or_else(|| anyhow!("downstream connection unavailable"))?;
+    let (_, ordering) =
+        tokio::time::timeout(CONNECT_TIMEOUT, transport.connect_live_tls()).await??;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| anyhow!("delivery token unavailable"))?;
+    let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let item = with_rooms_handle(&state.rooms, |store| {
+        if !store.has_multiplayer_exclusive_ownership() {
+            return Err(ocean_store::RoomStoreError::Encode(
+                "exclusive multiplayer ownership required".into(),
+            ));
+        }
+        store.begin_replica_delivery(&room, &token, &local, &ordering)?;
+        store
+            .pending_replica_deliveries()?
+            .into_iter()
+            .find(|item| item.token == token)
+            .ok_or_else(|| {
+                ocean_store::RoomStoreError::Encode("replica obligation unavailable".into())
+            })
+    })?;
+    // Establish the recovery owner before any request can reach ordering. The
+    // task survives a dropped request, and startup recovery handles a crash.
+    tokio::spawn({
+        let state = state.clone();
+        let transport = transport.clone();
+        let item = item.clone();
+        let downstream = downstream.clone();
+        async move {
+            if crate::room_delivery_release::settle_after_downstream(
+                &state,
+                &transport,
+                &item,
+                &downstream,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("replica delivery release remains pending");
+            }
+        }
+    });
+    let result = async {
+        crate::room_delivery_release::reserve_over_tls(&transport, &item).await?;
+        let (upstream, current) = tokio::time::timeout(CONNECT_TIMEOUT, transport.connect_live_tls()).await??;
+        ensure!(current == ordering, "ordering identity changed");
+        let permit = state.room_authority_fence.acquire_connection(local.certificate_sha256, closer.clone(), || {
+            with_rooms_handle(&state.rooms, |store| store.replica_live_authority(&room, &ordering, &local)).unwrap_or(false)
+        }).await?.ok_or_else(|| anyhow!("replica authority unavailable"))?;
+        let (mut sender, connection) = tokio::time::timeout(CONNECT_TIMEOUT,
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(upstream))).await??;
+        let driver = AbortOnDrop(tokio::spawn(async move { let _ = connection.await; }));
+        let mut url = reqwest::Url::parse(&format!("http://{}/", transport.address))?;
+        url.path_segments_mut().map_err(|_| anyhow!("invalid ordering address"))?.extend([
+            "v1", "rooms", "persistent", room.as_str(), "replication", "delivery-transcript"
+        ]);
+        let body = serde_json::to_vec(&serde_json::json!({"token": item.token, "after_seq": after_seq}))?;
+        let request = hyper::Request::builder().method(hyper::Method::POST).uri(url.path())
+            .header(header::HOST, transport.address.to_string()).header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close").body(Full::new(Bytes::from(body)))?;
+        let response = tokio::time::timeout(CONNECT_TIMEOUT, sender.send_request(request)).await??;
+        ensure!(response.status() == StatusCode::OK, "ordering denied reserved snapshot");
+        ensure!(response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next() == Some("application/json")), "invalid ordering response type");
+        let mut upstream_body = response.into_body();
+        let source = async_stream::stream! {
+            let _driver = driver;
+            let _sender = sender;
+            let mut total = 0usize;
+            while let Some(frame) = upstream_body.frame().await {
+                let frame = match frame { Ok(frame) => frame, Err(error) => { yield Err(std::io::Error::other(error)); break; } };
+                let Ok(bytes) = frame.into_data() else { continue };
+                total = match total.checked_add(bytes.len()) { Some(total) => total, None => { yield Err(std::io::Error::other("ordering response size overflow")); break; } };
+                if total > 4 * 1024 * 1024 { yield Err(std::io::Error::other("ordering response exceeds size limit")); break; }
+                yield Ok::<Bytes, std::io::Error>(bytes);
+            }
+        };
+        let protected = crate::room_permit::guarded_stream(source, permit, move || {
+            with_rooms_handle(&state.rooms, |store| store.replica_live_authority(&room, &ordering, &local)).unwrap_or(false)
+        });
+        Ok(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store").header(header::CONNECTION, "close")
+            .body(Body::from_stream(protected))?)
+    }.await;
+    if result.is_err() {
+        let _ = closer.close();
+    }
+    result
+}
+
 /// Require the certificate and close handle from this exact accepted mTLS
 /// connection. A browser-supplied header or a loopback session is not a peer.
 pub(crate) fn bound_downstream(

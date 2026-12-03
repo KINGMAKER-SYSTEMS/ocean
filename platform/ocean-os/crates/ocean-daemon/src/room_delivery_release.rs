@@ -25,6 +25,91 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Reserve a previously persisted replica obligation at the live ordering
+/// node. Any error leaves the local outbox intact: a request may have committed
+/// even when its response is lost, and must be resolved by exact release.
+#[allow(dead_code)]
+pub(crate) async fn reserve_over_tls(
+    transport: &crate::room_replication::TailnetHttpTransport,
+    item: &ocean_store::PendingReplicaDelivery,
+) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    let tls = transport.tls.as_ref().context("ordering TLS unavailable")?;
+    ensure!(
+        transport.ordering_node == item.ordering_node,
+        "ordering node changed"
+    );
+    ensure!(
+        tls.tls.local_pin().as_bytes() == &item.local_certificate,
+        "local certificate changed"
+    );
+    ensure!(
+        crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
+            let local = store.authority_lookup(&item.local_certificate)?;
+            let ordering = store.authority_lookup(&item.ordering_certificate)?;
+            let valid = match (local, ordering) {
+                (Some(local), Some(ordering)) => {
+                    local.generation == item.local_generation
+                        && local.member_id == item.member_id
+                        && ordering.node_key == item.ordering_node
+                        && ordering.generation == item.ordering_generation
+                        && store.replica_live_authority(&item.room, &ordering, &local)?
+                }
+                _ => false,
+            };
+            Ok::<bool, ocean_store::RoomStoreError>(
+                store.has_multiplayer_exclusive_ownership()
+                    && store.pending_replica_deliveries()?.contains(item)
+                    && valid,
+            )
+        })?,
+        "replica delivery obligation unavailable"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (stream, ordering) = transport.connect_live_tls().await?;
+        ensure!(
+            ordering.node_key == item.ordering_node
+                && ordering.certificate_sha256 == item.ordering_certificate
+                && ordering.generation == item.ordering_generation,
+            "ordering enrollment changed"
+        );
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+        let _driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let mut url = reqwest::Url::parse(&format!("http://{}/", transport.address))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid ordering address"))?
+            .extend([
+                "v1",
+                "rooms",
+                "persistent",
+                item.room.as_str(),
+                "replication",
+                "delivery-reserve",
+            ]);
+        let body = serde_json::to_vec(&serde_json::json!({"token": item.token}))?;
+        let request = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(url.path())
+            .header(axum::http::header::HOST, transport.address.to_string())
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CONNECTION, "close")
+            .body(Full::new(Bytes::from(body)))?;
+        let response = sender.send_request(request).await?;
+        ensure!(
+            response.status() == StatusCode::NO_CONTENT,
+            "ordering reservation was not acknowledged"
+        );
+        Ok(())
+    })
+    .await
+    .context("ordering reservation timed out")?
+}
+
 /// Send only a release over a new direct connection pinned to the ordering
 /// certificate recorded before delivery. Current enrollment is intentionally
 /// not required: pending revocation must not strand the release. The caller
@@ -149,7 +234,7 @@ pub(crate) async fn recover_before_listening(state: &AppState) -> anyhow::Result
 /// protocol that binds each response to the same reservation token and blocks
 /// release while any corresponding upstream response remains active.
 #[allow(dead_code)]
-async fn settle_after_downstream(
+pub(crate) async fn settle_after_downstream(
     state: &AppState,
     transport: &crate::room_replication::TailnetHttpTransport,
     item: &ocean_store::PendingReplicaDelivery,
@@ -327,6 +412,57 @@ async fn acquire_delivery_guard(
         .flatten()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeliveryTranscriptRequest {
+    token: String,
+    #[serde(default)]
+    after_seq: Option<u64>,
+}
+
+/// Ordering-side transcript with an additional reservation guard attached to
+/// this same accepted socket. The route is intentionally not registered until
+/// the replica conduit and pending-revocation release admission are reviewed.
+#[allow(dead_code)]
+pub(crate) async fn delivery_transcript(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<AuthorityEnrollment>>,
+    connection: Option<Extension<ConnectInfo<RoomConnectionInfo>>>,
+    Path(raw_room): Path<String>,
+    Json(request): Json<DeliveryTranscriptRequest>,
+) -> Response {
+    let (Some(Extension(enrollment)), Some(Extension(ConnectInfo(connection)))) =
+        (enrollment, connection)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let room = RoomKey::new(&raw_room);
+    let Some(_guard) = acquire_delivery_guard(
+        &state,
+        &peer,
+        &enrollment,
+        &connection,
+        &room,
+        &request.token,
+    )
+    .await
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    crate::room_replication::transcript_authenticated(
+        State(state),
+        Extension(peer),
+        Some(Extension(enrollment)),
+        Some(Extension(ConnectInfo(connection))),
+        Path(raw_room),
+        axum::extract::Query(crate::room_replication::Page {
+            after_seq: request.after_seq,
+        }),
+    )
+    .await
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -442,6 +578,16 @@ mod tests {
             store
                 .configure_room_replication(&room, "nodekey:ordering", true)
                 .unwrap();
+            store
+                .append_message(
+                    &room,
+                    "alice",
+                    RoomParticipantKind::Human,
+                    ocean_core::RoomMessageKind::Message,
+                    "authoritative snapshot",
+                    chrono::Utc::now(),
+                )
+                .unwrap();
             let alice = store
                 .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
                 .unwrap();
@@ -451,6 +597,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let listener = crate::room_tls::RoomTlsListener::new(listener, bob.clone());
         let app = Router::new()
+            .route(
+                "/v1/rooms/persistent/{key}/replication/delivery-transcript",
+                post(delivery_transcript),
+            )
             .route(
                 "/v1/rooms/persistent/{key}/replication/delivery-read",
                 post(token_test_read),
@@ -551,6 +701,23 @@ mod tests {
         assert!(std::str::from_utf8(&replay)
             .unwrap()
             .starts_with("HTTP/1.1 403"));
+        let transcript_token = "ef".repeat(32);
+        let reserved = request(&alice, address, &bob_pin, &transcript_token, "reserve").await;
+        assert!(std::str::from_utf8(&reserved)
+            .unwrap()
+            .starts_with("HTTP/1.1 204"));
+        let transcript = request(&alice, address, &bob_pin, &transcript_token, "transcript").await;
+        assert!(std::str::from_utf8(&transcript)
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        let released = request(&alice, address, &bob_pin, &transcript_token, "release").await;
+        assert!(std::str::from_utf8(&released)
+            .unwrap()
+            .starts_with("HTTP/1.1 204"));
+        let replay = request(&alice, address, &bob_pin, &transcript_token, "transcript").await;
+        assert!(std::str::from_utf8(&replay)
+            .unwrap()
+            .starts_with("HTTP/1.1 403"));
         let replica_path = temp.path().join("replica-release.db");
         {
             let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
@@ -579,16 +746,125 @@ mod tests {
                 .begin_replica_delivery(&room, &token, &local, &ordering)
                 .unwrap();
         }
-        let reserved = request(&alice, address, &bob_pin, &token, "reserve").await;
-        assert!(std::str::from_utf8(&reserved)
-            .unwrap()
-            .starts_with("HTTP/1.1 204"));
-        let duplicate = request(&alice, address, &bob_pin, &token, "reserve").await;
-        assert!(std::str::from_utf8(&duplicate)
-            .unwrap()
-            .starts_with("HTTP/1.1 409"));
+        let replica_state_dir = tempfile::tempdir().unwrap();
+        let mut replica_state = crate::tests::fake_convene_state(&replica_state_dir);
+        replica_state.rooms = std::sync::Arc::new(std::sync::Mutex::new(
+            SqliteRoomStore::open_multiplayer_exclusive(&replica_path).unwrap(),
+        ));
         {
-            let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+            let mut replica = replica_state.rooms.lock().unwrap();
+            let generation = replica.begin_replica_import(&room).unwrap();
+            assert!(replica.finish_replica_import(&room, generation).unwrap());
+        }
+        let transport = std::sync::Arc::new(crate::room_replication::TailnetHttpTransport {
+            address,
+            ordering_node: "nodekey:ordering".into(),
+            provider: std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::new(
+                temp.path().join("unused.sock"),
+            )),
+            tls: Some(crate::room_replication::ReplicaTls {
+                tls: alice.clone(),
+                server_name: "ocean-room.test".into(),
+                rooms: replica_state.rooms.clone(),
+            }),
+        });
+        let mut item = replica_state
+            .rooms
+            .lock()
+            .unwrap()
+            .pending_replica_deliveries()
+            .unwrap()
+            .pop()
+            .unwrap();
+        // Exercise the whole reserved snapshot over separate downstream and
+        // ordering TLS sockets. The route exists only in this fixture.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replica_address = listener.local_addr().unwrap();
+        let listener = crate::room_tls::RoomTlsListener::new(listener, alice.clone());
+        let replica_local = replica_state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_lookup(alice_pin.as_bytes())
+            .unwrap()
+            .unwrap();
+        let replica_app = Router::new().route(
+            "/snapshot",
+            axum::routing::get({
+                let state = replica_state.clone();
+                let transport = transport.clone();
+                let room = room.clone();
+                let local = replica_local;
+                move |ConnectInfo(connection): ConnectInfo<RoomConnectionInfo>| {
+                    let state = state.clone();
+                    let transport = transport.clone();
+                    let room = room.clone();
+                    let local = local.clone();
+                    async move {
+                        crate::room_replica_conduit::reserved_snapshot(
+                            state, transport, room, local, connection, None,
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("reserved snapshot failed: {error:#}"))
+                    }
+                }
+            }),
+        );
+        let replica_server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                replica_app.into_make_service_with_connect_info::<RoomConnectionInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut snapshot_client = alice
+            .connect(
+                TcpStream::connect(replica_address).await.unwrap(),
+                "ocean-room.test".into(),
+                &alice_pin,
+            )
+            .await
+            .unwrap();
+        snapshot_client
+            .write_all(b"GET /snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut snapshot = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            snapshot_client.read_to_end(&mut snapshot),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let snapshot = std::str::from_utf8(&snapshot).unwrap();
+        assert!(snapshot.starts_with("HTTP/1.1 200"));
+        assert!(snapshot.contains("authoritative snapshot"));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if replica_state
+                    .rooms
+                    .lock()
+                    .unwrap()
+                    .pending_replica_deliveries()
+                    .unwrap()
+                    .len()
+                    == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        replica_server.abort();
+        let _ = replica_server.await;
+        reserve_over_tls(&transport, &item).await.unwrap();
+        assert!(reserve_over_tls(&transport, &item).await.is_err());
+        {
+            let mut replica = replica_state.rooms.lock().unwrap();
             assert!(replica
                 .authority_begin_revoke(alice_pin.as_bytes())
                 .unwrap());
@@ -613,31 +889,6 @@ mod tests {
             .unwrap()
             .authority_revoke(alice_pin.as_bytes())
             .is_err());
-        let transport = std::sync::Arc::new(crate::room_replication::TailnetHttpTransport {
-            address,
-            ordering_node: "nodekey:ordering".into(),
-            provider: std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::new(
-                temp.path().join("unused.sock"),
-            )),
-            tls: Some(crate::room_replication::ReplicaTls {
-                tls: alice.clone(),
-                server_name: "ocean-room.test".into(),
-                rooms: state.rooms.clone(),
-            }),
-        });
-        let replica_state_dir = tempfile::tempdir().unwrap();
-        let mut replica_state = crate::tests::fake_convene_state(&replica_state_dir);
-        replica_state.rooms = std::sync::Arc::new(std::sync::Mutex::new(
-            SqliteRoomStore::open_multiplayer_exclusive(&replica_path).unwrap(),
-        ));
-        let mut item = replica_state
-            .rooms
-            .lock()
-            .unwrap()
-            .pending_replica_deliveries()
-            .unwrap()
-            .pop()
-            .unwrap();
         item.ordering_certificate = *alice_pin.as_bytes();
         assert!(release_over_tls(&transport, &item).await.is_err());
         item.ordering_certificate = *bob_pin.as_bytes();

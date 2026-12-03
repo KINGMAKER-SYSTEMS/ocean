@@ -3373,3 +3373,13 @@ area: [backend]: Room privacy and replication
 
 Added transaction-authorized bounded room pages and human-safe audit/session projection for ordering open, transcripts and SSE. Ordering authority now denies federated history and retains quarantine for legacy conflicts. Independent review found no additional concrete blocker under supported-writer and connection-fence assumptions. Actual production-router TLS regression passed 1/1 with privacy sentinels, pagination, quarantine and revoke; route contracts 8/8, bind 1/1, SSE 4/4, open 1/1, helper 6/6, quarantine and projected replay tests passed. Restored only these bounded ordering reads; replica access remains denied and no two-node acceptance was claimed. Updated daemon/store devlogs and design; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:42] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Reserved replica snapshot conduit
+area: [backend]: Revocation recovery
+
+Added an unregistered snapshot conduit that persists an exact obligation before contacting ordering, requests a token-bound projected transcript, and releases only after the accepted downstream TLS socket finishes. Focused daemon delivery tests passed 2/2, including separate stores and real downstream/ordering mTLS. Replica admission, SSE and receipts are not integrated with this protocol; no two-node acceptance or hostile-peer drain proof is claimed. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
