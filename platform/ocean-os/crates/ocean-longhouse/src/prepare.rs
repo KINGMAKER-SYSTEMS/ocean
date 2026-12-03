@@ -1050,30 +1050,42 @@ impl FrontmatterFields {
 /// syntax error deep in the body (an unquoted `:` inside a list item, a stray
 /// tab in an embedded code sample) far below a perfectly good `name:` /
 /// `description:` header. Only those two fields are ever read, so a document
-/// that fails to parse is retried on the lines before the error
+/// that fails to parse is retried on the lines before the error's own line
 /// ([`header_before_error`]). The header then loads with its real block-scalar
 /// text, as the old line reader loaded its name; the broken body is simply
 /// not indexed.
 fn frontmatter_fields(block: &str) -> Option<FrontmatterFields> {
     match serde_yaml_ng::from_str::<serde_json::Value>(block) {
         Ok(value) => value.is_object().then_some(FrontmatterFields(value)),
-        Err(err) => header_before_error(block, err.location()?.index()),
+        Err(err) => header_before_error(block, err.location()?.line()),
     }
 }
 
-/// Re-parse `block[..error_index]` and shorter line prefixes until one is a
-/// mapping, so a header that precedes a body-level YAML error still loads.
-/// Fields on or after the error's line are lost; earlier ones survive.
-fn header_before_error(block: &str, error_index: usize) -> Option<FrontmatterFields> {
-    let mut end = error_index.min(block.len());
+/// Byte offset of the first character of 1-based `line`, or `block.len()` when
+/// the document ends before it.
+fn line_start(block: &str, line: usize) -> usize {
+    match line {
+        0 => 0,
+        1 => 0,
+        _ => block
+            .match_indices('\n')
+            .nth(line - 2)
+            .map_or(block.len(), |(i, _)| i + 1),
+    }
+}
+
+/// Re-parse the lines before the error's own line and shorter line prefixes
+/// until one is a mapping, so a header that precedes a body-level YAML error
+/// still loads. Fields on or after the error's line are lost; earlier ones
+/// survive.
+///
+/// The cut is placed by the error's *line* number, never its index: libyaml
+/// counts characters before the error, so on a document with multi-byte text
+/// that number is not a byte offset into `block`, and slicing there drops
+/// good header lines (or lands inside a character).
+fn header_before_error(block: &str, error_line: usize) -> Option<FrontmatterFields> {
+    let mut end = line_start(block, error_line);
     loop {
-        // `is_char_boundary` keeps a multi-byte character from being split at
-        // the error index.
-        while end > 0 && !block.is_char_boundary(end) {
-            end -= 1;
-        }
-        // Drop the line that holds `end` entirely: cut back to its first byte.
-        end = block[..end].rfind('\n').map_or(0, |newline| newline + 1);
         if end == 0 {
             return None;
         }
@@ -1084,7 +1096,9 @@ fn header_before_error(block: &str, error_index: usize) -> Option<FrontmatterFie
         }
         // Not a mapping: drop one more line next round. The prefix ends with
         // the newline before the line just cut, so step past it first.
-        end -= 1;
+        end = block[..end - 1]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
     }
 }
 
@@ -1770,6 +1784,16 @@ mod tests {
                 .as_deref(),
             Some("éé")
         );
+        // libyaml counts characters, not bytes, before the error: here the
+        // index lands inside the name's own bytes, well before `rules:`. The
+        // header must survive by the error's *line*, not by that index.
+        let wide_name = "日本語スキル";
+        let fields = frontmatter_fields(&format!(
+            "name: {wide_name}\ndescription: good\nrules:\n  - a: b: c\n"
+        ))
+        .expect("header before a body error must survive a multi-byte name");
+        assert_eq!(fields.string("name").as_deref(), Some(wide_name));
+        assert_eq!(fields.string("description").as_deref(), Some("good"));
 
         // Through the loader: the same file is indexed, with its real text.
         // Only the spawner root is set, so the host's real libraries stay out.
