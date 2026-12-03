@@ -525,7 +525,10 @@ mod tests {
         // against the daemon process cwd (the historical bug).
         let err = resolve_dest(None, "sibling/clone")
             .expect_err("a relative dest with no bound cwd must fail closed");
-        assert!(err.contains("relative"), "the error names the problem: {err}");
+        assert!(
+            err.contains("relative"),
+            "the error names the problem: {err}"
+        );
         assert!(err.contains("no session cwd"), "{err}");
         assert!(
             err.contains("absolute"),
@@ -547,7 +550,10 @@ mod tests {
             )
             .await
             .expect_err("relative dest with no session cwd must fail closed");
-        assert!(err.contains("dest 'some/relative/dir' is relative"), "{err}");
+        assert!(
+            err.contains("dest 'some/relative/dir' is relative"),
+            "{err}"
+        );
         assert!(err.contains("no session cwd"), "{err}");
     }
 }

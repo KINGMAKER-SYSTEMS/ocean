@@ -356,6 +356,26 @@ pub struct ResolvedResource {
     pub uri: ResourceUri,
     /// Resolved text.
     pub content: String,
+    /// Exact original bytes when they differ from `content` (an artifact
+    /// recovered from durable state may hold bytes that are not valid UTF-8).
+    /// `None` means `content` is byte-identical to the stored resource.
+    pub bytes: Option<Vec<u8>>,
+}
+
+impl ResolvedResource {
+    /// Build a resolved resource whose text is its exact bytes.
+    pub fn text(uri: ResourceUri, content: String) -> Self {
+        Self {
+            uri,
+            content,
+            bytes: None,
+        }
+    }
+
+    /// The exact stored bytes of this resource.
+    pub fn exact_bytes(&self) -> &[u8] {
+        self.bytes.as_deref().unwrap_or(self.content.as_bytes())
+    }
 }
 
 /// Error returned by a [`ResourceResolver`] when a well-formed reference does
@@ -364,6 +384,8 @@ pub struct ResolvedResource {
 pub enum ResolveError {
     /// The id is well-formed but names nothing the authority holds.
     NotFound,
+    /// The resource existed but is past its retention horizon.
+    Expired,
     /// The resolver's backing store is unavailable for this session.
     Unavailable(String),
     /// The resolver failed for another reason; the string is model-facing.
@@ -374,6 +396,7 @@ impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ResolveError::NotFound => f.write_str("not found"),
+            ResolveError::Expired => f.write_str("expired"),
             ResolveError::Unavailable(reason) => write!(f, "unavailable: {reason}"),
             ResolveError::Other(reason) => f.write_str(reason),
         }
@@ -790,10 +813,7 @@ mod tests {
             ResourceAccess::READ_ONLY
         }
         fn resolve(&self, uri: &ResourceUri) -> Result<ResolvedResource, ResolveError> {
-            Ok(ResolvedResource {
-                uri: uri.clone(),
-                content: self.0.to_string(),
-            })
+            Ok(ResolvedResource::text(uri.clone(), self.0.to_string()))
         }
     }
 
