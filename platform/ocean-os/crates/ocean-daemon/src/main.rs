@@ -10,7 +10,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -329,6 +329,10 @@ struct AppState {
     /// observability deck survives a refresh (OCEAN-58). Convergence is still
     /// decided only by the per-council `QuorumEngine`; this only mirrors it.
     longhouse: LonghouseRegistryHandle,
+    /// Issue #313: the boot-resolved `OCEAN_LONGHOUSE_MODE` gate. Discovery
+    /// (`GET /`) and the router read one resolved value, so the document never
+    /// advertises a route this daemon did not mount.
+    longhouse_enabled: bool,
     /// Persistent Room lifecycle store (OCEAN-65 / OCEAN-107): durable room
     /// entities (roster + transcript + trigger policy), backed by
     /// `ocean_store::SqliteRoomStore` (OCEAN-86) so rooms and transcripts survive
@@ -746,9 +750,17 @@ fn parse_agent_replay_anchor(headers: &HeaderMap) -> (Option<String>, Option<Res
 /// browser write guard, CORS, Host allowlist, tracing.
 /// Host checks run before preflight responses; write refusals retain CORS headers.
 /// CORS and the write guard share the same browser-origin trust set.
-fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> {
+/// `longhouse_enabled` is the startup-resolved `OCEAN_LONGHOUSE_MODE` (issue
+/// #313): `false` leaves the whole `longhouse_routes()` group unmounted, so a
+/// daemon booted `disabled` serves neither the routes nor (via the capability
+/// registry) the `longhouse__*` tools.
+fn app_router(
+    origins: BrowserOrigins,
+    hosts: AllowedHosts,
+    longhouse_enabled: bool,
+) -> Router<AppState> {
     Router::new()
-        .route("/", get(root))
+        .route("/", get(root).layer(Extension(longhouse_enabled)))
         .route("/health", get(health))
         .route("/ready", get(ready))
         // OCEAN-303: Prometheus-text turn metrics (latency histogram + counters).
@@ -880,8 +892,9 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
         // Longhouse + council convene routes (incl. the `/v1/council/convene`
         // alias and the read-only `/v1/longhouse/prepare` prep step) live in one
         // reusable group so the router here and the HTTP route test below
-        // register exactly the same table (OCEAN-227, OCEAN-226).
-        .merge(longhouse_routes())
+        // register exactly the same table (OCEAN-227, OCEAN-226). Mounted only
+        // when the startup mode is not `disabled` (issue #313).
+        .merge(longhouse_routes(longhouse_enabled))
         .route("/v1/calls/demo", post(call_demo))
         .route("/v1/calls/place", post(call_place))
         .route("/v1/calls/webhook", post(call_webhook))
@@ -1024,12 +1037,18 @@ async fn main() -> anyhow::Result<()> {
     // serve off it). One observable board for both surfaces.
     let longhouse: LonghouseRegistryHandle =
         Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new()));
+    // Issue #313: `OCEAN_LONGHOUSE_MODE=disabled` is honoured, not just logged.
+    // The resolved startup mode decides ONCE whether the `longhouse__*` capability
+    // tools are registered and whether `/v1/longhouse/*` is mounted; both read
+    // this value so a disabled daemon can never expose one surface and hide the
+    // other, and neither re-reads the environment.
+    let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
         AgentRuntime::from_env()?
-            .with_extensions(Some(longhouse.clone()))
+            .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await,
     );
 
@@ -1227,6 +1246,7 @@ async fn main() -> anyhow::Result<()> {
         permissions: Arc::new(RwLock::new(HashMap::new())),
         steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
         longhouse,
+        longhouse_enabled,
         rooms,
         room_operator,
         room_attachments_root: Arc::new(room_attachments_root),
@@ -1349,7 +1369,7 @@ async fn main() -> anyhow::Result<()> {
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
     let github_service = github::GitHubService::new()?;
-    let app = app_router(BrowserOrigins::new(extra_origins), allowed_hosts);
+    let app = app_router(BrowserOrigins::new(extra_origins), allowed_hosts, longhouse_enabled);
 
     // Drain the registry of in-flight turn tasks AFTER axum finishes draining
     // open connections (OCEAN-184). `with_graceful_shutdown` only waits for live
@@ -1808,11 +1828,168 @@ fn banner_routes() -> &'static [&'static str] {
     ]
 }
 
-async fn root() -> Json<serde_json::Value> {
+/// Routes advertised here must be exactly what this daemon mounted. The
+/// Longhouse group is conditional (issue #313), so a daemon booted `disabled`
+/// lists every other route and none of those — the discovery document never
+/// names a path that would 404. Kept entries mirror [`banner_routes`] one for
+/// one; `router_contract_disabled_longhouse_unmounts_its_routes` pins the two
+/// lists together.
+fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
+    if longhouse_enabled {
+        banner_routes()
+    } else {
+        &[
+            "GET /",
+            "GET /health",
+            "GET /ready",
+            "GET /metrics",
+            "GET /v1/identity",
+            "POST /v1/agent/turns",
+            "POST /v1/agent/voice",
+            "GET /v1/agent/events",
+            "POST /v1/ocean-buddy/events",
+            "GET /v1/observatory/snapshot",
+            "GET /v1/observatory/events",
+            "GET /v1/observatory/replay",
+            "GET /v1/extensions/{id}/inspect",
+            "GET /v1/extensions/{id}/doctor",
+            "POST /v1/agent/canvas/fulfill",
+            "GET /v1/agent/canvas/fulfill",
+            "POST /v1/agent/sessions",
+            "GET /v1/agent/sessions",
+            "GET /v1/agent/sessions/{id}",
+            "GET /v1/agent/sessions/{id}/config",
+            "PATCH /v1/agent/sessions/{id}/config",
+            "GET /v1/agent/history/search",
+            "POST /v1/agent/sessions/{id}/messages",
+            "POST /v1/agent/sessions/{id}/steer",
+            "POST /v1/voice/realtime/client-secret",
+            "POST /v1/voice/stt",
+            "POST /v1/voice/tts",
+            "GET /v1/events",
+            "POST /v1/prompt",
+            "GET /v1/requests",
+            "POST /v1/requests",
+            "POST /v1/requests/{id}/cancel",
+            "GET /v1/permissions",
+            "POST /v1/permissions/{id}/decision",
+            "POST /v1/rooms/{room_id}/livekit-token",
+            "GET /v1/me",
+            "PUT /v1/me",
+            "GET /v1/rooms/connection",
+            "PUT /v1/rooms/connection",
+            "GET /v1/rooms/persistent",
+            "POST /v1/rooms/persistent",
+            "GET /v1/rooms/persistent/{key}",
+            "PATCH /v1/rooms/persistent/{key}",
+            "GET /v1/rooms/persistent/{key}/inspect",
+            "POST /v1/rooms/persistent/{key}/close",
+            "GET /v1/rooms/persistent/{key}/agents",
+            "POST /v1/rooms/persistent/{key}/agents",
+            "POST /v1/rooms/persistent/{key}/agents/bootstrap",
+            "GET /v1/rooms/persistent/{key}/agents/preview/{package_id}",
+            "GET /v1/rooms/persistent/{key}/agents/{agent_member_id}",
+            "POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize",
+            "POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/suspend",
+            "POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/resume",
+            "POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke",
+            "POST /v1/rooms/persistent/{key}/agents/{agent_member_id}/invoke",
+            "POST /v1/rooms/persistent/{key}/participants",
+            "DELETE /v1/rooms/persistent/{key}/participants/{participant_id}",
+            "POST /v1/rooms/persistent/{key}/participants/{participant_id}/retire",
+            "POST /v1/rooms/maintenance/run",
+            "POST /v1/rooms/persistent/{key}/attachments",
+            "GET /v1/rooms/persistent/{key}/attachments",
+            "GET /v1/rooms/persistent/{key}/attachments/{attachment_id}",
+            "DELETE /v1/rooms/persistent/{key}/attachments/{attachment_id}",
+            "GET /v1/rooms/persistent/{key}/resources",
+            "POST /v1/rooms/persistent/{key}/resources",
+            "GET /v1/rooms/persistent/{key}/resources/{resource_id}",
+            "DELETE /v1/rooms/persistent/{key}/resources/{resource_id}",
+            "POST /v1/rooms/persistent/{key}/resources/{resource_id}/suspend",
+            "POST /v1/rooms/persistent/{key}/resources/{resource_id}/resume",
+            "POST /v1/rooms/persistent/{key}/resources/{resource_id}/list",
+            "POST /v1/rooms/persistent/{key}/resources/{resource_id}/read",
+            "POST /v1/rooms/persistent/{key}/summarize",
+            "GET /v1/rooms/persistent/{key}/profile",
+            "PUT /v1/rooms/persistent/{key}/profile",
+            "POST /v1/rooms/persistent/{key}/messages",
+            "POST /v1/rooms/persistent/{key}/invites",
+            "POST /v1/rooms/persistent/invites/redeem",
+            "POST /v1/rooms/persistent/{key}/members/agents",
+            "GET /v1/rooms/persistent/{key}/transcript",
+            "GET /v1/rooms/persistent/{key}/board",
+            "POST /v1/rooms/persistent/{key}/artifacts",
+            "GET /v1/rooms/persistent/{key}/artifacts",
+            "GET /v1/rooms/persistent/{key}/artifacts/{artifact_id}",
+            "POST /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",
+            "GET /v1/rooms/persistent/{key}/snapshot",
+            "GET /v1/rooms/persistent/{key}/runs",
+            "POST /v1/rooms/persistent/{key}/runs/{run_id}/permission",
+            "GET /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
+            "PUT /v1/rooms/persistent/{key}/agents/{agent_id}/settings",
+            "GET /v1/rooms/persistent/{key}/search",
+            "GET /v1/rooms/inbox",
+            "GET /v1/rooms/persistent/{key}/prefs",
+            "PUT /v1/rooms/persistent/{key}/prefs",
+            "GET /v1/rooms/persistent/{key}/events",
+            "GET /v1/rooms/persistent/{key}/read-cursor",
+            "PATCH /v1/rooms/persistent/{key}/read-cursor",
+            "POST /v1/rooms/persistent/{key}/outbox/retry",
+            "GET /v1/sessions",
+            "GET /v1/sessions/{id}",
+            "POST /v1/sessions/{id}/compact",
+            "GET /v1/sessions/{id}/sync",
+            "GET /v1/agents",
+            "GET /v1/agents/{name}",
+            "GET /v1/auth/providers",
+            "POST /v1/auth/providers/{provider}/login",
+            "GET /v1/auth/providers/{provider}/login/{attempt_id}",
+            "DELETE /v1/auth/providers/{provider}/login/{attempt_id}",
+            "POST /v1/auth/providers/{provider}/logout",
+            "GET /v1/projects",
+            "POST /v1/projects",
+            "GET /v1/projects/{id}",
+            "PATCH /v1/projects/{id}",
+            "DELETE /v1/projects/{id}",
+            "GET /v1/repo/github/{project_id}/pulls",
+            "GET /v1/repo/github/{project_id}/pulls/{number}",
+            "GET /v1/repo/github/{project_id}/head-sha/{sha}/checks",
+            "GET /v1/repo/github/{project_id}/pulls/{number}/reviews",
+            "GET /v1/repo/github/{project_id}/commits",
+            "GET /v1/fs/dirs",
+            "GET /v1/fs/file",
+            "GET /v1/browser/screencast",
+            "POST /v1/browser/input",
+            "GET /v1/model",
+            "POST /v1/model",
+            "GET /v1/models",
+            "GET /v1/memory",
+            "GET /v1/lsp",
+            "POST /v1/debug/{operation}",
+            "GET /v1/settings/yolo",
+            "POST /v1/settings/yolo",
+            "GET /v1/settings/permissions",
+            "POST /v1/settings/permissions",
+            "POST /v1/component/event",
+            "POST /v1/calls/demo",
+            "POST /v1/calls/place",
+            "POST /v1/calls/webhook",
+        ]
+    }
+}
+
+async fn root(
+    State(state): State<AppState>,
+    Extension(longhouse_enabled): Extension<bool>,
+) -> Json<serde_json::Value> {
     Json(json!({
         "ok": true,
         "service": "ocean-daemon",
-        "routes": banner_routes(),
+        // Issue #313: say whether Longhouse is mounted, and list only the
+        // routes this daemon actually serves.
+        "longhouse": state.longhouse_enabled,
+        "routes": banner_routes_for(longhouse_enabled),
     }))
 }
 
@@ -3336,8 +3513,11 @@ fn room_routes() -> Router<AppState> {
         )
 }
 
-fn longhouse_routes() -> Router<AppState> {
-    Router::new()
+/// `enabled` is the startup-resolved `OCEAN_LONGHOUSE_MODE` (issue #313):
+/// `false` yields an empty router, so a daemon booted `disabled` serves none of
+/// these paths and they are no longer advertised by `GET /`.
+fn longhouse_routes(enabled: bool) -> Router<AppState> {
+    let routes = Router::new()
         .route("/v1/longhouse/demo", post(longhouse_demo))
         .route("/v1/longhouse/convene", post(longhouse_convene))
         // Canonical-doc alias — same handler, governance-facing name (OCEAN-227).
@@ -3375,7 +3555,12 @@ fn longhouse_routes() -> Router<AppState> {
         .route("/v1/longhouse/breach", post(longhouse_breach))
         // Workflow-brief endpoint (OCEAN-340): advisory + read-only + fail-open
         // shell that surfaces the OCEAN-338 loader's workflows[] over HTTP.
-        .route("/v1/workflows/prepare", post(workflows_prepare))
+        .route("/v1/workflows/prepare", post(workflows_prepare));
+    if enabled {
+        routes
+    } else {
+        Router::new()
+    }
 }
 
 // --- Skill-librarian API: /v1/skills/query + /v1/skills/fetch (OCEAN-281) -----
@@ -15602,6 +15787,7 @@ mod tests {
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
+            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -16005,7 +16191,7 @@ mod tests {
             .create_session(tmp.path().to_str().unwrap(), None)
             .unwrap();
         let uri = format!("/v1/agent/sessions/{}/config", sdk_sid(session_id));
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
 
         for refused in [
@@ -16091,7 +16277,7 @@ mod tests {
             .create_session(tmp.path().to_str().unwrap(), None)
             .unwrap();
         let uri = format!("/v1/agent/sessions/{}/config", sdk_sid(session_id));
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
 
         // Ground truth for the scenario: the bare id alone would be sent to the
@@ -16951,7 +17137,7 @@ mod tests {
         let turn = RequestId::new_v4();
         let other = SessionId::new_v4();
         let other_turn = RequestId::new_v4();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         let steer = |session, body: Value| {
             let app = app.clone();
@@ -18245,6 +18431,7 @@ mod tests {
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
+            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -18326,7 +18513,7 @@ mod tests {
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         let bucket = tmp.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&bucket).unwrap();
@@ -18415,7 +18602,7 @@ mod tests {
         let mut control = status(request_id, RequestState::Running);
         control.status.session_id = Some(core_sid(id));
         state.requests.write().await.insert(request_id, control);
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
 
         for suffix in ["", "?workspace=/fixture/project"] {
@@ -18494,7 +18681,7 @@ mod tests {
             .unwrap();
         let sdk_session_id = sdk_sid(session_id);
         let uri = format!("/v1/agent/sessions/{sdk_session_id}/config");
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
 
         let (status, raw) =
@@ -18609,7 +18796,7 @@ mod tests {
         assert_eq!(detail.model, "gpt-6.1-sol");
         assert_eq!(detail.provider, "openai");
         assert_eq!(detail.config_revision, 1);
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         let uri = format!("/v1/agent/sessions/{}/config", created.session_id);
         let (status, raw) = session_config_http_request(
@@ -18658,7 +18845,7 @@ mod tests {
             .unwrap();
         let sdk_session_id = sdk_sid(session_id);
         let uri = format!("/v1/agent/sessions/{sdk_session_id}/config");
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
 
         let (status, raw) =
@@ -18698,7 +18885,7 @@ mod tests {
             .create_session(tmp.path().to_str().unwrap(), None)
             .unwrap();
         let uri = format!("/v1/agent/sessions/{}/config", sdk_sid(session_id));
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         let known = ocean_agent::known_models()
             .into_iter()
@@ -18754,7 +18941,7 @@ mod tests {
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
         let known = ocean_agent::known_models()
             .into_iter()
             .next()
@@ -18924,6 +19111,7 @@ mod tests {
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
+            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -19750,7 +19938,7 @@ mod tests {
 
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
-        let app = longhouse_routes().with_state(fake_convene_state(&tmp));
+        let app = longhouse_routes(true).with_state(fake_convene_state(&tmp));
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v1/longhouse/convene")
@@ -19795,7 +19983,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // Fake provider so the background `convene` task never touches a live LLM.
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         // Helper: POST a convene body to `path`, returning (status, json).
         async fn post_convene(app: Router, path: &str) -> (StatusCode, serde_json::Value) {
@@ -19974,7 +20162,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let (_replay, mut rx) = state.agent_events.subscribe_with_replay(None);
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         let request = axum::http::Request::builder()
             .method(axum::http::Method::POST)
@@ -20188,7 +20376,7 @@ mod tests {
         let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         let (status, allow, body) = longhouse_topic_projection_request(
             app.clone(),
@@ -20506,7 +20694,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
         let (_replay, mut rx) = state.agent_events.subscribe_with_replay(None);
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         let (status, _, body) = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -21101,7 +21289,8 @@ mod tests {
             "// Persistent rooms (OCEAN-107):",
         );
         assert_eq!(startup.matches("LonghouseRegistry::new()").count(), 1);
-        assert!(startup.contains(".with_extensions(Some(longhouse.clone()))"));
+        assert!(startup.contains(".with_extensions(longhouse_enabled.then(|| longhouse.clone()))"));
+        assert!(startup.contains("let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;"));
         let state_start = production_main.find("let state = AppState {").unwrap();
         let state_assembly = &production_main[state_start..state_start + 2_000];
         assert!(state_assembly.contains("\n        longhouse,"));
@@ -21191,6 +21380,7 @@ mod tests {
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
+            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -21318,7 +21508,7 @@ mod tests {
     async fn longhouse_governance_control_http_methods_and_parse_precedence_are_exact() {
         let dir = tempfile::tempdir().unwrap();
         let state = escrow_state_with_titles_db(dir.path());
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         for (path, request_type, elements, first_field) in [
             (
@@ -21605,7 +21795,7 @@ mod tests {
 
         let (initial_replay, mut token_event_rx) = state.agent_events.subscribe_with_replay(None);
         assert!(initial_replay.is_empty());
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
         let forged_body = json!({
             "ok": false,
             "error": "claim refused: title not proven, or it has been revoked/released",
@@ -21833,7 +22023,7 @@ mod tests {
             )
             .unwrap();
         });
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         // No request in this test carries an auth, observer, principal, or
         // permission-decision credential.
@@ -22173,7 +22363,7 @@ mod tests {
             let state = escrow_state_with_titles_db(dir.path());
             (breach_title, _) = grant_control_title(&state, breach_topic, agent, Some(decision));
             (recall_title, _) = grant_control_title(&state, recall_topic, agent, Some(decision));
-            let app = longhouse_routes().with_state(state.clone());
+            let app = longhouse_routes(true).with_state(state.clone());
             for expected in 1..=2 {
                 let (status, body) = post_json(
                     app.clone(),
@@ -22202,7 +22392,7 @@ mod tests {
         }
 
         let state = escrow_state_with_titles_db(dir.path());
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
         let (breach_status, breach_body) = post_json(
             app.clone(),
             "/v1/longhouse/breach",
@@ -22270,7 +22460,7 @@ mod tests {
                 deadline_ms: 99,
             });
         let (_replay, mut rx) = state.agent_events.subscribe_with_replay(None);
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         for (request, expected) in [
             (
@@ -22457,7 +22647,7 @@ mod tests {
         .join()
         .is_err());
 
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
         let (status, body) = post_json(
             app,
             "/v1/longhouse/claim",
@@ -22807,7 +22997,8 @@ mod tests {
             "// Persistent rooms (OCEAN-107):",
         );
         assert_eq!(startup.matches("LonghouseRegistry::new()").count(), 1);
-        assert!(startup.contains(".with_extensions(Some(longhouse.clone()))"));
+        assert!(startup.contains(".with_extensions(longhouse_enabled.then(|| longhouse.clone()))"));
+        assert!(startup.contains("let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;"));
         let state_start = production_main.find("let state = AppState {").unwrap();
         let state_assembly = &production_main[state_start..state_start + 2_000];
         assert!(state_assembly.contains("\n        longhouse,"));
@@ -22911,7 +23102,7 @@ mod tests {
     async fn recall_route_rejects_bad_or_unknown_coordinates_without_opening_tally() {
         let dir = tempfile::tempdir().unwrap();
         let state = escrow_state_with_titles_db(dir.path());
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         let (bad_status, bad_body) = post_json(
             app.clone(),
@@ -22974,7 +23165,7 @@ mod tests {
                 .0
                 .title_id
         });
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         let recall_body = |voter_id: Uuid, threshold: usize| {
             json!({
@@ -23065,7 +23256,7 @@ mod tests {
         let (title_id, token) = token;
 
         // "Turn 2": a fresh request through the real route table. No engine exists.
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
         let (status, body) = post_json(
             app,
             "/v1/longhouse/claim",
@@ -23103,7 +23294,7 @@ mod tests {
             reg.bind_decision(p.title_id, decision).unwrap();
             p.title_id
         });
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
         let (status, body) = post_json(
             app,
             "/v1/longhouse/claim",
@@ -23158,7 +23349,7 @@ mod tests {
             "the daemon's Revoker (with its key) revokes"
         );
 
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
         let (status, body) = post_json(
             app,
             "/v1/longhouse/claim",
@@ -23190,7 +23381,7 @@ mod tests {
             reg.bind_decision(p.title_id, bound).unwrap();
             (p.title_id, secret.token().to_string())
         });
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
         let (status, body) = post_json(
             app,
             "/v1/longhouse/claim",
@@ -23244,7 +23435,7 @@ mod tests {
 
         // Later turn — claim the title through the real route. The token from
         // the convene response is the only valid credential; a forger has none.
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
         let (status, body) = post_json(
             app,
             "/v1/longhouse/claim",
@@ -23271,7 +23462,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
 
         for request in [
             json!({ "question": "ship it?" }),
@@ -23315,7 +23506,7 @@ mod tests {
             });
         }
 
-        let app = longhouse_routes().with_state(state.clone());
+        let app = longhouse_routes(true).with_state(state.clone());
         let (status, body) = post_json(
             app.clone(),
             "/v1/longhouse/board",
@@ -23400,7 +23591,7 @@ mod tests {
             (p.title_id, secret.token().to_string())
         });
 
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         // The admitted route request makes the daemon execute with its own key.
         let (rev_status, rev_body) = post_json(
@@ -25048,7 +25239,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
         let tmp = tempfile::tempdir().expect("tempdir");
-        let app = longhouse_routes().with_state(fake_convene_state(&tmp));
+        let app = longhouse_routes(true).with_state(fake_convene_state(&tmp));
         let routes = [
             "/v1/longhouse/prepare",
             "/v1/longhouse/inspect",
@@ -25228,7 +25419,7 @@ mod tests {
         )
         .expect("workflow");
 
-        let app = longhouse_routes().with_state(fake_convene_state(&tmp));
+        let app = longhouse_routes(true).with_state(fake_convene_state(&tmp));
         let request = json!({
             "prompt": "adapternonce alpha then adapternonce workflow qzxvnoncontribsecret",
             "session_id": "SESSION_SECRET_SENTINEL",
@@ -25762,7 +25953,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         async fn post_json(
             app: Router,
@@ -25971,7 +26162,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
@@ -26022,7 +26213,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
@@ -26089,7 +26280,7 @@ mod tests {
         .unwrap();
 
         let state = fake_convene_state(&tmp);
-        let app = longhouse_routes().with_state(state);
+        let app = longhouse_routes(true).with_state(state);
 
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
@@ -26561,6 +26752,10 @@ mod tests {
     fn longhouse_prepare_enabled_defaults_on_and_opts_out_explicitly() {
         let _guard = longhouse_prepare_env_guard();
         let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
+        let prior_mode = env::var("OCEAN_LONGHOUSE_MODE").ok();
+        // Issue #313: the mode is folded into this gate; pin it to a neutral
+        // value so this test still measures only the OCEAN_LONGHOUSE_PREPARE axis.
+        env::remove_var("OCEAN_LONGHOUSE_MODE");
 
         // OCEAN-283: unset → ON. The consult-before-acting loop now ships on by
         // default; consulting the hive is the new default posture.
@@ -26601,6 +26796,110 @@ mod tests {
         match prior {
             Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
             None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
+        }
+        match prior_mode {
+            Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
+            None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
+        }
+    }
+
+    /// Issue #313: `OCEAN_LONGHOUSE_MODE=disabled` turns the pre-turn consult off
+    /// — by canonical spelling and by the aliases `LonghouseMode::parse` accepts —
+    /// so a daemon booted disabled never injects a Longhouse brief. The mode never
+    /// turns the consult *on* against an explicit `OCEAN_LONGHOUSE_PREPARE=0`, and
+    /// the embedded default leaves the consult's own default-on posture intact.
+    #[test]
+    fn longhouse_mode_disabled_turns_the_pre_turn_consult_off() {
+        let _guard = longhouse_prepare_env_guard();
+        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
+        let prior_mode = env::var("OCEAN_LONGHOUSE_MODE").ok();
+
+        for disabled in ["disabled", " DISABLED ", "off", "false", "0"] {
+            env::set_var("OCEAN_LONGHOUSE_MODE", disabled);
+            env::remove_var("OCEAN_LONGHOUSE_PREPARE");
+            assert!(
+                !longhouse_prepare_enabled(),
+                "OCEAN_LONGHOUSE_MODE={disabled:?} must disable the consult"
+            );
+            // ... even when the consult switch itself is explicitly ON.
+            env::set_var("OCEAN_LONGHOUSE_PREPARE", "1");
+            assert!(
+                !longhouse_prepare_enabled(),
+                "OCEAN_LONGHOUSE_MODE={disabled:?} must win over PREPARE=1"
+            );
+        }
+
+        // `embedded` (the default) does not override the consult switch.
+        env::set_var("OCEAN_LONGHOUSE_MODE", "embedded");
+        env::remove_var("OCEAN_LONGHOUSE_PREPARE");
+        assert!(
+            longhouse_prepare_enabled(),
+            "embedded must keep the consult's default-on posture"
+        );
+        env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        assert!(
+            !longhouse_prepare_enabled(),
+            "embedded must honour an explicit PREPARE=0"
+        );
+
+        match prior {
+            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
+            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
+        }
+        match prior_mode {
+            Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
+            None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
+        }
+    }
+
+    /// Issue #313, end to end at the injection seam: with the daemon disabled a
+    /// turn whose prompt exactly matches a planted skill still injects nothing.
+    #[tokio::test]
+    async fn longhouse_mode_disabled_injects_no_brief_into_the_turn() {
+        let _guard = longhouse_prepare_env_guard_async().await;
+        let prior = env::var("OCEAN_LONGHOUSE_PREPARE").ok();
+        let prior_mode = env::var("OCEAN_LONGHOUSE_MODE").ok();
+        env::remove_var("OCEAN_LONGHOUSE_PREPARE");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path();
+        plant_repo_skill(
+            cwd,
+            "zorptastic",
+            "Zorptastic Widget",
+            "Use when building a zorptastic widget for the flux capacitor",
+        );
+
+        env::set_var("OCEAN_LONGHOUSE_MODE", "disabled");
+        let disabled = longhouse_prep_for_turn(
+            "help me build a zorptastic widget".to_string(),
+            cwd.to_string_lossy().into_owned(),
+        )
+        .await;
+        assert!(
+            disabled.is_none(),
+            "a disabled daemon must inject no brief, got {disabled:?}"
+        );
+
+        // Control: the same turn with the mode lifted DOES consult, proving the
+        // None above is the mode and not an empty library or a mis-planted skill.
+        env::set_var("OCEAN_LONGHOUSE_MODE", "embedded");
+        let enabled = longhouse_prep_for_turn(
+            "help me build a zorptastic widget".to_string(),
+            cwd.to_string_lossy().into_owned(),
+        )
+        .await;
+        assert!(
+            enabled.is_some_and(|prep| prep.skills.iter().any(|s| s.name == "Zorptastic Widget")),
+            "control: embedded mode must still consult, got {enabled:?}"
+        );
+
+        match prior {
+            Some(v) => env::set_var("OCEAN_LONGHOUSE_PREPARE", v),
+            None => env::remove_var("OCEAN_LONGHOUSE_PREPARE"),
+        }
+        match prior_mode {
+            Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
+            None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
         }
     }
 
@@ -27971,7 +28270,7 @@ mod tests {
             .await
             .unwrap();
 
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
         let found = app
             .clone()
             .oneshot(
@@ -28305,9 +28604,10 @@ mod tests {
         let merge_targets: std::collections::BTreeSet<&str> = app_router_source
             .lines()
             .filter_map(|line| {
-                line.trim()
-                    .strip_prefix(".merge(")
-                    .and_then(|target| target.strip_suffix(')'))
+                let target = line.trim().strip_prefix(".merge(")?.strip_suffix(')')?;
+                // Issue #313: the Longhouse group is gated on the startup mode,
+                // so its merge carries an argument; the group name is the target.
+                Some(target.strip_prefix("longhouse_routes(").map_or(target, |_| "longhouse_routes()"))
             })
             .collect();
         assert_eq!(
@@ -28718,6 +29018,120 @@ mod tests {
         StatusCode::NO_CONTENT
     }
 
+    /// Issue #313: `OCEAN_LONGHOUSE_MODE=disabled` unmounts Longhouse. Through
+    /// the production router built with `longhouse_enabled = false`, every
+    /// Longhouse/council/skills/workflows route falls through to the default 404
+    /// while every other route still matches; `GET /` then advertises exactly the
+    /// routes that are mounted and says Longhouse is off. The enabled build keeps
+    /// serving the full banner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_contract_disabled_longhouse_unmounts_its_routes() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        let longhouse_path = |path: &str| {
+            path.starts_with("/v1/longhouse/")
+                || path == "/v1/council/convene"
+                || path.starts_with("/v1/skills/")
+                || path == "/v1/subagents/spec"
+                || path == "/v1/workflows/prepare"
+        };
+
+        // The sentinel short-circuits every MATCHED route before its handler runs,
+        // so a mounted path answers 204 and an unmounted one reaches Axum's
+        // default 404: the status alone tells mounted from unmounted, with no
+        // handler, provider or store touched.
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .route_layer(axum::middleware::from_fn(route_probe_sentinel))
+            .with_state(state.clone());
+
+        let mut removed = Vec::new();
+        let mut kept = Vec::new();
+        for route in banner_routes() {
+            let (method, path) = route.split_once(' ').expect("well-formed banner route");
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::from_bytes(method.as_bytes()).unwrap())
+                        .uri(materialize_route_path(path))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mounted = response.status() == StatusCode::NO_CONTENT;
+            assert_eq!(
+                mounted,
+                !longhouse_path(path),
+                "disabled daemon: {route} mounted={mounted}"
+            );
+            if mounted {
+                kept.push(*route);
+            } else {
+                removed.push(*route);
+            }
+        }
+        assert_eq!(
+            removed.len() + kept.len(),
+            banner_routes().len(),
+            "every banner route must be probed"
+        );
+        assert!(
+            removed.contains(&"POST /v1/longhouse/convene")
+                && removed.contains(&"POST /v1/council/convene")
+                && removed.contains(&"GET /v1/longhouse/topics")
+                && removed.contains(&"POST /v1/skills/query")
+                && removed.contains(&"POST /v1/workflows/prepare"),
+            "the whole Longhouse group must be unmounted, got {removed:?}"
+        );
+        assert!(
+            kept.contains(&"GET /health")
+                && kept.contains(&"POST /v1/prompt")
+                && kept.contains(&"GET /v1/rooms/persistent"),
+            "non-Longhouse routes must stay mounted, got {kept:?}"
+        );
+
+        async fn discover(state: AppState, longhouse_enabled: bool) -> serde_json::Value {
+            let response = app_router(
+                BrowserOrigins::default(),
+                AllowedHosts::default(),
+                longhouse_enabled,
+            )
+            .with_state(state)
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        // `GET /` advertises exactly what is mounted: the kept routes and no
+        // Longhouse path while disabled; the full banner again once enabled.
+        let disabled = discover(state.clone(), false).await;
+        assert_eq!(disabled["ok"], json!(true));
+        assert_eq!(disabled["longhouse"], json!(false));
+        let advertised: std::collections::BTreeSet<String> = disabled["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| route.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            advertised,
+            kept.iter().map(|route| (*route).to_string()).collect(),
+            "disabled discovery must list exactly the mounted routes"
+        );
+        let enabled = discover(state, true).await;
+        assert_eq!(enabled["longhouse"], json!(true));
+        assert_eq!(enabled["routes"], json!(banner_routes()));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn router_contract_live_methods_fallback_and_cors_match_snapshot() {
         use axum::{body::Body, http::Request};
@@ -28725,7 +29139,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let state = route_contract_state(&tmp).await;
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .route_layer(axum::middleware::from_fn(route_probe_sentinel))
             .fallback(|| async { (StatusCode::IM_A_TEAPOT, "route-contract fallback") })
             .with_state(state.clone());
@@ -28748,7 +29162,7 @@ mod tests {
         }
 
         let production =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
         let discovery = production
             .clone()
             .oneshot(Request::get("/").body(Body::empty()).unwrap())
@@ -28872,7 +29286,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(route_contract_state(&tmp).await);
 
         let mut served: Vec<(&str, &str)> = Vec::new();
@@ -28995,7 +29409,7 @@ mod tests {
             "the probe must run against a configured operator key so a missing header \
              is the 503 refusal rather than operator_identity_unavailable"
         );
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
 
         let table = contract_room_route_table_with_auth();
         assert_eq!(
@@ -29096,7 +29510,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(route_contract_state(&tmp).await);
         let trusted_origin = "http://localhost:8080";
 
@@ -29205,7 +29619,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(route_contract_state(&tmp).await);
 
         let detail = app
@@ -30623,7 +31037,7 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
             .with_state(state.clone());
         (state, app, key)
     }

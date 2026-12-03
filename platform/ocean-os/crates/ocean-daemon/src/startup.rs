@@ -73,6 +73,7 @@ pub fn validate_startup_config() -> anyhow::Result<StartupConfig> {
 
     let bind = resolve_bind(&mut errors);
     let longhouse_mode = validate_longhouse(&mut errors);
+    validate_longhouse_prepare(&mut errors);
     validate_allowed_hosts(&mut errors);
     validate_livekit_url(&mut errors);
     validate_caller_number(&mut errors);
@@ -262,11 +263,13 @@ fn validate_u64_envs(errors: &mut Vec<ConfigError>) {
 /// Returns the mode the daemon will run in, so `main` and the readiness summary
 /// consume one resolved value instead of each re-reading the variable.
 fn validate_longhouse(errors: &mut Vec<ConfigError>) -> LonghouseMode {
+    let mut resolved = LonghouseMode::default();
     if let Some(mode) = opt("OCEAN_LONGHOUSE_MODE") {
         match LonghouseMode::parse(&mode) {
             Some(mode @ (LonghouseMode::Disabled | LonghouseMode::Embedded)) => {
                 // The URL check below still applies: a set-but-garbage URL is a
                 // typo worth naming even when the mode ignores it.
+                resolved = mode;
             }
             Some(_) => errors.push(ConfigError {
                 var: "OCEAN_LONGHOUSE_MODE",
@@ -292,10 +295,28 @@ fn validate_longhouse(errors: &mut Vec<ConfigError>) -> LonghouseMode {
         }
     }
 
-    opt("OCEAN_LONGHOUSE_MODE")
-        .and_then(|raw| LonghouseMode::parse(&raw))
-        .filter(|mode| matches!(mode, LonghouseMode::Disabled | LonghouseMode::Embedded))
-        .unwrap_or_default()
+    resolved
+}
+
+/// `OCEAN_LONGHOUSE_PREPARE`, when set, is the pre-turn consult switch. Any
+/// value is accepted by the turn path (only an explicit off spelling disables
+/// it), so an operator who typos `OCEAN_LONGHOUSE_PREPARE=nope` gets a
+/// default-ON consult and no hint. Fail fast on anything but a recognised
+/// on/off spelling — the same posture `OCEAN_BIND` and the mode get.
+fn validate_longhouse_prepare(errors: &mut Vec<ConfigError>) {
+    const OFF: &[&str] = &["0", "false", "no", "off"];
+    const ON: &[&str] = &["1", "true", "yes", "on"];
+    if let Some(raw) = opt("OCEAN_LONGHOUSE_PREPARE") {
+        // Same normalisation as the turn gate: trimmed, case-insensitive.
+        let value = raw.trim().to_ascii_lowercase();
+        if !OFF.contains(&value.as_str()) && !ON.contains(&value.as_str()) {
+            errors.push(ConfigError {
+                var: "OCEAN_LONGHOUSE_PREPARE",
+                value: raw,
+                reason: "must be an on/off switch (1|true|yes|on|0|false|no|off)".to_string(),
+            });
+        }
+    }
 }
 
 /// `OCEAN_ASSISTANTS_DIR`, when set, points at the editable per-surface profile
@@ -414,7 +435,19 @@ fn warn_partial_features() {
 /// optional features are live vs unconfigured. Read-only over the environment;
 /// logs at INFO. Mirrors the exact entitlement each feature actually checks at
 /// runtime so the summary can't lie.
-fn log_readiness_summary() {
+///
+/// `longhouse_mode` is the one value [`validate_longhouse`] resolved for this
+/// boot (issue #313) — the same value `main` runs the daemon in — rather than a
+/// second read of the variable that could name a mode that is not in effect.
+/// Pure over its inputs: the summary text is a free function so a test can pin
+/// what each boot mode logs without capturing the process environment a second
+/// time.
+fn log_readiness_summary(longhouse_mode: LonghouseMode) {
+    // Longhouse mode: the validated, resolved value — the same one `main` runs
+    // the daemon in (issue #313). `local` / `remote` were refused above and
+    // never reach here.
+    let longhouse = longhouse_readiness_label(longhouse_mode, is_set("OCEAN_LONGHOUSE_MODE"));
+
     // Telephony (outbound dialing): full SIP set required.
     let telephony_ready = is_set("LIVEKIT_URL")
         && is_set("LIVEKIT_API_KEY")
@@ -443,21 +476,42 @@ fn log_readiness_summary() {
     // so the daemon needn't take a new dependency just to print a boot summary.
     let providers = configured_providers();
 
-    // Longhouse mode (validated above; default `embedded` when unset).
-    let longhouse_mode = opt("OCEAN_LONGHOUSE_MODE")
-        .and_then(|m| LonghouseMode::parse(&m).map(|_| m))
-        .unwrap_or_else(|| "embedded (default)".to_string());
-
     tracing::info!(
-        telephony = if telephony_ready { "ready" } else { "unconfigured" },
-        livekit_voice = if livekit_tokens_ready { "ready" } else { "unconfigured" },
+        telephony = if telephony_ready {
+            "ready"
+        } else {
+            "unconfigured"
+        },
+        livekit_voice = if livekit_tokens_ready {
+            "ready"
+        } else {
+            "unconfigured"
+        },
         stt,
         tts,
-        providers = if providers.is_empty() { "<none with creds>".to_string() } else { providers.join(",") },
-        longhouse = %longhouse_mode,
+        providers = if providers.is_empty() {
+            "<none with creds>".to_string()
+        } else {
+            providers.join(",")
+        },
+        longhouse,
         live_audio_loop = cfg!(feature = "livekit-tap"),
         "startup config validated; optional-feature readiness summary"
     );
+}
+
+/// The `longhouse=` field of the readiness summary for a boot mode. Pure, so
+/// the boot summary can be pinned without re-reading the environment. The
+/// default is labelled as such only when the operator did not set the variable;
+/// `local` / `remote` are exhaustive arms that startup refuses before this runs
+/// and must never be reported as live (issue #313).
+fn longhouse_readiness_label(mode: LonghouseMode, mode_env_set: bool) -> &'static str {
+    match (mode, mode_env_set) {
+        (LonghouseMode::Disabled, _) => "disabled",
+        (LonghouseMode::Embedded, true) => "embedded",
+        (LonghouseMode::Embedded, false) => "embedded (default)",
+        (LonghouseMode::Local, _) | (LonghouseMode::Remote, _) => "unsupported",
+    }
 }
 
 /// Which LLM providers have a credential present in the environment. Static
@@ -610,6 +664,7 @@ mod tests {
         "OCEAN_LONGHOUSE_TIMEOUT_MS",
         "OCEAN_SHUTDOWN_GRACE_SECS",
         "OCEAN_LONGHOUSE_MODE",
+        "OCEAN_LONGHOUSE_PREPARE",
         "OCEAN_LONGHOUSE_URL",
         "OCEAN_ASSISTANTS_DIR",
         "DEEPGRAM_API_KEY",
@@ -801,13 +856,102 @@ mod tests {
         clear_all();
     }
 
+    /// Issue #313: `local` / `remote` parse, but nothing in the daemon contacts
+    /// `OCEAN_LONGHOUSE_URL`, so booting would log a mode that has no effect.
+    /// They are refused at startup exactly like a typo.
     #[test]
-    fn valid_longhouse_mode_is_ok() {
+    fn unsupported_longhouse_modes_are_fatal() {
         let _g = crate::tests::process_env_guard();
         let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
         clear_all();
-        env::set_var("OCEAN_LONGHOUSE_MODE", "local");
-        assert!(validate_startup_config().is_ok());
+        for mode in ["local", "remote", " LOCAL "] {
+            env::set_var("OCEAN_LONGHOUSE_MODE", mode);
+            let err = validate_startup_config().unwrap_err().to_string();
+            assert!(err.contains("OCEAN_LONGHOUSE_MODE"), "got: {err}");
+            assert!(err.contains("not supported"), "got: {err}");
+        }
+        clear_all();
+    }
+
+    /// Issue #313: the honoured modes resolve to the exact value `main` acts
+    /// on, by canonical spelling AND by the aliases `LonghouseMode::parse`
+    /// accepts — one resolution path for boot, the summary and the router.
+    #[test]
+    fn honoured_longhouse_modes_resolve_for_main() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        for (raw, expected) in [
+            ("disabled", LonghouseMode::Disabled),
+            (" off ", LonghouseMode::Disabled),
+            ("embedded", LonghouseMode::Embedded),
+            (" in-process ", LonghouseMode::Embedded),
+        ] {
+            env::set_var("OCEAN_LONGHOUSE_MODE", raw);
+            let config = validate_startup_config()
+                .unwrap_or_else(|err| panic!("OCEAN_LONGHOUSE_MODE={raw:?} must boot: {err}"));
+            assert_eq!(
+                config.longhouse_mode, expected,
+                "OCEAN_LONGHOUSE_MODE={raw:?}"
+            );
+        }
+        // Unset, empty and whitespace-only all keep the documented default.
+        for unset in [None, Some(""), Some("  ")] {
+            match unset {
+                Some(v) => env::set_var("OCEAN_LONGHOUSE_MODE", v),
+                None => env::remove_var("OCEAN_LONGHOUSE_MODE"),
+            }
+            let config = validate_startup_config().expect("default mode boots");
+            assert_eq!(config.longhouse_mode, LonghouseMode::Embedded);
+        }
+        clear_all();
+    }
+
+    /// The boot summary reports the mode that is actually in effect: never an
+    /// unimplemented `local`/`remote`, and the default is labelled only when the
+    /// operator left the variable unset.
+    #[test]
+    fn readiness_summary_labels_the_resolved_longhouse_mode() {
+        assert_eq!(
+            longhouse_readiness_label(LonghouseMode::Disabled, true),
+            "disabled"
+        );
+        assert_eq!(
+            longhouse_readiness_label(LonghouseMode::Embedded, true),
+            "embedded"
+        );
+        assert_eq!(
+            longhouse_readiness_label(LonghouseMode::Embedded, false),
+            "embedded (default)"
+        );
+        for unimplemented in [LonghouseMode::Local, LonghouseMode::Remote] {
+            assert_eq!(
+                longhouse_readiness_label(unimplemented, true),
+                "unsupported"
+            );
+        }
+    }
+
+    /// The consult switch accepts the same spellings the turn gate does, and
+    /// refuses a typo instead of silently running a default-on consult.
+    #[test]
+    fn longhouse_prepare_switch_validates_its_spellings() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        for on in ["1", "true", "yes", "on", "TRUE"] {
+            env::set_var("OCEAN_LONGHOUSE_PREPARE", on);
+            validate_startup_config()
+                .unwrap_or_else(|err| panic!("OCEAN_LONGHOUSE_PREPARE={on:?} must boot: {err}"));
+        }
+        for off in ["0", "false", "no", "off"] {
+            env::set_var("OCEAN_LONGHOUSE_PREPARE", off);
+            validate_startup_config()
+                .unwrap_or_else(|err| panic!("OCEAN_LONGHOUSE_PREPARE={off:?} must boot: {err}"));
+        }
+        env::set_var("OCEAN_LONGHOUSE_PREPARE", "nope");
+        let err = validate_startup_config().unwrap_err().to_string();
+        assert!(err.contains("OCEAN_LONGHOUSE_PREPARE"), "got: {err}");
         clear_all();
     }
 

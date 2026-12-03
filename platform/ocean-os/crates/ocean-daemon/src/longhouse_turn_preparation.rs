@@ -3,10 +3,13 @@
 //! This private leaf owns only the fresh opt-out gate, deterministic rendering
 //! and application, and cached read-only preparation under the existing blocking
 //! deadline. HTTP adapters, caller orchestration, permissions, runtime authority,
-//! events, persistence, governance, calls, and librarian fetch remain outside.
+//! events, persistence, governance, calls, and librarian fetch remain outside. The boot-resolved `OCEAN_LONGHOUSE_MODE`
+//! (issue #313) is folded into the same gate, so `disabled` turns the consult off.
 
 use std::env;
 use std::sync::Arc;
+
+use ocean_longhouse::LonghouseMode;
 
 /// Single-flight permit for the pre-turn consult (TASK-21).
 ///
@@ -57,7 +60,21 @@ fn prep_permit() -> &'static Arc<tokio::sync::Semaphore> {
 ///
 /// Read fresh per turn (not cached), like the YOLO env resolver, so an operator can
 /// flip it by restarting with a different env and tests can scope it.
+///
+/// `OCEAN_LONGHOUSE_MODE=disabled` (issue #313) also turns the consult off: the
+/// daemon never contacts Longhouse in that mode, so it must not consult it before
+/// a turn either. Any other mode leaves this gate exactly as it was — the mode
+/// never turns the consult *on* against an explicit `OCEAN_LONGHOUSE_PREPARE=0`.
+/// Unrecognised mode spellings are ignored here (startup validation already
+/// refused them) and `local`/`remote` never reach a running daemon.
 pub(super) fn longhouse_prepare_enabled() -> bool {
+    // Startup refuses `local` / `remote` and unknown values, so only `disabled`
+    // can be read here; anything else leaves the consult to its own switch.
+    if env::var("OCEAN_LONGHOUSE_MODE")
+        .is_ok_and(|mode| LonghouseMode::parse(mode) == Some(LonghouseMode::Disabled))
+    {
+        return false;
+    }
     match env::var("OCEAN_LONGHOUSE_PREPARE") {
         // Explicit opt-OUT only. Everything else (including unset, handled by the
         // Err arm, and any unrecognized value) leaves the default-on consult ON.
@@ -99,7 +116,9 @@ pub(super) fn longhouse_prepare_enabled() -> bool {
 //
 // The opt-OUT: `OCEAN_LONGHOUSE_PREPARE=0|false|no|off` makes
 // `longhouse_prepare_enabled()` false, so none of this runs and the prompt is
-// byte-for-byte unchanged — the exact pre-OCEAN-283 behavior, on demand.
+// byte-for-byte unchanged — the exact pre-OCEAN-283 behavior, on demand. `OCEAN_LONGHOUSE_MODE=disabled` is the
+// whole-feature switch (issue #313): it unmounts the `/v1/longhouse/*` routes and
+// the `longhouse__*` tools as well, and makes the same gate false here.
 
 /// Render a [`ocean_longhouse::TurnPrep`] into a compact, model-facing context
 /// block — or `None` when there is nothing to inject (the fail-open / no-op case).
