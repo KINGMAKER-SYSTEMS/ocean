@@ -36,8 +36,9 @@ pub fn file_mutated(path: &Path) -> ToolSideEffect {
 /// tool produced, in tool completion order, and `drain` once after the batch's
 /// results are in the transcript — the "next yield" point where deferred work
 /// may run. Nothing in the runtime inspects the paths; the consumer (deferred
-/// LSP diagnostics) owns that. Implementations must not block: `drain` runs on
-/// the loop's critical path.
+/// LSP diagnostics) owns that. `drain` runs on the loop's critical path, so an
+/// implementation must bound its own waits.
+#[async_trait]
 pub trait MutationSink: Send + Sync {
     /// One committed write. Called once per successful `write`/`edit`/
     /// `hashline_edit` target.
@@ -45,15 +46,15 @@ pub trait MutationSink: Send + Sync {
     /// The batch is complete; return any deferred note for the model. The text
     /// becomes a user-role message placed after the batch's tool results, so it
     /// is delivered to the provider on the next round. `None` adds nothing.
-    fn drain(&self) -> Option<String>;
+    async fn drain(&self) -> Option<String>;
 }
 
 /// An [`Arc<dyn MutationSink>`] shared between a turn's config and its tools.
 pub type SharedMutationSink = Arc<dyn MutationSink>;
 
-/// Attach the file text to a committed mutation's result when a sink is bound.
-/// Tools use this right after a successful write instead of building the side
-/// effect by hand, so the path and id always come from one place.
+/// Build the side effect for a committed write when a sink is bound, so the
+/// path and its fence id always come from one place. `None` without a sink:
+/// an unbound run must not mint ids or carry effects it will never consume.
 pub fn mutation_effect(sink: Option<&SharedMutationSink>, path: &Path) -> Option<ToolSideEffect> {
     sink.map(|_| file_mutated(path))
 }
@@ -64,8 +65,8 @@ pub fn forward_mutations(sink: Option<&SharedMutationSink>, effects: &[ToolSideE
         return;
     };
     for effect in effects {
-        if matches!(effect, ToolSideEffect::FileMutation { .. }) {
-            sink.record(effect);
+        if let mutation @ ToolSideEffect::FileMutation { .. } = effect {
+            sink.record(mutation);
         }
     }
 }
@@ -73,9 +74,10 @@ pub fn forward_mutations(sink: Option<&SharedMutationSink>, effects: &[ToolSideE
 /// A no-op sink for runs that have no deferred diagnostics consumer.
 pub struct NoopMutationSink;
 
+#[async_trait]
 impl MutationSink for NoopMutationSink {
     fn record(&self, _mutation: &ToolSideEffect) {}
-    fn drain(&self) -> Option<String> {
+    async fn drain(&self) -> Option<String> {
         None
     }
 }

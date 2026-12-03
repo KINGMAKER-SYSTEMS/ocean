@@ -1290,6 +1290,7 @@ pub async fn run_agent_with_history(
                         projection: None,
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
+                    record_mutations(config, &outcome);
                     finalize_outcome(&mut messages, &mut provider_overrides, id, name, outcome);
                     i += 1;
                     continue;
@@ -1375,6 +1376,10 @@ pub async fn run_agent_with_history(
                     unreachable!("segment holds only Run entries");
                 };
                 emit_outcome_events(&events, &sid, id, name, &outcome);
+                // IDE01: a committed write is reported to the turn's mutation
+                // sink the moment its tool finishes (completion order), before
+                // its transcript row exists.
+                record_mutations(config, &outcome);
                 outcomes[k] = Some(outcome);
             }
             drop(in_flight);
@@ -1461,6 +1466,17 @@ pub async fn run_agent_with_history(
                 return Err(AgentError::Cancelled);
             }
         }
+        // IDE01: the batch's ordered results are all in the transcript — the
+        // "next yield" point. Let the mutation sink settle its deferred work
+        // and append any note for the model, before this round is checkpointed.
+        drain_mutations(
+            config,
+            &events,
+            &sid,
+            &mut messages,
+            &mut checkpointed_messages,
+        )
+        .await;
         emit(
             &events,
             AgentEvent::TurnEnd {
@@ -1787,8 +1803,45 @@ fn emit_outcome_events(
                     },
                 );
             }
+            // A committed code-tool write never reaches the live event bus
+            // (IDE01). It is handed to the turn's mutation sink at the
+            // batch boundary by `record_mutations`, so one place fences
+            // deferred work and appends any note.
+            ToolSideEffect::FileMutation { .. } => {}
         }
     }
+}
+
+/// Hand every committed code-tool mutation in `outcome` to the turn's
+/// [`MutationSink`](crate::types::MutationSink), in tool completion order.
+/// No-op without a sink.
+fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
+    let Some(sink) = config.mutation_sink.as_ref() else {
+        return;
+    };
+    crate::types::forward_mutations(Some(sink), &outcome.side_effects);
+}
+
+/// Drain the turn's mutation sink once a batch's results are in the
+/// transcript, and append its deferred note (if any) as a user message after
+/// them — the "next yield" point — so the model reads it on the next round.
+/// The note is checkpointed right away, like a delivered steering message.
+/// No-op without a sink or when the sink has nothing to say.
+fn drain_mutations(
+    config: &AgentConfig,
+    events: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    sid: &Option<String>,
+    messages: &mut Vec<Message>,
+    checkpointed_messages: &mut usize,
+) {
+    let Some(sink) = config.mutation_sink.as_ref() else {
+        return;
+    };
+    let Some(note) = sink.drain().await else {
+        return;
+    };
+    messages.push(Message::user_text(note));
+    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, None);
 }
 
 /// Transcript half of outcome handling, run in ORIGINAL call order after the

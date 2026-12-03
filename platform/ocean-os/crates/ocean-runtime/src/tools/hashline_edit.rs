@@ -19,7 +19,7 @@ use tokio::fs;
 
 use crate::tools::path::resolve_against_cwd;
 use crate::tools::read::SharedSnapshots;
-use crate::types::{AgentTool, AgentToolResult};
+use crate::types::{mutation_effect, AgentTool, AgentToolResult, SharedMutationSink};
 
 /// Shared, session-scoped no-op loop guard. Tracks consecutive byte-identical
 /// no-op edits per path across the session's turns; trips to a hard error so a
@@ -31,6 +31,9 @@ pub struct HashlineEditTool {
     cwd: Option<PathBuf>,
     snapshots: SharedSnapshots,
     guard: SharedNoopGuard,
+    /// Deferred consumer of committed writes (IDE01). `None` (the default and
+    /// every direct construction) emits no mutation effect.
+    mutation_sink: Option<SharedMutationSink>,
 }
 
 impl HashlineEditTool {
@@ -39,7 +42,16 @@ impl HashlineEditTool {
             cwd,
             snapshots,
             guard,
+            mutation_sink: None,
         }
+    }
+
+    /// Report each committed write to `sink` (IDE01), one effect per file the
+    /// patch actually changed. A stale tag, a rejected patch, a no-op section
+    /// and a failed write never produce one.
+    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
+        self.mutation_sink = Some(sink);
+        self
     }
 }
 
@@ -167,6 +179,7 @@ impl AgentTool for HashlineEditTool {
         }
 
         let mut written = Vec::new();
+        let mut mutations = Vec::new();
         for (resolved, path, new_text) in pending {
             // Preflight is not a filesystem transaction: a write can still fail.
             // Report committed paths so callers do not blindly replay them.
@@ -177,6 +190,7 @@ impl AgentTool for HashlineEditTool {
                 )
             })?;
             written.push(path.clone());
+            mutations.extend(mutation_effect(self.mutation_sink.as_ref(), &resolved));
             if let Ok(mut guard) = self.guard.lock() {
                 guard.reset(&path);
             }
@@ -187,9 +201,9 @@ impl AgentTool for HashlineEditTool {
             }
         }
 
-        Ok(AgentToolResult::text(format!(
-            "hashline_edit applied: {}",
-            applied.join(", ")
-        )))
+        let mut result =
+            AgentToolResult::text(format!("hashline_edit applied: {}", applied.join(", ")));
+        result.side_effects = mutations;
+        Ok(result)
     }
 }

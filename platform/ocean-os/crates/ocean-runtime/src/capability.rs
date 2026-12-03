@@ -226,6 +226,10 @@ pub struct SessionContext {
     /// `read artifact://<id>` recovery footer. Live events, checkpoints, and
     /// saved session history always keep the raw tool text.
     pub command_output_minimization: bool,
+    /// Deferred consumer of committed code-tool writes (IDE01). When set, the
+    /// built-in `write`, `edit` and `hashline_edit` report each committed file
+    /// to it; `None` (the default) leaves their results unchanged.
+    pub mutation_sink: Option<crate::types::SharedMutationSink>,
 }
 
 impl SessionContext {
@@ -252,6 +256,7 @@ impl Default for SessionContext {
             code_intelligence: true,
             artifacts: false,
             command_output_minimization: false,
+            mutation_sink: None,
         }
     }
 }
@@ -448,10 +453,16 @@ impl CapabilityProvider for BuiltinProvider {
                         *tool = Arc::new(read);
                     }
                     "write" => {
-                        *tool = Arc::new(crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone()));
+                        *tool = Arc::new(
+                            crate::tools::write::WriteTool::for_cwd(ctx.cwd.clone())
+                                .with_opt_mutation_sink(ctx.mutation_sink.clone()),
+                        );
                     }
                     "edit" => {
-                        *tool = Arc::new(crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone()));
+                        *tool = Arc::new(
+                            crate::tools::edit::EditTool::for_cwd(ctx.cwd.clone())
+                                .with_opt_mutation_sink(ctx.mutation_sink.clone()),
+                        );
                     }
                     "ls" => {
                         *tool = Arc::new(crate::tools::ls::LsTool::for_cwd(ctx.cwd.clone()));
@@ -474,7 +485,8 @@ impl CapabilityProvider for BuiltinProvider {
                         Some(ctx.cwd.clone()),
                         self.snapshots_for(session_id),
                         self.noop_guard_for(session_id),
-                    ),
+                    )
+                    .with_opt_mutation_sink(ctx.mutation_sink.clone()),
                 ));
             }
         }
@@ -787,6 +799,7 @@ mod tests {
             artifacts: false,
             code_intelligence: true,
             command_output_minimization: false,
+            mutation_sink: None,
         }
     }
 

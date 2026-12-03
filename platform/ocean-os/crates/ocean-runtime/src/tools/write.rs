@@ -6,10 +6,13 @@ use tokio::fs;
 
 use crate::tools::path::resolve_against_cwd;
 use crate::tools::resource_uri::refuse_mutation;
-use crate::types::{AgentTool, AgentToolResult};
+use crate::types::{mutation_effect, AgentTool, AgentToolResult, SharedMutationSink};
 
 pub struct WriteTool {
     cwd: Option<PathBuf>,
+    /// Deferred consumer of committed writes (IDE01). `None` (the default and
+    /// every direct construction) emits no mutation effect.
+    mutation_sink: Option<SharedMutationSink>,
 }
 
 impl Default for WriteTool {
@@ -20,11 +23,25 @@ impl Default for WriteTool {
 
 impl WriteTool {
     pub fn new() -> Self {
-        Self { cwd: None }
+        Self {
+            cwd: None,
+            mutation_sink: None,
+        }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
-        Self { cwd: Some(cwd) }
+        Self {
+            cwd: Some(cwd),
+            mutation_sink: None,
+        }
+    }
+
+    /// Report each committed write to `sink` (IDE01). Only a successful
+    /// `fs::write` produces an effect; the effect is never placed on the live
+    /// event bus.
+    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
+        self.mutation_sink = Some(sink);
+        self
     }
 }
 
@@ -80,11 +97,12 @@ impl AgentTool for WriteTool {
         fs::write(&path, content)
             .await
             .map_err(|e| format!("write {display_path}: {e}"))?;
-        Ok(AgentToolResult::text(format!(
-            "wrote {} bytes to {}",
-            content.len(),
-            display_path
-        )))
+        let mut result =
+            AgentToolResult::text(format!("wrote {} bytes to {}", content.len(), display_path));
+        result
+            .side_effects
+            .extend(mutation_effect(self.mutation_sink.as_ref(), &path));
+        Ok(result)
     }
 }
 
