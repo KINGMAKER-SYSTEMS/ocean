@@ -3263,3 +3263,13 @@ area: [backend]: Fresh room data and receipts
 
 Added a direct pinned-mTLS ordering conduit for replica snapshot and SSE reads, guarded through response production, and an ordering-side exact receipt query bound to principal and body digest. Real TLS conduit snapshot/SSE/revoke/reconnect test passed; receipt store 2/2, receipt handler 1/1 and route contracts 8/8 passed. Replica config dispatch and two-daemon behavior remain unproved; remote and scoped-loopback gates stay closed. Updated daemon/store devlogs and route documentation; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:34] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica intake and response fencing
+area: [backend]: Room delivery
+
+Added certificate-generation-bound non-authoritative replica message intents and direct ordering receipt forwarding. Submit, cancellation and work receipts now retain the actual socket permit through body delivery. Focused replica conduit/intake tests passed 3/3, bound-intent store test 1/1, mutation delivery race 1/1 across three paths, factory tests 3/3, replication handler tests 3/3 and router contracts 8/8. Ordering and replica admission gates remain closed pending an exact allowlist and end-to-end freshness proof. Updated daemon/store devlogs; no child index changed.
+_________________________________________________________________________________

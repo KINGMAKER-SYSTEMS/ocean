@@ -929,6 +929,7 @@ impl SqliteRoomStore {
             event_id,
             body,
             false,
+            None,
         )
     }
 
@@ -951,7 +952,47 @@ impl SqliteRoomStore {
         {
             return Err(RoomStoreError::Encode("invalid client event ID".into()));
         }
-        self.enqueue_replica_message_inner(room, source_node, author, user_id, event_id, body, true)
+        self.enqueue_replica_message_inner(
+            room,
+            source_node,
+            author,
+            user_id,
+            event_id,
+            body,
+            true,
+            None,
+        )
+    }
+
+    /// Persist a non-authoritative local intent for an exact live principal.
+    /// Current local and ordering enrollments are checked in the same write
+    /// transaction. Only the ordering node can accept or reject the intent;
+    /// this local record is never a grant of fresh ordering authority.
+    pub fn enqueue_replica_client_message_bound(
+        &mut self,
+        room: &RoomKey,
+        local: &AuthorityEnrollment,
+        ordering: &AuthorityEnrollment,
+        event_id: &str,
+        body: &str,
+    ) -> Result<()> {
+        if event_id.len() != 64
+            || !event_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RoomStoreError::Encode("invalid client event ID".into()));
+        }
+        self.enqueue_replica_message_inner(
+            room,
+            &local.node_key,
+            &local.member_id,
+            local.user_id,
+            event_id,
+            body,
+            true,
+            Some((local, ordering)),
+        )
     }
 
     fn enqueue_replica_message_inner(
@@ -963,6 +1004,7 @@ impl SqliteRoomStore {
         event_id: &str,
         body: &str,
         client: bool,
+        bound: Option<(&AuthorityEnrollment, &AuthorityEnrollment)>,
     ) -> Result<()> {
         if [source_node, author, event_id]
             .iter()
@@ -977,6 +1019,25 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((local, ordering)) = bound {
+            room_authority::require_current_on(&tx, local, source_node, user_id, author)?;
+            room_authority::require_current_on(
+                &tx,
+                ordering,
+                &ordering.node_key,
+                ordering.user_id,
+                &ordering.member_id,
+            )?;
+            let matches: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_replication WHERE room_id=?1 AND local_role='replica' AND ordering_node=?2)",
+                params![room.as_str(), ordering.node_key], |row| row.get(0),
+            )?;
+            if !matches || ordering.node_key == local.node_key {
+                return Err(RoomStoreError::Encode(
+                    "replica ordering authority changed".into(),
+                ));
+            }
+        }
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
@@ -2307,6 +2368,64 @@ mod tests {
         assert!(store.authority_begin_roster_revoke(&room, "bob").unwrap());
         assert!(store
             .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "hello")
+            .is_err());
+        assert_eq!(store.pending_replica_messages(&room).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bound_client_intent_rechecks_both_enrollments_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store
+            .provision_room_replica(&room, "Shared", "nodekey:ordering", &[bob], Utc::now())
+            .unwrap();
+        let local = store
+            .authority_enroll([1; 32], "nodekey:replica", 2, "bob")
+            .unwrap();
+        let ordering = store
+            .authority_enroll([2; 32], "nodekey:ordering", 1, "alice")
+            .unwrap();
+        let generation = store.begin_replica_import(&room).unwrap();
+        assert!(store.finish_replica_import(&room, generation).unwrap());
+        let id = "a".repeat(64);
+        store
+            .enqueue_replica_client_message_bound(&room, &local, &ordering, &id, "hello")
+            .unwrap();
+        store
+            .enqueue_replica_client_message_bound(&room, &local, &ordering, &id, "hello")
+            .unwrap();
+        assert!(store
+            .enqueue_replica_client_message_bound(&room, &local, &ordering, &id, "changed")
+            .is_err());
+        assert!(store
+            .authority_begin_revoke(&ordering.certificate_sha256)
+            .unwrap());
+        assert!(store
+            .enqueue_replica_client_message_bound(
+                &room,
+                &local,
+                &ordering,
+                &"b".repeat(64),
+                "hello"
+            )
+            .is_err());
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        assert!(store
+            .enqueue_replica_client_message_bound(
+                &room,
+                &local,
+                &ordering,
+                &"c".repeat(64),
+                "hello"
+            )
             .is_err());
         assert_eq!(store.pending_replica_messages(&room).unwrap().len(), 1);
     }

@@ -180,11 +180,13 @@ mod room_federation;
 mod room_maintenance;
 mod room_operator;
 mod room_ordering_receipt;
+mod room_mutation_response;
 mod room_ordering_sse;
 mod room_permit;
 mod room_profile;
 mod room_remote_permit;
 mod room_replica_conduit;
+mod room_replica_intake;
 mod room_replication;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
@@ -3527,7 +3529,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/messages",
-            post(tailnet::post_message),
+            post(room_replica_intake::post_dispatch),
         )
         .route(
             "/v1/rooms/persistent/{key}/invites",
@@ -3559,19 +3561,19 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/submit",
-            post(room_replication::submit_authenticated),
+            post(room_mutation_response::submit),
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/cancel",
-            post(room_replication::cancel_authenticated),
+            post(room_mutation_response::cancel),
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}",
-            get(room_ordering_receipt::get),
+            get(room_replica_conduit::receipt_dispatch),
         )
         .route(
             "/v1/rooms/persistent/{key}/work",
-            post(factory::submit_authenticated),
+            post(room_mutation_response::work),
         )
         .route(
             "/v1/rooms/persistent/{key}/artifacts",

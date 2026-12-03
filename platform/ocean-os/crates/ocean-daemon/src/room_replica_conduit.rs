@@ -34,10 +34,11 @@ const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Only explicitly understood ordering-node endpoints can cross this conduit.
 /// Browser-provided URLs, headers and methods never reach the ordering peer.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum OrderingRead {
     Snapshot { after_seq: Option<u64> },
     Events { after_seq: Option<u64> },
+    Receipt { event_id: String },
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -47,7 +48,7 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-fn local_authority(
+pub(crate) fn local_authority(
     state: &AppState,
     room: &RoomKey,
     local: &AuthorityEnrollment,
@@ -67,7 +68,7 @@ fn local_authority(
     .unwrap_or(false)
 }
 
-fn replica_room(state: &AppState, room: &RoomKey) -> Result<bool> {
+pub(crate) fn replica_room(state: &AppState, room: &RoomKey) -> Result<bool> {
     Ok(
         with_rooms_handle(&state.rooms, |store| store.room_replication_config(room))?
             .is_some_and(|(_, ordering)| !ordering),
@@ -76,7 +77,7 @@ fn replica_room(state: &AppState, room: &RoomKey) -> Result<bool> {
 
 /// Require the certificate and close handle from this exact accepted mTLS
 /// connection. A browser-supplied header or a loopback session is not a peer.
-fn bound_downstream(
+pub(crate) fn bound_downstream(
     peer: Option<Extension<PeerIdentity>>,
     enrollment: Option<Extension<AuthorityEnrollment>>,
     connection: Option<Extension<ConnectInfo<RoomConnectionInfo>>>,
@@ -205,6 +206,57 @@ pub(crate) async fn events_dispatch(
     }
 }
 
+/// Client receipt reads on a replica always consult the ordering node over
+/// the authenticated conduit. A local outbox or cached roster alone is never
+/// enough to report acceptance or rejection.
+pub(crate) async fn receipt_dispatch(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<AuthorityEnrollment>>,
+    connection: Option<Extension<ConnectInfo<RoomConnectionInfo>>>,
+    Path((raw_room, event_id)): Path<(String, String)>,
+) -> Response {
+    let room = RoomKey::new(&raw_room);
+    match replica_room(&state, &room) {
+        Ok(false) => {
+            crate::room_ordering_receipt::get(
+                State(state),
+                Extension(peer),
+                enrollment,
+                connection,
+                Path((raw_room, event_id)),
+            )
+            .await
+        }
+        Ok(true) => {
+            let Some((local, closer)) =
+                bound_downstream(Some(Extension(peer)), enrollment, connection)
+            else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            let transport = crate::room_replication::configured_client_transport(
+                state.runtime.config_dir(),
+                state.rooms.clone(),
+                &room,
+            );
+            let Ok(transport) = transport else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            forward(
+                state,
+                transport,
+                room,
+                local,
+                closer,
+                OrderingRead::Receipt { event_id },
+            )
+            .await
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 /// Connect directly to the configured, pinned ordering node and stream its
 /// authoritative response. Both the downstream socket and local principal
 /// are fenced until the body is dropped. The upstream must separately hold
@@ -261,17 +313,28 @@ pub(crate) async fn forward(
             .path_segments_mut()
             .map_err(|_| anyhow!("invalid ordering address"))?;
         path.extend(["v1", "rooms", "persistent", room.as_str()]);
-        match read {
+        match &read {
             OrderingRead::Snapshot { .. } => {
                 path.extend(["replication", "transcript"]);
             }
             OrderingRead::Events { .. } => {
                 path.push("events");
             }
+            OrderingRead::Receipt { event_id } => {
+                ensure!(
+                    event_id.len() == 64
+                        && event_id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid receipt identity"
+                );
+                path.extend(["replication", "receipts", event_id]);
+            }
         }
     }
-    let after = match read {
-        OrderingRead::Snapshot { after_seq } | OrderingRead::Events { after_seq } => after_seq,
+    let after = match &read {
+        OrderingRead::Snapshot { after_seq } | OrderingRead::Events { after_seq } => *after_seq,
+        OrderingRead::Receipt { .. } => None,
     };
     if let Some(seq) = after {
         url.query_pairs_mut()
@@ -288,13 +351,16 @@ pub(crate) async fn forward(
         .header(header::CONNECTION, "close")
         .body(Full::new(Bytes::new()))?;
     let response = tokio::time::timeout(CONNECT_TIMEOUT, sender.send_request(request)).await??;
+    let status = response.status();
     ensure!(
-        response.status() == StatusCode::OK,
+        status == StatusCode::OK
+            || (matches!(&read, OrderingRead::Receipt { .. }) && status == StatusCode::NOT_FOUND),
         "ordering node denied read"
     );
-    let expected_type = match read {
+    let expected_type = match &read {
         OrderingRead::Snapshot { .. } => "application/json",
         OrderingRead::Events { .. } => "text/event-stream",
+        OrderingRead::Receipt { .. } => "application/json",
     };
     let actual_type = response
         .headers()
@@ -305,14 +371,19 @@ pub(crate) async fn forward(
         actual_type.split(';').next() == Some(expected_type),
         "invalid ordering response type"
     );
-    if matches!(read, OrderingRead::Snapshot { .. }) {
+    if !matches!(&read, OrderingRead::Events { .. }) {
+        let limit = if matches!(&read, OrderingRead::Receipt { .. }) {
+            16 * 1024
+        } else {
+            MAX_SNAPSHOT_BYTES
+        };
         ensure!(
             response
                 .headers()
                 .get(header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
-                .is_none_or(|length| length <= MAX_SNAPSHOT_BYTES as u64),
+                .is_none_or(|length| length <= limit as u64),
             "ordering snapshot exceeds size limit"
         );
     }
@@ -335,12 +406,12 @@ pub(crate) async fn forward(
                 }
             };
             let Ok(bytes) = frame.into_data() else { continue };
-            let frame_limit = match read { OrderingRead::Snapshot { .. } => MAX_SNAPSHOT_BYTES, OrderingRead::Events { .. } => MAX_FRAME_BYTES };
+            let frame_limit = match &read { OrderingRead::Snapshot { .. } => MAX_SNAPSHOT_BYTES, OrderingRead::Events { .. } => MAX_FRAME_BYTES, OrderingRead::Receipt { .. } => 16 * 1024 };
             total = match total.checked_add(bytes.len()) { Some(total) => total, None => {
                 yield Err(std::io::Error::other("ordering response size overflow"));
                 break;
             }};
-            if bytes.len() > frame_limit || (matches!(read, OrderingRead::Snapshot { .. }) && total > MAX_SNAPSHOT_BYTES) {
+            if bytes.len() > frame_limit || (!matches!(&read, OrderingRead::Events { .. }) && total > frame_limit) {
                 yield Err(std::io::Error::other("ordering response exceeds size limit"));
                 break;
             }
@@ -351,7 +422,7 @@ pub(crate) async fn forward(
         local_authority(&state, &room, &local, &ordering)
     });
     Ok(Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .header(header::CONTENT_TYPE, expected_type)
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from_stream(protected))?)
@@ -374,6 +445,7 @@ mod tests {
         let ordering_state = crate::tests::fake_convene_state(&ordering_dir);
         let replica_state = crate::tests::fake_convene_state(&replica_dir);
         let room = RoomKey::new("shared");
+        let accepted_id = "ab".repeat(32);
         let now = chrono::Utc::now();
         let bob = RoomParticipant {
             id: "bob".into(),
@@ -397,9 +469,22 @@ mod tests {
                     now,
                 )
                 .unwrap();
-            store
+            let enrollment = store
                 .authority_enroll(*replica_pin.as_bytes(), "nodekey:replica", 2, "bob")
-                .unwrap()
+                .unwrap();
+            store
+                .submit_replicated_human_message_bound(
+                    &room,
+                    "nodekey:replica",
+                    "bob",
+                    2,
+                    &accepted_id,
+                    "accepted",
+                    now,
+                    &enrollment,
+                )
+                .unwrap();
+            enrollment
         };
         let local = {
             let mut store = replica_state.rooms.lock().unwrap();
@@ -427,6 +512,10 @@ mod tests {
                 get(transcript_dispatch),
             )
             .route("/v1/rooms/persistent/{key}/events", get(events_dispatch))
+            .route(
+                "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}",
+                get(receipt_dispatch),
+            )
             .with_state(ordering_state.clone())
             .layer(Extension(ordering_peer.clone()))
             .layer(Extension(peer));
@@ -481,6 +570,42 @@ mod tests {
             .unwrap()
             .iter()
             .any(|m| m["body"] == "authoritative"));
+        let receipt = forward(
+            replica_state.clone(),
+            transport(),
+            room.clone(),
+            local.clone(),
+            closer.clone(),
+            OrderingRead::Receipt {
+                event_id: accepted_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.status(), StatusCode::OK);
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&receipt.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(receipt["client_event_id"], accepted_id);
+        assert_eq!(receipt["state"], "accepted");
+        assert_eq!(receipt["body_sha256"].as_str().unwrap().len(), 64);
+        let missing = forward(
+            replica_state.clone(),
+            transport(),
+            room.clone(),
+            local.clone(),
+            closer.clone(),
+            OrderingRead::Receipt {
+                event_id: "cd".repeat(32),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let missing: serde_json::Value =
+            serde_json::from_slice(&missing.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(missing["error"], "receipt_not_found");
         let events = forward(
             replica_state.clone(),
             transport(),

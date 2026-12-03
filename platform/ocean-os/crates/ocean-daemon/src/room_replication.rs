@@ -88,8 +88,8 @@ pub(crate) async fn transcript(
     }
 }
 
-/// Production route: certificate-bearing requests recheck the exact durable
-/// enrollment and roster in the same transaction as the replicated append.
+/// Transaction helper; production routes must call through
+/// `room_mutation_response` to retain the socket permit through delivery.
 pub(crate) async fn submit_authenticated(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
@@ -111,16 +111,6 @@ pub(crate) async fn submit_authenticated(
             Json(json!({"ok":false,"error":"replicated_member_changed"})),
         );
     }
-    let Ok(Some(_permit)) = state
-        .room_authority_fence
-        .acquire(enrollment.certificate_sha256, || true)
-        .await
-    else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
-        );
-    };
     let room = RoomKey::new(key);
     let result = with_rooms(&state, |store| {
         store.submit_replicated_human_message_bound(
@@ -146,8 +136,8 @@ pub(crate) async fn submit_authenticated(
     }
 }
 
-/// Explicit cancellation of an exact client message. If the message already
-/// committed, return its original authoritative receipt instead.
+/// Transaction helper for exact cancellation. If already committed, return
+/// the original receipt. Production delivery requires `room_mutation_response`.
 pub(crate) async fn cancel_authenticated(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
@@ -172,16 +162,6 @@ pub(crate) async fn cancel_authenticated(
             Json(json!({"ok":false,"error":"replicated_member_changed"})),
         );
     }
-    let Ok(Some(_permit)) = state
-        .room_authority_fence
-        .acquire(enrollment.certificate_sha256, || true)
-        .await
-    else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
-        );
-    };
     let room = RoomKey::new(key);
     let item = ocean_store::ReplicationPending {
         event_id: req.event_id,

@@ -151,9 +151,8 @@ pub(crate) async fn submit(
     }
 }
 
-/// Remote work uses only the live connection's enrolled certificate and a
-/// store-transactional policy. A file policy can serve legacy local clients,
-/// but cannot authorize or reject a remote submission.
+/// Transaction helper for remote work and legacy local clients. Production
+/// routes must use `room_mutation_response` to fence remote receipt delivery.
 pub(crate) async fn submit_authenticated(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
@@ -170,9 +169,6 @@ pub(crate) async fn submit_authenticated(
             );
         }
         return submit(State(state), Extension(peer), Path(key), Json(req)).await;
-    };
-    let Ok(Some(_permit)) = state.room_authority_fence.acquire(enrollment.certificate_sha256, || true).await else {
-        return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"error":"connection_authority_unavailable"})));
     };
     if req.expected_member != peer.member_id || req.expected_user_id != peer.user_id {
         return (
