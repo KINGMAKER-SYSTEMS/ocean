@@ -429,6 +429,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Verification
 
+- SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
+  frames, preserving UTF-8 characters split across network chunks.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`
 - `cargo check --workspace` (`--tests` too when shared enums changed)

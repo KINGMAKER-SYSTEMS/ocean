@@ -280,13 +280,11 @@ impl DaemonClient {
                     // connected/reconnected success text is rendered.
                     let _ = actions.send(Action::HealthRecovered(HealthSource::Sse));
                     let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
+                    let mut buf = Vec::new();
                     while let Some(chunk) = stream.next().await {
                         let Ok(bytes) = chunk else { break };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(idx) = buf.find("\n\n") {
-                            let frame = buf[..idx].to_string();
-                            buf.drain(..idx + 2);
+                        buf.extend_from_slice(&bytes);
+                        while let Some(frame) = take_sse_frame(&mut buf) {
                             if let Some(id) = parse_sse_id(&frame) {
                                 last_event_id = Some(id);
                             }
@@ -433,14 +431,12 @@ impl DaemonClient {
                 };
 
                 let mut stream = response.bytes_stream();
-                let mut buffer = String::new();
+                let mut buffer = Vec::new();
                 let mut rebaseline = false;
                 while let Some(chunk) = stream.next().await {
                     let Ok(bytes) = chunk else { break };
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(index) = buffer.find("\n\n") {
-                        let frame = buffer[..index].to_string();
-                        buffer.drain(..index + 2);
+                    buffer.extend_from_slice(&bytes);
+                    while let Some(frame) = take_sse_frame(&mut buffer) {
                         let event = match parse_observatory_frame(&frame) {
                             ObservatoryFrame::KeepAlive => continue,
                             ObservatoryFrame::Rebaseline => {
@@ -508,13 +504,11 @@ impl DaemonClient {
                     }
                 };
                 let mut stream = resp.bytes_stream();
-                let mut buf = String::new();
+                let mut buf = Vec::new();
                 while let Some(chunk) = stream.next().await {
                     let Ok(bytes) = chunk else { break };
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(idx) = buf.find("\n\n") {
-                        let frame = buf[..idx].to_string();
-                        buf.drain(..idx + 2);
+                    buf.extend_from_slice(&bytes);
+                    while let Some(frame) = take_sse_frame(&mut buf) {
                         if let Some(env) = parse_sse_data::<EventEnvelope>(&frame) {
                             let _ = actions.send(Action::OceanEvent(Box::new(env)));
                         }
@@ -798,6 +792,16 @@ impl DaemonClient {
                 .unwrap_or_else(|| "daemon rejected permission mode save".into()))
         }
     }
+}
+
+/// Remove one complete SSE frame from a byte buffer. Keeping the bytes until
+/// the delimiter arrives prevents arbitrary HTTP chunk boundaries from
+/// splitting a UTF-8 code point before it can be decoded.
+fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
+    let index = buffer.windows(2).position(|window| window == b"\n\n")?;
+    let frame = buffer.drain(..index).collect::<Vec<_>>();
+    buffer.drain(..2);
+    Some(String::from_utf8_lossy(&frame).into_owned())
 }
 
 /// One entry from `GET /v1/models` — the daemon's model registry plus the
@@ -1491,6 +1495,19 @@ mod tests {
         let frame = ": keep-alive\nid: abc-123\ndata: {\"type\":\"turn_started\",\"turn_id\":\"00000000-0000-0000-0000-000000000001\",\"session_id\":\"00000000-0000-0000-0000-000000000002\"}";
         let evt = parse_sse_frame(frame).expect("should decode data payload");
         assert!(matches!(evt, AgentTurnEvent::TurnStarted { .. }));
+    }
+
+    #[test]
+    fn sse_frame_keeps_split_utf8_bytes_until_frame_is_complete() {
+        let mut buffer = b"data: ".to_vec();
+        buffer.extend_from_slice(&[0xe2, 0x80]); // first two bytes of em dash
+        assert!(take_sse_frame(&mut buffer).is_none());
+
+        buffer.extend_from_slice(&[0x94]); // finish em dash
+        buffer.extend_from_slice("┌界".as_bytes());
+        buffer.extend_from_slice(b"\n\nnext");
+        assert_eq!(take_sse_frame(&mut buffer).as_deref(), Some("data: —┌界"));
+        assert_eq!(buffer, b"next");
     }
 
     #[test]
