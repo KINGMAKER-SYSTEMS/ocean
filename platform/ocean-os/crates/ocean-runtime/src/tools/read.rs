@@ -555,14 +555,21 @@ mod tests {
 
     /// An unknown scheme never falls through to a path or shell: with a store
     /// bound or without one, and even when a same-named file exists on disk.
+    /// The on-disk collision fixtures are Unix-only; the refusal assertions
+    /// run on every platform.
     #[tokio::test]
     async fn unknown_schemes_never_fall_through_to_paths() {
         let dir = tmp_dir("rs01-unknown");
         let _ = fs::create_dir_all(&dir).await;
         // Literal files whose names are URI-shaped relative paths. If an
         // unknown scheme were treated as a path, these reads would succeed.
-        // On Unix `dir.join("skill://x")` is `dir/skill:/x`, so the `scheme:`
-        // parent directory has to exist before the fixture file is written.
+        // `dir.join("skill://x")` is `dir/skill:/x`, so the `scheme:` parent
+        // directory has to exist before the fixture file is written. A `:` is
+        // not a valid name character on Windows, so these fixtures cannot be
+        // created there. The refusal assertions below still hold without
+        // them: a fall-through would surface as a disk-read error instead of
+        // a URI error.
+        #[cfg(unix)]
         for raw in ["skill://x", "https://x", "rule://name"] {
             let file = dir.join(raw);
             fs::create_dir_all(file.parent().unwrap()).await.unwrap();
