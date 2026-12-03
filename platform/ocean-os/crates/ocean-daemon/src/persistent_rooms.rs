@@ -1291,14 +1291,11 @@ pub(super) async fn room_close(
     // read the room the close is about anyway.
     let result = with_rooms(&state, |store| {
         if let CloserIdentity::Member(id) = &closer_id {
-            let claimed_kind = store.get(&key)?.and_then(|record| {
-                record
-                    .room
-                    .participants
-                    .iter()
-                    .find(|participant| &participant.id == id)
-                    .map(|participant| participant.kind)
-            });
+            let claimed_kind = store
+                .room_participants(&key)?
+                .into_iter()
+                .find(|participant| &participant.id == id)
+                .map(|participant| participant.kind);
             if matches!(
                 claimed_kind,
                 Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
@@ -2218,14 +2215,12 @@ pub(super) fn with_client_artifact_author<T>(
     write: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> Result<T, ocean_store::RoomStoreError>,
 ) -> Result<Option<T>, ocean_store::RoomStoreError> {
     with_rooms_handle(rooms, |store| {
-        let daemon_owned = store.get(key)?.is_some_and(|record| {
-            record.room.participants.iter().any(|participant| {
-                participant.id == author_id
-                    && matches!(
-                        participant.kind,
-                        RoomParticipantKind::Agent | RoomParticipantKind::System
-                    )
-            })
+        let daemon_owned = store.room_participants(key)?.iter().any(|participant| {
+            participant.id == author_id
+                && matches!(
+                    participant.kind,
+                    RoomParticipantKind::Agent | RoomParticipantKind::System
+                )
         });
         if daemon_owned {
             return Ok(None);
@@ -2751,7 +2746,11 @@ pub(super) async fn room_post_message(
     // installation can therefore linearize only before or after this commit,
     // never between a Local check and a later append.
     let append = with_rooms(&state, |reg| {
-        if reg.get(&key)?.is_none() {
+        // `is_open` + `room_participants`, never `get`: this route runs on
+        // every human post, and `get` would decode the room's oldest
+        // MAX_TRANSCRIPT_LIMIT rows twice per request (once for the existence
+        // check, once for the roster) only to keep six roster fields.
+        if !reg.is_open(&key)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()).into());
         }
         if reg.room_credential(&key)?.is_some() {
@@ -2763,10 +2762,7 @@ pub(super) async fn room_post_message(
             )
             .into());
         }
-        let roster = reg
-            .get(&key)?
-            .map(|rec| rec.room.participants)
-            .unwrap_or_default();
+        let roster = reg.room_participants(&key)?;
         // G3 author authority: decide who may speak BEFORE anything is
         // written, under the same guard as the append, so a roster change
         // cannot land between the decision and the row. The returned id is the
@@ -3345,7 +3341,7 @@ pub(super) async fn room_register_agents(
     }
     let key = RoomKey::new(key.trim());
     let preflight = with_rooms(&state, |store| {
-        if store.get(&key)?.is_none() {
+        if !store.is_open(&key)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
         }
         let credential = store.room_credential(&key)?;
@@ -3413,7 +3409,7 @@ pub(super) async fn run_federated_trigger_dispatcher(
             },
         };
         let agent_name = match with_rooms(&state, |store| {
-            if store.get(&dispatch.room)?.is_none() {
+            if !store.is_open(&dispatch.room)? {
                 return Ok(None);
             }
             let Some(credential) = store.room_credential(&dispatch.room)? else {
@@ -4508,7 +4504,10 @@ pub(super) async fn room_transcript(
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let result = with_rooms(&state, |reg| {
-        let closed = reg.get(&key)?.is_none();
+        // `is_open`, never `get`: the page below already reads the rows this
+        // response is made of, and `get` would decode the oldest
+        // MAX_TRANSCRIPT_LIMIT of them a second time just to report `closed`.
+        let closed = !reg.is_open(&key)?;
         read_transcript_page(reg, &key, q.after_seq, q.limit).map(|page| (page, closed))
     });
     match result {
@@ -4615,8 +4614,10 @@ pub(super) async fn room_snapshot(
     // to the soft-closed audit view (OCEAN-170). The std mutex guard is dropped
     // inside `with_rooms`; it is never held across an `.await`.
     let result = with_rooms(&state, |reg| {
-        // Room metadata: live first, then audit for a soft-closed room.
-        let closed = reg.get(&key)?.is_none();
+        // Room metadata: live first, then audit for a soft-closed room. The
+        // closed flag is a point lookup; it must not hydrate the open record
+        // only to throw it away when the room turns out to be closed.
+        let closed = !reg.is_open(&key)?;
         let record = reg.get_including_closed(&key)?;
         let Some(record) = record else {
             return Ok(None);
@@ -5022,7 +5023,10 @@ async fn room_tail_still_open(
     last_sent_seq: &mut Option<u64>,
     tx: &mpsc::Sender<RoomMessage>,
 ) -> bool {
-    if with_rooms(state, |store| store.get(room).ok().flatten().is_some()) {
+    // `is_open`, never `get`: this runs after every wake hint for every open
+    // room SSE subscriber, so `get` cost one MAX_TRANSCRIPT_LIMIT-row decode
+    // per connected client per new message.
+    if with_rooms(state, |store| store.is_open(room).unwrap_or(false)) {
         return true;
     }
     if let Err(error) = send_room_catch_up(state, room, last_sent_seq, tx).await {
@@ -5101,7 +5105,7 @@ pub(super) async fn room_events(
     // the moment access becomes Live, without requiring the client to
     // reconnect (see `run_room_read_cursor_tail`).
     let (initial_access, initial_cursor) = match with_rooms(&state, |store| {
-        if store.get(&room)?.is_none() {
+        if !store.is_open(&room)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(room.clone()));
         }
         let access = store.room_access(&room)?;
@@ -5487,18 +5491,17 @@ fn room_agent_or_error(
     key: &RoomKey,
     agent_id: &str,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match with_rooms(state, |store| store.get(key)) {
-        Ok(Some(rec)) => {
-            if resolve_agent_participant(&rec.room.participants, agent_id).is_some() {
-                Ok(())
-            } else {
-                Err((
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "agent_not_in_room" })),
-                ))
-            }
-        }
-        Ok(None) => Err((
+    // Roster only (`room_participants` checks openness itself): this guard
+    // runs on every per-room agent settings read and write, and only ever
+    // looked at the participant list of a record `get` filled with a thousand
+    // transcript rows.
+    match with_rooms(state, |store| store.room_participants(key)) {
+        Ok(roster) if resolve_agent_participant(&roster, agent_id).is_some() => Ok(()),
+        Ok(_) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "agent_not_in_room" })),
+        )),
+        Err(ocean_store::RoomStoreError::UnknownRoom(_)) => Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "room_not_found" })),
         )),
