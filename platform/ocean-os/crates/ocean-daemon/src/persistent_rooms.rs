@@ -937,6 +937,10 @@ struct RoomTurnCapture {
     /// provider can never contribute one: `apply_admitted_room_tools` strips
     /// them first and appends them back only from the handle.
     room_reader_tools: Vec<String>,
+    /// The admitted turn handle's names beyond the two voice tools. An ambient
+    /// provider can never contribute one, so a turn whose control carries
+    /// `device_action` proves the device tool was offered (#526).
+    extra_reserved_tools: Vec<String>,
 }
 
 #[cfg(test)]
@@ -952,6 +956,16 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
         room_reader_tools: control.room_reader_tool_names(),
+        // The turn handle's names beyond the two voice tools. `capture_room_turn`
+        // reads them through `room_turn_tool_names` (always compiled) rather
+        // than a private field or a test-only accessor: the daemon's test build
+        // compiles `ocean-agent` without `cfg(test)`, so only feature-gated
+        // seams cross the crate boundary.
+        extra_reserved_tools: control
+            .room_turn_tool_names()
+            .into_iter()
+            .filter(|name| name != "room_post_update" && name != "room_ask")
+            .collect(),
     };
     match ROOM_TURN_CAPTURES.lock() {
         Ok(mut captures) => captures.push(capture),
@@ -4200,16 +4214,34 @@ pub(super) async fn spawn_room_agent_turn(
         // Room tools post into this run's thread. Local rooms only: federated
         // threads are not writable yet. A scheduled wake has no thread, so its
         // one output is the turn's own top-level reply (#502).
+        //
+        // Device actions (#526) are bound to the room, not the thread, so an
+        // admitted binding that holds a device grant keeps its device tool on a
+        // scheduled wake too: a scheduled turn is convened with no tools when it
+        // holds no grant, and with only the device tool when it holds one.
+        let device_tool = crate::device_actions::admitted_device_tool(state.clone(), &admission);
         let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
-            let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
-                state: state.clone(),
-                admission: admission.clone(),
-                session_id,
-                cancel: cancel.clone(),
-                thread_root: thread_root_seq,
-                tracker: tracker.clone(),
-            });
+            let mut tools =
+                crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
+                    state: state.clone(),
+                    admission: admission.clone(),
+                    session_id,
+                    cancel: cancel.clone(),
+                    thread_root: thread_root_seq,
+                    tracker: tracker.clone(),
+                });
+            tools.extend(device_tool);
             match state.runtime.admit_room_turn_tools(&admission, tools) {
+                Ok(tools) => control.with_room_turn_tools(tools),
+                Err(_) => control,
+            }
+        } else if let Some(device_tool) = device_tool {
+            // No thread to post into (a scheduled wake, or a federated room):
+            // the device tool still rides the admitted handle on its own.
+            match state
+                .runtime
+                .admit_room_turn_tools(&admission, vec![device_tool])
+            {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,
             }

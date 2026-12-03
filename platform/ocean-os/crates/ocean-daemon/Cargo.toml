@@ -88,6 +88,10 @@ fs2.workspace = true
 # and the STT endpoint uses multipart for xAI speech-to-text. Workspace-pinned;
 # already a transitive dep via ocean-protocol.
 reqwest = { workspace = true, features = ["multipart"] }
+# Device action argument rules: a registry-declared `regex` argument is
+# compiled once at registry parse and matched whole at every attempt. Already a
+# transitive workspace dependency.
+regex.workspace = true
 # S2 P2-B: parse Bedrock's durable room SSE stream. Already locked through
 # ocean-protocol/ocean-mcp; direct here because the daemon owns the supervisor.
 eventsource-stream = "0.2"

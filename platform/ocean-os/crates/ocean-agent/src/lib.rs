@@ -645,8 +645,10 @@ impl AgentRuntime {
         AdmittedRoomHistory::from_admission(admission, source)
     }
 
-    /// Mint the two fixed room-voice tools from the same final admission.
-    /// Concrete tools must enforce that admission on every operation.
+    /// Mint the fixed room-voice tools (`room_post_update`, `room_ask`) and,
+    /// when the binding holds a device grant, the one `device_action` tool,
+    /// from the same final admission. Concrete tools must enforce that
+    /// admission on every operation.
     pub fn admit_room_turn_tools(
         &self,
         admission: &impl RoomHistoryAdmission,
@@ -3797,11 +3799,12 @@ fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool 
 
 /// Apply final Room authority after every ambient provider has been assembled.
 ///
-/// `room_history` and the three `room_mail_*` names are reserved tool names: an
-/// ambient provider can never impersonate an opaque admitted reader. Room-owned
-/// memory/history/mail tools are appended after the ambient intersection so an
-/// empty Phase 1 ceiling can coexist with these narrow read authorities.
-/// `tools_disabled` is stronger than every admitted handle.
+/// `room_history`, the three `room_mail_*` names and `device_action` are
+/// reserved tool names: an ambient provider can never impersonate an opaque
+/// admitted reader or the device path. Room-owned memory/history/mail tools
+/// are appended after the ambient intersection so an empty Phase 1 ceiling can
+/// coexist with these narrow read authorities. `tools_disabled` is stronger
+/// than every admitted handle.
 fn apply_admitted_room_tools(
     mut tools: Vec<SharedTool>,
     authorized_capabilities: Option<&[String]>,
@@ -3819,6 +3822,7 @@ fn apply_admitted_room_tools(
         "room_history",
         "room_post_update",
         "room_ask",
+        DEVICE_ACTION_TOOL,
         room_resources::ROOM_LIST_TOOL,
         room_resources::ROOM_READ_TOOL,
         room_mail::MAIL_LIST_TOOL,
@@ -3847,7 +3851,12 @@ fn apply_admitted_room_tools(
     tools
 }
 
-/// Daemon-admitted room voice tools. Names are reserved, while each concrete
+/// The reserved name of the daemon-owned device action tool (#526). Only the
+/// opaque admitted handle below can supply it.
+pub const DEVICE_ACTION_TOOL: &str = "device_action";
+
+/// Daemon-admitted room voice tools and, for a binding that holds a device
+/// grant, the device action tool. Names are reserved, while each concrete
 /// implementation owns generation/session/cancellation validation at its write.
 #[derive(Clone)]
 pub struct AdmittedRoomTurnTools {
@@ -3868,14 +3877,27 @@ impl AdmittedRoomTurnTools {
         let mut names = std::collections::HashSet::new();
         anyhow::ensure!(
             !tools.is_empty()
-                && tools.len() <= 2
-                && tools.iter().all(
-                    |tool| matches!(tool.name(), "room_post_update" | "room_ask")
-                        && names.insert(tool.name())
-                ),
+                && tools.len() <= 3
+                && tools.iter().all(|tool| {
+                    matches!(
+                        tool.name(),
+                        "room_post_update" | "room_ask" | DEVICE_ACTION_TOOL
+                    ) && names.insert(tool.name())
+                }),
             "invalid room turn tools"
         );
         Ok(Self { tools })
+    }
+
+    /// Test-only observation of the reserved names an admitted handle supplies
+    /// beyond the two voice tools (today `device_action`).
+    #[cfg(test)]
+    pub fn other_tool_names(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .filter(|name| name != "room_post_update" && name != "room_ask")
+            .collect()
     }
 }
 
@@ -5841,6 +5863,77 @@ mod tests {
             None,
             None,
             Some(&voice),
+            true
+        )
+        .is_empty());
+    }
+
+    /// Issue #526: `device_action` is a reserved name. An ambient provider
+    /// cannot contribute it, the admitted handle carries it at most once and
+    /// only beside the two voice tools, and an admitted handle appends it even
+    /// under an empty capability ceiling.
+    #[test]
+    fn device_action_is_reserved_and_rides_the_room_turn_handle() {
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool("room_ask"),
+                tool(DEVICE_ACTION_TOOL)
+            ],
+        )
+        .is_ok());
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool(DEVICE_ACTION_TOOL),
+                tool(DEVICE_ACTION_TOOL)
+            ],
+        )
+        .is_err());
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool("room_ask"),
+                tool(DEVICE_ACTION_TOOL),
+                tool("write")
+            ],
+        )
+        .is_err());
+        let granted = AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool("room_ask"),
+                tool(DEVICE_ACTION_TOOL),
+            ],
+        )
+        .unwrap();
+        let tools = apply_admitted_room_tools(
+            vec![tool("write"), tool(DEVICE_ACTION_TOOL)],
+            Some(&[]),
+            &PromptMemory::Disabled,
+            None,
+            None,
+            None,
+            Some(&granted),
+            false,
+        );
+        // The ambient `device_action` is stripped; the admitted one survives.
+        assert_eq!(
+            tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            vec!["room_post_update", "room_ask", DEVICE_ACTION_TOOL]
+        );
+        assert!(apply_admitted_room_tools(
+            vec![tool("write")],
+            Some(&[]),
+            &PromptMemory::Disabled,
+            None,
+            None,
+            None,
+            Some(&granted),
             true
         )
         .is_empty());

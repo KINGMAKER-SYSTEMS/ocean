@@ -104,6 +104,9 @@ mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
 mod cross_site_write;
 mod debug_adapter;
+/// Grantable device actions: one guarded ssh path from a room agent to a
+/// registry-declared device, per-action grants, capped, logged.
+mod device_actions;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.

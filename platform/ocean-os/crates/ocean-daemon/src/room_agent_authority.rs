@@ -28,9 +28,11 @@ use ocean_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::{
+    device_actions::{self, DeviceRegistry},
     persistent_rooms::{publish_room_wake, with_rooms},
     AppState,
 };
@@ -54,8 +56,24 @@ const DECISION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-decision-v1\0";
 
 // Ambient filesystem/process/browser/MCP tools can escape the Room boundary.
 // Their local ceiling stays empty; reserved scoped history/memory/folder tools
-// are separately admitted and never widen this ambient intersection.
+// are separately admitted and never widen this ambient intersection. Device
+// grants (`device:<device>:<action>`, #526) are the one exception, and only a
+// grant the live device registry declares: they are checked per call against
+// the binding, run one fixed argv, and are capped and logged.
 const PHASE1_SAFE_CAPABILITIES: &[&str] = &[];
+
+/// The registry as it stands when a route reads it. An absent, unreadable or
+/// invalid `devices.toml` is an empty registry: no device grant is then
+/// grantable and no device action is available, which is the closed state.
+fn live_device_registry(state: &AppState) -> DeviceRegistry {
+    DeviceRegistry::load(state.runtime.config_dir())
+}
+
+/// Whether a grant is grantable on the room capability lane: a registry-declared
+/// device action, or a name in the fixed safe ceiling.
+fn grantable(registry: &DeviceRegistry, grant: &str) -> bool {
+    PHASE1_SAFE_CAPABILITIES.contains(&grant) || device_actions::is_registry_grant(registry, grant)
+}
 
 // Derived structs accept positional arrays as well as maps. Keep the route
 // object-only while letting the strict DTO see every original map entry,
@@ -181,6 +199,14 @@ pub(super) struct RoomAgentAdmission {
     pub(super) settings_snapshot: RoomAgentSettings,
     // Shared turn lifetime; capabilities never retain its execution permit.
     pub(super) operation_cancel: tokio_util::sync::CancellationToken,
+    /// The device registry as it stood at admission (#526). Aliases, keys and
+    /// argv stay fixed for the turn, so an operator edit mid-turn cannot change
+    /// what a running turn sends; the next turn reads the edit.
+    pub(super) device_registry: Arc<DeviceRegistry>,
+    /// The registry-declared device grants the binding held when the turn was
+    /// admitted. They only decide whether the device tool is offered; every
+    /// call re-checks the live binding.
+    pub(super) device_action_grants: Vec<String>,
 }
 
 impl ocean_agent::RoomMemoryAdmission for RoomAgentAdmission {
@@ -729,6 +755,7 @@ fn canonicalize(values: &mut Vec<String>) -> Result<(), ApiError> {
 }
 
 fn validate_capability_grants(
+    registry: &DeviceRegistry,
     package: &ResolvedPackage,
     grants: &[String],
 ) -> Result<(), ApiError> {
@@ -736,11 +763,21 @@ fn validate_capability_grants(
         if !package.requested_capabilities.contains(grant) {
             return Err(ApiError::bad_request("capability_not_requested"));
         }
-        if !PHASE1_SAFE_CAPABILITIES.contains(&grant.as_str()) {
+        if !grantable(registry, grant) {
             return Err(ApiError::conflict("capability_not_grantable"));
         }
     }
     Ok(())
+}
+
+/// The device grants a binding may hold: every registry-declared grant it
+/// holds. An undeclared grant (a renamed or removed action) grants nothing.
+pub(super) fn declared_device_grants(registry: &DeviceRegistry, grants: &[String]) -> Vec<String> {
+    grants
+        .iter()
+        .filter(|grant| device_actions::is_registry_grant(registry, grant))
+        .cloned()
+        .collect()
 }
 
 fn parse_activation(raw: &str) -> Result<ActivationPolicy, ApiError> {
@@ -1161,11 +1198,11 @@ pub(super) fn attach_operation_authority(
     control
 }
 
-pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
+pub(super) fn binding_projection(registry: &DeviceRegistry, binding: &RoomAgentBinding) -> Value {
     let operator_intersection = binding.effective_capabilities();
     let effective_capabilities = operator_intersection
         .iter()
-        .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
+        .filter(|capability| grantable(registry, capability))
         .cloned()
         .collect::<Vec<_>>();
     json!({
@@ -1182,6 +1219,9 @@ pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
         "memory_scope": binding.memory_scope.as_str(),
         "requested_capabilities": binding.requested_capabilities,
         "room_capability_grants": binding.room_capability_grants,
+        // The device grants this binding holds that the live registry declares:
+        // the ones the device tool may offer.
+        "device_action_grants": declared_device_grants(registry, &binding.room_capability_grants),
         "operator_intersection_capabilities": operator_intersection,
         "effective_capabilities": effective_capabilities,
         "status": binding.status.as_str(),
@@ -1191,18 +1231,34 @@ pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
 }
 
 fn package_preview_projection(
+    registry: &DeviceRegistry,
     package: &ResolvedPackage,
     proof: Option<&TargetProof>,
     binding: Option<&RoomAgentBinding>,
 ) -> Value {
+    let grantable: Vec<&str> = package
+        .requested_capabilities
+        .iter()
+        .map(String::as_str)
+        .filter(|capability| grantable(registry, capability))
+        .collect();
+    let unavailable: Vec<&str> = package
+        .requested_capabilities
+        .iter()
+        .map(String::as_str)
+        .filter(|capability| !grantable.contains(capability))
+        .collect();
     json!({
         "package_id": package.package_id,
         "display_name": package.display_name,
         "definition_digest": package.definition_digest,
         "definition_revision": package.definition_revision,
         "requested_capabilities": package.requested_capabilities,
-        "grantable_capabilities": PHASE1_SAFE_CAPABILITIES,
-        "unavailable_capabilities": package.requested_capabilities.iter().map(|capability| {
+        // Every requested capability this node can grant: today a device
+        // grant the registry declares. Off by default; a grant is never
+        // implied by a request.
+        "grantable_capabilities": grantable,
+        "unavailable_capabilities": unavailable.iter().map(|capability| {
             json!({
                 "capability": capability,
                 "reason": "phase1_resource_confinement_unavailable",
@@ -1211,7 +1267,7 @@ fn package_preview_projection(
         "agent_member_id": proof.map(|value| value.agent_member_id.clone()),
         "owner_member_id": proof.map(|value| value.owner_member_id.clone()),
         "owner_eligible": proof.is_some_and(|value| value.owner_eligible),
-        "binding": binding.map(binding_projection),
+        "binding": binding.map(|binding| binding_projection(registry, binding)),
     })
 }
 
@@ -1236,7 +1292,9 @@ pub(super) async fn room_agent_preview(
             };
             Ok((proof, binding))
         })?;
-        let mut preview = package_preview_projection(&package, proof.as_ref(), binding.as_ref());
+        let registry = live_device_registry(&state);
+        let mut preview =
+            package_preview_projection(&registry, &package, proof.as_ref(), binding.as_ref());
         preview["ok"] = json!(true);
         Ok((StatusCode::OK, preview))
     })();
@@ -1296,7 +1354,9 @@ pub(super) async fn room_agent_bootstrap(
         if let Some(message) = bootstrap.audit_message.as_ref() {
             publish_room_wake(&state, &room, message);
         }
-        let package_preview = package_preview_projection(&package, Some(&proof), binding.as_ref());
+        let registry = live_device_registry(&state);
+        let package_preview =
+            package_preview_projection(&registry, &package, Some(&proof), binding.as_ref());
         Ok((
             if bootstrap.created {
                 StatusCode::CREATED
@@ -1324,6 +1384,7 @@ pub(super) async fn room_agent_bindings(
     Path(key): Path<String>,
 ) -> (StatusCode, Json<Value>) {
     let room = RoomKey::new(key.trim());
+    let registry = live_device_registry(&state);
     match with_rooms(&state, |store| {
         if !store.is_open(&room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
@@ -1346,7 +1407,7 @@ pub(super) async fn room_agent_bindings(
                 "owner_member_id": owner.as_ref().map(|owner| owner.member_id.clone()),
                 "owner_eligible": owner.as_ref().is_some_and(|owner| owner.eligible),
                 "bindings": bindings.iter().map(|(binding, owner_eligible)| {
-                    let mut projection = binding_projection(binding);
+                    let mut projection = binding_projection(&registry, binding);
                     projection["owner_eligible"] = json!(owner_eligible);
                     projection
                 }).collect::<Vec<_>>()
@@ -1361,6 +1422,7 @@ pub(super) async fn room_agent_binding(
     Path((key, agent_member_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<Value>) {
     let room = RoomKey::new(key.trim());
+    let registry = live_device_registry(&state);
     match with_rooms(&state, |store| {
         if !store.is_open(&room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
@@ -1379,7 +1441,7 @@ pub(super) async fn room_agent_binding(
                 "ok": true,
                 "owner_member_id": binding.owner_member_id,
                 "owner_eligible": owner_eligible,
-                "binding": binding_projection(&binding),
+                "binding": binding_projection(&registry, &binding),
             })),
         ),
         Ok(None) => ApiError::not_found("agent_binding_not_found").response(),
@@ -1422,9 +1484,10 @@ pub(super) async fn room_agent_authorize(
         }
         let decision_id = validate_decision_id(&body.decision_id)?;
         canonicalize(&mut body.room_capability_grants)?;
+        let registry = live_device_registry(&state);
         let package = resolve_package(&body.agent_package_id)?;
         validate_expected_definition_digest(&package, body.expected_definition_digest.as_deref())?;
-        validate_capability_grants(&package, &body.room_capability_grants)?;
+        validate_capability_grants(&registry, &package, &body.room_capability_grants)?;
         let activation = parse_activation(&body.activation_policy)?;
         let context = parse_context(&body.context_policy)?;
         let memory = parse_memory(&body.memory_scope)?;
@@ -1492,7 +1555,7 @@ pub(super) async fn room_agent_authorize(
             } else {
                 StatusCode::OK
             },
-            json!({"ok": true, "created": created, "binding": binding_projection(&binding)}),
+            json!({"ok": true, "created": created, "binding": binding_projection(&registry, &binding)}),
             room,
             binding.agent_member_id,
             binding.generation,
@@ -1527,9 +1590,10 @@ pub(super) async fn room_agent_reauthorize(
         .ok_or_else(|| ApiError::not_found("agent_binding_not_found"))?;
         let decision_id = validate_decision_id(&body.decision_id)?;
         canonicalize(&mut body.room_capability_grants)?;
+        let registry = live_device_registry(&state);
         let package = resolve_package(&current.agent_package_id)?;
         validate_expected_definition_digest(&package, body.expected_definition_digest.as_deref())?;
-        validate_capability_grants(&package, &body.room_capability_grants)?;
+        validate_capability_grants(&registry, &package, &body.room_capability_grants)?;
         let activation = parse_activation(&body.activation_policy)?;
         let context = parse_context(&body.context_policy)?;
         let memory = parse_memory(&body.memory_scope)?;
@@ -1594,7 +1658,7 @@ pub(super) async fn room_agent_reauthorize(
                 "applied": applied,
                 "previous_definition_digest": previous_definition_digest,
                 "definition_changed": previous_definition_digest != binding.agent_definition_digest,
-                "binding": binding_projection(&binding),
+                "binding": binding_projection(&registry, &binding),
             }),
             room,
             binding.agent_member_id,
@@ -1638,6 +1702,7 @@ async fn status_mutation(
     body: Result<Json<StatusDecisionBody>, JsonRejection>,
     target: AgentBindingStatus,
 ) -> (StatusCode, Json<Value>) {
+    let registry = live_device_registry(&state);
     let requests = state.requests.write().await;
     let result = (|| {
         let principal = operator(&state, &headers)?;
@@ -1692,7 +1757,7 @@ async fn status_mutation(
             json!({
                 "ok": true,
                 "applied": applied,
-                "binding": binding_projection(&binding),
+                "binding": binding_projection(&registry, &binding),
             }),
             room,
             binding.agent_member_id,
@@ -2077,6 +2142,12 @@ pub(super) async fn admit_room_agent(
         .into_iter()
         .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
         .collect();
+    // Device actions (#526): the registry and the binding's declared device
+    // grants are captured once here. The capture fixes what the turn may send;
+    // the tool still re-checks the live binding on every call.
+    let device_registry = Arc::new(live_device_registry(state));
+    let device_action_grants =
+        declared_device_grants(&device_registry, &binding.room_capability_grants);
     let mut admission = RoomAgentAdmission {
         admission_id,
         room: room.clone(),
@@ -2090,6 +2161,8 @@ pub(super) async fn admit_room_agent(
         room_memory: None,
         settings_snapshot,
         operation_cancel: tokio_util::sync::CancellationToken::new(),
+        device_registry,
+        device_action_grants,
     };
     if wants_room_memory {
         admission.room_memory = match state.runtime.admit_room_memory(&admission) {
@@ -2595,9 +2668,11 @@ mod tests {
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
         };
+        let registry = DeviceRegistry::default();
         for capability in &package.requested_capabilities {
             let error =
-                validate_capability_grants(&package, std::slice::from_ref(capability)).unwrap_err();
+                validate_capability_grants(&registry, &package, std::slice::from_ref(capability))
+                    .unwrap_err();
             assert_eq!(error.code(), "capability_not_grantable");
         }
     }
@@ -2632,7 +2707,7 @@ mod tests {
             revoked_at: None,
             revoked_by: None,
         };
-        let encoded = binding_projection(&binding).to_string();
+        let encoded = binding_projection(&DeviceRegistry::default(), &binding).to_string();
         assert!(!encoded.contains("operator-secret-fingerprint"));
         assert!(!encoded.contains("replay-secret"));
         assert!(!encoded.contains("request-secret"));
