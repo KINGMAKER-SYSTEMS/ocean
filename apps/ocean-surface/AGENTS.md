@@ -212,6 +212,11 @@ The web proxy reads the daemon-minted private observer token immediately
 before each upstream request and injects it server-side. Never expose that
 token to browser code, bundle it, or cache it in client storage.
 
+## Scoped Room session forwarding
+
+- `OCEAN_SURFACE_ROOM_SESSION=1` forwards the daemon's separate `room-session.key` for `/v1/me` and persistent Room JSON/SSE only after the owner login authenticates. Browser-supplied session headers are ignored; auth-off mode refuses the scoped path. Forward only to a literal loopback HTTP daemon using a no-proxy, no-redirect client. The key is owner-only and stays server-side. Authenticated scoped-session requests currently receive 503 until daemon creation and read delivery are fenced; this does not enable replica access.
+- Verify `cargo test -p ocean-surface-proxy room_session` and the daemon's `tailnet::tests` when changing this boundary.
+
 ## Windows proxy files
 
 - The Windows proxy uses `ocean_observatory::auth::windows_file` from the public

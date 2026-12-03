@@ -198,7 +198,9 @@ All room calls require an identity from the actual TCP peer via Tailscale LocalA
 | `GET` | `/v1/rooms/persistent/{key}/board` | Project the room transcript into a card board. | Tailnet enrollment and Human roster (read can race revocation) |
 | `GET` | `/v1/rooms/persistent/{key}/transcript` | Read one bounded transcript page (`?after_seq=N&limit=M`) with `next_seq`/`has_more`; a soft-closed room is served as an audit read. | Tailnet enrollment and Human roster (read can race revocation) |
 | `GET` | `/v1/rooms/persistent/{key}/replication/transcript` | Read ordered transcript pages from the ordering node. | Tailnet enrollment and Human roster in the read transaction |
+| `GET` | `/v1/rooms/persistent/{key}/replication/authority` | Request a bounded connection-bound ordering authority lease. | Certificate-bound enrolled Human and current roster; route remains held |
 | `POST` | `/v1/rooms/persistent/{key}/replication/submit` | Submit an idempotent human message on the ordering node. | Tailnet enrollment and Human roster; author bound to caller |
+| `POST` | `/v1/rooms/persistent/{key}/replication/cancel` | Explicitly cancel an exact unaccepted message or return its original acceptance. | Certificate-bound enrolled Human and current roster |
 | `POST` | `/v1/rooms/persistent/{key}/work` | Atomically queue a human request under exact room, repository, and harness policy. | Tailnet enrollment, current Human roster, and operator `factory.toml` policy |
 | `POST` | `/v1/rooms/persistent/{key}/artifacts` | Record what the room produced as a task, decision or note, with a System transcript line in the same transaction. | Tailnet enrollment; unavailable (403) |
 | `GET` | `/v1/rooms/persistent/{key}/artifacts` | List the room's artifacts, most recently changed first. | Tailnet enrollment and Human roster (read can race revocation) |

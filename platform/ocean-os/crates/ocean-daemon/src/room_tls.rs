@@ -577,7 +577,7 @@ pub(crate) mod tests {
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (_dir, alice, bob, alice_pin, bob_pin) = fixture();
-        let fence = Arc::new(crate::room_permit::AuthorityFence::default());
+        let fence = Arc::new(crate::room_permit::AuthorityFence::for_test());
         let router_fence = fence.clone();
         let pin_bytes = *alice_pin.as_bytes();
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

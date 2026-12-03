@@ -5,7 +5,7 @@
 //! its commit or delivery boundary, including revocation of live streams.
 use axum::{
     body::to_bytes,
-    extract::{Request, State},
+    extract::{Path, Query, Request, State},
     http::{header, StatusCode},
     Json,
 };
@@ -40,6 +40,13 @@ pub(super) struct FactoryRuleRequest {
     room: String,
     repo: String,
     harness: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RosterRevokeRequest {
+    room: String,
+    member_id: String,
 }
 
 pub(super) async fn enroll(
@@ -110,7 +117,7 @@ pub(super) async fn revoke(
     }
 }
 
-async fn read_body<T: serde::de::DeserializeOwned>(request: Request) -> Option<T> {
+pub(super) async fn read_body<T: serde::de::DeserializeOwned>(request: Request) -> Option<T> {
     let content_type = request.headers().get(header::CONTENT_TYPE)?.to_str().ok()?;
     if !content_type
         .split(';')
@@ -179,6 +186,97 @@ async fn set_factory_rule(
             ApiError::bad_request("unknown_room").response()
         }
         _ => ApiError::service_unavailable("room_authority_unavailable").response(),
+    }
+}
+
+/// Local operator endpoint: a durable deny precedes stream cancellation, and
+/// the actual roster removal follows only after active permits have drained.
+pub(super) async fn revoke_roster(
+    State(state): State<AppState>,
+    request: Request,
+) -> (StatusCode, Json<Value>) {
+    if let Err(error) = operator(&state, request.headers()) {
+        return error.response();
+    }
+    let Some(body) = read_body::<RosterRevokeRequest>(request).await else {
+        return ApiError::bad_request("invalid_request").response();
+    };
+    if body.room.trim() != body.room
+        || body.room.is_empty()
+        || body.room.len() > 256
+        || body.member_id.trim() != body.member_id
+        || body.member_id.is_empty()
+        || body.member_id.len() > 256
+    {
+        return ApiError::bad_request("invalid_request").response();
+    }
+    let room = ocean_core::RoomKey::new(&body.room);
+    match with_rooms(&state, |store| {
+        store.authority_begin_roster_revoke(&room, &body.member_id)
+    }) {
+        Ok(false) => return (StatusCode::OK, Json(json!({"ok":true,"revoked":false}))),
+        Ok(true) => {}
+        Err(_) => return ApiError::service_unavailable("room_authority_unavailable").response(),
+    }
+    let mut requests = state.requests.write().await;
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |store| {
+                let removed = store.authority_finish_roster_revoke(
+                    &room,
+                    &body.member_id,
+                    chrono::Utc::now(),
+                );
+                let cancelled = if matches!(removed, Ok(Some(_))) {
+                    crate::room_agent_authority::cancel_ineligible_room_requests_locked(
+                        &mut requests,
+                        store,
+                        &room,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (removed, cancelled)
+            }))
+        })
+        .await;
+    drop(requests);
+    match result {
+        Ok((Ok(Some(message)), cancelled)) => {
+            crate::room_agent_authority::cleanup_cancelled(&state, cancelled).await;
+            crate::persistent_rooms::publish_room_wake(&state, &room, &message);
+            (StatusCode::OK, Json(json!({"ok":true,"revoked":true})))
+        }
+        Ok((Ok(None), _)) => (StatusCode::OK, Json(json!({"ok":true,"revoked":false}))),
+        _ => ApiError::service_unavailable("room_authority_unavailable").response(),
+    }
+}
+
+/// A pending close denies normal room routes, so only the local operator can
+/// enter this recovery path and complete the same fenced close operation.
+pub(super) async fn finish_pending_close(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Err(error) = operator(&state, &headers) {
+        return error.response();
+    }
+    let room = ocean_core::RoomKey::new(key.trim());
+    let pending = with_rooms(&state, |store| store.authority_room_close_pending(&room));
+    match pending {
+        Ok(true) => {
+            crate::persistent_rooms::room_close(
+                State(state),
+                Path(key),
+                headers,
+                Query(crate::persistent_rooms::CloseRoomQuery::default()),
+            )
+            .await
+        }
+        Ok(false) => ApiError::conflict("room_close_not_pending").response(),
+        Err(_) => ApiError::service_unavailable("room_authority_unavailable").response(),
     }
 }
 
@@ -450,5 +548,156 @@ mod tests {
             .authority_lookup(&pin)
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn roster_revoke_denies_then_drains_before_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&tmp);
+        let room = ocean_core::RoomKey::new("shared");
+        let pin = [0xab; 32];
+        {
+            let mut store = state.rooms.lock().unwrap();
+            store
+                .create_with_human(
+                    room.clone(),
+                    "Shared",
+                    None,
+                    None,
+                    ocean_core::RoomParticipant {
+                        id: "alice".into(),
+                        display_name: "Alice".into(),
+                        kind: ocean_core::RoomParticipantKind::Human,
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            store
+                .authority_enroll(pin, "nodekey:one", 1, "alice")
+                .unwrap();
+        }
+        let mut permit = state
+            .room_authority_fence
+            .acquire(pin, || true)
+            .await
+            .unwrap()
+            .unwrap();
+        let app = Router::new()
+            .route(
+                "/v1/multiplayer/roster",
+                axum::routing::delete(revoke_roster),
+            )
+            .with_state(state.clone());
+        let body = r#"{"room":"shared","member_id":"alice"}"#;
+        let make_req = move |key: bool| {
+            let mut b = Request::builder()
+                .method("DELETE")
+                .uri("/v1/multiplayer/roster")
+                .header("content-type", "application/json");
+            if key {
+                b = b.header("x-ocean-operator", "test-room-operator");
+            }
+            b.body(Body::from(body)).unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(make_req(false)).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let mut pending = tokio::spawn(async move { app.oneshot(make_req(true)).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(1), permit.cancelled())
+            .await
+            .unwrap();
+        assert!(!state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_room_member(&room, "alice")
+            .unwrap());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut pending)
+                .await
+                .is_err()
+        );
+        drop(permit);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_room_member(&room, "alice")
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn pending_close_recovery_requires_operator_and_existing_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&tmp);
+        let room = ocean_core::RoomKey::new("shared");
+        {
+            let mut store = state.rooms.lock().unwrap();
+            store
+                .create_with_human(
+                    room.clone(),
+                    "Shared",
+                    None,
+                    None,
+                    ocean_core::RoomParticipant {
+                        id: "alice".into(),
+                        display_name: "Alice".into(),
+                        kind: ocean_core::RoomParticipantKind::Human,
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+        }
+        let app = Router::new()
+            .route(
+                "/v1/multiplayer/rooms/{key}/close",
+                axum::routing::post(finish_pending_close),
+            )
+            .with_state(state.clone());
+        let request = |operator: bool| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/v1/multiplayer/rooms/shared/close");
+            if operator {
+                builder = builder.header("x-ocean-operator", "test-room-operator");
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request(false)).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            app.clone().oneshot(request(true)).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_begin_room_close(&room, Some("alice"))
+            .unwrap();
+        assert!(!state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_room_member(&room, "alice")
+            .unwrap());
+        assert_eq!(
+            app.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(!state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_room_member(&room, "alice")
+            .unwrap());
     }
 }

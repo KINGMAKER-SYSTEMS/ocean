@@ -3233,3 +3233,13 @@ area: [frontend]: Durable message intent
 
 Required the authoritative receipt body digest as well as the event ID before consuming a replica message result. The digest mismatch test and full Surface suite passed (1,112 unit tests plus integrations), and Trunk built the updated UI offline with the checkout-local toolchain. Updated the Surface devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:03] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Replica import and revocation boundaries
+area: [backend]: Room authority and recovery
+
+Added generation-bound replica import and settlement, durable import and roster/close/retirement holds, exact cancellation and status primitives, scoped proxy credential handling, and a certificate-bound ordering SSE handler. Focused store replication passed 18/18 and daemon replication 13/13; permit 8/8, tailnet 9/9, ordering SSE 2/2, route contract 8/8, remote-permit 5/5, proxy 2/2, and roster/close/retirement checks passed. A full store library run passed 343/343 before later edits. Scoped local sessions return 503 and remote/replica access remains denied: store ownership, live response fencing and the lease timing assumption remain unresolved. Updated owning devlogs and route documentation; no child index changed.
+_________________________________________________________________________________

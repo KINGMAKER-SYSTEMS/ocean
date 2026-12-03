@@ -9,6 +9,12 @@ CREATE TABLE IF NOT EXISTS room_replication (
   ordering_node TEXT NOT NULL,
   local_role TEXT NOT NULL CHECK(local_role IN ('ordering','replica'))
 );
+-- Access to imported state must remain held during a partial synchronization.
+CREATE TABLE IF NOT EXISTS room_replication_import_holds (
+ room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL CHECK(generation > 0),
+ active INTEGER NOT NULL CHECK(active IN (0,1))
+);
 -- This row exists only inside an IMMEDIATE import transaction. SQLite rolls it
 -- back after a crash and serializes other writers until it is removed.
 CREATE TABLE IF NOT EXISTS room_replication_import_guard (
@@ -94,13 +100,21 @@ CREATE TABLE IF NOT EXISTS room_replication_submission_types (
 );
 "#;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicationPending {
     pub event_id: String,
     pub source_node: String,
     pub author_id: String,
     pub user_id: u64,
     pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicationMessageRejection {
+    pub item: ReplicationPending,
+    pub reason: String,
 }
 
 /// A durable request only; it grants neither room authority nor execution.
@@ -184,9 +198,51 @@ fn decode_replication_user(raw: String) -> rusqlite::Result<u64> {
 }
 
 impl SqliteRoomStore {
+    fn require_replica_ordering_on(
+        tx: &rusqlite::Transaction<'_>,
+        room: &RoomKey,
+        expected: &AuthorityEnrollment,
+    ) -> Result<()> {
+        room_authority::require_current_on(
+            tx,
+            expected,
+            &expected.node_key,
+            expected.user_id,
+            &expected.member_id,
+        )?;
+        let matches: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication WHERE room_id=?1 AND local_role='replica' AND ordering_node=?2)",params![room.as_str(),expected.node_key],|r|r.get(0))?;
+        if !matches {
+            return Err(RoomStoreError::Encode(
+                "unexpected room ordering enrollment".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn require_replica_settlement_on(tx: &rusqlite::Transaction<'_>, room: &RoomKey) -> Result<()> {
+        if !Self::room_is_open_on(tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1) OR EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1)", [room.as_str()], |r| r.get(0))?;
+        if pending {
+            return Err(RoomStoreError::Encode(
+                "room authority change pending".into(),
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn migrate_room_replication(&self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(ROOM_REPLICATION_DDL)?;
+        // Every open/restart starts replicas held. Increment the generation
+        // so an older concurrent sync can never clear the new hold.
+        let exhausted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_import_holds h JOIN rooms r ON r.id=h.room_id WHERE r.closed_at IS NULL AND h.generation=9223372036854775807)", [], |r| r.get(0))?;
+        if exhausted {
+            return Err(RoomStoreError::Encode(
+                "replica import generation exhausted".into(),
+            ));
+        }
+        tx.execute("UPDATE room_replication_import_holds SET active=1,generation=generation+1 WHERE room_id IN (SELECT id FROM rooms WHERE closed_at IS NULL)", [])?;
+        tx.execute("INSERT OR IGNORE INTO room_replication_import_holds(room_id,generation,active) SELECT p.room_id,1,1 FROM room_replication p JOIN rooms r ON r.id=p.room_id WHERE p.local_role='replica' AND r.closed_at IS NULL", [])?;
         // Pre-sequence databases can be upgraded automatically only when a
         // room has one kind of pending request; mixed history has no ordering
         // evidence and stays blocked for explicit recovery.
@@ -229,6 +285,9 @@ impl SqliteRoomStore {
             }
             None => {
                 tx.execute("INSERT INTO room_replication(room_id,ordering_node,local_role) VALUES(?1,?2,?3)", params![room.as_str(), ordering_node, role])?;
+                if !ordering {
+                    tx.execute("INSERT INTO room_replication_import_holds(room_id,generation,active) VALUES(?1,1,1)", [room.as_str()])?;
+                }
             }
         }
         tx.commit()?;
@@ -246,6 +305,168 @@ impl SqliteRoomStore {
             )
             .optional()?
             .map(|(node, role)| (node, role == "ordering")))
+    }
+
+    /// Check ordering role, exact enrollment generation and current membership
+    /// in one transaction. The daemon must still fence the subsequent grant
+    /// and every revocation through its shared authority mechanism.
+    pub fn ordering_live_authority(
+        &self,
+        room: &RoomKey,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let ordering: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_replication WHERE room_id=?1 AND local_role='ordering')",
+            [room.as_str()],
+            |row| row.get(0),
+        )?;
+        let valid = ordering
+            && room_authority::lookup_on(&tx, &enrollment.certificate_sha256)?.as_ref()
+                == Some(enrollment)
+            && room_authority::room_member_on(&tx, room, &enrollment.member_id)?;
+        tx.commit()?;
+        Ok(valid)
+    }
+
+    /// Start a durable deny before draining readers or importing any page.
+    pub fn begin_replica_import(&mut self, room: &RoomKey) -> Result<i64> {
+        self.begin_replica_import_inner(room, None)
+    }
+    pub fn begin_replica_import_bound(
+        &mut self,
+        room: &RoomKey,
+        expected: &AuthorityEnrollment,
+    ) -> Result<i64> {
+        self.begin_replica_import_inner(room, Some(expected))
+    }
+    fn begin_replica_import_inner(
+        &mut self,
+        room: &RoomKey,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let generation: i64 = tx.query_row("SELECT h.generation FROM room_replication_import_holds h JOIN room_replication p ON p.room_id=h.room_id WHERE h.room_id=?1 AND p.local_role='replica'", [room.as_str()], |r| r.get(0))?;
+        let next = generation
+            .checked_add(1)
+            .ok_or_else(|| RoomStoreError::Encode("replica import generation exhausted".into()))?;
+        tx.execute(
+            "UPDATE room_replication_import_holds SET generation=?2,active=1 WHERE room_id=?1",
+            params![room.as_str(), next],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Only the exact completed import can lift its hold; stale workers fail.
+    pub fn finish_replica_import(&mut self, room: &RoomKey, generation: i64) -> Result<bool> {
+        self.finish_replica_import_inner(room, generation, None)
+    }
+    pub fn finish_replica_import_bound(
+        &mut self,
+        room: &RoomKey,
+        generation: i64,
+        expected: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        self.finish_replica_import_inner(room, generation, Some(expected))
+    }
+    fn finish_replica_import_inner(
+        &mut self,
+        room: &RoomKey,
+        generation: i64,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let changed = tx.execute("UPDATE room_replication_import_holds SET active=0 WHERE room_id=?1 AND generation=?2 AND active=1 AND NOT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1) AND NOT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1)", params![room.as_str(),generation])?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// A missing or malformed hold is unavailable, never a grant of access.
+    pub fn replica_import_held(&self, room: &RoomKey) -> Result<bool> {
+        let active: Option<(i64,bool)> = self.conn.query_row("SELECT h.active, EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=h.room_id) OR EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=h.room_id) FROM room_replication_import_holds h JOIN room_replication p ON p.room_id=h.room_id WHERE h.room_id=?1 AND p.local_role='replica'", [room.as_str()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        Ok(active != Some((0, false)))
+    }
+
+    /// Check the local half of a live ordering permit in one transaction.
+    /// A true result is not authority unless the caller also holds the exact
+    /// current, connection-bound ordering permit through output delivery.
+    pub fn replica_live_authority(
+        &self,
+        room: &RoomKey,
+        ordering: &AuthorityEnrollment,
+        local: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let configured: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication p JOIN rooms r ON r.id=p.room_id WHERE p.room_id=?1 AND p.local_role='replica' AND p.ordering_node=?2 AND r.closed_at IS NULL)",params![room.as_str(),ordering.node_key],|r|r.get(0))?;
+        let valid = configured
+            && ordering.node_key != local.node_key
+            && room_authority::lookup_on(&tx, &ordering.certificate_sha256)?.as_ref()
+                == Some(ordering)
+            && room_authority::lookup_on(&tx, &local.certificate_sha256)?.as_ref() == Some(local)
+            && room_authority::room_member_on(&tx, room, &local.member_id)?
+            && !self.replica_import_held(room)?;
+        tx.commit()?;
+        Ok(valid)
+    }
+
+    /// Used only to avoid repeatedly draining an already-held generation.
+    pub fn active_replica_import_generation(&self, room: &RoomKey) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT generation FROM room_replication_import_holds WHERE room_id=?1 AND active=1",[room.as_str()],|r|r.get(0)).optional()?)
+    }
+
+    /// Raw pending rows, including ones hidden by a stale roster.
+    pub fn replica_has_pending(&self, room: &RoomKey) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_outbox WHERE room_id=?1) OR EXISTS(SELECT 1 FROM room_replication_work_outbox WHERE room_id=?1)", [room.as_str()], |r| r.get(0))?)
+    }
+
+    /// Revalidate the no-op decision in one read transaction after the network
+    /// fetch. This is a scheduling optimization, never fresh read authority.
+    pub fn replica_noop_matches(
+        &self,
+        room: &RoomKey,
+        ordering_node: &str,
+        after: Option<u64>,
+        roster: &[RoomParticipant],
+        expected_ordering: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut expected: Vec<_> = roster
+            .iter()
+            .filter(|p| p.kind == RoomParticipantKind::Human)
+            .cloned()
+            .collect();
+        expected.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut actual: Vec<_> = self
+            .room_participants(room)?
+            .into_iter()
+            .filter(|p| p.kind == RoomParticipantKind::Human)
+            .collect();
+        actual.sort_by(|a, b| a.id.cmp(&b.id));
+        let same = self.room_replication_config(room)? == Some((ordering_node.to_owned(), false))
+            && self.room_latest_durable_seq(room)? == after
+            && !self.replica_import_held(room)?
+            && !self.replica_has_pending(room)?
+            && self.authority_lookup_node(ordering_node)?.as_ref() == Some(expected_ordering)
+            && actual == expected;
+        tx.commit()?;
+        Ok(same)
     }
 
     /// Return room metadata, roster and transcript from one authoritative SQLite
@@ -293,6 +514,7 @@ impl SqliteRoomStore {
                 expected.user_id,
                 member,
             )?;
+            room_authority::require_room_member_on(&tx, room, member)?;
         }
         let name: Option<String> = tx
             .query_row(
@@ -320,6 +542,24 @@ impl SqliteRoomStore {
         ordering_node: &str,
         roster: &[RoomParticipant],
     ) -> Result<()> {
+        self.apply_replica_roster_inner(room, ordering_node, roster, None)
+    }
+    pub fn apply_replica_roster_bound(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        roster: &[RoomParticipant],
+        expected: &AuthorityEnrollment,
+    ) -> Result<()> {
+        self.apply_replica_roster_inner(room, ordering_node, roster, Some(expected))
+    }
+    fn apply_replica_roster_inner(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        roster: &[RoomParticipant],
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<()> {
         let humans: Vec<_> = roster
             .iter()
             .filter(|p| p.kind == RoomParticipantKind::Human)
@@ -338,6 +578,9 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
         let configured: Option<(String, String)> = tx
             .query_row(
                 "SELECT ordering_node,local_role FROM room_replication WHERE room_id=?1",
@@ -351,6 +594,18 @@ impl SqliteRoomStore {
         {
             return Err(RoomStoreError::Encode(
                 "unexpected room ordering node".into(),
+            ));
+        }
+        let held: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_import_holds WHERE room_id=?1 AND active=1)", [room.as_str()], |r| r.get(0))?;
+        if !held {
+            return Err(RoomStoreError::Encode(
+                "replica import hold required".into(),
+            ));
+        }
+        let pending_deny: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1) OR EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1)", [room.as_str()], |r| r.get(0))?;
+        if pending_deny {
+            return Err(RoomStoreError::Encode(
+                "room authority change pending".into(),
             ));
         }
         tx.execute(
@@ -376,6 +631,28 @@ impl SqliteRoomStore {
         roster: &[RoomParticipant],
         now: DateTime<Utc>,
     ) -> Result<()> {
+        self.provision_room_replica_inner(room, name, ordering_node, roster, now, None)
+    }
+    pub fn provision_room_replica_bound(
+        &mut self,
+        room: &RoomKey,
+        name: &str,
+        ordering_node: &str,
+        roster: &[RoomParticipant],
+        now: DateTime<Utc>,
+        expected: &AuthorityEnrollment,
+    ) -> Result<()> {
+        self.provision_room_replica_inner(room, name, ordering_node, roster, now, Some(expected))
+    }
+    fn provision_room_replica_inner(
+        &mut self,
+        room: &RoomKey,
+        name: &str,
+        ordering_node: &str,
+        roster: &[RoomParticipant],
+        now: DateTime<Utc>,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<()> {
         if room.as_str().trim().is_empty()
             || room.as_str().trim() != room.as_str()
             || name.trim().is_empty()
@@ -398,6 +675,20 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            if expected.node_key != ordering_node {
+                return Err(RoomStoreError::Encode(
+                    "unexpected room ordering enrollment".into(),
+                ));
+            }
+            room_authority::require_current_on(
+                &tx,
+                expected,
+                &expected.node_key,
+                expected.user_id,
+                &expected.member_id,
+            )?;
+        }
         let exists: Option<i64> = tx
             .query_row("SELECT 1 FROM rooms WHERE id=?1", [room.as_str()], |r| {
                 r.get(0)
@@ -444,6 +735,10 @@ impl SqliteRoomStore {
             tx.execute("INSERT INTO participants(room_id,id,kind,display_name,position) VALUES(?1,?2,'human',?3,?4)",params![room.as_str(),p.id,p.display_name,position as i64])?;
         }
         tx.execute("INSERT INTO room_replication(room_id,ordering_node,local_role) VALUES(?1,?2,'replica')",params![room.as_str(),ordering_node])?;
+        tx.execute(
+            "INSERT INTO room_replication_import_holds(room_id,generation,active) VALUES(?1,1,1)",
+            [room.as_str()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -525,6 +820,7 @@ impl SqliteRoomStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(expected) = enrollment {
             room_authority::require_current_on(&tx, expected, source_node, user_id, member)?;
+            room_authority::require_room_member_on(&tx, room, member)?;
         }
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
@@ -625,6 +921,49 @@ impl SqliteRoomStore {
         event_id: &str,
         body: &str,
     ) -> Result<()> {
+        self.enqueue_replica_message_inner(
+            room,
+            source_node,
+            author,
+            user_id,
+            event_id,
+            body,
+            false,
+        )
+    }
+
+    /// Client intake additionally requires a canonical stable event ID and an
+    /// unheld current local projection. The daemon must separately authenticate
+    /// the caller and prove fresh ordering authority before exposing this API.
+    pub fn enqueue_replica_client_message(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        author: &str,
+        user_id: u64,
+        event_id: &str,
+        body: &str,
+    ) -> Result<()> {
+        if event_id.len() != 64
+            || !event_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RoomStoreError::Encode("invalid client event ID".into()));
+        }
+        self.enqueue_replica_message_inner(room, source_node, author, user_id, event_id, body, true)
+    }
+
+    fn enqueue_replica_message_inner(
+        &mut self,
+        room: &RoomKey,
+        source_node: &str,
+        author: &str,
+        user_id: u64,
+        event_id: &str,
+        body: &str,
+        client: bool,
+    ) -> Result<()> {
         if [source_node, author, event_id]
             .iter()
             .any(|s| s.trim().is_empty() || s.len() > 512)
@@ -640,6 +979,14 @@ impl SqliteRoomStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        if client {
+            let ready: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_import_holds h JOIN room_replication p ON p.room_id=h.room_id WHERE h.room_id=?1 AND p.local_role='replica' AND h.active=0) AND NOT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1) AND NOT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1)",[room.as_str()],|r|r.get(0))?;
+            if !ready || !room_authority::room_member_on(&tx, room, author)? {
+                return Err(RoomStoreError::Encode(
+                    "replica client authority unavailable".into(),
+                ));
+            }
         }
         let role: Option<String> = tx
             .query_row(
@@ -666,9 +1013,27 @@ impl SqliteRoomStore {
         if work_exists {
             return Err(RoomStoreError::Encode("replica event type conflict".into()));
         }
-        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='replica')",params![room.as_str(),event_id],|r|r.get(0))?;
-        if rejected {
-            return Err(RoomStoreError::Encode("replica event type conflict".into()));
+        let rejected: Option<(String,String)> = tx.query_row("SELECT item_json,reason FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='replica'",params![room.as_str(),event_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((json, reason)) = rejected {
+            check_replication_principal(&tx, room, event_id, "replica", user_id, false)?;
+            let old: ReplicationPending = serde_json::from_str(&json)
+                .map_err(|_| RoomStoreError::Encode("replica event type conflict".into()))?;
+            return if reason == "cancelled_by_submitter"
+                && old
+                    == (ReplicationPending {
+                        event_id: event_id.into(),
+                        source_node: source_node.into(),
+                        author_id: author.into(),
+                        user_id,
+                        body: body.into(),
+                    })
+            {
+                Ok(())
+            } else {
+                Err(RoomStoreError::Encode(
+                    "conflicting rejected event replay".into(),
+                ))
+            };
         }
         let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2) OR EXISTS(SELECT 1 FROM room_replication_outbox_done WHERE room_id=?1 AND event_id=?2)",params![room.as_str(),event_id],|r|r.get(0))?;
         check_replication_principal(&tx, room, event_id, "replica", user_id, !known)?;
@@ -895,6 +1260,127 @@ impl SqliteRoomStore {
         self.reject_ordering_work_inner(room, item, None)
     }
 
+    /// Explicitly abandon an exact message. This is never an automatic retry
+    /// policy: if acceptance already committed, the caller must fetch the
+    /// original receipt instead of recording a rejection.
+    pub fn cancel_ordering_message_bound(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationPending,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<OrderingRejection> {
+        if [&item.source_node, &item.author_id, &item.event_id]
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > 512)
+            || item.user_id == 0
+            || item.body.is_empty()
+            || item.body.len() > 65_536
+        {
+            return Err(RoomStoreError::Encode(
+                "invalid cancellation request".into(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        room_authority::require_current_on(
+            &tx,
+            enrollment,
+            &item.source_node,
+            item.user_id,
+            &item.author_id,
+        )?;
+        room_authority::require_room_member_on(&tx, room, &item.author_id)?;
+        let ordering: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication p JOIN rooms r ON r.id=p.room_id WHERE p.room_id=?1 AND p.local_role='ordering' AND r.closed_at IS NULL)",[room.as_str()],|r|r.get(0))?;
+        if !ordering {
+            return Err(RoomStoreError::Encode(
+                "ordering authority unavailable".into(),
+            ));
+        }
+        let accepted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_submissions WHERE room_id=?1 AND event_id=?2)",params![room.as_str(),item.event_id],|r|r.get(0))?;
+        if accepted {
+            return Ok(OrderingRejection::AlreadyAccepted);
+        }
+        let json =
+            serde_json::to_string(item).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+        let prior: Option<(String,String)> = tx.query_row("SELECT item_json,reason FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='ordering'",params![room.as_str(),item.event_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match prior {
+            Some((old, reason)) if old == json && reason == "cancelled_by_submitter" => {
+                check_replication_principal(
+                    &tx,
+                    room,
+                    &item.event_id,
+                    "ordering",
+                    item.user_id,
+                    false,
+                )?;
+            }
+            Some(_) => {
+                return Err(RoomStoreError::Encode(
+                    "conflicting rejected event replay".into(),
+                ))
+            }
+            None => {
+                check_replication_principal(
+                    &tx,
+                    room,
+                    &item.event_id,
+                    "ordering",
+                    item.user_id,
+                    true,
+                )?;
+                tx.execute("INSERT INTO room_replication_rejections(room_id,event_id,scope,item_json,reason) VALUES(?1,?2,'ordering',?3,'cancelled_by_submitter')",params![room.as_str(),item.event_id,json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(OrderingRejection::Rejected)
+    }
+
+    /// Apply only a caller-validated authenticated exact cancellation receipt.
+    pub fn reject_replica_message(
+        &mut self,
+        room: &RoomKey,
+        rejection: &ReplicationMessageRejection,
+    ) -> Result<bool> {
+        self.reject_replica_message_inner(room, rejection, None)
+    }
+    pub fn reject_replica_message_bound(
+        &mut self,
+        room: &RoomKey,
+        rejection: &ReplicationMessageRejection,
+        expected: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        self.reject_replica_message_inner(room, rejection, Some(expected))
+    }
+    fn reject_replica_message_inner(
+        &mut self,
+        room: &RoomKey,
+        rejection: &ReplicationMessageRejection,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<bool> {
+        if rejection.reason != "cancelled_by_submitter" {
+            return Err(RoomStoreError::Encode("unknown rejection reason".into()));
+        }
+        let item = &rejection.item;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
+        Self::require_replica_settlement_on(&tx, room)?;
+        check_replication_principal(&tx, room, &item.event_id, "replica", item.user_id, false)?;
+        let removed = tx.execute("DELETE FROM room_replication_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body])?;
+        if removed != 1 {
+            return Ok(false);
+        }
+        let json =
+            serde_json::to_string(item).map_err(|e| RoomStoreError::Encode(e.to_string()))?;
+        tx.execute("INSERT INTO room_replication_rejections(room_id,event_id,scope,item_json,reason) VALUES(?1,?2,'replica',?3,?4)",params![room.as_str(),item.event_id,json,rejection.reason])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Reject an exact pending work item only while its caller remains enrolled.
     pub fn reject_ordering_work_bound(
         &mut self,
@@ -922,6 +1408,7 @@ impl SqliteRoomStore {
                 item.user_id,
                 &item.author_id,
             )?;
+            room_authority::require_room_member_on(&tx, room, &item.author_id)?;
         }
         let eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication p JOIN rooms r ON r.id=p.room_id JOIN participants m ON m.room_id=p.room_id WHERE p.room_id=?1 AND p.local_role='ordering' AND r.closed_at IS NULL AND m.kind='human' AND m.id=?2)",params![room.as_str(),item.author_id],|r|r.get(0))?;
         if !eligible {
@@ -945,7 +1432,16 @@ impl SqliteRoomStore {
         }
         let prior: Option<(String,String)> = tx.query_row("SELECT item_json,reason FROM room_replication_rejections WHERE room_id=?1 AND event_id=?2 AND scope='ordering'",params![room.as_str(),item.event_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match prior {
-            Some((old, reason)) if old == json && reason == "policy_denied" => {}
+            Some((old, reason)) if old == json && reason == "policy_denied" => {
+                check_replication_principal(
+                    &tx,
+                    room,
+                    &item.event_id,
+                    "ordering",
+                    item.user_id,
+                    false,
+                )?;
+            }
             Some(_) => {
                 return Err(RoomStoreError::Encode(
                     "conflicting rejected event replay".into(),
@@ -981,6 +1477,22 @@ impl SqliteRoomStore {
         room: &RoomKey,
         rejection: &ReplicationRejection,
     ) -> Result<bool> {
+        self.reject_replica_work_inner(room, rejection, None)
+    }
+    pub fn reject_replica_work_bound(
+        &mut self,
+        room: &RoomKey,
+        rejection: &ReplicationRejection,
+        expected: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        self.reject_replica_work_inner(room, rejection, Some(expected))
+    }
+    fn reject_replica_work_inner(
+        &mut self,
+        room: &RoomKey,
+        rejection: &ReplicationRejection,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<bool> {
         if rejection.reason != "policy_denied" {
             return Err(RoomStoreError::Encode("unknown rejection reason".into()));
         }
@@ -988,6 +1500,10 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
+        Self::require_replica_settlement_on(&tx, room)?;
         check_replication_principal(&tx, room, &item.event_id, "replica", item.user_id, false)?;
         let removed = tx.execute("DELETE FROM room_replication_work_outbox WHERE room_id=?1 AND event_id=?2 AND source_node=?3 AND author_id=?4 AND body=?5 AND job_id=?6 AND repo=?7 AND harness=?8",params![room.as_str(),item.event_id,item.source_node,item.author_id,item.body,item.job_id,item.repo,item.harness])?;
         if removed != 1 {
@@ -1009,6 +1525,26 @@ impl SqliteRoomStore {
         seq: u64,
         job: &FactoryJob,
     ) -> Result<bool> {
+        self.confirm_replica_work_inner(room, item, seq, job, None)
+    }
+    pub fn confirm_replica_work_bound(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+        seq: u64,
+        job: &FactoryJob,
+        expected: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        self.confirm_replica_work_inner(room, item, seq, job, Some(expected))
+    }
+    fn confirm_replica_work_inner(
+        &mut self,
+        room: &RoomKey,
+        item: &ReplicationWorkPending,
+        seq: u64,
+        job: &FactoryJob,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<bool> {
         if job.id != item.job_id
             || job.room_id != room.as_str()
             || u64::try_from(job.message_seq).ok() != Some(seq)
@@ -1026,6 +1562,10 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
+        Self::require_replica_settlement_on(&tx, room)?;
         check_replication_principal(&tx, room, &item.event_id, "replica", item.user_id, false)?;
         let matched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE room_id=?1 AND seq=?2 AND author_id=?3 AND author_kind='human' AND kind='message' AND body=?4)",params![room.as_str(),seq,item.author_id,item.body],|r|r.get(0))?;
         if !matched {
@@ -1103,11 +1643,33 @@ impl SqliteRoomStore {
         pending: &ReplicationPending,
         seq: u64,
     ) -> Result<bool> {
+        self.confirm_replica_message_inner(room, pending, seq, None)
+    }
+    pub fn confirm_replica_message_bound(
+        &mut self,
+        room: &RoomKey,
+        pending: &ReplicationPending,
+        seq: u64,
+        expected: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        self.confirm_replica_message_inner(room, pending, seq, Some(expected))
+    }
+    fn confirm_replica_message_inner(
+        &mut self,
+        room: &RoomKey,
+        pending: &ReplicationPending,
+        seq: u64,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<bool> {
         let seq = i64::try_from(seq)
             .map_err(|_| RoomStoreError::Encode("replica sequence overflow".into()))?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
+        Self::require_replica_settlement_on(&tx, room)?;
         check_replication_principal(
             &tx,
             room,
@@ -1140,6 +1702,24 @@ impl SqliteRoomStore {
         ordering_node: &str,
         message: &RoomMessage,
     ) -> Result<bool> {
+        self.ingest_replicated_room_message_inner(room, ordering_node, message, None)
+    }
+    pub fn ingest_replicated_room_message_bound(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        message: &RoomMessage,
+        expected: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        self.ingest_replicated_room_message_inner(room, ordering_node, message, Some(expected))
+    }
+    fn ingest_replicated_room_message_inner(
+        &mut self,
+        room: &RoomKey,
+        ordering_node: &str,
+        message: &RoomMessage,
+        expected: Option<&AuthorityEnrollment>,
+    ) -> Result<bool> {
         let seq = i64::try_from(message.seq)
             .map_err(|_| RoomStoreError::Encode("replicated sequence overflow".into()))?;
         let parent = message
@@ -1155,6 +1735,9 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(expected) = expected {
+            Self::require_replica_ordering_on(&tx, room, expected)?;
+        }
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
@@ -1170,6 +1753,12 @@ impl SqliteRoomStore {
         {
             return Err(RoomStoreError::Encode(
                 "unexpected room ordering node".into(),
+            ));
+        }
+        let held: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_import_holds WHERE room_id=?1 AND active=1)", [room.as_str()], |r| r.get(0))?;
+        if !held {
+            return Err(RoomStoreError::Encode(
+                "replica import hold required".into(),
             ));
         }
         let existing = tx
@@ -1214,6 +1803,720 @@ impl SqliteRoomStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replica_import_hold_survives_restart_and_rejects_stale_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store
+            .provision_room_replica(&room, "Shared", "node-a", &[bob.clone()], Utc::now())
+            .unwrap();
+        assert!(store.replica_import_held(&room).unwrap());
+        let first = store.begin_replica_import(&room).unwrap();
+        let second = store.begin_replica_import(&room).unwrap();
+        assert!(!store.finish_replica_import(&room, first).unwrap());
+        assert!(store.replica_import_held(&room).unwrap());
+        assert!(store.finish_replica_import(&room, second).unwrap());
+        assert!(!store.replica_import_held(&room).unwrap());
+        assert!(store.apply_replica_roster(&room, "node-a", &[bob]).is_err());
+        drop(store);
+        let mut reopened = SqliteRoomStore::open(&path).unwrap();
+        assert!(reopened.replica_import_held(&room).unwrap());
+        assert!(!reopened.finish_replica_import(&room, second).unwrap());
+        let third = reopened.begin_replica_import(&room).unwrap();
+        assert!(reopened.finish_replica_import(&room, third).unwrap());
+        assert!(!reopened.replica_import_held(&room).unwrap());
+    }
+
+    #[test]
+    fn replica_import_cannot_erase_pending_roster_or_close_denials() {
+        for pending_close in [false, true] {
+            let room = RoomKey::new("shared");
+            let bob = RoomParticipant {
+                id: "bob".into(),
+                kind: RoomParticipantKind::Human,
+                display_name: "Bob".into(),
+            };
+            let mut store = SqliteRoomStore::open_in_memory().unwrap();
+            store
+                .provision_room_replica(&room, "Shared", "node-a", &[bob.clone()], Utc::now())
+                .unwrap();
+            let generation = store.begin_replica_import(&room).unwrap();
+            if pending_close {
+                store
+                    .authority_begin_room_close(&room, Some("bob"))
+                    .unwrap();
+            } else {
+                assert!(store.authority_begin_roster_revoke(&room, "bob").unwrap());
+            }
+            assert!(store.apply_replica_roster(&room, "node-a", &[bob]).is_err());
+            assert!(!store.finish_replica_import(&room, generation).unwrap());
+            assert!(store.replica_import_held(&room).unwrap());
+            assert!(!store.authority_room_member(&room, "bob").unwrap());
+        }
+    }
+
+    #[test]
+    fn replica_receipts_and_rejections_cannot_commit_during_pending_authority_changes() {
+        for pending_close in [false, true] {
+            let room = RoomKey::new("shared");
+            let now = Utc::now();
+            let bob = RoomParticipant {
+                id: "bob".into(),
+                kind: RoomParticipantKind::Human,
+                display_name: "Bob".into(),
+            };
+            let mut owner = SqliteRoomStore::open_in_memory().unwrap();
+            owner.create(room.clone(), "Shared", None, now).unwrap();
+            owner.add_participant(&room, bob.clone(), now).unwrap();
+            owner
+                .configure_room_replication(&room, "node-a", true)
+                .unwrap();
+            let mut replica = SqliteRoomStore::open_in_memory().unwrap();
+            replica
+                .provision_room_replica(&room, "Shared", "node-a", &[bob], now)
+                .unwrap();
+            replica
+                .enqueue_replica_message(&room, "node-b", "bob", 2, "message", "hello")
+                .unwrap();
+            let pending = replica.pending_replica_messages(&room).unwrap().remove(0);
+            let work = ReplicationWorkPending {
+                event_id: "work".into(),
+                source_node: "node-b".into(),
+                author_id: "bob".into(),
+                user_id: 2,
+                body: "fix".into(),
+                job_id: "job".into(),
+                repo: "org/repo".into(),
+                harness: "ocean".into(),
+            };
+            replica.enqueue_replica_work(&room, &work).unwrap();
+            let message = owner
+                .submit_replicated_human_message(&room, "node-b", "bob", 2, "message", "hello", now)
+                .unwrap();
+            let (work_message, job) = owner
+                .submit_factory_message(
+                    &room, "node-b", "bob", 2, "work", "fix", "job", "org/repo", "ocean", now,
+                )
+                .unwrap();
+            for row in owner.transcript(&room, None).unwrap() {
+                replica
+                    .ingest_replicated_room_message(&room, "node-a", &row)
+                    .unwrap();
+            }
+            if pending_close {
+                replica
+                    .authority_begin_room_close(&room, Some("bob"))
+                    .unwrap();
+            } else {
+                assert!(replica.authority_begin_roster_revoke(&room, "bob").unwrap());
+            }
+            assert!(replica
+                .confirm_replica_message(&room, &pending, message.seq)
+                .is_err());
+            assert!(replica
+                .confirm_replica_work(&room, &work, work_message.seq, &job)
+                .is_err());
+            assert!(replica
+                .reject_replica_message(
+                    &room,
+                    &ReplicationMessageRejection {
+                        item: pending,
+                        reason: "cancelled_by_submitter".into()
+                    }
+                )
+                .is_err());
+            assert!(replica
+                .reject_replica_work(
+                    &room,
+                    &ReplicationRejection {
+                        item: work,
+                        reason: "policy_denied".into()
+                    }
+                )
+                .is_err());
+            assert!(replica.replica_has_pending(&room).unwrap());
+        }
+    }
+
+    #[test]
+    fn ordering_revocation_between_response_and_import_blocks_every_commit() {
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "nodekey:owner", true)
+            .unwrap();
+        let mut replica = SqliteRoomStore::open_in_memory().unwrap();
+        let ordering = replica
+            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .unwrap();
+        replica
+            .provision_room_replica_bound(
+                &room,
+                "Shared",
+                "nodekey:owner",
+                &[bob.clone()],
+                now,
+                &ordering,
+            )
+            .unwrap();
+        let generation = replica
+            .begin_replica_import_bound(&room, &ordering)
+            .unwrap();
+        replica
+            .enqueue_replica_message(&room, "node-b", "bob", 2, "message", "hello")
+            .unwrap();
+        let pending = replica.pending_replica_messages(&room).unwrap().remove(0);
+        let work = ReplicationWorkPending {
+            event_id: "work".into(),
+            source_node: "node-b".into(),
+            author_id: "bob".into(),
+            user_id: 2,
+            body: "fix".into(),
+            job_id: "job".into(),
+            repo: "org/repo".into(),
+            harness: "ocean".into(),
+        };
+        replica.enqueue_replica_work(&room, &work).unwrap();
+        let message = owner
+            .submit_replicated_human_message(&room, "node-b", "bob", 2, "message", "hello", now)
+            .unwrap();
+        let (work_message, job) = owner
+            .submit_factory_message(
+                &room, "node-b", "bob", 2, "work", "fix", "job", "org/repo", "ocean", now,
+            )
+            .unwrap();
+        for row in owner.transcript(&room, None).unwrap() {
+            replica
+                .ingest_replicated_room_message_bound(&room, "nodekey:owner", &row, &ordering)
+                .unwrap();
+        }
+        // Model a verified network response, followed by a revoke before the
+        // response is committed to any replica transaction.
+        assert!(replica.authority_revoke(&[1; 32]).unwrap());
+        assert!(replica
+            .apply_replica_roster_bound(&room, "nodekey:owner", &[bob.clone()], &ordering)
+            .is_err());
+        assert!(replica
+            .ingest_replicated_room_message_bound(&room, "nodekey:owner", &message, &ordering)
+            .is_err());
+        assert!(replica
+            .confirm_replica_message_bound(&room, &pending, message.seq, &ordering)
+            .is_err());
+        assert!(replica
+            .confirm_replica_work_bound(&room, &work, work_message.seq, &job, &ordering)
+            .is_err());
+        assert!(replica
+            .reject_replica_message_bound(
+                &room,
+                &ReplicationMessageRejection {
+                    item: pending,
+                    reason: "cancelled_by_submitter".into()
+                },
+                &ordering
+            )
+            .is_err());
+        assert!(replica
+            .reject_replica_work_bound(
+                &room,
+                &ReplicationRejection {
+                    item: work,
+                    reason: "policy_denied".into()
+                },
+                &ordering
+            )
+            .is_err());
+        assert!(replica
+            .finish_replica_import_bound(&room, generation, &ordering)
+            .is_err());
+        assert!(replica.replica_import_held(&room).unwrap());
+        assert!(replica.replica_has_pending(&room).unwrap());
+        assert!(replica
+            .provision_room_replica_bound(
+                &RoomKey::new("other"),
+                "Other",
+                "nodekey:owner",
+                &[bob],
+                now,
+                &ordering
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn ordering_live_authority_serializes_pending_revocation() {
+        use std::sync::mpsc;
+        for certificate_revoke in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("ordering.db");
+            let room = RoomKey::new("shared");
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            store
+                .create(room.clone(), "Shared", None, Utc::now())
+                .unwrap();
+            store
+                .add_participant(
+                    &room,
+                    RoomParticipant {
+                        id: "bob".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Bob".into(),
+                    },
+                    Utc::now(),
+                )
+                .unwrap();
+            let enrollment = store
+                .authority_enroll([2; 32], "nodekey:b", 2, "bob")
+                .unwrap();
+            assert!(!store.ordering_live_authority(&room, &enrollment).unwrap());
+            store
+                .configure_room_replication(&room, "nodekey:owner", true)
+                .unwrap();
+            assert!(store.ordering_live_authority(&room, &enrollment).unwrap());
+
+            let mut other = SqliteRoomStore::open(&path).unwrap();
+            let tx = other
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            if certificate_revoke {
+                tx.execute(
+                    "INSERT INTO room_authority_pending_revocation(certificate_sha256) VALUES(?1)",
+                    [&[2u8; 32][..]],
+                )
+                .unwrap();
+            } else {
+                tx.execute("INSERT INTO room_roster_pending_revocation(room_id,member_id) VALUES(?1,'bob')", [room.as_str()]).unwrap();
+            }
+            let (started_tx, started_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let room2 = room.clone();
+            let task = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                result_tx
+                    .send(store.ordering_live_authority(&room2, &enrollment))
+                    .unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(result_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err());
+            tx.commit().unwrap();
+            assert!(!result_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap());
+            task.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn replica_live_authority_requires_both_current_bindings_and_clear_hold() {
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let ordering = store
+            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .unwrap();
+        let local = store
+            .authority_enroll([2; 32], "nodekey:b", 2, "bob")
+            .unwrap();
+        store
+            .provision_room_replica_bound(&room, "Shared", "nodekey:owner", &[bob], now, &ordering)
+            .unwrap();
+        assert!(!store
+            .replica_live_authority(&room, &ordering, &local)
+            .unwrap());
+        let generation = store.begin_replica_import_bound(&room, &ordering).unwrap();
+        assert!(store
+            .finish_replica_import_bound(&room, generation, &ordering)
+            .unwrap());
+        assert!(store
+            .replica_live_authority(&room, &ordering, &local)
+            .unwrap());
+        store.authority_begin_roster_revoke(&room, "bob").unwrap();
+        assert!(!store
+            .replica_live_authority(&room, &ordering, &local)
+            .unwrap());
+    }
+
+    #[test]
+    fn no_op_revalidation_detects_concurrent_hold_queue_and_revocation() {
+        let room = RoomKey::new("shared");
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        store
+            .provision_room_replica(&room, "Shared", "nodekey:owner", &[bob.clone()], Utc::now())
+            .unwrap();
+        let ordering = store
+            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .unwrap();
+        let generation = store.begin_replica_import(&room).unwrap();
+        assert!(store.finish_replica_import(&room, generation).unwrap());
+        assert!(store
+            .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)
+            .unwrap());
+        let racing = store.begin_replica_import(&room).unwrap();
+        assert!(!store
+            .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)
+            .unwrap());
+        assert!(store.finish_replica_import(&room, racing).unwrap());
+        store
+            .enqueue_replica_message(&room, "node-b", "bob", 2, "event", "hello")
+            .unwrap();
+        assert!(!store
+            .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)
+            .unwrap());
+        store
+            .conn
+            .execute(
+                "DELETE FROM room_replication_outbox WHERE room_id=?1",
+                [room.as_str()],
+            )
+            .unwrap();
+        assert!(store.authority_revoke(&[1; 32]).unwrap());
+        assert!(!store
+            .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)
+            .unwrap());
+        store
+            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .unwrap();
+        assert!(!store
+            .replica_noop_matches(&room, "nodekey:owner", None, &[bob.clone()], &ordering)
+            .unwrap());
+        let current = store
+            .authority_lookup_node("nodekey:owner")
+            .unwrap()
+            .unwrap();
+        assert!(store.authority_begin_roster_revoke(&room, "bob").unwrap());
+        assert!(!store
+            .replica_noop_matches(&room, "nodekey:owner", None, &[bob], &current)
+            .unwrap());
+    }
+
+    #[test]
+    fn no_op_revalidation_waits_for_concurrent_revocation_commit() {
+        use std::sync::mpsc;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store
+            .provision_room_replica(&room, "Shared", "nodekey:owner", &[bob.clone()], Utc::now())
+            .unwrap();
+        let ordering = store
+            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .unwrap();
+        let mut other = SqliteRoomStore::open(&path).unwrap();
+        let generation = store.begin_replica_import(&room).unwrap();
+        assert!(store.finish_replica_import(&room, generation).unwrap());
+        let tx = other
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO room_authority_pending_revocation(certificate_sha256) VALUES(?1)",
+            [&[1u8; 32][..]],
+        )
+        .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let room2 = room.clone();
+        let task = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx
+                .send(store.replica_noop_matches(&room2, "nodekey:owner", None, &[bob], &ordering))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(result_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
+        tx.commit().unwrap();
+        assert!(!result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap());
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn replica_client_intake_fails_closed_on_holds_and_pending_denials() {
+        let room = RoomKey::new("shared");
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        store
+            .provision_room_replica(&room, "Shared", "node-a", &[bob], Utc::now())
+            .unwrap();
+        let id = "a".repeat(64);
+        assert!(store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "hello")
+            .is_err());
+        let generation = store.begin_replica_import(&room).unwrap();
+        assert!(store.finish_replica_import(&room, generation).unwrap());
+        assert!(store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &"A".repeat(64), "hello")
+            .is_err());
+        store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "hello")
+            .unwrap();
+        store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "hello")
+            .unwrap();
+        assert!(store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "changed")
+            .is_err());
+        let generation = store.begin_replica_import(&room).unwrap();
+        assert!(store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "hello")
+            .is_err());
+        assert!(store.finish_replica_import(&room, generation).unwrap());
+        assert!(store.authority_begin_roster_revoke(&room, "bob").unwrap());
+        assert!(store
+            .enqueue_replica_client_message(&room, "node-b", "bob", 2, &id, "hello")
+            .is_err());
+        assert_eq!(store.pending_replica_messages(&room).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn explicit_message_cancel_never_replaces_acceptance_and_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner_path = temp.path().join("owner.db");
+        let replica_path = temp.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = SqliteRoomStore::open(&owner_path).unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "nodekey:owner", true)
+            .unwrap();
+        let enrollment = owner
+            .authority_enroll([2; 32], "nodekey:b", 2, "bob")
+            .unwrap();
+        let accepted = ReplicationPending {
+            event_id: "accepted".into(),
+            source_node: "nodekey:b".into(),
+            author_id: "bob".into(),
+            user_id: 2,
+            body: "hello".into(),
+        };
+        let original = owner
+            .submit_replicated_human_message_bound(
+                &room,
+                &accepted.source_node,
+                &accepted.author_id,
+                accepted.user_id,
+                &accepted.event_id,
+                &accepted.body,
+                now,
+                &enrollment,
+            )
+            .unwrap();
+        assert_eq!(
+            owner
+                .cancel_ordering_message_bound(&room, &accepted, &enrollment)
+                .unwrap(),
+            OrderingRejection::AlreadyAccepted
+        );
+        let mut cancelled = accepted.clone();
+        cancelled.event_id = "cancelled".into();
+        assert_eq!(
+            owner
+                .cancel_ordering_message_bound(&room, &cancelled, &enrollment)
+                .unwrap(),
+            OrderingRejection::Rejected
+        );
+        assert!(owner
+            .submit_replicated_human_message_bound(
+                &room,
+                &cancelled.source_node,
+                &cancelled.author_id,
+                cancelled.user_id,
+                &cancelled.event_id,
+                &cancelled.body,
+                now,
+                &enrollment
+            )
+            .is_err());
+        drop(owner);
+        let mut owner = SqliteRoomStore::open(&owner_path).unwrap();
+        assert_eq!(
+            owner
+                .submit_replicated_human_message_bound(
+                    &room,
+                    &accepted.source_node,
+                    &accepted.author_id,
+                    accepted.user_id,
+                    &accepted.event_id,
+                    &accepted.body,
+                    now,
+                    &enrollment
+                )
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            owner
+                .cancel_ordering_message_bound(&room, &cancelled, &enrollment)
+                .unwrap(),
+            OrderingRejection::Rejected
+        );
+        let mut changed = cancelled.clone();
+        changed.body = "different".into();
+        assert!(owner
+            .cancel_ordering_message_bound(&room, &changed, &enrollment)
+            .is_err());
+        owner.conn.execute("DELETE FROM room_replication_principals WHERE room_id=?1 AND event_id=?2 AND scope='ordering'",params![room.as_str(),cancelled.event_id]).unwrap();
+        assert!(owner
+            .cancel_ordering_message_bound(&room, &cancelled, &enrollment)
+            .is_err());
+        let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "nodekey:owner", &[bob], now)
+            .unwrap();
+        replica
+            .enqueue_replica_message(
+                &room,
+                &cancelled.source_node,
+                &cancelled.author_id,
+                cancelled.user_id,
+                &cancelled.event_id,
+                &cancelled.body,
+            )
+            .unwrap();
+        let rejection = ReplicationMessageRejection {
+            item: cancelled.clone(),
+            reason: "cancelled_by_submitter".into(),
+        };
+        assert!(replica.reject_replica_message(&room, &rejection).unwrap());
+        drop(replica);
+        let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+        replica
+            .enqueue_replica_message(
+                &room,
+                &cancelled.source_node,
+                &cancelled.author_id,
+                cancelled.user_id,
+                &cancelled.event_id,
+                &cancelled.body,
+            )
+            .unwrap();
+        assert!(replica.pending_replica_messages(&room).unwrap().is_empty());
+        assert!(replica
+            .enqueue_replica_message(
+                &room,
+                &changed.source_node,
+                &changed.author_id,
+                changed.user_id,
+                &changed.event_id,
+                &changed.body
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn concurrent_message_cancel_and_submit_have_one_authoritative_outcome() {
+        use std::sync::{Arc, Barrier};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("owner.db");
+        let room = RoomKey::new("shared");
+        let now = Utc::now();
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store.create(room.clone(), "Shared", None, now).unwrap();
+        store
+            .add_participant(
+                &room,
+                RoomParticipant {
+                    id: "bob".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Bob".into(),
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .configure_room_replication(&room, "nodekey:owner", true)
+            .unwrap();
+        let enrollment = store
+            .authority_enroll([2; 32], "nodekey:b", 2, "bob")
+            .unwrap();
+        drop(store);
+        let barrier = Arc::new(Barrier::new(2));
+        let path2 = path.clone();
+        let room2 = room.clone();
+        let enrollment2 = enrollment.clone();
+        let barrier2 = barrier.clone();
+        let submit = std::thread::spawn(move || {
+            let mut s = SqliteRoomStore::open(path2).unwrap();
+            barrier2.wait();
+            s.submit_replicated_human_message_bound(
+                &room2,
+                "nodekey:b",
+                "bob",
+                2,
+                "event",
+                "hello",
+                now,
+                &enrollment2,
+            )
+            .is_ok()
+        });
+        let mut store = SqliteRoomStore::open(path).unwrap();
+        let item = ReplicationPending {
+            event_id: "event".into(),
+            source_node: "nodekey:b".into(),
+            author_id: "bob".into(),
+            user_id: 2,
+            body: "hello".into(),
+        };
+        barrier.wait();
+        let outcome = store
+            .cancel_ordering_message_bound(&room, &item, &enrollment)
+            .unwrap();
+        assert_eq!(
+            submit.join().unwrap(),
+            outcome == OrderingRejection::AlreadyAccepted
+        );
+    }
 
     #[test]
     fn rejected_work_is_durable_and_cannot_replace_a_lost_acceptance() {

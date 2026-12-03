@@ -1,6 +1,6 @@
-//! Ordering-node authorization permits. This primitive is not yet connected to
-//! the public room routes; the remote gate must stay closed until enrollment,
-//! roster and policy writers and every read/stream consumer share this fence.
+//! Ordering-node authorization permits. Some handlers use this fence, but the
+//! remote gate must stay closed until enrollment, roster and policy writers and
+//! every read/stream consumer share it.
 #![allow(dead_code)]
 
 use std::{
@@ -13,6 +13,7 @@ use std::{
 use tokio::sync::{watch, Mutex as AsyncMutex, OwnedRwLockReadGuard, RwLock};
 
 const MAX_ACTIVE_PRINCIPALS: usize = 1024;
+pub(crate) const ORDERING_LEASE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 #[cfg(not(test))]
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(test)]
@@ -59,12 +60,18 @@ impl Principal {
 /// All participants in an authority operation must share the same instance.
 /// Idle entries are retired, except failed revocations remain blocked until
 /// an operator retries them successfully.
-#[derive(Default)]
 pub(crate) struct AuthorityFence {
     principals: Mutex<HashMap<[u8; 32], Arc<Principal>>>,
     global_admission: AsyncMutex<()>,
     global_active: Arc<RwLock<()>>,
     global_blocked: AtomicBool,
+    startup_not_before: tokio::time::Instant,
+}
+
+impl Default for AuthorityFence {
+    fn default() -> Self {
+        Self::with_quarantine(ORDERING_LEASE_WINDOW)
+    }
 }
 
 /// A read or stream keeps this alive until all protected output is finished.
@@ -85,6 +92,27 @@ impl AuthorityPermit {
 }
 
 impl AuthorityFence {
+    fn with_quarantine(window: std::time::Duration) -> Self {
+        Self {
+            principals: Mutex::new(HashMap::new()),
+            global_admission: AsyncMutex::new(()),
+            global_active: Arc::new(RwLock::new(())),
+            global_blocked: AtomicBool::new(false),
+            startup_not_before: tokio::time::Instant::now() + window,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::with_quarantine(std::time::Duration::ZERO)
+    }
+
+    async fn wait_startup_quarantine(&self) {
+        // A pause-stopping monotonic clock is conservative here: it delays the
+        // acknowledgement further after sleep, never makes it earlier.
+        tokio::time::sleep_until(self.startup_not_before).await;
+    }
+
     fn principal(&self, pin: [u8; 32], admission: bool) -> anyhow::Result<Arc<Principal>> {
         let mut entries = self
             .principals
@@ -180,6 +208,7 @@ impl AuthorityFence {
         &self,
         revoke: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.wait_startup_quarantine().await;
         let _admission = self.global_admission.lock().await;
         self.global_blocked.store(true, Ordering::SeqCst);
         let principals: Vec<_> = self
@@ -198,9 +227,10 @@ impl AuthorityFence {
                 anyhow::anyhow!("authority drain timed out; mutation was not committed")
             })?;
         let result = revoke();
-        if result.is_ok() {
-            self.global_blocked.store(false, Ordering::SeqCst);
-        }
+        // The drain succeeded, so no previously admitted output remains. A
+        // rejected or no-op mutation must not globally lock unrelated rooms;
+        // durable pending-deny rows continue to gate their own resources.
+        self.global_blocked.store(false, Ordering::SeqCst);
         result
     }
 
@@ -213,6 +243,7 @@ impl AuthorityFence {
         pin: [u8; 32],
         revoke: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        self.wait_startup_quarantine().await;
         let principal = self.principal(pin, false)?;
         let _admission = principal.admission.lock().await;
         principal.blocked.store(true, Ordering::SeqCst);
@@ -223,9 +254,9 @@ impl AuthorityFence {
                 anyhow::anyhow!("authority drain timed out; mutation was not committed")
             })?;
         let result = revoke();
-        if result.is_ok() {
-            principal.blocked.store(false, Ordering::SeqCst);
-        }
+        // A drained fence is reusable even if the mutation is rejected; the
+        // authoritative pending-deny row, when present, remains fail-closed.
+        principal.blocked.store(false, Ordering::SeqCst);
         result
     }
 }
@@ -267,7 +298,7 @@ mod tests {
 
     #[tokio::test]
     async fn revoke_cancels_and_waits_for_ongoing_reader_before_commit() {
-        let fence = Arc::new(AuthorityFence::default());
+        let fence = Arc::new(AuthorityFence::for_test());
         let allowed = Arc::new(AtomicBool::new(true));
         let mut permit = fence
             .acquire([1; 32], || allowed.load(Ordering::SeqCst))
@@ -322,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn revocation_does_not_wait_on_other_principals() {
-        let fence = AuthorityFence::default();
+        let fence = AuthorityFence::for_test();
         let _other = fence.acquire([2; 32], || true).await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(1), fence.revoke([1; 32], || Ok(())))
             .await
@@ -332,7 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn global_change_cancels_every_principal_and_waits_for_drain() {
-        let fence = Arc::new(AuthorityFence::default());
+        let fence = Arc::new(AuthorityFence::for_test());
         let allowed = Arc::new(AtomicBool::new(true));
         let mut alice = fence.acquire([1; 32], || true).await.unwrap().unwrap();
         let mut bob = fence.acquire([2; 32], || true).await.unwrap().unwrap();
@@ -372,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn idle_stream_is_cancelled_before_revocation_returns() {
         use tokio_stream::StreamExt;
-        let fence = Arc::new(AuthorityFence::default());
+        let fence = Arc::new(AuthorityFence::for_test());
         let permit = fence.acquire([9; 32], || true).await.unwrap().unwrap();
         let stream = guarded_stream(tokio_stream::pending::<u8>(), permit, || true);
         let consumer = tokio::spawn(async move {
@@ -390,7 +421,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_stream_prevents_false_revocation_completion() {
         use tokio_stream::StreamExt;
-        let fence = Arc::new(AuthorityFence::default());
+        let fence = Arc::new(AuthorityFence::for_test());
         let permit = fence.acquire([9; 32], || true).await.unwrap().unwrap();
         let mut stream = Box::pin(guarded_stream(tokio_stream::iter([1u8, 2]), permit, || {
             true
@@ -412,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_revoke_blocks_new_admissions_until_successful_retry() {
-        let fence = AuthorityFence::default();
+        let fence = AuthorityFence::for_test();
         let permit = fence.acquire([5; 32], || true).await.unwrap().unwrap();
         let result: anyhow::Result<()> = fence
             .revoke([5; 32], || panic!("mutation must not execute before drain"))
@@ -422,5 +453,57 @@ mod tests {
         assert!(fence.acquire([5; 32], || true).await.unwrap().is_none());
         fence.revoke([5; 32], || Ok(())).await.unwrap();
         assert!(fence.acquire([5; 32], || true).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn rejected_mutations_do_not_poison_drained_fences() {
+        let fence = AuthorityFence::for_test();
+        assert!(fence
+            .revoke_all(|| -> anyhow::Result<()> { anyhow::bail!("admission rejected") })
+            .await
+            .is_err());
+        assert!(fence.acquire([1; 32], || true).await.unwrap().is_some());
+        assert!(fence
+            .revoke([2; 32], || -> anyhow::Result<()> {
+                anyhow::bail!("enrollment rejected")
+            })
+            .await
+            .is_err());
+        assert!(fence.acquire([2; 32], || true).await.unwrap().is_some());
+        // A failed revocation's durable pending marker is checked by the
+        // caller's validation, independently of the reusable in-memory gate.
+        let pending_denial = true;
+        assert!(fence
+            .acquire([2; 32], || !pending_denial)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_quarantine_precedes_revocation_acknowledgement() {
+        let fence = AuthorityFence::with_quarantine(std::time::Duration::from_millis(100));
+        let mutation = AtomicBool::new(false);
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            fence.revoke([7; 32], || {
+                mutation.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        )
+        .await
+        .is_err());
+        assert!(!mutation.load(Ordering::SeqCst));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fence.revoke([7; 32], || {
+                mutation.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(mutation.load(Ordering::SeqCst));
     }
 }

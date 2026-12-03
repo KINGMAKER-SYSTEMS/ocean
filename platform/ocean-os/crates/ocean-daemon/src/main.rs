@@ -179,8 +179,10 @@ mod room_federation;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
+mod room_ordering_sse;
 mod room_permit;
 mod room_profile;
+mod room_remote_permit;
 mod room_replication;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
@@ -996,6 +998,18 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
             axum::routing::put(room_enrollment::allow_factory_rule)
                 .delete(room_enrollment::revoke_factory_rule),
         )
+        .route(
+            "/v1/multiplayer/roster",
+            axum::routing::delete(room_enrollment::revoke_roster),
+        )
+        .route(
+            "/v1/multiplayer/rooms/{key}/close",
+            post(room_enrollment::finish_pending_close),
+        )
+        .route(
+            "/v1/multiplayer/rooms/{key}/participants/{id}/retire",
+            post(room_retirement::recover_pending_retirement),
+        )
         .merge(room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize)))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
@@ -1548,6 +1562,7 @@ async fn main() -> anyhow::Result<()> {
         state.runtime.config_dir(),
         state.rooms.clone(),
         state.shutdown.clone(),
+        state.room_authority_fence.clone(),
     );
     let room_auth = tailnet::RoomAuth::from_config(state.runtime.config_dir(), state.rooms.clone());
     let room_service = match (room_config, room_hosts) {
@@ -1947,6 +1962,9 @@ fn banner_routes() -> &'static [&'static str] {
         "DELETE /v1/multiplayer/enrollments",
         "PUT /v1/multiplayer/factory-rules",
         "DELETE /v1/multiplayer/factory-rules",
+        "DELETE /v1/multiplayer/roster",
+        "POST /v1/multiplayer/rooms/{key}/close",
+        "POST /v1/multiplayer/rooms/{key}/participants/{id}/retire",
         "POST /v1/rooms/{room_id}/livekit-token",
         "GET /v1/me",
         "PUT /v1/me",
@@ -1993,7 +2011,9 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/rooms/persistent/{key}/members/agents",
         "GET /v1/rooms/persistent/{key}/transcript",
         "GET /v1/rooms/persistent/{key}/replication/transcript",
+        "GET /v1/rooms/persistent/{key}/replication/authority",
         "POST /v1/rooms/persistent/{key}/replication/submit",
+        "POST /v1/rooms/persistent/{key}/replication/cancel",
         "POST /v1/rooms/persistent/{key}/work",
         "GET /v1/rooms/persistent/{key}/board",
         "POST /v1/rooms/persistent/{key}/artifacts",
@@ -3512,8 +3532,16 @@ fn room_routes() -> Router<AppState> {
             get(room_replication::transcript_authenticated),
         )
         .route(
+            "/v1/rooms/persistent/{key}/replication/authority",
+            get(room_remote_permit::issue),
+        )
+        .route(
             "/v1/rooms/persistent/{key}/replication/submit",
             post(room_replication::submit_authenticated),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/cancel",
+            post(room_replication::cancel_authenticated),
         )
         .route(
             "/v1/rooms/persistent/{key}/work",
@@ -3563,7 +3591,10 @@ fn room_routes() -> Router<AppState> {
         )
         // Merged SSE: room_message + room_access frames, with durable replay
         // and access-projection tail (S2-P1).
-        .route("/v1/rooms/persistent/{key}/events", get(room_events))
+        .route(
+            "/v1/rooms/persistent/{key}/events",
+            get(room_ordering_sse::events),
+        )
         .route(
             "/v1/rooms/persistent/{key}/read-cursor",
             get(room_get_read_cursor).patch(room_patch_read_cursor),
@@ -15124,7 +15155,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
-            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -17347,7 +17378,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
-            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -18025,7 +18056,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
-            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -20293,7 +20324,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
-            room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(titles)),
@@ -27518,7 +27549,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            158,
+            163,
             "route baseline changed; review the manifest"
         );
 
@@ -27692,6 +27723,7 @@ mod tests {
         "POST /v1/rooms/persistent/invites/redeem",
         "POST /v1/rooms/persistent/{key}/members/agents",
         "POST /v1/rooms/persistent/{key}/replication/submit",
+        "POST /v1/rooms/persistent/{key}/replication/cancel",
         "POST /v1/rooms/persistent/{key}/work",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "POST /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",

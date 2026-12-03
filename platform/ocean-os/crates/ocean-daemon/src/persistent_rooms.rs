@@ -126,7 +126,7 @@ impl RoomWakeBus {
         Self { tx }
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<RoomWakeHint> {
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<RoomWakeHint> {
         self.tx.subscribe()
     }
 
@@ -683,7 +683,7 @@ pub(super) fn room_history_text(
 /// The whitelist matches literal `type` values. Any new audit writer must add
 /// its type and regression coverage here in the same change. Named in
 /// `crates/ocean-store/AGENTS.md`.
-fn projected_room_message(mut message: RoomMessage) -> RoomMessage {
+pub(super) fn projected_room_message(mut message: RoomMessage) -> RoomMessage {
     message.body = room_history_text(message.body, message.author_kind, message.kind);
     message.author_id = rendered_author_id(message.author_id);
     message
@@ -1258,6 +1258,38 @@ pub(super) async fn room_close(
         CloserIdentity::Member(actor.to_string())
     };
 
+    // Persist the deny before cancelling live readers. Verify the same legacy
+    // closer lane first; an unauthorized close must not mark the room pending.
+    let pending = with_rooms(&state, |store| {
+        let member = match &closer_id {
+            CloserIdentity::Member(id) => {
+                let claimed_kind = store.get(&key)?.and_then(|record| {
+                    record
+                        .room
+                        .participants
+                        .iter()
+                        .find(|p| &p.id == id)
+                        .map(|p| p.kind)
+                });
+                if matches!(
+                    claimed_kind,
+                    Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
+                ) {
+                    return Ok(Err(forged_closer_response()));
+                }
+                Some(id.as_str())
+            }
+            CloserIdentity::Operator(_) => None,
+        };
+        store.authority_begin_room_close(&key, member)?;
+        Ok::<_, ocean_store::RoomStoreError>(Ok(()))
+    });
+    match pending {
+        Ok(Ok(())) => {}
+        Ok(Err(response)) => return response,
+        Err(error) => return room_store_error_response(error),
+    }
+
     // Match final admission's requests -> store lock order. No request can
     // register between the durable close and cancellation of existing turns.
     let mut requests = state.requests.write().await;
@@ -1266,29 +1298,40 @@ pub(super) async fn room_close(
     // guard), which leaves a window where a roster edit lands between the check
     // and the write; there is no reason to copy that here when the check has to
     // read the room the close is about anyway.
-    let result = with_rooms(&state, |store| {
-        if let CloserIdentity::Member(id) = &closer_id {
-            let claimed_kind = store.get(&key)?.and_then(|record| {
-                record
-                    .room
-                    .participants
-                    .iter()
-                    .find(|participant| &participant.id == id)
-                    .map(|participant| participant.kind)
-            });
-            if matches!(
-                claimed_kind,
-                Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
-            ) {
-                return Ok(Err(forged_closer_response()));
-            }
-        }
-        let closer = match &closer_id {
-            CloserIdentity::Member(id) => ocean_store::RoomCloser::Member(id),
-            CloserIdentity::Operator(id) => ocean_store::RoomCloser::Operator(id),
-        };
-        store.close_with_marker(&key, closer, Utc::now()).map(Ok)
-    });
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |store| {
+                if let CloserIdentity::Member(id) = &closer_id {
+                    let claimed_kind = store.get(&key)?.and_then(|record| {
+                        record
+                            .room
+                            .participants
+                            .iter()
+                            .find(|participant| &participant.id == id)
+                            .map(|participant| participant.kind)
+                    });
+                    if matches!(
+                        claimed_kind,
+                        Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
+                    ) {
+                        return Ok(Err(forged_closer_response()));
+                    }
+                }
+                let closer = match &closer_id {
+                    CloserIdentity::Member(id) => ocean_store::RoomCloser::Member(id),
+                    CloserIdentity::Operator(id) => ocean_store::RoomCloser::Operator(id),
+                };
+                store.close_with_marker(&key, closer, Utc::now()).map(Ok)
+            }))
+        })
+        .await;
+    let Ok(result) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
     let cancelled = if matches!(&result, Ok(Ok(_))) {
         crate::room_agent_authority::cancel_room_requests_locked(&mut requests, &key)
     } else {
@@ -1997,9 +2040,25 @@ pub(super) async fn me_put(
         );
     };
     let (member_id, default_name) = owner_seed(&state);
-    match with_rooms(&state, |reg| {
-        reg.set_owner_display_name_as(member_id.as_deref(), &default_name, &req.display_name)
-    }) {
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |reg| {
+                reg.set_owner_display_name_as(
+                    member_id.as_deref(),
+                    &default_name,
+                    &req.display_name,
+                )
+            }))
+        })
+        .await;
+    let Ok(result) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
+    match result {
         Ok(Some(owner)) => (StatusCode::OK, Json(owner_json(&owner))),
         Ok(None) => (
             StatusCode::BAD_REQUEST,
@@ -2138,13 +2197,26 @@ pub(super) async fn room_join(
         kind: req.kind,
         display_name: req.display_name,
     };
-    let result = with_rooms(&state, |reg| match owner_id.as_deref() {
-        // The store validates the owner against the live roster INSIDE the same
-        // transaction as the insert, so a concurrent leave cannot strand an
-        // agent owned by someone who is gone.
-        Some(owner) => reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now()),
-        None => reg.add_participant_with_message(&key, participant, Utc::now()),
-    });
+    let result = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |reg| match owner_id.as_deref() {
+                // The store validates the owner against the live roster INSIDE the same
+                // transaction as the insert, so a concurrent leave cannot strand an
+                // agent owned by someone who is gone.
+                Some(owner) => {
+                    reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now())
+                }
+                None => reg.add_participant_with_message(&key, participant, Utc::now()),
+            }))
+        })
+        .await;
+    let Ok(result) = result else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
     match result {
         Ok((rec, message)) => {
             publish_room_wake(&state, &key, &message);
@@ -2557,16 +2629,42 @@ pub(super) async fn room_leave(
     Path((key, participant_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
+    if with_rooms(&state, |store| {
+        store.authority_begin_roster_revoke(&key, participant_id.trim())
+    })
+    .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    }
     let mut requests = state.requests.write().await;
-    let (result, cancelled) = with_rooms(&state, |store| {
-        let result = store.remove_participant_with_message(&key, participant_id.trim(), Utc::now());
-        let cancelled = if result.is_ok() {
-            room_agent_authority::cancel_ineligible_room_requests_locked(&mut requests, store, &key)
-        } else {
-            Vec::new()
-        };
-        (result, cancelled)
-    });
+    let fenced = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |store| {
+                let result =
+                    store.remove_participant_with_message(&key, participant_id.trim(), Utc::now());
+                let cancelled = if result.is_ok() {
+                    room_agent_authority::cancel_ineligible_room_requests_locked(
+                        &mut requests,
+                        store,
+                        &key,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (result, cancelled)
+            }))
+        })
+        .await;
+    let Ok((result, cancelled)) = fenced else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
     drop(requests);
     room_agent_authority::cleanup_cancelled(&state, cancelled).await;
     match result {
@@ -4860,17 +4958,21 @@ pub(super) struct RoomEventsQuery {
     after_seq: Option<u64>,
 }
 
-type RoomEventsError = (StatusCode, Json<serde_json::Value>);
-type RoomTailSeam = (oneshot::Sender<()>, oneshot::Receiver<()>);
+pub(super) type RoomEventsError = (StatusCode, Json<serde_json::Value>);
+pub(super) type RoomTailSeam = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-fn room_events_error(status: StatusCode, code: &str, error: impl Into<String>) -> RoomEventsError {
+pub(super) fn room_events_error(
+    status: StatusCode,
+    code: &str,
+    error: impl Into<String>,
+) -> RoomEventsError {
     (
         status,
         Json(json!({ "ok": false, "code": code, "error": error.into() })),
     )
 }
 
-fn room_resume_seq(
+pub(super) fn room_resume_seq(
     headers: &HeaderMap,
     query: &RoomEventsQuery,
 ) -> Result<Option<u64>, RoomEventsError> {
@@ -5023,7 +5125,7 @@ async fn room_tail_still_open(
 }
 
 #[allow(dead_code)]
-fn room_message_tail(
+pub(super) fn room_message_tail(
     state: AppState,
     room: RoomKey,
     resume: Option<u64>,

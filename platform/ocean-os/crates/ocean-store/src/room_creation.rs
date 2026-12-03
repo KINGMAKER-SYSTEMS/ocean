@@ -50,6 +50,9 @@ impl SqliteRoomStore {
             {
                 return Ok(None);
             }
+            if !room_authority::room_member_on(&tx, key, author)? {
+                return Ok(None);
+            }
         }
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
@@ -143,6 +146,35 @@ impl SqliteRoomStore {
         participant: RoomParticipant,
         now: DateTime<Utc>,
     ) -> Result<(RoomRecord, RoomMessage)> {
+        self.admit_enrolled_human_inner(key, actor, participant, now, None)
+    }
+
+    /// Admit only while the connection's exact actor enrollment, its current
+    /// roster membership and the target's non-revoked enrollment are live.
+    pub fn admit_enrolled_human_bound(
+        &mut self,
+        key: &RoomKey,
+        participant: RoomParticipant,
+        now: DateTime<Utc>,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<(RoomRecord, RoomMessage)> {
+        self.admit_enrolled_human_inner(
+            key,
+            &enrollment.member_id,
+            participant,
+            now,
+            Some(enrollment),
+        )
+    }
+
+    fn admit_enrolled_human_inner(
+        &mut self,
+        key: &RoomKey,
+        actor: &str,
+        participant: RoomParticipant,
+        now: DateTime<Utc>,
+        enrollment: Option<&AuthorityEnrollment>,
+    ) -> Result<(RoomRecord, RoomMessage)> {
         if participant.kind != RoomParticipantKind::Human
             || participant.id.trim().is_empty()
             || participant.id.trim() != participant.id
@@ -153,6 +185,24 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        room_authority::require_roster_add_on(&tx, key, &participant.id)?;
+        if let Some(expected) = enrollment {
+            room_authority::require_current_on(
+                &tx,
+                expected,
+                &expected.node_key,
+                expected.user_id,
+                actor,
+            )?;
+            room_authority::require_room_member_on(&tx, key, actor)?;
+            let target: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_authority_enrollments e WHERE e.member_id=?1 AND NOT EXISTS(SELECT 1 FROM room_authority_pending_revocation x WHERE x.certificate_sha256=e.certificate_sha256))", params![participant.id], |r| r.get(0))?;
+            let revoking: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1 AND member_id=?2)", params![key.as_str(), participant.id], |r| r.get(0))?;
+            if !target || revoking {
+                return Err(RoomStoreError::Encode(
+                    "target enrollment missing or revocation pending".into(),
+                ));
+            }
+        }
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }

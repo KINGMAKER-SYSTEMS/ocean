@@ -207,6 +207,7 @@ impl SqliteRoomStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(expected) = enrollment {
             room_authority::require_current_on(&tx, expected, source_node, user_id, member)?;
+            room_authority::require_room_member_on(&tx, room, member)?;
         }
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));

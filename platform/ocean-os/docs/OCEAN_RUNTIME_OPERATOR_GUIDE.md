@@ -599,6 +599,9 @@ PUT    /v1/multiplayer/enrollments         enroll a room certificate (operator)
 DELETE /v1/multiplayer/enrollments         revoke a room certificate (operator)
 PUT    /v1/multiplayer/factory-rules       grant a factory rule (operator)
 DELETE /v1/multiplayer/factory-rules       revoke a factory rule (operator)
+DELETE /v1/multiplayer/roster              revoke a room member (operator)
+POST   /v1/multiplayer/rooms/{key}/close   finish a pending room close (operator)
+POST   /v1/multiplayer/rooms/{key}/participants/{id}/retire  finish pending retirement (operator)
 
 # Rooms — persistent lifecycle (SQLite-backed; survives restarts)
 GET    /v1/me                             authenticated member identity { participant_id, display_name }; display_name currently equals member id
@@ -643,7 +646,9 @@ POST   /v1/rooms/persistent/{key}/messages                post message { author_
 GET    /v1/rooms/persistent/{key}/board                   project the room transcript into a card board
 GET    /v1/rooms/persistent/{key}/transcript              read transcript (?after_seq=N&limit=M)
 GET    /v1/rooms/persistent/{key}/replication/transcript  read the ordering node transcript page
+GET    /v1/rooms/persistent/{key}/replication/authority   request a bounded ordering lease (held)
 POST   /v1/rooms/persistent/{key}/replication/submit      submit an idempotent authenticated human message
+POST   /v1/rooms/persistent/{key}/replication/cancel      cancel an exact unaccepted message
 POST   /v1/rooms/persistent/{key}/work                    queue a policy-admitted human factory request
 POST   /v1/rooms/persistent/{key}/artifacts               record what the room produced { id, kind: task|decision|note, title, body?, author_id }; 201 { artifact }. Author must be on the roster (403). Every create writes a System transcript line in the SAME transaction, so an artifact can never exist that the room's history does not explain.
 GET    /v1/rooms/persistent/{key}/artifacts               list this room's artifacts, most recently changed first

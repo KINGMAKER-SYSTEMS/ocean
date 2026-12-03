@@ -101,13 +101,16 @@ pub mod room_creation;
 
 mod factory_jobs;
 mod room_authority;
+mod room_client_status;
 mod room_connection;
 mod room_profile;
 mod room_replication;
+pub use room_replication::ReplicationMessageRejection;
 mod room_resources;
 mod room_retirement;
 pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RESULT_BYTES};
 pub use room_authority::AuthorityEnrollment;
+pub use room_client_status::{ReplicaClientReceipt, ReplicaClientStatus};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
@@ -3478,7 +3481,11 @@ impl SqliteRoomStore {
         // not a member of.
         let body = match closer {
             RoomCloser::Member(id) => {
-                if !Self::roster_has_on(&tx, key, id)? {
+                let revoking: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1 AND member_id=?2)",
+                    params![key.as_str(), id], |r| r.get(0),
+                )?;
+                if !Self::roster_has_on(&tx, key, id)? || revoking {
                     return Err(RoomStoreError::RoomCloserNotInRoster {
                         room: key.clone(),
                         closer: id.to_string(),
@@ -3680,6 +3687,9 @@ impl SqliteRoomStore {
             "room_replication_queue_order",
             "room_replication_rejections",
             "room_factory_policy",
+            "room_roster_pending_revocation",
+            "room_retirement_pending",
+            "room_pending_close",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE room_id = ?1"),
@@ -4190,6 +4200,9 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
+
+        room_authority::require_roster_add_on(&tx, key, &participant.id)?;
+        room_authority::require_roster_add_on(&tx, key, owner_id)?;
 
         Self::guard_retired_participant_on(&tx, key, &participant)?;
         Self::guard_participant_kind_on(&tx, key, &participant)?;
@@ -4815,6 +4828,7 @@ impl RoomStore for SqliteRoomStore {
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
+        room_authority::require_roster_add_on(&tx, key, &participant.id)?;
         Self::guard_retired_participant_on(&tx, key, &participant)?;
         Self::guard_participant_kind_on(&tx, key, &participant)?;
         // Idempotent on id: replace any existing entry, appending at the end of
@@ -4899,6 +4913,14 @@ impl RoomStore for SqliteRoomStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+        let retirement_pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_retirement_pending WHERE room_id=?1 AND from_id=?2)",
+            params![key.as_str(), participant_id],
+            |r| r.get(0),
+        )?;
+        if retirement_pending {
+            return Err(RoomStoreError::Encode("participant retirement pending".into()));
         }
         tx.execute(
             "DELETE FROM participants WHERE room_id = ?1 AND id = ?2",

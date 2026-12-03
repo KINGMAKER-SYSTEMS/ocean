@@ -29,6 +29,15 @@ pub(super) const ROOM_AUTHORITY_DDL: &str = r#"
         PRIMARY KEY(room_id, repo, harness),
         FOREIGN KEY(room_id, repo, harness) REFERENCES room_factory_policy(room_id, repo, harness) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS room_roster_pending_revocation (
+        room_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        PRIMARY KEY(room_id, member_id),
+        FOREIGN KEY(room_id, member_id) REFERENCES participants(room_id, id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS room_pending_close (
+        room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE
+    );
 "#;
 
 /// A certificate pin explicitly assigned to one tailnet node and room member.
@@ -43,6 +52,138 @@ pub struct AuthorityEnrollment {
 }
 
 impl SqliteRoomStore {
+    /// Whether a previously authorized close needs operator recovery.
+    pub fn authority_room_close_pending(&self, room: &RoomKey) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1)",
+            params![room.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Mark an authorized pending close before draining room streams. A failed
+    /// drain or daemon restart retains the deny until a valid close retries.
+    pub fn authority_begin_room_close(
+        &mut self,
+        room: &RoomKey,
+        member: Option<&str>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, room)? {
+            return Err(RoomStoreError::UnknownRoom(room.clone()));
+        }
+        let pending_roster: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1)",
+            params![room.as_str()],
+            |r| r.get(0),
+        )?;
+        if pending_roster {
+            return Err(RoomStoreError::Encode("room roster change pending".into()));
+        }
+        if let Some(member) = member {
+            let kind: Option<String> = tx.query_row("SELECT p.kind FROM participants p WHERE p.room_id=?1 AND p.id=?2 AND NOT EXISTS(SELECT 1 FROM room_roster_pending_revocation x WHERE x.room_id=p.room_id AND x.member_id=p.id)", params![room.as_str(),member], |r|r.get(0)).optional()?;
+            match kind.as_deref() {
+                None => {
+                    return Err(RoomStoreError::RoomCloserNotInRoster {
+                        room: room.clone(),
+                        closer: member.into(),
+                    })
+                }
+                Some("agent" | "system") => {
+                    return Err(RoomStoreError::Encode("forged room closer".into()))
+                }
+                Some(_) => {}
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO room_pending_close(room_id) VALUES(?1)",
+            params![room.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persist a deny before draining a human member's active room operations.
+    pub fn authority_begin_roster_revoke(&mut self, room: &RoomKey, member: &str) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1)",
+            params![room.as_str()],
+            |r| r.get(0),
+        )?;
+        if closing {
+            return Err(RoomStoreError::Encode("room close pending".into()));
+        }
+        let retirement: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_retirement_pending WHERE room_id=?1 AND from_id=?2)",
+            params![room.as_str(), member],
+            |r| r.get(0),
+        )?;
+        if retirement {
+            return Err(RoomStoreError::Encode(
+                "participant retirement pending".into(),
+            ));
+        }
+        let present: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN rooms r ON r.id=p.room_id WHERE p.room_id=?1 AND p.id=?2 AND p.kind='human' AND r.closed_at IS NULL)", params![room.as_str(), member], |r| r.get(0))?;
+        if present {
+            tx.execute("INSERT OR IGNORE INTO room_roster_pending_revocation(room_id,member_id) VALUES(?1,?2)", params![room.as_str(), member])?;
+        }
+        tx.commit()?;
+        Ok(present)
+    }
+
+    /// Fresh membership includes pending revocation, not merely the roster row.
+    pub fn authority_room_member(&self, room: &RoomKey, member: &str) -> Result<bool> {
+        room_member_on(&self.conn, room, member)
+    }
+
+    /// Complete a previously marked roster revoke after the daemon drains
+    /// affected permits. The roster removal and leave marker commit together.
+    pub fn authority_finish_roster_revoke(
+        &mut self,
+        room: &RoomKey,
+        member: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RoomMessage>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let retirement: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_retirement_pending WHERE room_id=?1 AND from_id=?2)",
+            params![room.as_str(), member],
+            |r| r.get(0),
+        )?;
+        if retirement {
+            return Err(RoomStoreError::Encode(
+                "participant retirement pending".into(),
+            ));
+        }
+        let name: Option<String> = tx.query_row("SELECT p.display_name FROM participants p JOIN room_roster_pending_revocation x ON x.room_id=p.room_id AND x.member_id=p.id JOIN rooms r ON r.id=p.room_id WHERE p.room_id=?1 AND p.id=?2 AND p.kind='human' AND r.closed_at IS NULL", params![room.as_str(),member], |r| r.get(0)).optional()?;
+        let Some(name) = name else { return Ok(None) };
+        tx.execute(
+            "DELETE FROM participants WHERE room_id=?1 AND id=?2",
+            params![room.as_str(), member],
+        )?;
+        let message = Self::insert_message_on(
+            &tx,
+            room,
+            MessageDraft::marker(
+                member,
+                RoomParticipantKind::Human,
+                RoomMessageKind::ParticipantLeft,
+                &format!("{} left", marker_prose(&name)),
+            ),
+            now,
+        )?;
+        Self::touch_on(&tx, room, now)?;
+        tx.commit()?;
+        Ok(Some(message))
+    }
+
     /// Persist a deny before a potentially interrupted connection drain.
     pub fn authority_begin_revoke(&mut self, pin: &[u8; 32]) -> Result<bool> {
         let tx = self
@@ -237,6 +378,35 @@ impl SqliteRoomStore {
             .map_err(|_| RoomStoreError::Encode("invalid certificate pin".into()))?;
         Ok(lookup_on(&self.conn, &pin)?.filter(|entry| entry.node_key == node_key))
     }
+}
+
+pub(super) fn room_member_on(conn: &Connection, room: &RoomKey, member: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM participants p JOIN rooms r ON r.id=p.room_id WHERE p.room_id=?1 AND p.id=?2 AND p.kind='human' AND r.closed_at IS NULL AND NOT EXISTS(SELECT 1 FROM room_roster_pending_revocation x WHERE x.room_id=p.room_id AND x.member_id=p.id) AND NOT EXISTS(SELECT 1 FROM room_pending_close c WHERE c.room_id=p.room_id))", params![room.as_str(),member], |r|r.get(0))?)
+}
+
+/// Legacy roster additions must not clear a pending member revoke or admit
+/// new members while a close is pending, even on a second SQLite connection.
+pub(super) fn require_roster_add_on(conn: &Connection, room: &RoomKey, member: &str) -> Result<()> {
+    let denied: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1) OR EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1 AND member_id=?2)", params![room.as_str(),member], |r|r.get(0))?;
+    if denied {
+        return Err(RoomStoreError::Encode(
+            "room authority change pending".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn require_room_member_on(
+    conn: &Connection,
+    room: &RoomKey,
+    member: &str,
+) -> Result<()> {
+    if !room_member_on(conn, room, member)? {
+        return Err(RoomStoreError::Encode(
+            "room membership revoked or pending".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Both enrollment and the caller-supplied identity are checked while the
@@ -601,6 +771,138 @@ mod tests {
         assert!(store
             .authority_set_factory_rule(&room, "owner/repo", "ocean", true)
             .unwrap());
+    }
+
+    #[test]
+    fn pending_roster_revoke_survives_restart_blocks_intake_and_readmission() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let (mut store, alice, room) = ordering_store(&path);
+        let bob = store
+            .authority_enroll([2; 32], "nodekey:two", 2, "bob")
+            .unwrap();
+        let person = |id: &str| RoomParticipant {
+            id: id.into(),
+            display_name: id.into(),
+            kind: RoomParticipantKind::Human,
+        };
+        store
+            .admit_enrolled_human_bound(&room, person("bob"), Utc::now(), &alice)
+            .unwrap();
+        store
+            .authority_set_factory_rule(&room, "owner/repo", "ocean", true)
+            .unwrap();
+        assert!(store.authority_begin_roster_revoke(&room, "alice").unwrap());
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        assert!(!store.authority_room_member(&room, "alice").unwrap());
+        assert!(store.authority_room_member(&room, "bob").unwrap());
+        assert!(store
+            .authorized_replication_snapshot_bound(&room, &alice, None)
+            .is_err());
+        assert!(store
+            .submit_replicated_human_message_bound(
+                &room,
+                "nodekey:one",
+                "alice",
+                1,
+                "event",
+                "hello",
+                Utc::now(),
+                &alice
+            )
+            .is_err());
+        assert!(store
+            .submit_factory_message_bound(
+                &room,
+                "nodekey:one",
+                "alice",
+                1,
+                "work",
+                "fix",
+                "job",
+                "owner/repo",
+                "ocean",
+                Utc::now(),
+                &alice
+            )
+            .is_err());
+        assert!(store
+            .admit_enrolled_human_bound(&room, person("alice"), Utc::now(), &bob)
+            .is_err());
+        assert!(store.authority_begin_roster_revoke(&room, "alice").unwrap());
+        assert!(store
+            .authority_finish_roster_revoke(&room, "alice", Utc::now())
+            .unwrap()
+            .is_some());
+        assert!(!store.authority_room_member(&room, "alice").unwrap());
+        store
+            .admit_enrolled_human_bound(&room, person("alice"), Utc::now(), &bob)
+            .unwrap();
+        assert!(store.authority_room_member(&room, "alice").unwrap());
+    }
+
+    #[test]
+    fn legacy_join_cannot_erase_pending_roster_revoke() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut store, _, room) = ordering_store(&temp.path().join("rooms.db"));
+        assert!(store.authority_begin_roster_revoke(&room, "alice").unwrap());
+        let replacement = RoomParticipant {
+            id: "alice".into(),
+            display_name: "Alice".into(),
+            kind: RoomParticipantKind::Human,
+        };
+        assert!(store
+            .add_participant(&room, replacement, Utc::now())
+            .is_err());
+        assert!(!store.authority_room_member(&room, "alice").unwrap());
+    }
+
+    #[test]
+    fn pending_close_is_authorized_and_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let (mut store, alice, room) = ordering_store(&path);
+        assert!(store
+            .authority_begin_room_close(&room, Some("intruder"))
+            .is_err());
+        assert!(store.authority_room_member(&room, "alice").unwrap());
+        store
+            .authority_begin_room_close(&room, Some("alice"))
+            .unwrap();
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        assert!(!store.authority_room_member(&room, "alice").unwrap());
+        assert!(store
+            .authorized_replication_snapshot_bound(&room, &alice, None)
+            .is_err());
+        assert!(store
+            .submit_replicated_human_message_bound(
+                &room,
+                "nodekey:one",
+                "alice",
+                1,
+                "event",
+                "no",
+                Utc::now(),
+                &alice
+            )
+            .is_err());
+        let replacement = RoomParticipant {
+            id: "alice".into(),
+            display_name: "Alice".into(),
+            kind: RoomParticipantKind::Human,
+        };
+        assert!(store
+            .add_participant(&room, replacement, Utc::now())
+            .is_err());
+        store
+            .authority_begin_room_close(&room, Some("alice"))
+            .unwrap();
+        store
+            .close_with_marker(&room, RoomCloser::Member("alice"), Utc::now())
+            .unwrap();
+        assert!(!store.authority_room_member(&room, "alice").unwrap());
     }
 
     #[test]

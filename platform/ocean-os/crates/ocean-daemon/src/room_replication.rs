@@ -115,7 +115,10 @@ pub(crate) async fn submit_authenticated(
         .acquire(enrollment.certificate_sha256, || true)
         .await
     else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"error":"room_authority_unavailable"})));
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
     };
     let room = RoomKey::new(key);
     let result = with_rooms(&state, |store| {
@@ -138,6 +141,82 @@ pub(crate) async fn submit_authenticated(
         Err(_) => (
             StatusCode::CONFLICT,
             Json(json!({"ok":false,"error":"replicated_submission_rejected"})),
+        ),
+    }
+}
+
+/// Explicit cancellation of an exact client message. If the message already
+/// committed, return its original authoritative receipt instead.
+pub(crate) async fn cancel_authenticated(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    enrollment: Option<Extension<ocean_store::AuthorityEnrollment>>,
+    Path(key): Path<String>,
+    Json(req): Json<Submission>,
+) -> (StatusCode, Json<Value>) {
+    let Some(Extension(enrollment)) = enrollment else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok":false,"error":"connection_identity_required"})),
+        );
+    };
+    if req.expected_member != peer.member_id
+        || req.expected_user_id != peer.user_id
+        || enrollment.node_key != peer.node_key
+        || enrollment.user_id != peer.user_id
+        || enrollment.member_id != peer.member_id
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"replicated_member_changed"})),
+        );
+    }
+    let Ok(Some(_permit)) = state
+        .room_authority_fence
+        .acquire(enrollment.certificate_sha256, || true)
+        .await
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
+    };
+    let room = RoomKey::new(key);
+    let item = ocean_store::ReplicationPending {
+        event_id: req.event_id,
+        source_node: peer.node_key,
+        author_id: peer.member_id,
+        user_id: peer.user_id,
+        body: req.body,
+    };
+    let result = with_rooms(&state, |store| {
+        match store.cancel_ordering_message_bound(&room, &item, &enrollment)? {
+            ocean_store::OrderingRejection::AlreadyAccepted => store
+                .submit_replicated_human_message_bound(
+                    &room,
+                    &item.source_node,
+                    &item.author_id,
+                    item.user_id,
+                    &item.event_id,
+                    &item.body,
+                    chrono::Utc::now(),
+                    &enrollment,
+                )
+                .map(Some),
+            ocean_store::OrderingRejection::Rejected => Ok(None),
+        }
+    });
+    match result {
+        Ok(Some(message)) => (StatusCode::OK, Json(json!({"ok":true,"message":message}))),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(
+                json!({"ok":false,"rejection":ocean_store::ReplicationMessageRejection { item, reason: "cancelled_by_submitter".into() }}),
+            ),
+        ),
+        Err(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok":false,"error":"message_cancellation_unresolved"})),
         ),
     }
 }
@@ -168,7 +247,10 @@ pub(crate) async fn transcript_authenticated(
         .acquire(enrollment.certificate_sha256, || true)
         .await
     else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok":false,"error":"room_authority_unavailable"})));
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"room_authority_unavailable"})),
+        );
     };
     let room = RoomKey::new(key);
     let result = with_rooms(&state, |store| {
@@ -195,6 +277,97 @@ mod tests {
     use ocean_store::RoomStore;
 
     #[tokio::test]
+    async fn explicit_message_cancellation_resolves_accepted_or_rejected_exactly() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("shared");
+        let now = chrono::Utc::now();
+        let enrollment = {
+            let mut store = state.rooms.lock().unwrap();
+            store.create(room.clone(), "Shared", None, now).unwrap();
+            store
+                .add_participant(
+                    &room,
+                    RoomParticipant {
+                        id: "bob".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Bob".into(),
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .configure_room_replication(&room, "nodekey:owner", true)
+                .unwrap();
+            store
+                .authority_enroll([2; 32], "nodekey:b", 2, "bob")
+                .unwrap()
+        };
+        let peer = PeerIdentity {
+            node_key: "nodekey:b".into(),
+            user_id: 2,
+            member_id: "bob".into(),
+        };
+        let req = |id: &str| Submission {
+            event_id: id.into(),
+            body: "hello".into(),
+            expected_member: "bob".into(),
+            expected_user_id: 2,
+        };
+        let accepted = submit_authenticated(
+            State(state.clone()),
+            Extension(peer.clone()),
+            Some(Extension(enrollment.clone())),
+            Path("shared".into()),
+            Json(req("accepted")),
+        )
+        .await;
+        assert_eq!(accepted.0, StatusCode::OK);
+        let cancellation = cancel_authenticated(
+            State(state.clone()),
+            Extension(peer.clone()),
+            Some(Extension(enrollment.clone())),
+            Path("shared".into()),
+            Json(req("accepted")),
+        )
+        .await;
+        assert_eq!(cancellation.1["message"], accepted.1["message"]);
+        let cancelled = cancel_authenticated(
+            State(state.clone()),
+            Extension(peer.clone()),
+            Some(Extension(enrollment.clone())),
+            Path("shared".into()),
+            Json(req("cancelled")),
+        )
+        .await;
+        assert_eq!(cancelled.1["rejection"]["reason"], "cancelled_by_submitter");
+        let retry = submit_authenticated(
+            State(state.clone()),
+            Extension(peer.clone()),
+            Some(Extension(enrollment.clone())),
+            Path("shared".into()),
+            Json(req("cancelled")),
+        )
+        .await;
+        assert_eq!(retry.0, StatusCode::CONFLICT);
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(&[2; 32])
+            .unwrap();
+        let revoked = cancel_authenticated(
+            State(state),
+            Extension(peer),
+            Some(Extension(enrollment)),
+            Path("shared".into()),
+            Json(req("cancelled")),
+        )
+        .await;
+        assert_eq!(revoked.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn certificate_generation_is_rechecked_for_ordering_reads_and_writes() {
         let temp = tempfile::tempdir().unwrap();
         let state = crate::tests::fake_convene_state(&temp);
@@ -203,16 +376,59 @@ mod tests {
         let enrollment = {
             let mut store = state.rooms.lock().unwrap();
             store.create(room.clone(), "Shared", None, now).unwrap();
-            store.add_participant(&room, RoomParticipant { id: "bob".into(), kind: RoomParticipantKind::Human, display_name: "Bob".into() }, now).unwrap();
-            store.configure_room_replication(&room, "nodekey:owner", true).unwrap();
-            store.authority_enroll([7; 32], "nodekey:bob", 2, "bob").unwrap()
+            store
+                .add_participant(
+                    &room,
+                    RoomParticipant {
+                        id: "bob".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Bob".into(),
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .configure_room_replication(&room, "nodekey:owner", true)
+                .unwrap();
+            store
+                .authority_enroll([7; 32], "nodekey:bob", 2, "bob")
+                .unwrap()
         };
-        let peer = PeerIdentity { node_key: "nodekey:bob".into(), user_id: 2, member_id: "bob".into() };
-        let read = || transcript_authenticated(State(state.clone()), Extension(peer.clone()), Some(Extension(enrollment.clone())), Path("shared".into()), Query(Page { after_seq: None }));
+        let peer = PeerIdentity {
+            node_key: "nodekey:bob".into(),
+            user_id: 2,
+            member_id: "bob".into(),
+        };
+        let read = || {
+            transcript_authenticated(
+                State(state.clone()),
+                Extension(peer.clone()),
+                Some(Extension(enrollment.clone())),
+                Path("shared".into()),
+                Query(Page { after_seq: None }),
+            )
+        };
         assert_eq!(read().await.0, StatusCode::OK);
-        state.rooms.lock().unwrap().authority_revoke(&[7; 32]).unwrap();
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_revoke(&[7; 32])
+            .unwrap();
         assert_eq!(read().await.0, StatusCode::CONFLICT);
-        let result = submit_authenticated(State(state.clone()), Extension(peer), Some(Extension(enrollment)), Path("shared".into()), Json(Submission { event_id:"new".into(), body:"hello".into(), expected_member:"bob".into(), expected_user_id:2 })).await;
+        let result = submit_authenticated(
+            State(state.clone()),
+            Extension(peer),
+            Some(Extension(enrollment)),
+            Path("shared".into()),
+            Json(Submission {
+                event_id: "new".into(),
+                body: "hello".into(),
+                expected_member: "bob".into(),
+                expected_user_id: 2,
+            }),
+        )
+        .await;
         assert_eq!(result.0, StatusCode::CONFLICT);
     }
 
@@ -347,6 +563,13 @@ pub(crate) trait OrderingTransport: Send + Sync {
         expected_user_id: u64,
     ) -> anyhow::Result<ocean_core::RoomMessage>;
     async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage>;
+    async fn cancel_message(
+        &self,
+        _room: &str,
+        _item: &ocean_store::ReplicationPending,
+    ) -> anyhow::Result<MessageCancellation> {
+        anyhow::bail!("authenticated message cancellation unavailable")
+    }
     async fn send_work(
         &self,
         _room: &str,
@@ -354,6 +577,11 @@ pub(crate) trait OrderingTransport: Send + Sync {
     ) -> anyhow::Result<WorkDelivery> {
         anyhow::bail!("authenticated work transport unavailable")
     }
+}
+
+pub(crate) enum MessageCancellation {
+    Accepted(ocean_core::RoomMessage),
+    Rejected(ocean_store::ReplicationMessageRejection),
 }
 
 pub(crate) enum WorkDelivery {
@@ -365,6 +593,7 @@ pub(crate) struct ReplicaPage {
     pub name: String,
     pub roster: Vec<ocean_core::RoomParticipant>,
     pub messages: Vec<ocean_core::RoomMessage>,
+    pub has_more: bool,
 }
 
 /// One bounded retry step. Lost responses are safe: ordering-node submission
@@ -377,6 +606,29 @@ pub(crate) async fn synchronize_once(
     local_user_id: u64,
     ordering_node: &str,
     transport: &dyn OrderingTransport,
+) -> anyhow::Result<()> {
+    synchronize_once_inner(
+        rooms,
+        room,
+        local_node,
+        local_member,
+        local_user_id,
+        ordering_node,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn synchronize_once_inner(
+    rooms: &crate::persistent_rooms::RoomStoreHandle,
+    room: &RoomKey,
+    local_node: &str,
+    local_member: &str,
+    local_user_id: u64,
+    ordering_node: &str,
+    transport: &dyn OrderingTransport,
+    expected: Option<&ocean_store::AuthorityEnrollment>,
 ) -> anyhow::Result<()> {
     let pending = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
         store.pending_replica_ordered(room, local_node, local_member, local_user_id)
@@ -401,9 +653,13 @@ pub(crate) async fn synchronize_once(
                         if rejection.item != item || rejection.reason != "policy_denied" {
                             anyhow::bail!("ordering node returned a different rejection");
                         }
-                        if !crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                            store.reject_replica_work(room, &rejection)
-                        })? {
+                        if !crate::persistent_rooms::with_rooms_handle(
+                            rooms,
+                            |store| match expected {
+                                Some(e) => store.reject_replica_work_bound(room, &rejection, e),
+                                None => store.reject_replica_work(room, &rejection),
+                            },
+                        )? {
                             anyhow::bail!("work outbox entry changed");
                         }
                         continue;
@@ -431,20 +687,37 @@ pub(crate) async fn synchronize_once(
                         break;
                     }
                     let page = transport.fetch(room.as_str(), after).await?;
-                    crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                        store.apply_replica_roster(room, ordering_node, &page.roster)
+                    crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+                        Some(e) => {
+                            store.apply_replica_roster_bound(room, ordering_node, &page.roster, e)
+                        }
+                        None => store.apply_replica_roster(room, ordering_node, &page.roster),
                     })?;
                     if page.messages.is_empty() {
                         break;
                     }
                     for message in page.messages {
-                        crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                            store.ingest_replicated_room_message(room, ordering_node, &message)
-                        })?;
+                        crate::persistent_rooms::with_rooms_handle(
+                            rooms,
+                            |store| match expected {
+                                Some(e) => store.ingest_replicated_room_message_bound(
+                                    room,
+                                    ordering_node,
+                                    &message,
+                                    e,
+                                ),
+                                None => store.ingest_replicated_room_message(
+                                    room,
+                                    ordering_node,
+                                    &message,
+                                ),
+                            },
+                        )?;
                     }
                 }
-                if !crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                    store.confirm_replica_work(room, &item, accepted.seq, &job)
+                if !crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+                    Some(e) => store.confirm_replica_work_bound(room, &item, accepted.seq, &job, e),
+                    None => store.confirm_replica_work(room, &item, accepted.seq, &job),
                 })? {
                     anyhow::bail!("work outbox entry changed");
                 }
@@ -480,22 +753,42 @@ pub(crate) async fn synchronize_once(
                         break;
                     }
                     let page = transport.fetch(room.as_str(), after).await?;
-                    crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                        store.apply_replica_roster(room, ordering_node, &page.roster)
+                    crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+                        Some(e) => {
+                            store.apply_replica_roster_bound(room, ordering_node, &page.roster, e)
+                        }
+                        None => store.apply_replica_roster(room, ordering_node, &page.roster),
                     })?;
                     let messages = page.messages;
                     if messages.is_empty() {
                         break;
                     }
                     for message in messages {
-                        crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                            store.ingest_replicated_room_message(room, ordering_node, &message)
-                        })?;
+                        crate::persistent_rooms::with_rooms_handle(
+                            rooms,
+                            |store| match expected {
+                                Some(e) => store.ingest_replicated_room_message_bound(
+                                    room,
+                                    ordering_node,
+                                    &message,
+                                    e,
+                                ),
+                                None => store.ingest_replicated_room_message(
+                                    room,
+                                    ordering_node,
+                                    &message,
+                                ),
+                            },
+                        )?;
                     }
                 }
-                let confirmed = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                    store.confirm_replica_message(room, &item, accepted.seq)
-                })?;
+                let confirmed =
+                    crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+                        Some(e) => {
+                            store.confirm_replica_message_bound(room, &item, accepted.seq, e)
+                        }
+                        None => store.confirm_replica_message(room, &item, accepted.seq),
+                    })?;
                 if !confirmed {
                     anyhow::bail!("replica outbox entry changed");
                 }
@@ -503,25 +796,151 @@ pub(crate) async fn synchronize_once(
         }
     }
     // Pull remote work even when this node did not submit anything.
+    let mut caught_up = false;
     for _ in 0..32 {
         let after = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
             store.room_latest_durable_seq(room)
         })?;
         let page = transport.fetch(room.as_str(), after).await?;
-        crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-            store.apply_replica_roster(room, ordering_node, &page.roster)
+        crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+            Some(e) => store.apply_replica_roster_bound(room, ordering_node, &page.roster, e),
+            None => store.apply_replica_roster(room, ordering_node, &page.roster),
         })?;
+        let has_more = page.has_more;
         let messages = page.messages;
-        if messages.is_empty() {
-            break;
+        if messages.is_empty() && has_more {
+            anyhow::bail!("invalid empty ordering page");
         }
         for message in messages {
-            crate::persistent_rooms::with_rooms_handle(rooms, |store| {
-                store.ingest_replicated_room_message(room, ordering_node, &message)
+            crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+                Some(e) => {
+                    store.ingest_replicated_room_message_bound(room, ordering_node, &message, e)
+                }
+                None => store.ingest_replicated_room_message(room, ordering_node, &message),
             })?;
         }
+        if !has_more {
+            caught_up = true;
+            break;
+        }
+    }
+    if !caught_up {
+        anyhow::bail!("replica import requires another page");
     }
     Ok(())
+}
+
+/// Fence visible replica state throughout a complete bounded import. The hold
+/// is durable before readers are drained, and remains after every failure or
+/// restart. A stale worker cannot clear a newer generation's hold.
+async fn synchronize_guarded(
+    rooms: &crate::persistent_rooms::RoomStoreHandle,
+    fence: &crate::room_permit::AuthorityFence,
+    room: &RoomKey,
+    local_node: &str,
+    local_member: &str,
+    local_user_id: u64,
+    ordering_node: &str,
+    transport: &dyn OrderingTransport,
+    expected: Option<&ocean_store::AuthorityEnrollment>,
+) -> anyhow::Result<()> {
+    let generation = crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+        Some(e) => store.begin_replica_import_bound(room, e),
+        None => store.begin_replica_import(room),
+    })?;
+    fence.revoke_all(|| Ok(())).await?;
+    synchronize_once_inner(
+        rooms,
+        room,
+        local_node,
+        local_member,
+        local_user_id,
+        ordering_node,
+        transport,
+        expected,
+    )
+    .await?;
+    fence
+        .revoke_all(|| {
+            let finished =
+                crate::persistent_rooms::with_rooms_handle(rooms, |store| match expected {
+                    Some(e) => store.finish_replica_import_bound(room, generation, e),
+                    None => store.finish_replica_import(room, generation),
+                })?;
+            anyhow::ensure!(finished, "replica import generation changed");
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+async fn hold_replica_import(
+    rooms: &crate::persistent_rooms::RoomStoreHandle,
+    fence: &crate::room_permit::AuthorityFence,
+    room: &RoomKey,
+) -> anyhow::Result<i64> {
+    let generation = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+        store.begin_replica_import(room)
+    })?;
+    fence.revoke_all(|| Ok(())).await?;
+    Ok(generation)
+}
+
+async fn fetch_or_hold(
+    transport: &dyn OrderingTransport,
+    rooms: &crate::persistent_rooms::RoomStoreHandle,
+    fence: &crate::room_permit::AuthorityFence,
+    room: &RoomKey,
+    after: Option<u64>,
+    existing_replica: bool,
+    drained_failure: &mut Option<i64>,
+) -> anyhow::Result<ReplicaPage> {
+    match transport.fetch(room.as_str(), after).await {
+        Ok(page) => Ok(page),
+        Err(error) => {
+            if existing_replica {
+                ensure_failure_hold(rooms, fence, room, drained_failure).await?;
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn ensure_failure_hold(
+    rooms: &crate::persistent_rooms::RoomStoreHandle,
+    fence: &crate::room_permit::AuthorityFence,
+    room: &RoomKey,
+    drained_failure: &mut Option<i64>,
+) -> anyhow::Result<()> {
+    let current = crate::persistent_rooms::with_rooms_handle(rooms, |store| {
+        store.active_replica_import_generation(room)
+    })?;
+    if current.is_some() && current == *drained_failure {
+        return Ok(());
+    }
+    *drained_failure = Some(hold_replica_import(rooms, fence, room).await?);
+    Ok(())
+}
+
+fn replica_sync_is_noop(
+    held: bool,
+    pending: bool,
+    local: &[ocean_core::RoomParticipant],
+    page: &ReplicaPage,
+) -> bool {
+    if held || pending || page.has_more || !page.messages.is_empty() {
+        return false;
+    }
+    let humans = |members: &[ocean_core::RoomParticipant]| {
+        let mut people: Vec<_> = members
+            .iter()
+            .filter(|p| p.kind == ocean_core::RoomParticipantKind::Human)
+            .cloned()
+            .collect();
+        people.sort_by(|a, b| a.id.cmp(&b.id));
+        people
+    };
+    humans(local) == humans(&page.roster)
 }
 
 /// One TCP connection per request, authenticated after connect and before any
@@ -540,8 +959,8 @@ pub(crate) struct ReplicaTls {
 trait AsyncRoomIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncRoomIo for T {}
 impl TailnetHttpTransport {
-    fn endpoint(&self, room: &str, action: &str) -> anyhow::Result<reqwest::Url> {
-        let tailnet_address = match self.address.ip() {
+    fn is_tailnet_address(&self) -> bool {
+        match self.address.ip() {
             std::net::IpAddr::V4(ip) => {
                 let o = ip.octets();
                 o[0] == 100 && (64..=127).contains(&o[1])
@@ -550,8 +969,10 @@ impl TailnetHttpTransport {
                 let s = ip.segments();
                 s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
             }
-        };
-        if !tailnet_address || self.address.port() == 0 {
+        }
+    }
+    fn endpoint(&self, room: &str, action: &str) -> anyhow::Result<reqwest::Url> {
+        if !self.is_tailnet_address() || self.address.port() == 0 {
             anyhow::bail!("invalid tailnet address");
         }
         let mut url = reqwest::Url::parse(&format!("http://{}/", self.address))?;
@@ -560,6 +981,50 @@ impl TailnetHttpTransport {
             .extend(["v1", "rooms", "persistent", room, "replication", action]);
         Ok(url)
     }
+
+    /// Direct, single-use mTLS connection for an ordering authority stream.
+    /// Callers must capture and enforce their deadline before calling this.
+    pub(crate) async fn connect_live_tls(
+        &self,
+    ) -> anyhow::Result<(
+        tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        ocean_store::AuthorityEnrollment,
+    )> {
+        if self.address.port() == 0
+            || (!self.is_tailnet_address() && !(cfg!(test) && self.address.ip().is_loopback()))
+        {
+            anyhow::bail!("invalid tailnet address");
+        }
+        let tls = self
+            .tls
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("ordering TLS unavailable"))?;
+        let expected = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
+            store.authority_lookup_node(&self.ordering_node)
+        })?
+        .ok_or_else(|| anyhow::anyhow!("ordering node is not enrolled"))?;
+        let socket = tokio::net::TcpStream::connect(self.address).await?;
+        if socket.peer_addr()? != self.address {
+            anyhow::bail!("ordering peer address mismatch");
+        }
+        let hex: String = expected
+            .certificate_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pin = crate::room_tls::CertificatePin::parse(&hex)?;
+        let connected = tls
+            .tls
+            .connect(socket, tls.server_name.clone(), &pin)
+            .await?;
+        let current = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
+            store.authority_lookup_node(&self.ordering_node)
+        })?;
+        if current.as_ref() != Some(&expected) {
+            anyhow::bail!("ordering enrollment changed during handshake");
+        }
+        Ok((connected, expected))
+    }
     async fn request<T: serde::de::DeserializeOwned>(
         &self,
         method: hyper::Method,
@@ -567,36 +1032,17 @@ impl TailnetHttpTransport {
         body: Vec<u8>,
     ) -> anyhow::Result<T> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let socket = tokio::net::TcpStream::connect(self.address).await?;
-            let peer = socket.peer_addr()?;
-            if peer != self.address {
-                anyhow::bail!("ordering peer address mismatch");
-            }
             let mut enrollment = None;
-            let stream: Box<dyn AsyncRoomIo> = if let Some(tls) = &self.tls {
-                let expected = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
-                    store.authority_lookup_node(&self.ordering_node)
-                })?
-                .ok_or_else(|| anyhow::anyhow!("ordering node is not enrolled"))?;
-                let hex: String = expected
-                    .certificate_sha256
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let pin = crate::room_tls::CertificatePin::parse(&hex)?;
-                let connected = tls
-                    .tls
-                    .connect(socket, tls.server_name.clone(), &pin)
-                    .await?;
-                let current = crate::persistent_rooms::with_rooms_handle(&tls.rooms, |store| {
-                    store.authority_lookup_node(&self.ordering_node)
-                })?;
-                if current.as_ref() != Some(&expected) {
-                    anyhow::bail!("ordering enrollment changed during handshake");
-                }
+            let stream: Box<dyn AsyncRoomIo> = if self.tls.is_some() {
+                let (connected, expected) = self.connect_live_tls().await?;
                 enrollment = Some(expected);
                 Box::new(connected)
             } else {
+                let socket = tokio::net::TcpStream::connect(self.address).await?;
+                let peer = socket.peer_addr()?;
+                if peer != self.address {
+                    anyhow::bail!("ordering peer address mismatch");
+                }
                 let observed = self.provider.identify(peer).await?;
                 if observed.node_key != self.ordering_node
                     || !self.provider.verifies_connection_binding()
@@ -688,6 +1134,39 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
 
 #[async_trait::async_trait]
 impl OrderingTransport for TailnetHttpTransport {
+    async fn cancel_message(
+        &self,
+        room: &str,
+        item: &ocean_store::ReplicationPending,
+    ) -> anyhow::Result<MessageCancellation> {
+        #[derive(Deserialize)]
+        struct Reply {
+            ok: bool,
+            message: Option<ocean_core::RoomMessage>,
+            rejection: Option<ocean_store::ReplicationMessageRejection>,
+        }
+        let url = self.endpoint(room, "cancel")?;
+        let body = serde_json::to_vec(
+            &json!({"event_id":item.event_id,"body":item.body,"expected_member":item.author_id,"expected_user_id":item.user_id}),
+        )?;
+        let reply: Reply = self.request(hyper::Method::POST, url, body).await?;
+        match (reply.ok, reply.message, reply.rejection) {
+            (true, Some(message), None)
+                if message.author_id == item.author_id
+                    && message.body == item.body
+                    && message.author_kind == ocean_core::RoomParticipantKind::Human
+                    && message.kind == ocean_core::RoomMessageKind::Message =>
+            {
+                Ok(MessageCancellation::Accepted(message))
+            }
+            (false, None, Some(rejection))
+                if rejection.item == *item && rejection.reason == "cancelled_by_submitter" =>
+            {
+                Ok(MessageCancellation::Rejected(rejection))
+            }
+            _ => anyhow::bail!("invalid ordering cancellation reply"),
+        }
+    }
     async fn send_work(
         &self,
         room: &str,
@@ -749,6 +1228,7 @@ impl OrderingTransport for TailnetHttpTransport {
             name: String,
             roster: Vec<ocean_core::RoomParticipant>,
             messages: Vec<ocean_core::RoomMessage>,
+            has_more: bool,
         }
         let mut url = self.endpoint(room, "transcript")?;
         if let Some(seq) = after {
@@ -763,6 +1243,7 @@ impl OrderingTransport for TailnetHttpTransport {
             name: response.name,
             roster: response.roster,
             messages: response.messages,
+            has_more: response.has_more,
         })
     }
 }
@@ -791,6 +1272,7 @@ pub(crate) fn start_replica_sync(
     config_dir: &std::path::Path,
     rooms: crate::persistent_rooms::RoomStoreHandle,
     shutdown: tokio_util::sync::CancellationToken,
+    fence: std::sync::Arc<crate::room_permit::AuthorityFence>,
 ) {
     let path = config_dir.join("room-replicas.toml");
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -854,6 +1336,7 @@ pub(crate) fn start_replica_sync(
         }
         let rooms = rooms.clone();
         let shutdown = shutdown.clone();
+        let fence = fence.clone();
         let config_dir = config_dir.to_path_buf();
         tokio::spawn(async move {
             let provider: std::sync::Arc<dyn crate::tailnet::PeerProvider> =
@@ -896,44 +1379,123 @@ pub(crate) fn start_replica_sync(
             };
             let auth = crate::tailnet::RoomAuth::from_config(&config_dir, rooms.clone());
             let room = RoomKey::new(&target.key);
+            let mut drained_failure = None;
             loop {
                 let step = async {
-                    let local = auth.resolve("127.0.0.1:0".parse()?).await.ok_or_else(|| {
-                        anyhow::anyhow!("local node/member enrollment unavailable")
-                    })?;
+                    let local = match auth.resolve("127.0.0.1:0".parse()?).await {
+                        Some(local) => local,
+                        None => {
+                            let exists =
+                                crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+                                    store.room_replication_config(&room)
+                                })?
+                                .is_some_and(|(_, ordering)| !ordering);
+                            if exists {
+                                ensure_failure_hold(&rooms, &fence, &room, &mut drained_failure)
+                                    .await?;
+                            }
+                            anyhow::bail!("local node/member enrollment unavailable");
+                        }
+                    };
                     if local.node_key == target.ordering_node {
                         anyhow::bail!("self ordering peer");
                     }
-                    // This fetch proves membership at the ordering node before
-                    // any bootstrap and cannot follow redirects or proxies.
-                    let page = transport.fetch(room.as_str(), None).await?;
+                    let local_snapshot =
+                        crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+                            match store.room_replication_config(&room)? {
+                                None => Ok(None),
+                                Some((node, false)) if node == target.ordering_node => Ok(Some((
+                                    store.room_latest_durable_seq(&room)?,
+                                    store.replica_import_held(&room)?,
+                                    store.replica_has_pending(&room)?,
+                                    store.room_participants(&room)?,
+                                    store.authority_lookup_node(&target.ordering_node)?,
+                                ))),
+                                Some(_) => Err(ocean_store::RoomStoreError::Encode(
+                                    "unexpected replica configuration".into(),
+                                )),
+                            }
+                        })?;
+                    // Bind every later replica write to the enrollment observed
+                    // before the authenticated response, not a later lookup.
+                    let expected_ordering =
+                        match crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+                            store.authority_lookup_node(&target.ordering_node)
+                        })? {
+                            Some(expected) => expected,
+                            None => {
+                                if local_snapshot.is_some() {
+                                    ensure_failure_hold(
+                                        &rooms,
+                                        &fence,
+                                        &room,
+                                        &mut drained_failure,
+                                    )
+                                    .await?;
+                                }
+                                anyhow::bail!("ordering enrollment unavailable");
+                            }
+                        };
+                    // The fresh fetch rechecks membership even on no-op polls.
+                    let page = fetch_or_hold(
+                        &transport,
+                        &rooms,
+                        &fence,
+                        &room,
+                        local_snapshot.as_ref().and_then(|v| v.0),
+                        local_snapshot.is_some(),
+                        &mut drained_failure,
+                    )
+                    .await?;
+                    if let Some((after, held, pending, ref roster, _)) = local_snapshot {
+                        if replica_sync_is_noop(held, pending, roster, &page)
+                            && crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+                                store.replica_noop_matches(
+                                    &room,
+                                    &target.ordering_node,
+                                    after,
+                                    &page.roster,
+                                    &expected_ordering,
+                                )
+                            })?
+                        {
+                            drained_failure = None;
+                            return anyhow::Ok(());
+                        }
+                    }
                     let humans: Vec<_> = page
                         .roster
-                        .into_iter()
+                        .iter()
                         .filter(|p| p.kind == ocean_core::RoomParticipantKind::Human)
+                        .cloned()
                         .collect();
                     crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
                         if store.room_replication_config(&room)?.is_none() {
-                            store.provision_room_replica(
+                            store.provision_room_replica_bound(
                                 &room,
                                 &page.name,
                                 &target.ordering_node,
                                 &humans,
                                 chrono::Utc::now(),
+                                &expected_ordering,
                             )?;
                         }
                         Ok::<(), ocean_store::RoomStoreError>(())
                     })?;
-                    synchronize_once(
+                    let result = synchronize_guarded(
                         &rooms,
+                        &fence,
                         &room,
                         &local.node_key,
                         &local.member_id,
                         local.user_id,
                         &target.ordering_node,
                         &transport,
+                        Some(&expected_ordering),
                     )
-                    .await
+                    .await;
+                    drained_failure = None;
+                    result
                 };
                 if step.await.is_err() {
                     tracing::warn!(room = %room.as_str(), "room replica synchronization failed");
@@ -1149,11 +1711,254 @@ mod sync_tests {
                 name,
                 roster,
                 messages: page.messages,
+                has_more: page.has_more,
             })
         }
     }
 
     struct RejectionTransport(Arc<Mutex<ocean_store::SqliteRoomStore>>);
+
+    struct IncompletePageTransport;
+    struct RevokingTransport {
+        owner: Arc<Mutex<ocean_store::SqliteRoomStore>>,
+        replica: Arc<Mutex<ocean_store::SqliteRoomStore>>,
+        revoke_once: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl OrderingTransport for RevokingTransport {
+        async fn send(
+            &self,
+            _room: &str,
+            _event: &str,
+            _body: &str,
+            _member: &str,
+            _user: u64,
+        ) -> anyhow::Result<RoomMessage> {
+            anyhow::bail!("unexpected send")
+        }
+        async fn fetch(&self, room: &str, after: Option<u64>) -> anyhow::Result<ReplicaPage> {
+            let (name, roster, page) = self.owner.lock().unwrap().authorized_replication_snapshot(
+                &RoomKey::new(room),
+                "bob",
+                after,
+            )?;
+            if self.revoke_once.swap(false, Ordering::SeqCst) {
+                self.replica.lock().unwrap().authority_revoke(&[1; 32])?;
+            }
+            Ok(ReplicaPage {
+                name,
+                roster,
+                messages: page.messages,
+                has_more: page.has_more,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_response_cannot_commit_after_ordering_enrollment_revoked() {
+        let room = RoomKey::new("shared");
+        let now = chrono::Utc::now();
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let mut owner = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "nodekey:owner", true)
+            .unwrap();
+        let mut replica = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        let ordering = replica
+            .authority_enroll([1; 32], "nodekey:owner", 1, "alice")
+            .unwrap();
+        replica
+            .provision_room_replica_bound(&room, "Shared", "nodekey:owner", &[bob], now, &ordering)
+            .unwrap();
+        let replica = Arc::new(Mutex::new(replica));
+        let transport = RevokingTransport {
+            owner: Arc::new(Mutex::new(owner)),
+            replica: replica.clone(),
+            revoke_once: AtomicBool::new(true),
+        };
+        let fence = crate::room_permit::AuthorityFence::for_test();
+        assert!(synchronize_guarded(
+            &replica,
+            &fence,
+            &room,
+            "node-b",
+            "bob",
+            2,
+            "nodekey:owner",
+            &transport,
+            Some(&ordering)
+        )
+        .await
+        .is_err());
+        assert!(replica
+            .lock()
+            .unwrap()
+            .transcript(&room, None)
+            .unwrap()
+            .is_empty());
+        assert!(replica.lock().unwrap().replica_import_held(&room).unwrap());
+    }
+    struct OfflineTransport;
+    #[async_trait::async_trait]
+    impl OrderingTransport for OfflineTransport {
+        async fn send(
+            &self,
+            _room: &str,
+            _event: &str,
+            _body: &str,
+            _member: &str,
+            _user: u64,
+        ) -> anyhow::Result<RoomMessage> {
+            anyhow::bail!("offline")
+        }
+        async fn fetch(&self, _room: &str, _after: Option<u64>) -> anyhow::Result<ReplicaPage> {
+            anyhow::bail!("offline")
+        }
+    }
+
+    #[test]
+    fn unchanged_complete_snapshot_does_not_require_an_import_fence() {
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let page = ReplicaPage {
+            name: "Shared".into(),
+            roster: vec![bob.clone()],
+            messages: vec![],
+            has_more: false,
+        };
+        assert!(replica_sync_is_noop(false, false, &[bob.clone()], &page));
+        assert!(!replica_sync_is_noop(true, false, &[bob.clone()], &page));
+        assert!(!replica_sync_is_noop(false, true, &[bob.clone()], &page));
+        let mut changed = bob.clone();
+        changed.display_name = "New name".into();
+        assert!(!replica_sync_is_noop(false, false, &[changed], &page));
+        let incomplete = ReplicaPage {
+            has_more: true,
+            ..page
+        };
+        assert!(!replica_sync_is_noop(false, false, &[bob], &incomplete));
+    }
+    #[async_trait::async_trait]
+    impl OrderingTransport for IncompletePageTransport {
+        async fn send(
+            &self,
+            _room: &str,
+            _event: &str,
+            _body: &str,
+            _member: &str,
+            _user: u64,
+        ) -> anyhow::Result<RoomMessage> {
+            anyhow::bail!("unexpected send")
+        }
+        async fn fetch(&self, _room: &str, _after: Option<u64>) -> anyhow::Result<ReplicaPage> {
+            Ok(ReplicaPage {
+                name: "Shared".into(),
+                roster: vec![RoomParticipant {
+                    id: "bob".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Bob".into(),
+                }],
+                messages: vec![],
+                has_more: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_import_remains_held_until_complete_sync_and_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("replica.db");
+        let room = RoomKey::new("shared");
+        let bob = RoomParticipant {
+            id: "bob".into(),
+            kind: RoomParticipantKind::Human,
+            display_name: "Bob".into(),
+        };
+        let now = chrono::Utc::now();
+        let mut owner = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        owner.create(room.clone(), "Shared", None, now).unwrap();
+        owner.add_participant(&room, bob.clone(), now).unwrap();
+        owner
+            .configure_room_replication(&room, "node-a", true)
+            .unwrap();
+        let mut replica = ocean_store::SqliteRoomStore::open(&path).unwrap();
+        replica
+            .provision_room_replica(&room, "Shared", "node-a", &[bob], now)
+            .unwrap();
+        let replica = Arc::new(Mutex::new(replica));
+        let fence = crate::room_permit::AuthorityFence::for_test();
+        assert!(synchronize_guarded(
+            &replica,
+            &fence,
+            &room,
+            "node-b",
+            "bob",
+            2,
+            "node-a",
+            &IncompletePageTransport,
+            None,
+        )
+        .await
+        .is_err());
+        assert!(replica.lock().unwrap().replica_import_held(&room).unwrap());
+        let transport = RejectionTransport(Arc::new(Mutex::new(owner)));
+        synchronize_guarded(
+            &replica, &fence, &room, "node-b", "bob", 2, "node-a", &transport, None,
+        )
+        .await
+        .unwrap();
+        assert!(!replica.lock().unwrap().replica_import_held(&room).unwrap());
+        let mut remembered = None;
+        let mut first = fence.acquire([9; 32], || true).await.unwrap().unwrap();
+        let listener = tokio::spawn(async move {
+            first.cancelled().await;
+        });
+        assert!(fetch_or_hold(
+            &OfflineTransport,
+            &replica,
+            &fence,
+            &room,
+            None,
+            true,
+            &mut remembered
+        )
+        .await
+        .is_err());
+        listener.await.unwrap();
+        assert!(replica.lock().unwrap().replica_import_held(&room).unwrap());
+        let mut unrelated = fence.acquire([10; 32], || true).await.unwrap().unwrap();
+        assert!(fetch_or_hold(
+            &OfflineTransport,
+            &replica,
+            &fence,
+            &room,
+            None,
+            true,
+            &mut remembered
+        )
+        .await
+        .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), unrelated.cancelled())
+                .await
+                .is_err()
+        );
+        drop(unrelated);
+        drop(replica);
+        assert!(ocean_store::SqliteRoomStore::open(&path)
+            .unwrap()
+            .replica_import_held(&room)
+            .unwrap());
+    }
     #[async_trait::async_trait]
     impl OrderingTransport for RejectionTransport {
         async fn send_work(
@@ -1201,6 +2006,7 @@ mod sync_tests {
                 name,
                 roster,
                 messages: page.messages,
+                has_more: page.has_more,
             })
         }
     }
