@@ -862,6 +862,9 @@ pub(super) fn room_store_error_response(
         // misleading 4xx. Federation corruption is a fail-closed integrity
         // stop and never carries secrets in its message.
         Db(_) | Encode(_) | FederationCorruption(_) | Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        // The binding's daily cap of agent-authored top-level posts is a rate
+        // limit on the agent, not a fault: nothing was written (#502).
+        ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
     };
     (
         status,
@@ -4184,13 +4187,13 @@ async fn spawn_room_agent_turn(
         // Room tools post into this run's thread. Local rooms only: federated
         // threads are not writable yet. A scheduled wake has no thread, so its
         // one output is the turn's own top-level reply (#502).
-        let control = if federated_member_id.is_none() && !scheduled {
+        let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
             let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
                 admission: admission.clone(),
                 session_id,
                 cancel: cancel.clone(),
-                thread_root,
+                thread_root: thread_root_seq,
                 tracker: tracker.clone(),
             });
             match state.runtime.admit_room_turn_tools(&admission, tools) {
@@ -10578,8 +10581,8 @@ env = { FIXTURE = "1" }
             "helper",
             AgentSessionId::new_v4(),
             Uuid::new_v4(),
-            1,
-            1,
+            Some(1),
+            Some(1),
             "/repo".into(),
         )
         .expect("durable run");
@@ -10838,8 +10841,8 @@ env = { FIXTURE = "1" }
                 "guarded",
                 session_id,
                 Uuid::new_v4(),
-                trigger,
-                trigger,
+                Some(trigger),
+                Some(trigger),
                 tmp.path().display().to_string(),
             )
             .expect("durable run"),
@@ -11109,8 +11112,8 @@ env = { FIXTURE = "1" }
             "asker",
             authorized_room_agent_session_id(&key, "asker", generation),
             Uuid::new_v4(),
-            root,
-            root,
+            Some(root),
+            Some(root),
             tmp.path().display().to_string(),
         )
         .expect("durable run");
@@ -11255,8 +11258,8 @@ env = { FIXTURE = "1" }
             "asker",
             authorized_room_agent_session_id(&key, "asker", generation),
             Uuid::new_v4(),
-            root,
-            root,
+            Some(root),
+            Some(root),
             tmp.path().display().to_string(),
         )
         .expect("durable run");
@@ -11504,8 +11507,8 @@ env = { FIXTURE = "1" }
                 "asker",
                 session_id,
                 Uuid::new_v4(),
-                root,
-                root,
+                Some(root),
+                Some(root),
                 tmp.path().display().to_string(),
             )
             .unwrap(),
@@ -11778,8 +11781,8 @@ env = { FIXTURE = "1" }
                 "helper",
                 AgentSessionId::new_v4(),
                 Uuid::new_v4(),
-                1,
-                1,
+                Some(1),
+                Some(1),
                 "/repo".into(),
             )
             .expect("durable run"),
@@ -11844,8 +11847,8 @@ env = { FIXTURE = "1" }
                 "helper",
                 AgentSessionId::new_v4(),
                 Uuid::new_v4(),
-                1,
-                1,
+                Some(1),
+                Some(1),
                 "/repo".into(),
             )
             .expect("durable run"),
@@ -11916,8 +11919,8 @@ env = { FIXTURE = "1" }
             "asker",
             AgentSessionId::new_v4(),
             Uuid::new_v4(),
-            1,
-            1,
+            Some(1),
+            Some(1),
             "/repo".into(),
         )
         .expect("durable run");
