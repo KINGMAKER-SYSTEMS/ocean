@@ -261,13 +261,70 @@ pub(crate) async fn release(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let room = RoomKey::new(raw_room);
-    match with_rooms(&state, |store| {
-        store.release_ordering_delivery(&room, &request.token, certificate.as_bytes())
-    }) {
+    let pin = *certificate.as_bytes();
+    let exclusive = with_rooms(&state, |store| {
+        Ok::<bool, ocean_store::RoomStoreError>(store.has_multiplayer_exclusive_ownership())
+    })
+    .unwrap_or(false);
+    if !exclusive {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    // This deliberately cancels *all* active connections for the certificate,
+    // not just this token. Admission stays locked until every connection-owned
+    // guard has drained and the durable release commits.
+    let result = state
+        .room_authority_fence
+        .revoke(pin, || {
+            with_rooms(&state, |store| {
+                store.release_ordering_delivery(&room, &request.token, &pin)
+            })
+            .map_err(anyhow::Error::from)
+        })
+        .await;
+    match result {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Acquire a socket-lifetime read guard only for a current, exact delivery
+/// reservation. Its caller must retain this guard through protected output.
+/// The release handler drains this certificate's guards before committing.
+/// No production endpoint uses this unreviewed protocol yet.
+#[allow(dead_code)]
+async fn acquire_delivery_guard(
+    state: &AppState,
+    peer: &PeerIdentity,
+    enrollment: &AuthorityEnrollment,
+    connection: &RoomConnectionInfo,
+    room: &RoomKey,
+    token: &str,
+) -> Option<crate::room_permit::AuthorityPermit> {
+    let certificate = connection.certificate.as_ref()?;
+    let closer = connection.closer.clone()?;
+    if certificate.as_bytes() != &enrollment.certificate_sha256
+        || peer.node_key != enrollment.node_key
+        || peer.user_id != enrollment.user_id
+        || peer.member_id != enrollment.member_id
+    {
+        return None;
+    }
+    state
+        .room_authority_fence
+        .acquire_connection(enrollment.certificate_sha256, closer, || {
+            with_rooms(state, |store| {
+                Ok::<bool, ocean_store::RoomStoreError>(
+                    store.has_multiplayer_exclusive_ownership()
+                        && store.ordering_live_authority(room, enrollment)?
+                        && store.ordering_delivery_active(room, token, enrollment)?,
+                )
+            })
+            .unwrap_or(false)
+        })
+        .await
+        .ok()
+        .flatten()
 }
 
 #[cfg(all(test, unix))]
@@ -280,6 +337,34 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
+
+    async fn token_test_read(
+        State(state): State<AppState>,
+        Extension(peer): Extension<PeerIdentity>,
+        Extension(enrollment): Extension<AuthorityEnrollment>,
+        ConnectInfo(connection): ConnectInfo<RoomConnectionInfo>,
+        Path(raw_room): Path<String>,
+        Json(request): Json<ReleaseRequest>,
+    ) -> Response {
+        let Some(permit) = acquire_delivery_guard(
+            &state,
+            &peer,
+            &enrollment,
+            &connection,
+            &RoomKey::new(raw_room),
+            &request.token,
+        )
+        .await
+        else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let body = async_stream::stream! {
+            let _permit = permit;
+            yield Ok::<_, std::convert::Infallible>(hyper::body::Bytes::from_static(b"held"));
+            std::future::pending::<()>().await;
+        };
+        axum::body::Body::from_stream(body).into_response()
+    }
 
     #[tokio::test]
     async fn startup_never_recovers_pending_delivery_without_exclusive_ownership() {
@@ -331,7 +416,11 @@ mod tests {
     async fn pending_revoke_can_be_released_only_by_its_exact_tls_pin() {
         let (_tls_dir, alice, bob, alice_pin, bob_pin) = crate::room_tls::tests::fixture();
         let temp = tempfile::tempdir().unwrap();
-        let state = crate::tests::fake_convene_state(&temp);
+        let mut state = crate::tests::fake_convene_state(&temp);
+        state.rooms = std::sync::Arc::new(std::sync::Mutex::new(
+            SqliteRoomStore::open_multiplayer_exclusive(temp.path().join("ordering-release.db"))
+                .unwrap(),
+        ));
         let room = RoomKey::new("shared");
         let token = "ab".repeat(32);
         let enrollment = {
@@ -362,6 +451,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let listener = crate::room_tls::RoomTlsListener::new(listener, bob.clone());
         let app = Router::new()
+            .route(
+                "/v1/rooms/persistent/{key}/replication/delivery-read",
+                post(token_test_read),
+            )
             .route(
                 "/v1/rooms/persistent/{key}/replication/delivery-reserve",
                 post(reserve),
@@ -415,6 +508,47 @@ mod tests {
         }
         let wrong = request(&bob, address, &bob_pin, &token, "reserve").await;
         assert!(std::str::from_utf8(&wrong)
+            .unwrap()
+            .starts_with("HTTP/1.1 403"));
+        let stream_token = "cd".repeat(32);
+        let reserved = request(&alice, address, &bob_pin, &stream_token, "reserve").await;
+        assert!(std::str::from_utf8(&reserved)
+            .unwrap()
+            .starts_with("HTTP/1.1 204"));
+        let mut ordering_read = alice
+            .connect(
+                TcpStream::connect(address).await.unwrap(),
+                "ocean-room.test".into(),
+                &bob_pin,
+            )
+            .await
+            .unwrap();
+        let body = serde_json::json!({"token": stream_token}).to_string();
+        ordering_read.write_all(format!("POST /v1/rooms/persistent/shared/replication/delivery-read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+        let mut initial = [0u8; 1024];
+        let count = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ordering_read.read(&mut initial),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(std::str::from_utf8(&initial[..count])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        let released = request(&alice, address, &bob_pin, &stream_token, "release").await;
+        assert!(std::str::from_utf8(&released)
+            .unwrap()
+            .starts_with("HTTP/1.1 204"));
+        let mut remaining = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ordering_read.read_to_end(&mut remaining),
+        )
+        .await
+        .unwrap();
+        let replay = request(&alice, address, &bob_pin, &stream_token, "read").await;
+        assert!(std::str::from_utf8(&replay)
             .unwrap()
             .starts_with("HTTP/1.1 403"));
         let replica_path = temp.path().join("replica-release.db");

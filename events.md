@@ -3353,3 +3353,13 @@ area: [backend]: Revocation recovery
 
 Added an uncalled live settlement helper that waits for the exact downstream TLS socket to finish before pinned ordering release and exact local settlement. Real TLS release tests passed 2/2, including revoke while downstream remains open. Ordering token-to-response binding, serialization and route registration remain absent; replica access stays closed. Updated the daemon devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:30] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Bind delivery tokens to ordering reads
+area: [backend]: Revocation recovery
+
+Added a test-only active-token read guard and serialized release that drains same-certificate connections before committing. Focused store delivery tests passed 9/9 and real TLS release tests 2/2, including active-read cancellation and replay denial. These pieces are not registered in production and do not prove an adversarial replica drained. Updated daemon and store devlogs; no child index changed.
+_________________________________________________________________________________
