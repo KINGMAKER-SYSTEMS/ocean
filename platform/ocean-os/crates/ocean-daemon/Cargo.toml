@@ -67,6 +67,7 @@ ocean-board = { path = "../ocean-board" }
 ocean-browser = { workspace = true, optional = true }
 ocean-call.workspace = true
 ocean-core.workspace = true
+ocean-dap = { path = "../ocean-dap" }
 ocean-extension.workspace = true
 ocean-longhouse.workspace = true
 ocean-observatory.workspace = true

@@ -385,6 +385,7 @@ mod tests {
             hashline: false,
             code_intelligence: true,
             artifacts: false,
+            structural_edits: false,
             command_output_minimization: false,
         };
         let fetch = provider
@@ -409,6 +410,7 @@ mod tests {
             hashline: false,
             code_intelligence: true,
             artifacts: false,
+            structural_edits: false,
             command_output_minimization: false,
         };
         let fetch = provider

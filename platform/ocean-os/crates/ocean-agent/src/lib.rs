@@ -2854,6 +2854,7 @@ impl AgentRuntime {
             hashline_edits,
             artifact_spill,
             code_intelligence,
+            structural_edits,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
@@ -2872,6 +2873,7 @@ impl AgentRuntime {
             hashline: hashline_edits,
             artifacts: artifact_spill,
             code_intelligence,
+            structural_edits,
             // Minimizer M2 is a runtime-only, default-off checkpoint: no
             // `PromptControl`/harness-profile field feeds this gate until the
             // separately reviewed M2c profile wiring lands.
@@ -3640,6 +3642,8 @@ pub struct PromptControl {
     /// TRUE in `PromptControl::new` so direct/legacy callers keep today's
     /// behavior unchanged.
     pub code_intelligence: bool,
+    /// Daemon opt-in for clients that show exact structural edit previews.
+    structural_edits: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
     /// prompt, captured by the daemon BEFORE any prompt composition (room /
     /// operator guidance, folder-as-agent instructions, the Longhouse advisory,
@@ -3881,6 +3885,7 @@ impl PromptControl {
             // TRUE by default: direct/legacy callers keep today's behavior; only
             // the daemon's profile resolution turns it off (voice) — TASK-26.
             code_intelligence: true,
+            structural_edits: false,
             display_title: None,
             extra_tools: Vec::new(),
             requested_model: None,
@@ -3922,6 +3927,12 @@ impl PromptControl {
     /// the surface's effective `HarnessProfile` capabilities on the daemon side.
     pub fn with_code_intelligence(mut self, on: bool) -> Self {
         self.code_intelligence = on;
+        self
+    }
+
+    /// Enable structural edits for a client with explicit preview approval.
+    pub fn with_structural_edits(mut self, on: bool) -> Self {
+        self.structural_edits = on;
         self
     }
 

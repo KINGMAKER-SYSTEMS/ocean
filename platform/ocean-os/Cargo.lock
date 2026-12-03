@@ -3533,6 +3533,7 @@ dependencies = [
  "ocean-browser",
  "ocean-call",
  "ocean-core",
+ "ocean-dap",
  "ocean-extension",
  "ocean-longhouse",
  "ocean-oauth",
@@ -3558,6 +3559,15 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ocean-dap"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3786,6 +3796,7 @@ dependencies = [
  "ignore",
  "libc",
  "ocean-agent-sdk",
+ "ocean-ast",
  "ocean-browser",
  "ocean-hashline",
  "ocean-minimizer",
@@ -3795,7 +3806,9 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "shell-words",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",

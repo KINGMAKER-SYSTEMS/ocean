@@ -518,7 +518,138 @@ class OceanSubagentTests(unittest.TestCase):
             finished = manager.refresh(run["run_id"])
             self.assertEqual(finished["status"], "completed")
             self.assertEqual(finished["output"], "review complete")
+            self.assertNotIn("result", finished)
+            self.assertNotIn("raw_output", finished)
             self.assertEqual(self.stored(root, run["run_id"])["session_id"], run["session_id"])
+
+    def test_structured_results_over_stdio_survive_reload_and_follow_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            client = mock.Mock(spec=module.DaemonClient)
+            client.url = "http://127.0.0.1:1"
+            client.worker_agent.return_value = {"ok": True, "agent": {"tools": ["read"]}}
+            client.start_turn.side_effect = [
+                {"turn_id": "first", "session_id": "child"},
+                {"turn_id": "second", "session_id": "child"},
+            ]
+            client.request_status.return_value = {"state": "completed"}
+            state = Path(root) / "state"
+            manager = module.Subagents(client, module.JsonStore(state))
+            args = {"task": "review", "cwd": root, "result_format": "structured_v1"}
+            with self.assertRaisesRegex(module.PluginError, "result_format"):
+                manager.invoke("spawn", dict(args, result_format="structured_v2"))
+            client.start_turn.assert_not_called()
+            run = manager.invoke("spawn", args)
+            prompt = client.start_turn.call_args.args[0]
+            self.assertIn('"kind": "success"', prompt)
+            self.assertIn("normal permission gates", prompt)
+            self.assertIsNone(run["result"])
+            self.assertIsNone(run["raw_output"])
+
+            success = {"version": 1, "kind": "success", "summary": "reviewed and verified"}
+            raw = "  " + json.dumps(success) + "\n"
+            client.session_detail.side_effect = module.PluginError("fixture session unavailable")
+            settled = manager.invoke("status", {"run_id": run["run_id"]})
+            self.assertEqual(settled["status"], "completed")
+            self.assertIsNone(settled["result"])
+            client.session_detail.side_effect = None
+            client.session_detail.return_value = {
+                "transcript": [{"role": "user", "text": prompt}, {"role": "assistant", "text": raw}]
+            }
+            finished = manager.invoke("wait", {"run_id": run["run_id"], "timeout_seconds": 0})
+            self.assertEqual(finished["status"], "completed")
+            self.assertEqual(finished["result"], success)
+            self.assertEqual(finished["raw_output"], {"text": raw, "truncated": False})
+            self.assertIsNone(finished["output"])
+
+            (response,) = self.wire_responses(
+                root, client, [self.rpc(1, "status", run_id=run["run_id"])]
+            )
+            self.assertEqual(response["result"], finished)
+            reloaded = module.Subagents(client, module.JsonStore(state))
+            self.assertEqual(reloaded.refresh(run["run_id"]), finished)
+            followed = reloaded.send({"run_id": run["run_id"], "message": "check again"})
+            self.assertIsNone(followed["result"])
+            self.assertIsNone(followed["raw_output"])
+            self.assertEqual(followed["session_id"], run["session_id"])
+            follow_up_prompt = client.start_turn.call_args.args[0]
+            self.assertIn('"kind": "failure"', follow_up_prompt)
+            failure = {"version": 1, "kind": "failure", "message": "fixture unavailable"}
+            client.session_detail.return_value["transcript"].extend([
+                {"role": "user", "text": follow_up_prompt},
+                {"role": "assistant", "text": json.dumps(failure)},
+            ])
+            collected = reloaded.refresh(run["run_id"])
+            self.assertEqual(collected["status"], "completed")
+            self.assertEqual(collected["result"], failure)
+            client.decide_permission.assert_not_called()
+            client.cancel.assert_not_called()
+
+    def test_structured_results_reject_invalid_payloads_and_preserve_bounded_raw_output(self):
+        valid = '{"version":1,"kind":"success","summary":"ok"}'
+        fixtures = [
+            (" {", "invalid_json"),
+            (f"```json\n{valid}\n```", "invalid_json"),
+            ('{"version":1,"version":1,"kind":"success","summary":"ok"}', "invalid_json"),
+            ('{"version":NaN,"kind":"success","summary":"ok"}', "invalid_json"),
+            ("null", "invalid_schema"),
+            (valid.replace('"ok"', "42"), "invalid_schema"),
+            (valid.replace('"ok"', '""'), "invalid_schema"),
+            (valid.replace('"ok"', '"\\ud800"'), "invalid_schema"),
+            (valid.replace('"ok"', json.dumps("é" * 2001)), "invalid_schema"),
+            (valid.replace('"summary"', '"message"'), "invalid_schema"),
+            (valid.replace('"success"', '"validation_error"'), "invalid_schema"),
+            (valid.replace(":1", ":true"), "invalid_schema"),
+            (valid.replace(":1", ":1.0"), "invalid_schema"),
+            (valid.replace(":1", ":2"), "unsupported_version"),
+            (valid.replace('"ok"', "[" * 40 + "0" + "]" * 40), "invalid_schema"),
+            ("[" * 2000 + "0" + "]" * 2000, "invalid_schema"),
+            (valid[:-1] + ',"tool":"bash","decision":"allow_session"}', "invalid_schema"),
+            (valid.ljust(module.MAX_OUTPUT_BYTES) + " ", "output_too_large"),
+            (" " + "é" * module.MAX_OUTPUT_BYTES, "output_too_large"),
+        ]
+        run = {"result_format": "structured_v1"}
+        for raw, code in fixtures:
+            with self.subTest(code=code, raw=raw[:80]):
+                session = {"transcript": [{"role": "assistant", "text": raw}]}
+                fields = module.Subagents._output_fields(run, "completed", session)
+                self.assertEqual(
+                    fields["result"], {"version": 1, "kind": "validation_error", "code": code}
+                )
+                encoded = raw.encode()
+                self.assertEqual(fields["raw_output"], {
+                    "text": encoded[:module.MAX_OUTPUT_BYTES].decode(errors="ignore"),
+                    "truncated": len(encoded) > module.MAX_OUTPUT_BYTES,
+                })
+
+    def test_structured_output_requires_a_final_assistant_reply_and_daemon_completion(self):
+        run = {"result_format": "structured_v1"}
+        valid = '{"version":1,"kind":"success","summary":"partial"}'
+        assistant = {"role": "assistant", "text": valid}
+        for role, expected_raw in (("assistant", ""), ("tool", valid), ("user", None)):
+            final = {"role": role, "text": "" if role == "assistant" else "not assistant output"}
+            session = {"transcript": [assistant, final]}
+            fields = module.Subagents._output_fields(run, "completed", session)
+            self.assertEqual(fields["result"]["code"], "missing_output")
+            if expected_raw is None:
+                self.assertNotIn("raw_output", fields)
+            else:
+                self.assertEqual(fields["raw_output"], {"text": expected_raw, "truncated": False})
+
+        session = {"transcript": [assistant]}
+        for state in ("lost", "failed", "cancelled"):
+            fields = module.Subagents._output_fields(run, state, session)
+            self.assertIsNone(fields["result"])
+            self.assertEqual(fields["raw_output"], {"text": valid, "truncated": False})
+
+    def test_legacy_text_without_a_structured_result_format_keeps_its_output(self):
+        session = {"transcript": [
+            {"role": "user", "text": "report"},
+            {"role": "assistant", "text": "  legacy report\n"},
+            {"role": "assistant", "text": ""},
+        ]}
+        for run in ({}, {"result_format": "text"}):
+            fields = module.Subagents._output_fields(run, "completed", session)
+            self.assertEqual(fields, {"output": "  legacy report\n"})
 
     def test_follow_up_reuses_session_and_cancel_uses_turn_id(self):
         with tempfile.TemporaryDirectory() as root, FakeDaemon() as daemon:

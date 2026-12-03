@@ -103,6 +103,7 @@ mod component_interaction;
 mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
 mod cross_site_write;
+mod debug_adapter;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.
@@ -340,6 +341,7 @@ struct AppState {
     /// In-memory record of provider OAuth login attempts for the
     /// `/v1/auth/providers*` routes; see [`provider_auth`].
     provider_logins: Arc<provider_auth::ProviderLogins>,
+    debug_adapters: Arc<debug_adapter::Adapters>,
     /// Attachment BYTES live beside `rooms.db` so a moved OCEAN_DB_PATH
     /// carries a room's files with its metadata. Per-room subdirectories are
     /// created lazily on first upload.
@@ -865,6 +867,7 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
         )
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
+        .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
         .route(
             "/v1/settings/yolo",
             get(yolo_setting_get).post(yolo_setting_set),
@@ -1230,6 +1233,11 @@ async fn main() -> anyhow::Result<()> {
         room_maintenance_config,
         room_maintenance,
         provider_logins: Arc::default(),
+        debug_adapters: Arc::new(if addr.ip().is_loopback() {
+            debug_adapter::Adapters::from_env()
+        } else {
+            debug_adapter::Adapters::default()
+        }),
         room_wakes,
         room_access_wakes,
         room_read_cursor_wakes,
@@ -1351,6 +1359,7 @@ async fn main() -> anyhow::Result<()> {
     // would be aborted the instant `main()` returns and the Tokio runtime drops.
     // Clone the registry handle BEFORE `state` is consumed by `with_state`.
     let drain_requests = state.requests.clone();
+    let debug_adapters = state.debug_adapters.clone();
     // OCEAN-300: clone the daemon-wide shutdown token too, BEFORE `state` is
     // consumed, so the graceful-shutdown future can fire it. Firing it is what
     // terminates the live SSE streams (`/v1/events`, `/v1/agent/events`) and lets
@@ -1425,6 +1434,9 @@ async fn main() -> anyhow::Result<()> {
     // Native extension groups are drained before other daemon task trees and
     // before the Tokio runtime can drop their direct-child handles.
     extension_supervisor.shutdown().await;
+
+    // A disconnected HTTP caller can leave its debug session in teardown.
+    debug_adapters.drain_for_shutdown().await;
 
     // All room task trees share the daemon shutdown token, but retain and join
     // their handles explicitly so no sender/receiver is runtime-aborted mid-
@@ -1766,6 +1778,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "POST /v1/debug/{operation}",
         "GET /v1/settings/yolo",
         "POST /v1/settings/yolo",
         "GET /v1/settings/permissions",
@@ -2720,6 +2733,21 @@ impl PermissionPolicy for DaemonPermissionPolicy {
             return AgentPermissionDecision::Allow;
         }
 
+        self.request_permission(tool_name, args).await
+    }
+
+    async fn check_explicit(&self, tool_name: &str, preview: &Value) -> AgentPermissionDecision {
+        if self.decision_token.is_none() {
+            return AgentPermissionDecision::Deny {
+                reason: "explicit approval requires a submitter decision token".into(),
+            };
+        }
+        self.request_permission(tool_name, preview).await
+    }
+}
+
+impl DaemonPermissionPolicy {
+    async fn request_permission(&self, tool_name: &str, args: &Value) -> AgentPermissionDecision {
         // OCEAN-21: within one turn, an identical tool+args combination must map
         // to a single, stable `PermissionId`. Re-issuing the same call (e.g. the
         // agent retrying after a failure) otherwise mints a fresh id and shows a
@@ -7346,6 +7374,12 @@ async fn agent_turn_admission(
         }
     });
 
+    let structural_edits = harness_profile.structural_edits(
+        client_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.structural_edit_previews),
+        decision_token.is_some(),
+    );
     let control = build_prompt_control_with_lifecycle(
         &state,
         request_id,
@@ -7375,6 +7409,7 @@ async fn agent_turn_admission(
     // TASK-26: voice turns don't get the `lsp` tool — spoken replies can't
     // carry definitions/references/diagnostics.
     .with_code_intelligence(harness_caps.code_intelligence)
+    .with_structural_edits(structural_edits)
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
     // request `thinking_level` into this turn's config only, leaving the
@@ -15579,6 +15614,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -18221,6 +18257,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -18899,6 +18936,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -21167,6 +21205,7 @@ mod tests {
                 vec!["http://127.0.0.1:8790".into()],
             )),
             provider_logins: Arc::default(),
+            debug_adapters: Arc::default(),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -28393,7 +28432,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            151,
+            152,
             "route baseline changed; review the manifest"
         );
 
@@ -28750,6 +28789,18 @@ mod tests {
 
         let production =
             app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let discovery = production
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(discovery.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(discovery.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let discovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(discovery["routes"], json!(banner_routes()));
+
         let unknown = production
             .clone()
             .oneshot(

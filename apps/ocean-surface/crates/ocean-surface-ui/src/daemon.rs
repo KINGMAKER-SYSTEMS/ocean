@@ -1393,7 +1393,7 @@ struct BrowserContext {
 /// `ocean_agent_sdk::ClientContext`. Lets the in-browser surface ship its live
 /// active-tab / open-tab state structurally (alongside, not replacing, the
 /// freeform `guidance` lines) so the agent can resolve "this tab" without a
-/// round-trip. `None` on the detached web app and any non-extension surface.
+/// round-trip. Browser state is omitted on non-extension surfaces.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
 struct ClientContext {
     /// The client surface kind. Mirrors the flat `AgentTurnRequest::client_type`
@@ -1401,6 +1401,8 @@ struct ClientContext {
     client_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     browser: Option<BrowserContext>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    structural_edit_previews: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4433,7 +4435,7 @@ impl Daemon {
             // Structured counterpart (OCEAN-377):
             // the daemon now consumes `client_context.browser` directly, so we
             // ship the same active-tab/open-tab snapshot in the structured shape.
-            // `None` off the extension, leaving the wire shape unchanged there.
+            // The browser snapshot is `None` off the extension.
             //
             // Key it on the SURFACE identity (`surface-extension`/`surface-tauri`/`surface-web`),
             // NOT the flat turn `client_type`: a voice turn from the side panel
@@ -4443,7 +4445,18 @@ impl Daemon {
             // surface identity. Tagging it "leo-voice" would make the daemon
             // ignore the snapshot. Flat type stays the routing tag (unchanged);
             // the context carries the surface identity (OCEAN-377 P2).
-            let client_context = browser_client_context(surface_client_type());
+            let surface = surface_client_type();
+            let mut client_context = browser_client_context(surface);
+            // Legacy Surface clients also send a decision token. Advertise the
+            // preview capability only from the UI with the full approval card.
+            if client_type != VOICE_CLIENT_TYPE {
+                client_context
+                    .get_or_insert_with(|| ClientContext {
+                        client_type: surface.to_owned(),
+                        ..Default::default()
+                    })
+                    .structural_edit_previews = true;
+            }
             let body = AgentTurnRequest {
                 prompt: &prompt,
                 cwd: &cwd,
@@ -8884,6 +8897,7 @@ fn assemble_client_context(
     }
     Some(ClientContext {
         client_type: surface_client_type.to_string(),
+        structural_edit_previews: false,
         browser: Some(BrowserContext {
             active_tab_url,
             active_tab_title,
@@ -11832,6 +11846,7 @@ mod tests {
             decision_token: None,
             client_context: Some(ClientContext {
                 client_type: "surface-extension".into(),
+                structural_edit_previews: false,
                 browser: Some(BrowserContext {
                     active_tab_url: Some("https://example.com/a".into()),
                     active_tab_title: Some("Page A".into()),
