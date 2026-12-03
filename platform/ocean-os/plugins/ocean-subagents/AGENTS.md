@@ -25,7 +25,7 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 - No path may leave a run active once the daemon cannot finish it. The request registry is volatile, so an active run whose request is absent settles as `lost` from session truth after a short grace, and a cancel answered `ok:false` settles from daemon truth. A run settles even when its session cannot be read; a settled run with no output re-reads the session on later refreshes. A request list that is not a list is an error, never "no requests". The watchdog retries a failed attempt because plugins start before the daemon's listener binds, survives a malformed response, and is re-armed by `refresh` if it gave up; a run already `cancelling` is not cancelled again. A failed watchdog attempt records its error only when the run has none, so the reason a run was being cancelled survives a daemon restart.
 - A run becomes `cancelling` only on the daemon's exact acknowledgement: `ok` exactly `true`, the same `request_id`, and `state: cancelling`. `ok:false` is a refusal and settles from daemon truth; any other answer is an error that writes nothing, from both `cancel` and the watchdog. Cancellation errors, including failed registry reads during refusal reconciliation, never carry a daemon response body into tool replies or watchdog state.
 - Every lifecycle write that follows daemon I/O names the request it observed (`JsonStore.update(run_id, expect_request=...)`); the check and the write happen under the store lock, so a refresh, cancel acknowledgement, or watchdog result for a turn a follow-up has replaced writes nothing. A watchdog only ever cancels the request it was armed for. Daemon I/O stays outside the store lock.
-- Output is the latest turn's text only: the projection stops at the newest user row, so a run never reports an earlier turn's answer as its own.
+- Output is scoped to the latest turn. Text remains the default for new and existing runs. An opt-in `structured_v1` run validates its final assistant reply against the closed worker-result v1 schema after daemon completion. It stores the bounded raw reply and validation outcome in the same request-fenced update; accepted follow-ups inherit the format and clear the previous reply and result. Result fields are data only and confer no permissions.
 - `--check` reads state only; it must never start watchdogs or call the daemon.
 
 ## Work Guidance
@@ -39,6 +39,7 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 ## Verification
 
 - `python3 -m unittest plugins/ocean-subagents/test_ocean_subagents.py`
+- `python3 -B -m unittest plugins/ocean-subagents/test_ocean_subagents.py -k structured -k manifest` exercises WK01 without binding a listener.
 - `python3 plugins/ocean-subagents/test_wire.py`
 - `python3 -m py_compile plugins/ocean-subagents/ocean-subagents.py`
 - `sh -n plugins/ocean-subagents/install.sh`

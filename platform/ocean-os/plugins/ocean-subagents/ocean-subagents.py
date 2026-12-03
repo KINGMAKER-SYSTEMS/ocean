@@ -24,6 +24,10 @@ SCHEMA_VERSION = 1
 MAX_ACTIVE = 4
 MAX_RETAINED_RUNS = 200
 MAX_OUTPUT_BYTES = 24_000
+MAX_RESULT_FIELD_BYTES = 4_000
+STRUCTURED_RESULT_FORMAT = "structured_v1"
+WORKER_RESULT_VERSION = 1
+WORKER_RESULT_FIELDS = {"success": "summary", "failure": "message"}
 MAX_TASK_BYTES = 64_000
 DEFAULT_TIMEOUT = 600
 MAX_TIMEOUT = 1800
@@ -71,6 +75,11 @@ TOOLS = [
                 "model": {"type": "string", "description": "Optional Ocean model id or alias for this child turn. Omit to use the daemon's current model; a name the daemon cannot route fails the child turn."},
                 "thinking_level": {"type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "description": "Optional reasoning effort for this child. Omit to use the model's default."},
                 "timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 1800, "description": "Elapsed-time ceiling; default 600 seconds."},
+                "result_format": {
+                    "type": "string",
+                    "enum": ["text", STRUCTURED_RESULT_FORMAT],
+                    "description": "Worker result format, inherited by follow-ups. Defaults to text.",
+                },
             },
             "required": ["task"],
         },
@@ -227,7 +236,7 @@ def validate_thinking_level(value: Any) -> str | None:
     return level
 
 
-def last_assistant_text(session: dict[str, Any]) -> str | None:
+def last_assistant_text(session: dict[str, Any], *, final_only: bool = False) -> str | None:
     """The newest assistant text of the latest turn.
 
     The scan stops at the newest user row. The daemon saves a turn's prompt
@@ -242,13 +251,71 @@ def last_assistant_text(session: dict[str, Any]) -> str | None:
             return None
         if row.get("role") == "assistant":
             text = row.get("text")
-            if isinstance(text, str) and text.strip():
-                encoded = text.strip().encode()
-                if len(encoded) > MAX_OUTPUT_BYTES:
-                    encoded = encoded[:MAX_OUTPUT_BYTES]
-                    text = encoded.decode(errors="ignore") + "\n[output truncated]"
+            if isinstance(text, str) and (final_only or text.strip()):
                 return text
+        if final_only:
+            # A trailing tool row cannot make an earlier assistant message
+            # the completed result.
+            return None
     return None
+
+
+def bounded_output(text: str) -> tuple[str, bool]:
+    # One character takes at least one UTF-8 byte. Encode only a bounded prefix.
+    encoded = text[: MAX_OUTPUT_BYTES + 1].encode()
+    if len(encoded) <= MAX_OUTPUT_BYTES:
+        return text, False
+    return encoded[:MAX_OUTPUT_BYTES].decode(errors="ignore"), True
+
+
+def strict_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def validate_worker_result(text: str | None, truncated: bool) -> dict[str, Any]:
+    def invalid(code: str) -> dict[str, Any]:
+        return {"version": WORKER_RESULT_VERSION, "kind": "validation_error", "code": code}
+
+    if truncated:
+        return invalid("output_too_large")
+    if text is None or not text.strip():
+        return invalid("missing_output")
+    try:
+        result = json.loads(text, object_pairs_hook=strict_object, parse_constant=reject_json_constant)
+    except ValueError:
+        return invalid("invalid_json")
+    except RecursionError:
+        return invalid("invalid_schema")
+    if not isinstance(result, dict):
+        return invalid("invalid_schema")
+    version = result.get("version")
+    if type(version) is not int:
+        return invalid("invalid_schema")
+    if version != WORKER_RESULT_VERSION:
+        return invalid("unsupported_version")
+
+    kind = result.get("kind")
+    field = WORKER_RESULT_FIELDS.get(kind) if isinstance(kind, str) else None
+    if field is None or result.keys() != {"version", "kind", field}:
+        return invalid("invalid_schema")
+    # The closed schema is flat. Every nested object or array is invalid.
+    value = result[field]
+    if not isinstance(value, str) or not value.strip():
+        return invalid("invalid_schema")
+    try:
+        size = len(value.encode())
+    except UnicodeEncodeError:
+        return invalid("invalid_schema")
+    if size > MAX_RESULT_FIELD_BYTES:
+        return invalid("invalid_schema")
+    return result
 
 
 class JsonStore:
@@ -435,9 +502,6 @@ class DaemonClient:
         session = self.request("GET", f"/v1/sessions/{quoted}").get("session")
         return session if isinstance(session, dict) else {}
 
-    def output(self, session_id: str) -> str | None:
-        return last_assistant_text(self.session_detail(session_id))
-
     def worker_agent(self) -> dict[str, Any]:
         quoted = urllib.parse.quote(WORKER_AGENT, safe="")
         return self.request("GET", f"/v1/agents/{quoted}")
@@ -589,15 +653,31 @@ class Subagents:
         if len(active) >= MAX_ACTIVE:
             raise PluginError(f"subagent concurrency limit reached ({MAX_ACTIVE})")
 
-    def _prompt(self, task: str, role: str) -> str:
-        return (
+    def _prompt(self, task: str, role: str, result_format: str) -> str:
+        prompt = (
             "You are a bounded Ocean subagent working for a parent Ocean session.\n"
             f"Role: {role}\n\n"
             f"Task:\n{task}\n\n"
             "Work directly on this task. Use only the tools exposed in this child session. "
             "Do not delegate, spawn subagents, or call ocean-subagent tools. Respect repository "
-            "instructions and normal permission gates. When finished, return a concise result "
-            "with evidence, changed files if any, verification performed, and residual risks."
+            "instructions and normal permission gates. "
+        )
+        if result_format == STRUCTURED_RESULT_FORMAT:
+            success = json.dumps(
+                {"version": WORKER_RESULT_VERSION, "kind": "success", "summary": "..."}
+            )
+            failure = json.dumps(
+                {"version": WORKER_RESULT_VERSION, "kind": "failure", "message": "..."}
+            )
+            return (
+                prompt + "Return exactly one JSON object, without Markdown fences or extra keys. "
+                f"For success use {success} and include evidence and verification in the summary. "
+                f"If you could not complete the task, use {failure} and explain why. "
+                f"Keep the summary or message within {MAX_RESULT_FIELD_BYTES} UTF-8 bytes."
+            )
+        return (
+            prompt + "When finished, return a concise result with evidence, changed files if any, "
+            "verification performed, and residual risks."
         )
 
     def spawn(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -605,6 +685,9 @@ class Subagents:
         role = bounded_text(args.get("role") or "general worker", "role", 200)
         model = bounded_text(args.get("model"), "model", 200, required=False)
         thinking_level = validate_thinking_level(args.get("thinking_level"))
+        result_format = args.get("result_format", "text")
+        if result_format not in ("text", STRUCTURED_RESULT_FORMAT):
+            raise PluginError(f"result_format must be text or {STRUCTURED_RESULT_FORMAT}")
         cwd = validate_cwd(args.get("cwd"))
         timeout_seconds = validate_timeout(args.get("timeout_seconds"))
         assert task is not None and role is not None
@@ -613,7 +696,7 @@ class Subagents:
             self._require_worker_profile()
             decision_token = secrets.token_urlsafe(48)
             response = self.client.start_turn(
-                self._prompt(task, role),
+                self._prompt(task, role, result_format),
                 cwd,
                 model=model,
                 decision_token=decision_token,
@@ -630,6 +713,7 @@ class Subagents:
                 "permission_id": None,
                 "reported_permission_id": None,
                 "status": "running",
+                "result_format": result_format,
                 "turn_id": response["turn_id"],
                 "request_id": response["turn_id"],
                 "session_id": response["session_id"],
@@ -661,12 +745,14 @@ class Subagents:
             # A finished turn cannot change again; `send` starts a new one. A
             # run settled while its session could not be read may still have
             # output to collect.
-            if run["status"] in ("completed", "lost") and run.get("output") is None:
-                output = self._read_output(run)
-                if output is not None:
-                    run = self.store.update(
-                        run_id, expect_request=run["request_id"], output=output
-                    )
+            if run.get("result_format") == STRUCTURED_RESULT_FORMAT:
+                pending = run.get("raw_output") is None and run.get("result") is None
+            else:
+                pending = run["status"] in ("completed", "lost") and run.get("output") is None
+            if pending:
+                fields = self._read_output_fields(run, run["status"])
+                if fields:
+                    run = self.store.update(run_id, expect_request=run["request_id"], **fields)
             return self._public(run)
         # Re-arm the elapsed-time ceiling if an earlier watchdog gave up. A
         # cancellation already in flight is not asked for again on every poll.
@@ -692,19 +778,47 @@ class Subagents:
             fields["error"] = self._failure_detail(str(message or "subagent turn failed"))
         if status in TERMINAL_STATES:
             fields["finished_at"] = request.get("finished_at") or now_iso()
+            if status == "completed" or run.get("result_format") == STRUCTURED_RESULT_FORMAT:
+                fields.update(self._read_output_fields(run, status))
         if status == "completed":
-            # A failed read settles the run anyway, releasing its slot; the
-            # output is collected by a later refresh.
-            fields["output"] = self._read_output(run)
             fields["error"] = None
         run = self.store.update(run_id, expect_request=run["request_id"], **fields)
         return self._public(run)
 
-    def _read_output(self, run: dict[str, Any]) -> str | None:
+    def _read_output_fields(self, run: dict[str, Any], status: str) -> dict[str, Any]:
         try:
-            return self.client.output(run["session_id"])
+            session = self.client.session_detail(run["session_id"])
         except PluginError:
-            return None
+            # Settle anyway and retry collection on a later refresh.
+            return {}
+        return self._output_fields(run, status, session)
+
+    @staticmethod
+    def _output_fields(
+        run: dict[str, Any], status: str, session: dict[str, Any]
+    ) -> dict[str, Any]:
+        if run.get("result_format") != STRUCTURED_RESULT_FORMAT:
+            text = last_assistant_text(session)
+            if text is None:
+                return {}
+            prefix, truncated = bounded_output(text.strip())
+            return {"output": prefix + "\n[output truncated]" if truncated else text}
+
+        completed = status == "completed"
+        final_text = last_assistant_text(session, final_only=True) if completed else None
+        # Keep earlier text from this turn for diagnostics if it ended on a
+        # tool row. Only the final assistant reply can validate as a result.
+        raw_text = final_text if final_text is not None else last_assistant_text(session)
+        prefix, truncated = bounded_output(raw_text) if raw_text is not None else (None, False)
+        fields: dict[str, Any] = {"result": None}
+        if completed:
+            fields["result"] = validate_worker_result(
+                prefix if final_text is not None else None,
+                final_text is not None and truncated,
+            )
+        if prefix is not None:
+            fields["raw_output"] = {"text": prefix, "truncated": truncated}
+        return fields
 
     def _settle_untracked(self, run: dict[str, Any], grace: bool = True) -> dict[str, Any]:
         """Settle an active run whose request the daemon no longer lists.
@@ -736,9 +850,9 @@ class Subagents:
             expect_request=run["request_id"],
             status="lost",
             permission_id=None,
-            output=last_assistant_text(session),
             error=error[:2000],
             finished_at=now_iso(),
+            **self._output_fields(run, "lost", session),
         )
         return self._public(run)
 
@@ -801,7 +915,7 @@ class Subagents:
             self._require_worker_profile()
             decision_token = secrets.token_urlsafe(48)
             response = self.client.start_turn(
-                self._prompt(message, run["role"]),
+                self._prompt(message, run["role"], run.get("result_format", "text")),
                 run["cwd"],
                 session_id=run["session_id"],
                 model=run.get("model"),
@@ -824,6 +938,8 @@ class Subagents:
                 turn_id=response["turn_id"],
                 request_id=response["turn_id"],
                 output=None,
+                raw_output=None,
+                result=None,
                 error=None,
                 started_at=now,
                 finished_at=None,
@@ -1033,7 +1149,7 @@ class Subagents:
 
     @staticmethod
     def _public(run: dict[str, Any]) -> dict[str, Any]:
-        return {
+        public = {
             key: run.get(key)
             for key in (
                 "run_id",
@@ -1048,6 +1164,13 @@ class Subagents:
                 "finished_at",
             )
         }
+        if run.get("result_format") == STRUCTURED_RESULT_FORMAT:
+            public.update(
+                result_format=STRUCTURED_RESULT_FORMAT,
+                raw_output=run.get("raw_output"),
+                result=run.get("result") if run["status"] == "completed" else None,
+            )
+        return public
 
     def invoke(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(args, dict):
