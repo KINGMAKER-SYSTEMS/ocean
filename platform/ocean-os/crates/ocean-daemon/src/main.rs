@@ -1774,6 +1774,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/models",
         "GET /v1/memory",
         "GET /v1/lsp",
+        "POST /v1/debug/{operation}",
         "GET /v1/settings/yolo",
         "POST /v1/settings/yolo",
         "GET /v1/settings/permissions",
@@ -28401,7 +28402,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            151,
+            152,
             "route baseline changed; review the manifest"
         );
 
@@ -28758,6 +28759,18 @@ mod tests {
 
         let production =
             app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let discovery = production
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(discovery.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(discovery.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let discovery: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(discovery["routes"], json!(banner_routes()));
+
         let unknown = production
             .clone()
             .oneshot(

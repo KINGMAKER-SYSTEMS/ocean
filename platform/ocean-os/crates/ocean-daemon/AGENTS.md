@@ -13,13 +13,14 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
-`POST /v1/debug/attach` operations. Both require the existing
-`X-Ocean-Operator` authority and a daemon bound to loopback with valid
-`OCEAN_DAP_PROFILES` at startup. Set that variable to a JSON array of up to
-eight profiles. Each profile fixes an operation, absolute adapter executable
-and working directory, optional adapter process arguments, and the adapter's
-launch or attach arguments in `target`. For example, a locally installed
-LLDB adapter can be configured with a profile of this form:
+`POST /v1/debug/attach` operations, advertised as `POST /v1/debug/{operation}`
+in `GET /` and the [operator guide](../../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md#http-api-quick-reference).
+Both require the existing `X-Ocean-Operator` authority and a daemon bound to
+loopback with valid `OCEAN_DAP_PROFILES` at startup. Set that variable to a JSON
+array of up to eight profiles. Each profile fixes an operation, absolute adapter
+executable and working directory, optional adapter process arguments, and the
+adapter's launch or attach arguments in `target`. For example, a locally
+installed LLDB adapter can be configured with a profile of this form:
 
 ```json
 [
