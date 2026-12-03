@@ -23,6 +23,9 @@ const MAX_PEM: u64 = 64 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_FRAME: usize = 1024 * 1024;
 
+trait DirectIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> DirectIo for T {}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -33,8 +36,11 @@ impl Drop for AbortOnDrop {
 #[derive(Debug, Args)]
 pub(crate) struct DirectRoom {
     /// Literal Tailscale IP and port of the ordering daemon.
-    #[arg(long)]
-    address: SocketAddr,
+    #[arg(long, conflicts_with = "socket", required_unless_present = "socket")]
+    address: Option<SocketAddr>,
+    /// Direct owner-only Unix socket on the ordering host (still uses mTLS).
+    #[arg(long, conflicts_with = "address", required_unless_present = "address")]
+    socket: Option<PathBuf>,
     /// DNS name in the ordering certificate; no DNS lookup is performed.
     #[arg(long)]
     server_name: String,
@@ -220,16 +226,26 @@ async fn execute(
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
     ensure!(
-        valid_address(args.address)
-            || (cfg!(test)
-                && allow_test_loopback
-                && args.address.ip().is_loopback()
-                && args.address.port() != 0),
-        "ordering address must be a literal Tailscale IP and nonzero port"
+        args.address.is_some() != args.socket.is_some(),
+        "select one direct ordering transport"
     );
+    if let Some(address) = args.address {
+        ensure!(
+            valid_address(address)
+                || (cfg!(test)
+                    && allow_test_loopback
+                    && address.ip().is_loopback()
+                    && address.port() != 0),
+            "ordering address must be a literal Tailscale IP and nonzero port"
+        );
+    }
     let pin = pin_bytes(&args.server_pin)?;
     let config = tls_config(&args.ca, &args.cert, &args.key)?;
-    let mut url = reqwest::Url::parse(&format!("http://{}/", args.address))?;
+    let host = args
+        .address
+        .map(|address| address.to_string())
+        .unwrap_or_else(|| "localhost".to_owned());
+    let mut url = reqwest::Url::parse(&format!("http://{host}/"))?;
     let (method, body, stream, after_seq, room, suffix) = match args.operation {
         Operation::Open { room } => (Method::GET, Vec::new(), false, None, room, Vec::new()),
         Operation::Transcript { room, after_seq } => (
@@ -344,11 +360,30 @@ async fn execute(
     let name =
         ServerName::try_from(args.server_name).context("invalid ordering TLS server name")?;
     let response = tokio::time::timeout(Duration::from_secs(10), async {
-        let socket = TcpStream::connect(args.address).await?;
-        ensure!(
-            socket.peer_addr()? == args.address,
-            "ordering address changed"
-        );
+        let socket: Box<dyn DirectIo> = if let Some(address) = args.address {
+            let socket = TcpStream::connect(address).await?;
+            ensure!(socket.peer_addr()? == address, "ordering address changed");
+            Box::new(socket)
+        } else {
+            #[cfg(unix)]
+            {
+                let socket = tokio::net::UnixStream::connect(
+                    args.socket
+                        .as_ref()
+                        .context("local room socket unavailable")?,
+                )
+                .await?;
+                ensure!(
+                    socket.peer_cred()?.uid() == unsafe { libc::geteuid() },
+                    "local room socket peer changed"
+                );
+                Box::new(socket)
+            }
+            #[cfg(not(unix))]
+            {
+                anyhow::bail!("local room sockets are unsupported on this platform")
+            }
+        };
         let stream = tokio_rustls::TlsConnector::from(config)
             .connect(name, socket)
             .await?;
@@ -371,7 +406,7 @@ async fn execute(
         let request = hyper::Request::builder()
             .method(method.clone())
             .uri(path)
-            .header(header::HOST, args.address.to_string())
+            .header(header::HOST, host)
             .header(header::CONNECTION, "close")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body)))?;
@@ -603,8 +638,39 @@ mod tests {
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let unix_path = dir.path().join("ordering.sock");
+        let unix_listener = tokio::net::UnixListener::bind(&unix_path).unwrap();
+        let server = Arc::new(server);
+        let unix_server = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let (socket, _) = unix_listener.accept().await.unwrap();
+                assert_eq!(socket.peer_cred().unwrap().uid(), unsafe {
+                    libc::geteuid()
+                });
+                let mut stream = tokio_rustls::TlsAcceptor::from(server)
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                let client = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .unwrap()
+                    .first()
+                    .unwrap();
+                assert_eq!(Sha256::digest(client.as_ref()).as_slice(), &alice_pin);
+                let mut request = [0u8; 4096];
+                let count = stream.read(&mut request).await.unwrap();
+                assert!(std::str::from_utf8(&request[..count])
+                    .unwrap()
+                    .starts_with("GET /v1/rooms/persistent/shared "));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
         let server_task = tokio::spawn(async move {
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let acceptor = tokio_rustls::TlsAcceptor::from(server);
             let mut request = [0u8; 4096];
             for expected in [
                 "GET /v1/rooms/persistent/shared/transcript",
@@ -667,7 +733,8 @@ mod tests {
             );
         });
         let args = |pin: String, operation| DirectRoom {
-            address,
+            address: Some(address),
+            socket: None,
             server_name: "ocean-room.test".into(),
             ca: dir.path().join("ca.pem"),
             cert: dir.path().join("alice.pem"),
@@ -704,6 +771,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let mut unix_args = args(
+            server_pin.clone(),
+            Operation::Open {
+                room: "shared".into(),
+            },
+        );
+        unix_args.address = None;
+        unix_args.socket = Some(unix_path);
+        execute(unix_args, false, &mut std::io::empty(), &mut Vec::new())
+            .await
+            .unwrap();
         execute(
             args(
                 server_pin,
@@ -734,6 +812,10 @@ mod tests {
         .await
         .is_err());
         tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), unix_server)
             .await
             .unwrap()
             .unwrap();

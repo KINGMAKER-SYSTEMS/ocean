@@ -3483,3 +3483,13 @@ area: [backend]: Execution isolation
 
 Removed Debug formatting from captured factory instructions and text outcomes so incidental debug logging cannot print them. Focused agent factory tests passed 6/6. Devlog pass: the existing agent contract already describes the unhosted bounded prerequisite; ownership, structure and behavior contracts did not change.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:27] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Explore direct Unix mTLS custody
+area: [backend]: Local room transport
+
+Added a test-only Unix mTLS listener/client fixture and default-off descriptor-relative bind helper experiment without proxying or pathname chmod/unlink. Unix listener test passed 1/1, CLI 17/17, TLS 6/6 and helper integration 2/2. No listener is wired to startup: macOS SCM_RIGHTS close-on-exec inheritance, helper custody, client discovery, stale cleanup and production worker key/socket isolation remain unproved. Updated daemon/CLI devlogs; no child index changed.
+_________________________________________________________________________________
