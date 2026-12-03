@@ -18,6 +18,100 @@ use ocean_core::RoomKey;
 use ocean_store::AuthorityEnrollment;
 use serde::Deserialize;
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Send only a release over a new direct connection pinned to the ordering
+/// certificate recorded before delivery. Current enrollment is intentionally
+/// not required: pending revocation must not strand the release. The caller
+/// must first prove that every protected downstream socket has stopped; this
+/// function does not provide that proof or settle the local outbox itself.
+async fn release_over_tls(
+    transport: &crate::room_replication::TailnetHttpTransport,
+    item: &ocean_store::PendingReplicaDelivery,
+) -> anyhow::Result<()> {
+    use anyhow::{ensure, Context};
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use std::time::Duration;
+
+    let address = transport.address;
+    let tailnet = match address.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            octets[0] == 100 && (64..=127).contains(&octets[1])
+        }
+        std::net::IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0
+        }
+    };
+    ensure!(
+        address.port() != 0 && (tailnet || (cfg!(test) && address.ip().is_loopback())),
+        "invalid ordering address"
+    );
+    ensure!(
+        transport.ordering_node == item.ordering_node,
+        "ordering node changed"
+    );
+    let tls = transport.tls.as_ref().context("ordering TLS unavailable")?;
+    ensure!(
+        tls.tls.local_pin().as_bytes() == &item.local_certificate,
+        "local certificate changed"
+    );
+    let pin_hex: String = item
+        .ordering_certificate
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let pin = crate::room_tls::CertificatePin::parse(&pin_hex)?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let socket = tokio::net::TcpStream::connect(address).await?;
+        ensure!(socket.peer_addr()? == address, "ordering address changed");
+        let stream = tls
+            .tls
+            .connect(socket, tls.server_name.clone(), &pin)
+            .await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+        let _driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let mut url = reqwest::Url::parse(&format!("http://{address}/"))?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid ordering address"))?
+            .extend([
+                "v1",
+                "rooms",
+                "persistent",
+                item.room.as_str(),
+                "replication",
+                "delivery-release",
+            ]);
+        let body = serde_json::to_vec(&serde_json::json!({"token": item.token}))?;
+        let request = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(url.path())
+            .header(axum::http::header::HOST, address.to_string())
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CONNECTION, "close")
+            .body(Full::new(Bytes::from(body)))?;
+        let result = sender.send_request(request).await;
+        let response = result?;
+        ensure!(
+            response.status() == StatusCode::NO_CONTENT,
+            "ordering release was not acknowledged"
+        );
+        Ok(())
+    })
+    .await
+    .context("ordering release timed out")?
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseRequest {
@@ -110,7 +204,7 @@ mod tests {
     use super::*;
     use axum::{routing::post, Router};
     use ocean_core::{RoomParticipant, RoomParticipantKind};
-    use ocean_store::RoomStore;
+    use ocean_store::{RoomStore, SqliteRoomStore};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -206,6 +300,34 @@ mod tests {
         assert!(std::str::from_utf8(&wrong)
             .unwrap()
             .starts_with("HTTP/1.1 403"));
+        let replica_path = temp.path().join("replica-release.db");
+        {
+            let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+            replica
+                .provision_room_replica(
+                    &room,
+                    "Shared",
+                    "nodekey:ordering",
+                    &[RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    }],
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            let local = replica
+                .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+                .unwrap();
+            let ordering = replica
+                .authority_enroll(*bob_pin.as_bytes(), "nodekey:ordering", 2, "owner")
+                .unwrap();
+            let import = replica.begin_replica_import(&room).unwrap();
+            assert!(replica.finish_replica_import(&room, import).unwrap());
+            replica
+                .begin_replica_delivery(&room, &token, &local, &ordering)
+                .unwrap();
+        }
         let reserved = request(&alice, address, &bob_pin, &token, "reserve").await;
         assert!(std::str::from_utf8(&reserved)
             .unwrap()
@@ -214,6 +336,13 @@ mod tests {
         assert!(std::str::from_utf8(&duplicate)
             .unwrap()
             .starts_with("HTTP/1.1 409"));
+        {
+            let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+            assert!(replica
+                .authority_begin_revoke(alice_pin.as_bytes())
+                .unwrap());
+            assert!(replica.authority_revoke(alice_pin.as_bytes()).is_err());
+        }
         {
             let mut store = state.rooms.lock().unwrap();
             assert!(store.authority_begin_revoke(alice_pin.as_bytes()).unwrap());
@@ -233,10 +362,31 @@ mod tests {
             .unwrap()
             .authority_revoke(alice_pin.as_bytes())
             .is_err());
-        let released = request(&alice, address, &bob_pin, &token, "release").await;
-        assert!(std::str::from_utf8(&released)
-            .unwrap()
-            .starts_with("HTTP/1.1 204"));
+        let transport = crate::room_replication::TailnetHttpTransport {
+            address,
+            ordering_node: "nodekey:ordering".into(),
+            provider: std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::new(
+                temp.path().join("unused.sock"),
+            )),
+            tls: Some(crate::room_replication::ReplicaTls {
+                tls: alice.clone(),
+                server_name: "ocean-room.test".into(),
+                rooms: state.rooms.clone(),
+            }),
+        };
+        let mut replica = SqliteRoomStore::open(&replica_path).unwrap();
+        let mut item = replica.pending_replica_deliveries().unwrap().pop().unwrap();
+        item.ordering_certificate = *alice_pin.as_bytes();
+        assert!(release_over_tls(&transport, &item).await.is_err());
+        item.ordering_certificate = *bob_pin.as_bytes();
+        item.local_certificate = *bob_pin.as_bytes();
+        assert!(release_over_tls(&transport, &item).await.is_err());
+        item.local_certificate = *alice_pin.as_bytes();
+        release_over_tls(&transport, &item).await.unwrap();
+        // A lost response may be retried without changing the acknowledgement.
+        release_over_tls(&transport, &item).await.unwrap();
+        assert!(replica.finish_replica_delivery(&item).unwrap());
+        assert!(replica.authority_revoke(alice_pin.as_bytes()).unwrap());
         assert!(state
             .rooms
             .lock()

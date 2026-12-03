@@ -3313,3 +3313,13 @@ area: [backend]: Durable revocation
 
 Added a durable replica reservation outbox, bounded early-release tombstones with room-principal checks, and transactional replacement of old SQLite triggers on upgrade. Focused delivery tests passed 9/9, including prior-schema upgrade and restart with outstanding obligations; test-only real TLS reserve/release passed 1/1. Network release remains unregistered, and acknowledgements depend on cooperative replicas. Updated owning devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:14] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Replica obligation release transport
+area: [backend]: Revocation recovery
+
+Added a test-only direct pinned-mTLS release client and separate-store restart regression. The real TLS test passed 1/1, covering persisted obligation, pending revoke, pin mismatch, idempotent release and exact settlement. The client is not registered or automatically run: downstream socket drain and startup recovery must be proven first. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
