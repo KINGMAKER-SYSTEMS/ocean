@@ -31,6 +31,7 @@ pub(super) struct PendingRoomSend {
     pub original_draft: String,
     pub wire: String,
     pub sent_at_seq: u64,
+    pub replica_id_mode: bool,
 }
 
 pub(super) type PendingRoomSends = HashMap<RoomDraftIdentity, PendingRoomSend>;
@@ -380,6 +381,7 @@ mod tests {
                 original_draft: "same text".into(),
                 wire: "same text".into(),
                 sent_at_seq: 0,
+                replica_id_mode: false,
             },
         )]);
         let mut visible = "same text".into();
@@ -453,6 +455,7 @@ mod tests {
                 original_draft: "possibly sent".into(),
                 wire: "possibly sent".into(),
                 sent_at_seq: 0,
+                replica_id_mode: false,
             },
         )]);
         let mut active = Some(room_a.clone());

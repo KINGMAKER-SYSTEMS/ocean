@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-url = "2"
 
 # A tiny in-repo stdio LSP server lives at src/bin/fake_lsp.rs (auto-
 # discovered). Cargo builds it for tests and sets CARGO_BIN_EXE_fake_lsp, the

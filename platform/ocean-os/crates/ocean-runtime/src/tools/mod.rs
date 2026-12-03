@@ -18,7 +18,6 @@ pub mod surface;
 pub mod todo;
 pub mod web_fetch;
 pub mod write;
-mod walk_control;
 
 use std::sync::Arc;
 
