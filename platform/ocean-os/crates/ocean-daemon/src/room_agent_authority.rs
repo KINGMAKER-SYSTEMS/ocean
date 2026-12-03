@@ -23,8 +23,7 @@ use ocean_core::{
 };
 use ocean_store::{
     ActivationPolicy, AgentBindingStatus, AuthorizeAgentInput, ContextPolicy, MemoryScope,
-    RoomAgentAdmissionAuditInput, RoomAgentBinding, RoomStore, RoomStoreError,
-    SetAgentBindingStatusInput,
+    RoomAgentAdmissionAuditInput, RoomAgentBinding, RoomStoreError, SetAgentBindingStatusInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -2389,6 +2388,11 @@ impl From<RoomStoreError> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The trait is needed here for the fixture seeding methods (`create`,
+    // `add_participant`, `remove_participant`); no non-test code in this file
+    // calls a trait method any more now that the existence probes use the
+    // inherent `is_open`.
+    use ocean_store::RoomStore as _;
 
     /// The write half of the audit link-forgery vector, pinned where the id is
     /// minted rather than where it is rendered. This covers the bound and the

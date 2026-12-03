@@ -1360,7 +1360,7 @@ impl FederationSupervisor {
             code: envelope.code,
             expires_at: envelope.invite.expires_at,
             room_key: key.as_str().into(),
-            room_name: room.name,
+            room_name,
         })
     }
 
