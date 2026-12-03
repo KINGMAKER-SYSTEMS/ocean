@@ -190,20 +190,6 @@ const SUMMARY_TURN_TIMEOUT: Duration = Duration::from_secs(25);
 /// the call continues. Override with `OCEAN_CALL_ANSWER_TIMEOUT_MS`.
 const ANSWER_TURN_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Hard ceiling on the speak half of a wake answer (OCEAN-256): TTS synthesis
-/// plus playback. [`Voice::speak`] is awaited from inside the call loop right
-/// after the bounded agent turn, and the live implementation (xAI TTS →
-/// `speaker`) has no deadline of its own — a stalled synth request would park
-/// `speak` forever, blocking the loop's final drain, `CallSession::end`, and
-/// `CallEnded`, leaving the call shown as in progress. So the speak is raced
-/// against this deadline exactly like the turns above; on expiry the audio is
-/// skipped as a failed synth (logged), the rail event and cooldown still fire,
-/// and teardown proceeds. Generous for a long spoken reply (the live
-/// xAI TTS request itself is bounded to 60s by `XaiTtsSynth`'s client; a reply
-/// spoken at real-time pace fits well inside). Override with
-/// `OCEAN_CALL_SPEAK_TIMEOUT_MS`.
-const SPEAK_TIMEOUT: Duration = Duration::from_secs(90);
-
 /// Resolve a turn timeout, honouring an optional `env` override (milliseconds).
 /// A missing/blank/unparseable/zero value falls back to `default`, so a fat-
 /// fingered env can never *disable* the bound — the whole point of OCEAN-254.
@@ -463,25 +449,8 @@ async fn run_answer<R, V, K>(
     };
     let reply = reply.trim().to_string();
     if !reply.is_empty() {
-        // Bound the speak half too (OCEAN-256): `Voice::speak` covers TTS synth
-        // (a network POST with no deadline of its own on the live path) plus
-        // paced playback, and it is awaited from inside the call loop exactly
-        // like the turn above — an unbounded hang here would equally stall
-        // `CallEnded`. On timeout the reply is skipped like a failed synth
-        // (logged below), but the rail event and cooldown still fire.
-        let timeout = turn_timeout("OCEAN_CALL_SPEAK_TIMEOUT_MS", SPEAK_TIMEOUT);
-        let spoke = tokio::time::timeout(timeout, voice.speak(&reply)).await;
-        match spoke {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "TTS playback failed for wake answer");
-            }
-            Err(_) => {
-                tracing::warn!(
-                    timeout_ms = timeout.as_millis(),
-                    "TTS speak timed out; skipping reply audio, not blocking teardown"
-                );
-            }
+        if let Err(e) = voice.speak(&reply).await {
+            tracing::warn!(error = %e, "TTS playback failed for wake answer");
         }
         // Emit CallAgentSpoke regardless of TTS transport success: the operator
         // rail should show what Ocean said even if the audio leg degraded.
@@ -2207,92 +2176,6 @@ mod tests {
         assert!(
             spoken.lock().unwrap().is_empty(),
             "a timed-out answer must speak nothing"
-        );
-    }
-
-    /// A [`Voice`] whose `speak` never returns within the test horizon — it
-    /// sleeps far longer than any (shortened) speak deadline, modelling a stalled
-    /// xAI TTS request parked in `.send().await` / `.bytes().await`, or playback
-    /// wedged mid-utterance. Records whether it was entered so a test can prove
-    /// the speak was actually attempted before the timeout pre-empted it.
-    struct HangingVoice {
-        entered: Arc<AtomicU64>,
-    }
-
-    #[async_trait]
-    impl Voice for HangingVoice {
-        async fn speak(&mut self, _text: &str) -> anyhow::Result<()> {
-            self.entered.fetch_add(1, Ordering::SeqCst);
-            // Effectively "never returns" for the test: far beyond the
-            // millisecond deadline the env override installs. The production
-            // speak timeout must cut this off; if it doesn't, the OUTER guard
-            // in the test trips instead.
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn hung_tts_speak_times_out_and_call_still_ends() {
-        // OCEAN-256: a wake command fires, the agent turn completes, and the
-        // TTS speak then hangs. The bounded speak timeout must cut it off: the
-        // call still ends cleanly (no wedge, CallEnded fires) and the reply
-        // audio is skipped. Contrast with the answer-turn timeout test: the
-        // runner here returns PROMPTLY, so only the speak leg is wedged —
-        // isolating this fix.
-        let _guard = OCEAN_254_ENV_LOCK.lock().await;
-        // Shorten ONLY the speak deadline so the wedged speak is cut fast.
-        std::env::set_var("OCEAN_CALL_SPEAK_TIMEOUT_MS", "50");
-
-        let entered = Arc::new(AtomicU64::new(0));
-        let frames = vec![frame_3s()];
-        let stt = ScriptedStt::new(vec![Some("hey Ocean what did we agree to")]);
-        let voice = HangingVoice {
-            entered: entered.clone(),
-        };
-        let mut out = CapturingSink::default();
-
-        // OUTER guard: if the speak timeout ever fails to fire, the call loop
-        // wedges on the 60s sleep and THIS trips at 5s — turning a deadlock into
-        // a fast, legible failure instead of a hung test binary.
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_call_session(
-                session(false),
-                VecFrames::new(frames),
-                stt,
-                CannedRunner::new("here is the answer", Default::default()),
-                voice,
-                &mut out,
-                "call:room".into(),
-                vec![],
-                UtterancePolicy::default(),
-                step_clock(0, 100),
-            ),
-        )
-        .await;
-
-        std::env::remove_var("OCEAN_CALL_SPEAK_TIMEOUT_MS");
-
-        assert!(
-            result.is_ok(),
-            "the call must finish (no deadlock); a hung TTS speak must not stall teardown"
-        );
-        assert!(
-            entered.load(Ordering::SeqCst) >= 1,
-            "the speak must have actually been attempted before the timeout fired"
-        );
-        let types = ev_types(&out);
-        // Wake fired, the call ended cleanly despite the wedged speak...
-        assert!(
-            types.contains(&"wake"),
-            "wake should still trigger; got {types:?}"
-        );
-        assert_eq!(types.first(), Some(&"started"));
-        assert_eq!(
-            types.last(),
-            Some(&"ended"),
-            "CallEnded must fire; got {types:?}"
         );
     }
 

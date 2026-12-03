@@ -10,8 +10,6 @@ profile (loaded by Ocean OS): [`system.md`](system.md).
   and re-checks safety first.
 - Keep and report branches with dirty, unreadable, or non-removable worktrees;
   match full branch refs and never force worktree removal.
-- Missing/unverified bases or failed Git classification commands mean **work**;
-  keep the branch. Decision exports carry the absolute scanned repository path.
 - Local-only by default. Never force-push or touch remotes unasked.
 - Always leave the operator on main and remind: merge → checkout main → delete
   merged branch → branch fresh from main.
@@ -34,15 +32,3 @@ From `packages/ocean-agents/`:
   and `git diff --check` passed. Canonical `events.md` append deferred: this
   factory run permits writes only inside this isolated working copy; no local
   ledger created. Private mirror port is likewise deferred to its owning repo.
-
-- 2026-12-01 15:42 · ocean-codex · bug fix · Bonzai classification safety.
-  worktree: `factory/293-bonzai-tags-a-branch-shipped-whe-3e90a0`.
-  Verify remote-default/local fallback commit refs, keep branches on cherry/log/diff
-  errors or missing bases, and export explicit repository paths for decisions.
-  Legacy name-only decisions are refused. Board error rows remain keep-worthy.
-  Validation: all 15 regression tests, `make assistants-check`, Python compilation,
-  board JavaScript classification/export checks, and `git diff --check` passed.
-  Canonical `events.md` append deferred: factory permits writes only inside this
-  working copy; this is the pending receipt, not a worktree-local ledger.
-  Private mirror port deferred to `KINGMAKER-SYSTEMS/ocean-private`: this run may
-  not modify another checkout.

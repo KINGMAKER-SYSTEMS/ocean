@@ -5,7 +5,7 @@
 //!
 //! In the retired two-repo world the Surface vendored hand-copied snapshots of
 //! this wire (legacy ocean-surface#225/#233); nothing regenerated them, so they
-//! rotted. Here every fixture is produced by driving the real `room_routes()`
+//! rotted. Here every fixture is produced by driving the real `legacy_room_routes()`
 //! router over a disposable store: the handler's own `json!` envelopes and
 //! `ocean_core` serializers write the file, never a copy of them typed into a
 //! test. Only two things are normalised after the fact so the files are
@@ -96,7 +96,7 @@ async fn call(
     let request = builder
         .body(body.map(Body::from).unwrap_or_else(Body::empty))
         .expect("request builds");
-    let response = crate::room_routes()
+    let response = crate::legacy_room_routes()
         .with_state(state.clone())
         .oneshot(request)
         .await
@@ -871,7 +871,7 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
     // message replay, and the recent work cards. Merge order between the
     // sub-streams is not part of the contract, so frames are grouped by event
     // and ordered within each group.
-    let response = crate::room_routes()
+    let response = crate::legacy_room_routes()
         .with_state(state.clone())
         .oneshot(
             axum::http::Request::get(format!("{room_uri}/events"))

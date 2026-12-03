@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::{EventStreamError, Eventsource};
+use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -505,9 +505,6 @@ impl Provider for GoogleProvider {
             // Track an abnormal/blocking finishReason (SAFETY, RECITATION, …) so
             // it surfaces as a real error instead of a clean empty completion.
             let mut block_reason: Option<String> = None;
-            // Set by a candidate `finishReason`. A stream that ends without one
-            // was cut off by the transport — see `unterminated_stream_error`.
-            let mut saw_terminal = false;
 
             while let Some(ev) = sse.next().await {
                 if let Some(c) = &cancel_for_stream {
@@ -515,7 +512,6 @@ impl Provider for GoogleProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
-                    Err(EventStreamError::Transport(e)) => { yield Err(Error::Http(e)); return; }
                     Err(e) => { yield Err(Error::InvalidResponse(format!("sse: {e}"))); return; }
                 };
                 if ev.data.is_empty() { continue; }
@@ -534,7 +530,6 @@ impl Provider for GoogleProvider {
                     if let Some(reason) = cand.finish_reason {
                         let (mapped, is_blocking) = classify_finish_reason(&reason);
                         stop = mapped;
-                        saw_terminal = true;
                         if is_blocking {
                             tracing::warn!(
                                 finish_reason = %reason,
@@ -600,16 +595,6 @@ impl Provider for GoogleProvider {
                         }
                     }
                 }
-            }
-
-            // The stream ended without a `finishReason`: Gemini never finished
-            // the response (gateway/proxy cut, a local server exiting after a
-            // flush). Report a transport-class error rather than fabricating a
-            // clean completion — truncated text must not be persisted as a
-            // finished assistant turn.
-            if !saw_terminal {
-                yield Err(super::unterminated_stream_error("Gemini", "finishReason"));
-                return;
             }
 
             if text_started {

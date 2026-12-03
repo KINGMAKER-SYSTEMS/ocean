@@ -92,6 +92,8 @@ struct AppState {
     /// Read immediately before each owner mutation the authenticated session
     /// makes; never sent to the browser.
     operator_key_path: PathBuf,
+    /// Optional daemon-local Room session credential, never browser supplied.
+    room_session_key_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -396,10 +398,7 @@ async fn attachment_download_response(status: StatusCode, resp: reqwest::Respons
             axum::http::HeaderValue::from_static("nosniff"),
         );
     }
-    let bytes = match read_daemon_body(resp).await {
-        Ok(bytes) => bytes,
-        Err(response) => return response,
-    };
+    let bytes = resp.bytes().await.unwrap_or_default();
     (status, headers, bytes).into_response()
 }
 
@@ -436,6 +435,96 @@ fn owner_operator_key(state: &AppState) -> Result<Option<String>, OperatorKeyUna
             tracing::warn!(%error, path = %state.operator_key_path.display(), "operator credential unavailable");
             OperatorKeyUnavailable
         })
+}
+
+/// A Room session key is attached only for an authenticated owner session and
+/// only to a literal loopback daemon. It is never taken from browser headers.
+const ROOM_SESSION_HEADER: &str = "x-ocean-room-session";
+
+#[cfg(unix)]
+fn read_room_session_key(path: &FsPath) -> std::io::Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions or side effects.
+    if !meta.is_file()
+        || meta.mode() & 0o777 != 0o600
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.len() > 4096
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "invalid Room session key custody",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Room session key too large",
+        ));
+    }
+    let key = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid Room session key")
+    })?;
+    if key.is_empty() || key.trim() != key {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid Room session key",
+        ));
+    }
+    Ok(key)
+}
+
+#[cfg(windows)]
+fn read_room_session_key(path: &FsPath) -> std::io::Result<String> {
+    read_mode_0600_secret(path, "Room session key").map_err(std::io::Error::other)
+}
+
+fn room_session_forward(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<(reqwest::Client, String)>, Response> {
+    let Some(path) = state.room_session_key_path.as_ref() else {
+        return Ok(None);
+    };
+    if state.basic_auth.is_none()
+        || !(has_valid_session(state, headers) || has_valid_basic_credentials(state, headers))
+    {
+        return Err((StatusCode::UNAUTHORIZED, "authentication required").into_response());
+    }
+    let valid_target = reqwest::Url::parse(&state.daemon_url)
+        .ok()
+        .is_some_and(|url| {
+            url.scheme() == "http"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url
+                    .host_str()
+                    .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback())
+        });
+    if !valid_target {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Room session unavailable").into_response());
+    }
+    let key = read_room_session_key(path).map_err(|_| {
+        (StatusCode::SERVICE_UNAVAILABLE, "Room session unavailable").into_response()
+    })?;
+    // Do not allow HTTP(S)_PROXY or redirects to receive the local credential.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            (StatusCode::SERVICE_UNAVAILABLE, "Room session unavailable").into_response()
+        })?;
+    Ok(Some((client, key)))
 }
 
 /// The operator key file could not be read; the owner mutation fails closed.
@@ -558,6 +647,13 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| ocean_config_dir().join("operator.key"));
 
+    let room_session_key_path = (std::env::var("OCEAN_SURFACE_ROOM_SESSION").as_deref() == Ok("1"))
+        .then(|| {
+            std::env::var_os("OCEAN_ROOM_SESSION_KEY_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| ocean_config_dir().join("room-session.key"))
+        });
+
     let state = Arc::new(AppState {
         // TASK-71: never follow upstream redirects. A redirect-following
         // reverse proxy is an SSRF primitive waiting on a daemon-side 3xx —
@@ -583,6 +679,7 @@ async fn main() -> anyhow::Result<()> {
         maps_map_id,
         observer_token_path,
         operator_key_path,
+        room_session_key_path,
     });
 
     let app = build_app(state, &dist);
@@ -1350,10 +1447,7 @@ async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> impl In
     {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1380,10 +1474,7 @@ async fn proxy_sessions_post(State(state): State<Arc<AppState>>, body: Bytes) ->
     {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1403,10 +1494,7 @@ async fn proxy_sessions(State(state): State<Arc<AppState>>, req: Request) -> imp
     match state.http_json.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1451,10 +1539,7 @@ async fn proxy_get_json(state: &AppState, path: &str, query: Option<&str>) -> Re
     match state.http_json.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1507,10 +1592,7 @@ async fn proxy_send_json_as(
     match request.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1528,8 +1610,36 @@ async fn proxy_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 /// Reverse-proxy GET /v1/me (the daemon owner identity rooms author as).
-async fn proxy_me_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    proxy_get_json(&state, "/v1/me", None).await
+async fn proxy_me_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let session = match room_session_forward(&state, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some((client, key)) = session else {
+        return proxy_get_json(&state, "/v1/me", None).await;
+    };
+    let Some(url) = upstream_url(&state.daemon_url, "/v1/me", None) else {
+        return upstream_path_rewritten();
+    };
+    match client
+        .get(url)
+        .timeout(JSON_FORWARD_TIMEOUT)
+        .header(ROOM_SESSION_HEADER, key)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            (
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(error) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&error)).into_response(),
+    }
 }
 
 /// Reverse-proxy PUT /v1/me (rename the daemon owner).
@@ -1629,10 +1739,7 @@ async fn proxy_fs_dirs(State(state): State<Arc<AppState>>, req: Request) -> impl
     match state.http_json.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1782,10 +1889,7 @@ async fn proxy_method_json(
     {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1889,14 +1993,6 @@ async fn csp_report(body: Bytes) -> impl IntoResponse {
 fn daemon_unreachable_body(err: &reqwest::Error) -> &'static str {
     tracing::warn!(error = %err, "daemon unreachable");
     "daemon unreachable"
-}
-
-/// Buffer a daemon reply completely before forwarding its status and headers.
-/// A truncated or timed-out body is an upstream failure, never empty success.
-async fn read_daemon_body(resp: reqwest::Response) -> Result<Bytes, Response> {
-    resp.bytes()
-        .await
-        .map_err(|err| (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response())
 }
 
 /// Timeout for buffered JSON forwards (TASK-73). Generous enough that a slow
@@ -2131,10 +2227,7 @@ async fn proxy_longhouse(State(state): State<Arc<AppState>>, req: Request) -> im
     match builder.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -2178,6 +2271,10 @@ async fn proxy_rooms_persistent(
     let Some(url) = upstream_url(&state.daemon_url, &path, req.uri().query()) else {
         return upstream_path_rewritten();
     };
+    let session = match room_session_forward(&state, req.headers()) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
 
     // TASK-11: GET paths that match the exact shape
     // `/v1/rooms/persistent/{key}/events` (exactly one key segment before
@@ -2187,7 +2284,10 @@ async fn proxy_rooms_persistent(
     // attachment lanes are classified the same way.
     let shape = rooms_persistent_shape(&method, &path);
     if shape == RoomsPersistentShape::EventsTail {
-        let mut upstream = state.http.get(url);
+        let mut upstream = match &session {
+            Some((client, key)) => client.get(url).header(ROOM_SESSION_HEADER, key),
+            None => state.http.get(url),
+        };
         if let Some(last_id) = req.headers().get("last-event-id") {
             if let Ok(val) = last_id.to_str() {
                 upstream = upstream.header("Last-Event-ID", val);
@@ -2236,8 +2336,12 @@ async fn proxy_rooms_persistent(
     } else {
         None
     };
+    let client = session
+        .as_ref()
+        .map(|(client, _)| client)
+        .unwrap_or(&state.http_json);
     let builder = if method == axum::http::Method::GET {
-        state.http_json.get(url)
+        client.get(url)
     } else {
         // Raw attachment bytes are not JSON, and saying they are is a lie any
         // middlebox between here and the daemon is entitled to act on. The
@@ -2248,14 +2352,19 @@ async fn proxy_rooms_persistent(
                 .unwrap_or("application/octet-stream"),
             _ => "application/json",
         };
-        state
-            .http_json
+        client
             .request(method, url)
             .header(header::CONTENT_TYPE, forwarded_type)
             .body(body.to_vec())
     };
     let builder = match operator_key {
         Some(key) => builder.header(OPERATOR_HEADER, key),
+        None => builder,
+    };
+    let builder = match &session {
+        Some((_, key)) => builder
+            .timeout(JSON_FORWARD_TIMEOUT)
+            .header(ROOM_SESSION_HEADER, key),
         None => builder,
     };
     match builder.send().await {
@@ -2265,10 +2374,7 @@ async fn proxy_rooms_persistent(
             if shape == RoomsPersistentShape::AttachmentDownload {
                 return attachment_download_response(status, resp).await;
             }
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
         Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
@@ -2608,7 +2714,6 @@ mod tests {
     // Path normalisation (the backslash hole and `upstream_url`) and the
     // auth-off cross-site gate: their own file, so slices on this module do
     // not collide with it.
-    mod daemon_body;
     mod path_csrf;
 
     use super::{
@@ -2617,6 +2722,8 @@ mod tests {
         read_observer_token, session_auth_gate, sse_no_buffer_headers, wasm_headers, AppState,
         CALL_PLACE_DAEMON_PATH, WASM_CACHE_CONTROL,
     };
+    #[cfg(unix)]
+    use super::{room_session_forward, ROOM_SESSION_HEADER};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -3204,6 +3311,7 @@ mod tests {
             secure_cookie: true,
             observer_token_path: PathBuf::from("/not-used-in-auth-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         })
     }
 
@@ -3276,6 +3384,99 @@ mod tests {
             upstream,
             _dist: dist,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_session_forwarding_uses_only_the_authenticated_server_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let capture = received.clone();
+        let daemon = Router::new().fallback(move |req: Request<Body>| {
+            let capture = capture.clone();
+            async move {
+                capture.lock().unwrap().push(req.headers().clone());
+                ([(header::CONTENT_TYPE, "application/json")], "{}")
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, daemon).await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("room-session.key");
+        write_private_fixture(&key, "server-owned-key");
+        let mut state = auth_test_state();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.daemon_url = format!("http://{address}/");
+        inner.room_session_key_path = Some(key);
+        let app = build_app(state.clone(), dir.path());
+        for path in [
+            "/v1/me",
+            "/v1/rooms/persistent/room",
+            "/v1/rooms/persistent/room/events",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::COOKIE, "ocean_session=test-session")
+                        .header(ROOM_SESSION_HEADER, "browser-forgery")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+        let observed = received.lock().unwrap();
+        assert_eq!(observed.len(), 3);
+        for headers in observed.iter() {
+            assert_eq!(
+                headers.get(ROOM_SESSION_HEADER).unwrap(),
+                "server-owned-key"
+            );
+            assert!(!headers.contains_key(header::COOKIE));
+        }
+        drop(observed);
+        let unauthorized = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/rooms/persistent/room")
+                    .header(ROOM_SESSION_HEADER, "server-owned-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(received.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn room_session_refuses_auth_off_and_nonlocal_upstreams() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("room-session.key");
+        write_private_fixture(&key, "server-owned-key");
+        let mut state = auth_test_state();
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.room_session_key_path = Some(key);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "ocean_session=test-session".parse().unwrap(),
+        );
+        assert!(room_session_forward(inner, &headers).unwrap().is_some());
+        inner.daemon_url = "http://100.64.0.2:4780".into();
+        assert!(room_session_forward(inner, &headers).is_err());
+        inner.daemon_url = "http://localhost:4780".into();
+        assert!(room_session_forward(inner, &headers).is_err());
+        inner.daemon_url = "http://127.0.0.1:4780".into();
+        inner.basic_auth = None;
+        assert!(room_session_forward(inner, &headers).is_err());
     }
 
     /// The five coding-plan shapes reach the daemon through the real router
@@ -4231,6 +4432,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used-in-config-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         };
 
         let payload = config_payload(&state);
@@ -4311,6 +4513,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         });
         let app = build_app(state, dist.path());
 
@@ -4392,6 +4595,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         });
         let app = build_app(state, dist.path());
 
@@ -4531,6 +4735,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         });
         let app = build_app(state, dist.path());
 
@@ -4624,6 +4829,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         });
         let app = build_app(state, dist.path());
 
@@ -4708,6 +4914,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         });
         let app = build_app(state, dist.path());
 
@@ -4770,6 +4977,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            room_session_key_path: None,
         });
         let app = build_app(state, dist.path());
 

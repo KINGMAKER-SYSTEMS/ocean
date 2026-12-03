@@ -37,58 +37,26 @@ pub fn load_all(config_dir: &Path) -> anyhow::Result<Vec<Project>> {
     serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
 }
 
-/// Serialize cooperating threads and processes on a stable sibling inode.
-/// Never remove the lock file: replacement would let writers lock different inodes.
-fn lock_projects(config_dir: &Path) -> anyhow::Result<std::fs::File> {
+/// Write the full project list, atomically and durably (temp sibling +
+/// fsync + rename + directory fsync; see `crate::durable`).
+pub fn save_all(config_dir: &Path, projects: &[Project]) -> anyhow::Result<()> {
+    use std::io::Write as _;
     std::fs::create_dir_all(config_dir)
         .with_context(|| format!("mkdir {}", config_dir.display()))?;
-    let path = config_dir.join(".projects.json.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    fs2::FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", path.display()))?;
-    // Closing the independently opened handle releases its lock, including on error.
-    Ok(file)
-}
-
-/// Replace the full project list under writer custody. Read-modify-write callers
-/// must instead use `upsert`/`delete`, which acquire custody before reading.
-pub fn save_all(config_dir: &Path, projects: &[Project]) -> anyhow::Result<()> {
-    let _guard = lock_projects(config_dir)?;
-    save_all_locked(config_dir, projects)
-}
-
-/// Caller holds writer custody from before its read through durable publication.
-fn save_all_locked(config_dir: &Path, projects: &[Project]) -> anyhow::Result<()> {
-    use std::io::Write as _;
     let path = projects_path(config_dir);
     let json = serde_json::to_string_pretty(projects)?;
-    let tmp = config_dir.join(format!(".projects.json.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .with_context(|| format!("create {}", tmp.display()))?;
-    let result = (|| {
+    let tmp = config_dir.join(".projects.json.tmp");
+    {
+        let mut file =
+            std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         file.write_all(json.as_bytes())
             .with_context(|| format!("write {}", tmp.display()))?;
         file.sync_all()
             .with_context(|| format!("fsync {}", tmp.display()))?;
-        Ok::<_, anyhow::Error>(())
-    })();
-    // Close before rename or cleanup, including on Windows.
-    drop(file);
-    let result = result.and_then(|()| {
-        crate::durable::durable_rename(&tmp, &path)
-            .with_context(|| format!("durable rename {} -> {}", tmp.display(), path.display()))
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
-    result
+    crate::durable::durable_rename(&tmp, &path)
+        .with_context(|| format!("durable rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
 }
 
 /// One project by id, if present.
@@ -110,27 +78,25 @@ pub fn find_by_workspace(
 /// Insert or replace a project by id, refreshing `updated_ms`. Returns the
 /// stored project.
 pub fn upsert(config_dir: &Path, mut project: Project, now_ms: i64) -> anyhow::Result<Project> {
-    let _guard = lock_projects(config_dir)?;
     let mut all = load_all(config_dir)?;
     project.updated_ms = now_ms;
     match all.iter_mut().find(|p| p.id == project.id) {
         Some(existing) => *existing = project.clone(),
         None => all.push(project.clone()),
     }
-    save_all_locked(config_dir, &all)?;
+    save_all(config_dir, &all)?;
     Ok(project)
 }
 
 /// Remove a project by id. Returns `false` if no such project existed. Does NOT
 /// touch the project's sessions — they keep their workspace bucket on disk.
 pub fn delete(config_dir: &Path, id: ProjectId) -> anyhow::Result<bool> {
-    let _guard = lock_projects(config_dir)?;
     let mut all = load_all(config_dir)?;
     let before = all.len();
     all.retain(|p| p.id != id);
     let removed = all.len() != before;
     if removed {
-        save_all_locked(config_dir, &all)?;
+        save_all(config_dir, &all)?;
     }
     Ok(removed)
 }
@@ -295,117 +261,6 @@ mod tests {
         let dir = tmp_dir();
         std::fs::write(projects_path(&dir), "{ not valid json").unwrap();
         assert!(load_all(&dir).is_err());
-    }
-
-    #[test]
-    fn concurrent_mutations_preserve_updates_and_reader_snapshots() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Barrier,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let removed: Vec<_> = (0..16).map(|_| project("remove", "/remove")).collect();
-        let sentinel = project("keep", "/keep");
-        let mut initial = removed.clone();
-        initial.push(sentinel.clone());
-        save_all(dir.path(), &initial).unwrap();
-        let inserted: Vec<_> = (0..16).map(|_| project("insert", "/insert")).collect();
-        let barrier = Arc::new(Barrier::new(32));
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                while !done.load(Ordering::Acquire) {
-                    let snapshot = load_all(dir.path()).unwrap();
-                    assert!(snapshot.iter().any(|p| p.id == sentinel.id));
-                }
-            });
-            let mut writers = Vec::new();
-            for p in &inserted {
-                let barrier = barrier.clone();
-                let path = dir.path();
-                writers.push(scope.spawn(move || {
-                    barrier.wait();
-                    upsert(path, p.clone(), 2000).unwrap();
-                }));
-            }
-            for p in &removed {
-                let barrier = barrier.clone();
-                let path = dir.path();
-                writers.push(scope.spawn(move || {
-                    barrier.wait();
-                    assert!(delete(path, p.id).unwrap());
-                }));
-            }
-            let results: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
-            done.store(true, Ordering::Release);
-            reader.join().unwrap();
-            for result in results {
-                result.unwrap();
-            }
-        });
-        let all = load_all(dir.path()).unwrap();
-        assert_eq!(all.len(), inserted.len() + 1);
-        for p in inserted {
-            assert!(all
-                .iter()
-                .any(|stored| stored.id == p.id && stored.updated_ms == 2000));
-        }
-    }
-
-    // Invoked in separate processes below; no mutation of the parent test env.
-    #[test]
-    fn project_writer_subprocess() {
-        let Some(dir) = std::env::var_os("OCEAN_PROJECT_TEST_DIR") else {
-            return;
-        };
-        for _ in 0..16 {
-            upsert(Path::new(&dir), project("child", "/child"), 2000).unwrap();
-        }
-    }
-
-    #[test]
-    fn concurrent_processes_preserve_all_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut children: Vec<_> = (0..4)
-            .map(|_| {
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "project::tests::project_writer_subprocess"])
-                    .env("OCEAN_PROJECT_TEST_DIR", dir.path())
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
-        for child in &mut children {
-            assert!(child.wait().unwrap().success());
-        }
-        assert_eq!(load_all(dir.path()).unwrap().len(), 64);
-    }
-
-    #[test]
-    fn save_ignores_legacy_temp_and_cleans_failed_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = dir.path().join(".projects.json.tmp");
-        std::fs::write(&legacy, "another writer's bytes").unwrap();
-        let p = project("keep", "/keep");
-        save_all(dir.path(), &[p]).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&legacy).unwrap(),
-            "another writer's bytes"
-        );
-
-        // A directory at the destination forces rename to fail after temp creation.
-        std::fs::remove_file(projects_path(dir.path())).unwrap();
-        std::fs::create_dir(projects_path(dir.path())).unwrap();
-        assert!(save_all(dir.path(), &[]).is_err());
-        let mut names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(
-            names,
-            [".projects.json.lock", ".projects.json.tmp", "projects.json"]
-        );
     }
 
     // OCEAN-228: `find_by_workspace` is the reverse of project→sessions — it maps

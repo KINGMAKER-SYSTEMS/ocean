@@ -183,21 +183,16 @@ fn build_line_map(
 fn replay_remapped_anchors(snapshot_text: &str, current_text: &str, ops: &[Op]) -> Option<String> {
     let line_map = build_line_map(snapshot_text, current_text);
 
-    // Collect a single consistent offset across every anchor line. Anchor
-    // spans are iterated as ranges mapped through the line map — the map only
-    // contains lines that exist on both sides, so a span running past EOF ends
-    // the strategy (map miss) rather than iterating unbounded line numbers.
+    // Collect a single consistent offset across every anchor line.
     let mut offset: Option<isize> = None;
     for op in ops {
-        if let Some((start, end)) = op.anchor_span() {
-            for anchor in start..=end {
-                let mapped = *line_map.get(&anchor)?;
-                let delta = mapped as isize - anchor as isize;
-                match offset {
-                    None => offset = Some(delta),
-                    Some(o) if o == delta => {}
-                    Some(_) => return None, // mixed offsets — the edit range was touched
-                }
+        for anchor in op.anchor_lines() {
+            let mapped = *line_map.get(&anchor)?;
+            let delta = mapped as isize - anchor as isize;
+            match offset {
+                None => offset = Some(delta),
+                Some(o) if o == delta => {}
+                Some(_) => return None, // mixed offsets — the edit range was touched
             }
         }
     }
@@ -260,18 +255,13 @@ fn replay_session_chain(snapshot_text: &str, current_text: &str, ops: &[Op]) -> 
         return None;
     }
     // Every anchored row must be byte-identical between snapshot and current.
-    // Spans iterate only as far as the files' shared length: an anchor past
-    // EOF fails the bounds check below (the guard before the `?`s), so an
-    // oversized range ends the strategy instead of iterating its raw span.
     for op in ops {
-        if let Some((start, end)) = op.anchor_span() {
-            for anchor in start..=end {
-                let idx = anchor.checked_sub(1)?;
-                let a = snap.get(idx)?;
-                let b = curr.get(idx)?;
-                if a != b {
-                    return None;
-                }
+        for anchor in op.anchor_lines() {
+            let idx = anchor.checked_sub(1)?;
+            let a = snap.get(idx)?;
+            let b = curr.get(idx)?;
+            if a != b {
+                return None;
             }
         }
     }

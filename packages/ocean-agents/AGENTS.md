@@ -27,12 +27,6 @@ the turn's client type. Authored sources live under `_shared/` and
 Never hand-edit generated house profiles. Run `make assistants-compose`, then
 `make assistants-check`.
 
-Profile drift validation is manual: from the monorepo root run
-`make -C packages/ocean-agents assistants-check`. The nested
-`.github/workflows/assistants-compose-check.yml` and `.pre-commit-config.yaml`
-are historical standalone-repository configs, not active monorepo gates.
-Routine root CI is build-only.
-
 ## Couriers
 
 The router discovers `courier.toml` manifests dynamically.

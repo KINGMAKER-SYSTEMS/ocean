@@ -24,18 +24,12 @@ mkdir -p "$(dirname "$OUTFILE")"
 echo "♻️  Using daemon at $DAEMON_URL"
 echo "🔧 CLI binary: $OCEAN_BIN"
 
-# 1) Create a fresh session. The daemon requires `workspace_root`
-# (AgentSessionCreateRequest has no serde alias for the old `workspace_path`).
+# 1) Create a fresh session
 if [ -z "${1:-}" ]; then
   SESSION_RESP=$(curl -s -X POST "$DAEMON_URL/v1/agent/sessions" \
     -H "Content-Type: application/json" \
-    -d '{"workspace_root": "'"$(pwd)"'"}')
+    -d '{"workspace_path": "'"$(pwd)"'"}')
   SESSION_ID=$(echo "$SESSION_RESP" | grep -o '"session_id":"[^"]*"' | head -1 | cut -d'"' -f4)
-  if [ -z "$SESSION_ID" ]; then
-    echo "❌ No session id in response — refusing to continue with an empty session."
-    echo "   POST $DAEMON_URL/v1/agent/sessions → $SESSION_RESP"
-    exit 1
-  fi
   echo "✨ Created session: $SESSION_ID"
 else
   SESSION_ID="$1"
