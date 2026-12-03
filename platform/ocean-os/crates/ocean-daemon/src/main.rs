@@ -896,6 +896,18 @@ enum RoomTransportListener {
     MutualTls(room_tls::RoomTlsListener),
 }
 
+fn open_room_store_for_startup(
+    path: &std::path::Path,
+    multiplayer: bool,
+) -> anyhow::Result<ocean_store::SqliteRoomStore> {
+    let result = if multiplayer {
+        ocean_store::SqliteRoomStore::open_multiplayer_exclusive(path)
+    } else {
+        ocean_store::SqliteRoomStore::open(path)
+    };
+    result.with_context(|| format!("opening rooms DB at {}", path.display()))
+}
+
 async fn room_listener_sources(addr: SocketAddr) -> anyhow::Result<RoomListenerSources> {
     #[cfg(unix)]
     {
@@ -1228,8 +1240,15 @@ async fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating rooms DB directory {}", parent.display()))?;
     }
-    let mut room_store = ocean_store::SqliteRoomStore::open(&rooms_db_path)
-        .with_context(|| format!("opening rooms DB at {}", rooms_db_path.display()))?;
+    // A multiplayer authority must be the only supported store opener so a
+    // second daemon or maintenance process cannot revoke outside its in-memory
+    // response fence. Raw SQLite writers do not participate in this contract.
+    let multiplayer_store = env::var_os("OCEAN_ROOM_BIND").is_some()
+        || env::var_os("OCEAN_ROOM_LOCAL_SESSION").is_some()
+        || ocean_agent::config_dir_from_env()
+            .join("room-replicas.toml")
+            .exists();
+    let mut room_store = open_room_store_for_startup(&rooms_db_path, multiplayer_store)?;
     // Team-platform P3: agent-run cards whose turn died with the previous
     // daemon end as Failed instead of spinning forever.
     match room_store.interrupt_open_room_agent_runs(chrono::Utc::now()) {
@@ -27820,6 +27839,21 @@ mod tests {
             registered.len(),
             "ARCHITECTURE.md's room-route count must equal the router's own /v1/rooms registrations"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplayer_startup_requires_exclusive_supported_store_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let existing = ocean_store::SqliteRoomStore::open(&path).unwrap();
+        assert!(open_room_store_for_startup(&path, true).is_err());
+        drop(existing);
+        let owner = open_room_store_for_startup(&path, true).unwrap();
+        assert!(open_room_store_for_startup(&path, true).is_err());
+        assert!(open_room_store_for_startup(&path, false).is_err());
+        drop(owner);
+        assert!(open_room_store_for_startup(&path, true).is_ok());
     }
 
     #[test]

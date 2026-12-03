@@ -105,6 +105,7 @@ mod room_client_status;
 mod room_connection;
 mod room_profile;
 mod room_replication;
+mod room_store_owner;
 pub use room_replication::ReplicationMessageRejection;
 mod room_resources;
 mod room_retirement;
@@ -115,7 +116,10 @@ pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };
-pub use room_replication::{OrderingRejection, ReplicationPending, ReplicationQueueItem, ReplicationRejection, ReplicationWorkPending};
+pub use room_replication::{
+    OrderingRejection, ReplicationPending, ReplicationQueueItem, ReplicationRejection,
+    ReplicationWorkPending,
+};
 pub use room_resources::{
     GrantRoomResourceInput, ResourceAccessMode, ResourceStatus, RoomResourceAuditInput,
     RoomResourceAuditRow, RoomResourceGrant, SetResourceStatusInput,
@@ -1795,6 +1799,8 @@ fn synchronous_label(level: i64) -> String {
 /// SQLite-backed durable room store.
 pub struct SqliteRoomStore {
     conn: Connection,
+    // Declared after the connection so SQLite closes before ownership releases.
+    _ownership: Option<std::fs::File>,
 }
 
 impl SqliteRoomStore {
@@ -1812,28 +1818,84 @@ impl SqliteRoomStore {
     /// creates exist by the time the post-migration owner-only enforcement runs
     /// and are locked down with the DB.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        // Enforce BEFORE any DB work: a pre-existing loosened DB (and any
-        // sidecars) is repaired before a single byte is read through it.
-        enforce_owner_only_db_mode(path.as_ref())?;
-        let conn = Connection::open(path.as_ref())?;
+        if path.as_ref() == Path::new(":memory:") {
+            return Self::open_in_memory();
+        }
+        Self::open_file(path.as_ref(), false)
+    }
+
+    /// Acquire exclusive ownership against every supported file-store opener.
+    /// Used by a multiplayer daemon before any authority or network work.
+    pub fn open_multiplayer_exclusive(path: impl AsRef<Path>) -> Result<Self> {
+        if path.as_ref() == Path::new(":memory:") {
+            return Err(RoomStoreError::Encode(
+                "multiplayer requires a file-backed Room store".into(),
+            ));
+        }
+        Self::open_file(path.as_ref(), true)
+    }
+
+    fn open_file(path: &Path, exclusive: bool) -> Result<Self> {
+        enforce_owner_only_db_mode(path)?;
+        // Create the DB before deriving its inode. No data are read or written
+        // until the cooperative lock is held.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let db_file = options.open(path).map_err(RoomStoreError::Io)?;
+        #[cfg(unix)]
+        let ownership =
+            Some(room_store_owner::acquire(path, exclusive).map_err(RoomStoreError::Io)?);
+        #[cfg(not(unix))]
+        let ownership = if exclusive {
+            Some(room_store_owner::acquire(path, true).map_err(RoomStoreError::Io)?)
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = db_file.metadata().map_err(RoomStoreError::Io)?;
+            let current = std::fs::metadata(path).map_err(RoomStoreError::Io)?;
+            if opened.dev() != current.dev() || opened.ino() != current.ino() {
+                return Err(RoomStoreError::Encode(
+                    "Room store path changed while acquiring ownership".into(),
+                ));
+            }
+        }
+        let conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = db_file.metadata().map_err(RoomStoreError::Io)?;
+            let current = std::fs::metadata(path).map_err(RoomStoreError::Io)?;
+            if opened.dev() != current.dev() || opened.ino() != current.ino() {
+                return Err(RoomStoreError::Encode(
+                    "Room store path changed during SQLite open".into(),
+                ));
+            }
+        }
         apply_durability_pragmas(&conn)?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            _ownership: ownership,
+        };
         store.migrate()?;
-        // Re-enforce after create: a freshly created DB file (and sidecars
-        // SQLite spawned during migration) must leave open() owner-only.
-        enforce_owner_only_db_mode(path.as_ref())?;
+        enforce_owner_only_db_mode(path)?;
         Ok(store)
     }
 
-    /// Open an in-memory store (for tests). Migrations run on open.
-    ///
-    /// Deliberately does NOT take [`apply_durability_pragmas`]: a `:memory:`
-    /// database has no journal file to hold in WAL and no second connection to
-    /// contend with. `migrate` supplies the one setting that still means
-    /// something here, `foreign_keys`.
+    /// Open an in-memory store (for tests); it cannot provide multiplayer ownership.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            _ownership: None,
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -2366,7 +2428,8 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
-        self.conn.execute_batch(room_authority::ROOM_AUTHORITY_DDL)?;
+        self.conn
+            .execute_batch(room_authority::ROOM_AUTHORITY_DDL)?;
         self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
         self.migrate_room_replication()?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
@@ -4920,7 +4983,9 @@ impl RoomStore for SqliteRoomStore {
             |r| r.get(0),
         )?;
         if retirement_pending {
-            return Err(RoomStoreError::Encode("participant retirement pending".into()));
+            return Err(RoomStoreError::Encode(
+                "participant retirement pending".into(),
+            ));
         }
         tx.execute(
             "DELETE FROM participants WHERE room_id = ?1 AND id = ?2",

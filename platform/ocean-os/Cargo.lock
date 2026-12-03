@@ -3836,6 +3836,8 @@ name = "ocean-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "fs2",
+ "libc",
  "ocean-board",
  "ocean-core",
  "rusqlite",

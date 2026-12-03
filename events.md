@@ -3243,3 +3243,13 @@ area: [backend]: Room authority and recovery
 
 Added generation-bound replica import and settlement, durable import and roster/close/retirement holds, exact cancellation and status primitives, scoped proxy credential handling, and a certificate-bound ordering SSE handler. Focused store replication passed 18/18 and daemon replication 13/13; permit 8/8, tailnet 9/9, ordering SSE 2/2, route contract 8/8, remote-permit 5/5, proxy 2/2, and roster/close/retirement checks passed. A full store library run passed 343/343 before later edits. Scoped local sessions return 503 and remote/replica access remains denied: store ownership, live response fencing and the lease timing assumption remain unresolved. Updated owning devlogs and route documentation; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [20:14] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Multiplayer Room store ownership
+area: [backend]: Authority fence
+
+Added a separate inode-keyed cooperative ownership lock to file-backed Room stores; multiplayer startup requires exclusive ownership while ordinary supported opens share the lock. Six store tests passed for contention, SQLite operation, aliases, restart and child-process exit; the daemon startup selector test passed. Older binaries, raw SQLite and malicious same-user lock manipulation do not participate, so this is not proof of complete writer exclusion. Updated daemon and store devlogs; no child index changed.
+_________________________________________________________________________________

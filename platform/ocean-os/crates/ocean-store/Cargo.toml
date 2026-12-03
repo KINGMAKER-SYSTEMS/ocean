@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 chrono.workspace = true
+fs2.workspace = true
+libc.workspace = true
 ocean-core.workspace = true
 ocean-board = { path = "../ocean-board" }
 rusqlite.workspace = true
