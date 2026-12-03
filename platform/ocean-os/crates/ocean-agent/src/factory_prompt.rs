@@ -6,7 +6,7 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_BYTES: usize = 96 * 1024;
 
 /// Exact UTF-8 contents of the two optional root files, without ancestor reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct FactoryInstructions {
     pub(crate) agents: Option<String>,
     pub(crate) claude: Option<String>,
@@ -119,12 +119,12 @@ mod tests {
         std::fs::write(temp.path().join("AGENTS.md"), "outside").unwrap();
         std::fs::write(checkout.join("AGENTS.md"), "checkout rules\n").unwrap();
         let directory = File::open(&checkout).unwrap();
-        assert_eq!(
-            capture_instructions(&directory).unwrap(),
-            FactoryInstructions {
-                agents: Some("checkout rules\n".into()),
-                claude: None
-            }
+        assert!(
+            capture_instructions(&directory).unwrap()
+                == FactoryInstructions {
+                    agents: Some("checkout rules\n".into()),
+                    claude: None
+                }
         );
         std::fs::write(checkout.join("CLAUDE.md"), "other rules").unwrap();
         assert_eq!(

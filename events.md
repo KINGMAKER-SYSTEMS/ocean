@@ -3473,3 +3473,13 @@ area: [backend]: Execution isolation prerequisite
 
 Added an unhosted text-only turn with an explicit credential, no tools/hooks/ambient instructions or failover, single-attempt request settings and bounded prompt/output. Provider paths now support per-call raw response limits, prompt/error diagnostic suppression and required terminal frames; truncated streams remain uncertain. Focused protocol single-attempt/terminal tests passed 7/7, real SSE redaction 1/1 and agent factory tests 6/6. This cannot edit a checkout and is not production dispatch; verified immutable lease, model authorization and host isolation remain prerequisites. Updated agent/protocol devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:18] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Avoid debug disclosure of factory data
+area: [backend]: Execution isolation
+
+Removed Debug formatting from captured factory instructions and text outcomes so incidental debug logging cannot print them. Focused agent factory tests passed 6/6. Devlog pass: the existing agent contract already describes the unhosted bounded prerequisite; ownership, structure and behavior contracts did not change.
+_________________________________________________________________________________

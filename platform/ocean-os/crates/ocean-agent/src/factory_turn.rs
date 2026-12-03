@@ -13,7 +13,7 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 const MAX_TEXT: usize = 16 * 1024;
 
 /// A started request that cannot be proven complete must never be replayed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum FactoryTextOutcome {
     Complete(String),
     InvalidInput,
