@@ -7401,7 +7401,9 @@ async fn agent_turn_admission(
     // runs. The registration moves into the turn task and is dropped the
     // moment the prompt returns (or the task unwinds), closing the inbox so
     // later steers are refused and the sender falls back to a new turn.
-    let steering = state.runtime.open_steering(core_sid(session_id));
+    let steering = state
+        .runtime
+        .open_steering(core_sid(session_id), request_id);
     let control = control.with_steering(steering.inbox());
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
@@ -8638,6 +8640,7 @@ fn format_session_append(kind: Option<&str>, content: &str) -> String {
 #[derive(Debug, serde::Deserialize)]
 struct SteerRequest {
     text: String,
+    expected_turn_id: Option<RequestId>,
 }
 
 /// Longest steering message accepted, in bytes. A steer redirects work in
@@ -8724,23 +8727,28 @@ impl SteeringOutcomeRegistry {
         });
     }
 
-    /// Record an accepted steer, bound to the session's live turn so the
-    /// end-of-turn settle can decide its outcome.
-    fn record_accepted(&self, session: SessionId, steer_id: &str, turn: RequestId) {
+    /// Keep the ledger locked from enqueue through recording acceptance so
+    /// delivery and turn-end settlement cannot run ahead of the pending entry.
+    fn enqueue(
+        &self,
+        session: SessionId,
+        steer_id: &str,
+        push: impl FnOnce() -> Result<RequestId, ocean_runtime::SteerRefusal>,
+    ) -> Result<(), ocean_runtime::SteerRefusal> {
         let mut sessions = self.lock();
+        let turn_id = push()?;
         let entries = sessions.entry(session).or_default();
         entries.push(SteerLedgerEntry {
             steer_id: steer_id.to_string(),
-            turn_id: turn,
+            turn_id,
             status: SteerLedgerStatus::Pending,
         });
-        Self::prune(entries);
+        Ok(())
     }
 
     /// Mark `steer_id` delivered inside `turn`, recorded at the bridge relay
     /// (the daemon's own delivery announcement is authoritative). A delivery
-    /// whose acceptance was never recorded — the relay outran the steer
-    /// route's live-turn lookup — is inserted directly.
+    /// without a pending entry is inserted directly.
     fn record_delivered(&self, session: SessionId, steer_id: &str, turn: RequestId) {
         let mut sessions = self.lock();
         let entries = sessions.entry(session).or_default();
@@ -8815,8 +8823,8 @@ impl SteeringOutcomeRegistry {
 /// - `202 {ok, steer_id}`: accepted; `steering_delivered` with the same
 ///   `steer_id` follows on `/v1/agent/events` when it lands. If
 ///   `turn_finished` arrives first, it was not run: send it as a new turn.
-/// - `409 no_active_turn`: nothing steerable is running here (no turn, a
-///   room or other non-operator operation, or the turn already ended).
+/// - `409 no_active_turn`: no open inbox for this session and the optional
+///   `expected_turn_id` (the turn ID from the turn ACK and events).
 /// - `429 steering_full`: too many messages already waiting.
 /// - `400` blank text, `413` text over [`STEER_TEXT_MAX_BYTES`].
 async fn agent_session_steer(
@@ -8845,32 +8853,14 @@ async fn agent_session_steer(
         id: steer_id.clone(),
         text: text.to_string(),
     };
-    match state.runtime.steer(core_sid(session_id), message) {
-        Ok(()) => {
-            // Bind the acceptance to the session's live turn so the
-            // end-of-turn settle can decide its outcome (#148). A missing
-            // live request (registry race at turn end) simply leaves no
-            // record — clients treat that as unresolved, never a guess.
-            let live_turn = state
-                .requests
-                .read()
-                .await
-                .values()
-                .find(|control| {
-                    control.status.session_id == Some(core_sid(session_id))
-                        && !control.status.state.is_terminal()
-                })
-                .map(|control| control.status.request_id);
-            if let Some(turn) = live_turn {
-                state
-                    .steering_outcomes
-                    .record_accepted(core_sid(session_id), &steer_id, turn);
-            }
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({ "ok": true, "steer_id": steer_id })),
-            )
-        }
+    let session = core_sid(session_id);
+    match state.steering_outcomes.enqueue(session, &steer_id, || {
+        state.runtime.steer(session, req.expected_turn_id, message)
+    }) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "steer_id": steer_id })),
+        ),
         Err(ocean_runtime::SteerRefusal::Closed) => (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "no_active_turn" })),
@@ -16413,7 +16403,10 @@ mod tests {
             agent_session_steer(
                 State(state.clone()),
                 Path(sid),
-                Json(SteerRequest { text: text.into() }),
+                Json(SteerRequest {
+                    text: text.into(),
+                    expected_turn_id: None,
+                }),
             )
         };
 
@@ -16421,7 +16414,9 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"], "no_active_turn");
 
-        let registration = state.runtime.open_steering(core_sid(sid));
+        let registration = state
+            .runtime
+            .open_steering(core_sid(sid), RequestId::new_v4());
         let inbox = registration.inbox();
         let (status, Json(body)) = steer("  also run the linter  ").await;
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -16467,8 +16462,8 @@ mod tests {
         let session = SessionId::new_v4();
         let turn = RequestId::new_v4();
 
-        ledger.record_accepted(session, "steer-a", turn);
-        ledger.record_accepted(session, "steer-b", turn);
+        ledger.enqueue(session, "steer-a", || Ok(turn)).unwrap();
+        ledger.enqueue(session, "steer-b", || Ok(turn)).unwrap();
         // Pending steers are never exposed: no record is a client's signal
         // to keep the row pending or treat it unresolved — never a guess.
         assert!(ledger.terminal_outcomes(session).is_empty());
@@ -16500,8 +16495,7 @@ mod tests {
         ledger.settle_turn(session, turn);
         assert_eq!(ledger.terminal_outcomes(session).len(), 2);
 
-        // A delivery relay for a steer whose acceptance was never recorded
-        // (it outran the route's live-turn lookup) is inserted directly.
+        // A delivery relay without a pending entry is inserted directly.
         ledger.record_delivered(session, "steer-late", turn);
         assert_eq!(ledger.terminal_outcomes(session).len(), 3);
 
@@ -16516,7 +16510,7 @@ mod tests {
         let turn = RequestId::new_v4();
         for i in 0..(STEERING_OUTCOME_RETAIN + 10) {
             let id = format!("steer-{i}");
-            ledger.record_accepted(session, &id, turn);
+            ledger.enqueue(session, &id, || Ok(turn)).unwrap();
             ledger.record_delivered(session, &id, turn);
         }
         let outcomes = ledger.terminal_outcomes(session);
@@ -16533,12 +16527,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_route_binds_acceptance_to_the_session_live_turn() {
+    async fn steer_route_fences_the_expected_turn_and_reconciles_its_outcomes() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
         let state = permission_test_state();
         let session = SessionId::new_v4();
         let turn = RequestId::new_v4();
+        let other = SessionId::new_v4();
+        let other_turn = RequestId::new_v4();
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
+        let steer = |session, body: Value| {
+            let app = app.clone();
+            async move {
+                let request = Request::post(format!("/v1/agent/sessions/{session}/steer"))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+        };
+        let target = |turn| json!({ "text": "use tabs", "expected_turn_id": turn });
+        let refused = (
+            StatusCode::CONFLICT,
+            json!({ "ok": false, "error": "no_active_turn" }),
+        );
 
-        // A live request for this session is what the route binds to.
+        // A running request alone does not establish a steering target. Leave
+        // this request running through replacement to catch a split lookup.
         let mut req = control_prompt_request(Some(turn), Some(session), None);
         let _ = register_running_request(
             &state.requests,
@@ -16547,52 +16569,67 @@ mod tests {
             RequestState::Running,
         )
         .await;
+        assert_eq!(steer(session, target(turn)).await, refused);
 
-        let registration = state.runtime.open_steering(session);
-        let (status, Json(body)) = agent_session_steer(
-            State(state.clone()),
-            Path(sdk_sid(session)),
-            Json(SteerRequest {
-                text: "use tabs".into(),
-            }),
-        )
-        .await;
+        let registration = state.runtime.open_steering(session, turn);
+        let inbox = registration.inbox();
+        let other_registration = state.runtime.open_steering(other, other_turn);
+        assert_eq!(steer(session, target(other_turn)).await, refused);
+        assert_eq!(steer(other, target(turn)).await, refused);
+        assert!(inbox.take_pending().is_empty());
+        assert!(other_registration.inbox().take_pending().is_empty());
+
+        let (status, body) = steer(session, target(turn)).await;
         assert_eq!(status, StatusCode::ACCEPTED);
-        let steer_id = body["steer_id"].as_str().unwrap().to_string();
-        assert!(
-            state
-                .steering_outcomes
-                .terminal_outcomes(session)
-                .is_empty(),
-            "the acceptance is pending, not exposed"
-        );
+        let delivered = inbox.take_pending();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(body["steer_id"], delivered[0].id);
+        state
+            .steering_outcomes
+            .record_delivered(session, &delivered[0].id, turn);
 
-        // Turn ends without delivering: the settle records the drop under the
-        // turn the route bound it to — the identity a reconnecting surface
-        // reconciles against.
+        let (status, body) = steer(session, target(turn)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let dropped_id = body["steer_id"].as_str().unwrap();
+        assert_eq!(inbox.close()[0].id, dropped_id);
+        assert_eq!(steer(session, target(turn)).await, refused);
+
+        let next_turn = RequestId::new_v4();
+        let next = state.runtime.open_steering(session, next_turn);
+        drop(registration);
+        assert_eq!(steer(session, target(turn)).await, refused);
+        assert!(next.inbox().take_pending().is_empty());
+
+        let (status, body) = steer(session, json!({ "text": "legacy" })).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let legacy_id = body["steer_id"].as_str().unwrap();
+        assert_eq!(next.inbox().close()[0].id, legacy_id);
         state.steering_outcomes.settle_turn(session, turn);
-        let outcomes = state.steering_outcomes.terminal_outcomes(session);
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].steer_id, steer_id);
-        assert_eq!(outcomes[0].turn_id, turn);
-        assert_eq!(outcomes[0].status, SteeringOutcomeStatus::Dropped);
-        drop(registration);
-
-        // With no registered live request (registry race), a still-accepted
-        // steer simply leaves no record — clients read missing as unresolved.
-        let other = SessionId::new_v4();
-        let registration = state.runtime.open_steering(other);
-        let (status, _) = agent_session_steer(
-            State(state.clone()),
-            Path(sdk_sid(other)),
-            Json(SteerRequest {
-                text: "no record".into(),
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            state.steering_outcomes.terminal_outcomes(session),
+            vec![
+                SteeringOutcome {
+                    steer_id: delivered[0].id.clone(),
+                    turn_id: turn,
+                    status: SteeringOutcomeStatus::Delivered,
+                },
+                SteeringOutcome {
+                    steer_id: dropped_id.into(),
+                    turn_id: turn,
+                    status: SteeringOutcomeStatus::Dropped,
+                },
+            ],
+        );
+        state.steering_outcomes.settle_turn(session, next_turn);
+        assert_eq!(
+            state.steering_outcomes.terminal_outcomes(session)[2],
+            SteeringOutcome {
+                steer_id: legacy_id.into(),
+                turn_id: next_turn,
+                status: SteeringOutcomeStatus::Dropped,
+            },
+        );
         assert!(state.steering_outcomes.terminal_outcomes(other).is_empty());
-        drop(registration);
     }
 
     #[tokio::test]
@@ -16636,13 +16673,15 @@ mod tests {
         // Two steer outcomes on the ledger for this session.
         state
             .steering_outcomes
-            .record_accepted(session_id, "steer-1", done_turn);
+            .enqueue(session_id, "steer-1", || Ok(done_turn))
+            .unwrap();
         state
             .steering_outcomes
             .record_delivered(session_id, "steer-1", done_turn);
         state
             .steering_outcomes
-            .record_accepted(session_id, "steer-2", done_turn);
+            .enqueue(session_id, "steer-2", || Ok(done_turn))
+            .unwrap();
         state.steering_outcomes.settle_turn(session_id, done_turn);
 
         let mut detail = state.runtime.session_detail(session_id).unwrap();
