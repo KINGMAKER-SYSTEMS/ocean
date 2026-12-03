@@ -450,7 +450,7 @@ async fn ssh_to(
     command: &str,
     stdin_body: Option<&str>,
 ) -> Result<String, DeviceRunError> {
-    ssh_with_env(host, command, stdin_body, &[])
+    ssh_with_env(host, command, stdin_body, &[]).await
 }
 
 /// [`ssh_to`] with extra `VAR=value` assignments placed after the host, before
@@ -1079,8 +1079,8 @@ impl StudioComfyuiRestartTool {
                 generation: self.binding.admission.generation,
                 capability,
                 reason,
-                before,
-                after: before,
+                before: &before,
+                after: &before,
                 outcome: "attempted",
                 code: "attempted",
                 detail: &format!("queue_before={queue_before} forced={force}"),
