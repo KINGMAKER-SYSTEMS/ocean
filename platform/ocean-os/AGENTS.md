@@ -20,6 +20,7 @@ This is the root devlog contract for the `ocean-os` repository. Every agent ente
 - Canonical workspace package/entry/test index: `crates/AGENTS.md`. Do not maintain a second crate inventory here.
 - After any meaningful change, do a devlog pass: update the nearest owning `AGENTS.md`, refresh affected child indexes, remove stale text, and append the work to the canonical monorepo-root `events.md` under the root ledger contract.
 - Project code is `MIT OR Apache-2.0`, copyright © 2026 Rising Tides. Preserve `NOTICE.md` and local donor notices; Ocean names, logos, and distinctive brand assets remain outside the open-source grants under `TRADEMARKS.md`.
+  The [Oh My Pi notices](NOTICE.md#oh-my-pi) record the pinned design references for CT01 memory editing and CT04 checkpoint and rewind.
 - Rust workspace packages are private distribution inputs, not crates.io releases: `[workspace.package] publish = false`, and every member must inherit it or set `publish = false` explicitly. `cargo xtask docs-check` enforces this for new members.
 
 ## Workspace Routing

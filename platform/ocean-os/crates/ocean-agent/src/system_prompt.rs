@@ -21,16 +21,16 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are an Ocean agent: a local-first coding
 Project instructions loaded for the current workspace override or extend this baseline."#;
 
 /// Build the system prompt, optionally scoped to `cwd` and `client_type`.
-pub fn build_system_prompt(cwd: Option<&str>, client_type: Option<&str>) -> String {
-    // Production resolves file-backed prompt inputs against the real
-    // config roots. Tests call [`build_system_prompt_from`] with explicit
-    // temp roots (or `None`) for isolation.
-    let memory_db = config_dir_from_env().join("memory.sqlite");
+pub fn build_system_prompt(
+    cwd: Option<&str>,
+    client_type: Option<&str>,
+    memory_db: &Path,
+) -> String {
     build_system_prompt_from(
         cwd,
         client_type,
         assistants_root().as_deref(),
-        Some(&memory_db),
+        Some(memory_db),
     )
 }
 
@@ -55,10 +55,22 @@ pub fn build_system_prompt_with_room_memory(
     prompt
 }
 
+pub fn build_system_prompt_with_project_memory(
+    cwd: Option<&str>,
+    client_type: Option<&str>,
+) -> String {
+    let mut prompt = build_system_prompt_without_memory(cwd, client_type);
+    prompt.push_str(concat!(
+        "\n## Project memory\n",
+        "Memory tools use this project's local facts. Use recall IDs and revisions for memory_edit.\n"
+    ));
+    prompt
+}
+
 fn append_room_memory_context(prompt: &mut String) {
     prompt.push_str(
         "\n## Room memory\n\
-         `recall {query?, limit?}` and `retain {text, kind?}` operate only on this Room's shared memory partition. They cannot read the operator's global memory or another Room. Call `recall` only when the request depends on a prior Room decision or fact not already present in the supplied Room context; retain only stable Room knowledge, never ephemeral task state.\n",
+         `recall`, `retain`, and `memory_edit` operate only on this Room's shared memory partition. They cannot read the operator's global memory or another Room. Call `recall` for prior Room facts missing from the supplied context. Use recall IDs and revisions for edits, and retain only stable Room knowledge.\n",
     );
 }
 
@@ -128,9 +140,9 @@ fn build_system_prompt_from(
 fn append_memory_context(prompt: &mut String, memory_db: &Path) {
     prompt.push_str(
             "\n## Memory\n\
-             Persistent long-term memory survives across sessions through two tools:\n\
+             Persistent operator memory survives across sessions.\n\
              - `recall {query?, limit?}` searches it. Only call `recall` when the request depends on information from prior conversations, operator preferences, or earlier decisions that is not already present below.\n\
-             - `retain {text, kind?}` saves durable facts: decisions, conventions, and operator preferences. Keep each fact specific and self-contained; never save ephemeral task state.\n",
+             - `retain {text, kind?}` saves durable facts: decisions, conventions, and operator preferences. Keep each fact specific and self-contained; never save ephemeral task state. Use the ID and revision from retain or recall for memory_edit.\n",
         );
 
     if !memory_db.exists() {

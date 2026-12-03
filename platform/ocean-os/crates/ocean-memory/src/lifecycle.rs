@@ -1,0 +1,501 @@
+//! Local fact lifecycle over the same scoped rows and cursors as legacy memory.
+
+use super::*;
+use serde_json::json;
+use uuid::Uuid;
+
+pub const MAX_FACT_CHARS: usize = 4_000;
+pub const MAX_FACT_ID_BYTES: usize = 256;
+
+/// A bounded tool-facing projection. Audit metadata stays in the store.
+pub struct RetainedFact {
+    pub id: MemoryId,
+    pub revision: u64,
+    pub kind: MemoryKind,
+    pub seq: u64,
+    pub text: String,
+    pub truncated: bool,
+}
+
+pub enum MemoryEdit<'a> {
+    Update(&'a str),
+    Invalidate,
+    Forget,
+}
+
+impl MemoryEdit<'_> {
+    pub fn operation(&self) -> &'static str {
+        match self {
+            Self::Update(_) => "update",
+            Self::Invalidate => "invalidate",
+            Self::Forget => "forget",
+        }
+    }
+}
+
+impl ScopedMemoryStore<'_> {
+    /// Retain text with trusted session provenance and no caller-supplied metadata.
+    pub fn retain_fact(
+        &mut self,
+        text: &str,
+        kind: MemoryKind,
+        session_id: Uuid,
+        now: i64,
+    ) -> Result<RetainedFact> {
+        self.partition()?;
+        let text = validate_text(text)?;
+        let stored = self.put(Memory {
+            id: MemoryId::new(),
+            scope: MemoryScope::Operator,
+            owner: self.owner.clone(),
+            kind,
+            body: json!({ "text": text }),
+            provenance: empty_provenance(),
+            trust: ClaimStatus::Asserted,
+            seq: 0,
+            written_at: now,
+            updated_at: now,
+            history: vec![ClaimEvent {
+                at: now,
+                event: "retain".into(),
+                by_session: session_id.to_string(),
+            }],
+        })?;
+        Ok(RetainedFact {
+            id: stored.id,
+            revision: 1,
+            kind: stored.kind,
+            seq: stored.seq,
+            text: text.into(),
+            truncated: false,
+        })
+    }
+
+    /// Search first, then limit, preserving the same sequence order and matching as recall.
+    pub fn recall_facts(&self, query: &str, limit: usize) -> Result<Vec<RetainedFact>> {
+        let partition = self.partition()?;
+        let mut stmt = self.store.conn.prepare(
+            "SELECT m.id, COALESCE(c.revision, 1), m.kind, m.seq,
+                    substr(json_extract(m.body, '$.text'), 1, ?5),
+                    length(json_extract(m.body, '$.text')) > ?5
+             FROM memories m LEFT JOIN memory_changes c USING (partition, owner, id)
+             WHERE m.partition = ?1 AND m.owner = ?2 AND m.deleted_at IS NULL
+                   AND json_type(m.body, '$.text') = 'text'
+                   AND (?3 = '' OR instr(lower(m.body), lower(?3)) > 0)
+                   AND length(CAST(m.id AS BLOB)) <= ?6
+             ORDER BY m.seq DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                partition,
+                self.owner.0,
+                query,
+                clamp_page_limit(Some(limit)) as i64,
+                MAX_FACT_CHARS as i64,
+                MAX_FACT_ID_BYTES as i64,
+            ],
+            |row| {
+                let kind: String = row.get(2)?;
+                Ok(RetainedFact {
+                    id: MemoryId(row.get(0)?),
+                    revision: row.get(1)?,
+                    kind: MemoryKind::parse(&kind).ok_or(rusqlite::Error::InvalidQuery)?,
+                    seq: row.get(3)?,
+                    text: row.get(4)?,
+                    truncated: row.get(5)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Compare and edit under one SQLite write transaction. Keep the insertion
+    /// sequence (including on tombstones) so existing cursors remain valid.
+    pub fn edit_fact(
+        &mut self,
+        id: &MemoryId,
+        expected_revision: u64,
+        edit: MemoryEdit<'_>,
+        session_id: Uuid,
+        now: i64,
+    ) -> Result<u64> {
+        let partition = self.partition()?.to_owned();
+        if id.0.trim().is_empty() || id.0.len() > MAX_FACT_ID_BYTES || expected_revision == 0 {
+            return Err(MemoryError::BadInput(
+                "invalid memory id or revision".into(),
+            ));
+        }
+        let operation = edit.operation();
+        let body = match edit {
+            MemoryEdit::Update(text) => Some(json!({ "text": validate_text(text)? }).to_string()),
+            MemoryEdit::Invalidate => None,
+            MemoryEdit::Forget => Some("{}".into()),
+        };
+        let tx = self
+            .store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (revision, deleted, previous_operation): (u64, bool, Option<String>) = tx
+            .query_row(
+                "SELECT COALESCE(c.revision, 1), m.deleted_at IS NOT NULL, c.operation
+                 FROM memories m LEFT JOIN memory_changes c USING (partition, owner, id)
+                 WHERE m.partition = ?1 AND m.owner = ?2 AND m.id = ?3
+                       AND json_type(m.body, '$.text') = 'text'",
+                params![partition, self.owner.0, id.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(MemoryError::NotFound)?;
+        if deleted && previous_operation.as_deref() != Some("invalidate") {
+            return Err(MemoryError::NotFound);
+        }
+        if revision != expected_revision {
+            return Err(MemoryError::Conflict);
+        }
+        if deleted && !matches!(edit, MemoryEdit::Forget) {
+            return Err(MemoryError::NotFound);
+        }
+        let next = revision + 1;
+        tx.execute(
+            "UPDATE memories
+             SET body = COALESCE(?4, body),
+                 provenance = CASE WHEN ?4 IS NULL THEN provenance ELSE ?5 END,
+                 history = CASE WHEN ?6 = 'forget' THEN '[]' ELSE history END,
+                 trust = CASE ?6 WHEN 'forget' THEN 'dead' WHEN 'invalidate' THEN 'stale'
+                                 ELSE 'asserted' END,
+                 updated_at = ?7,
+                 deleted_at = CASE WHEN ?6 = 'update' THEN NULL ELSE ?7 END
+             WHERE partition = ?1 AND owner = ?2 AND id = ?3",
+            params![
+                partition,
+                self.owner.0,
+                id.0,
+                body,
+                serde_json::to_string(&empty_provenance())?,
+                operation,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_changes (partition, owner, id, revision, operation, session_id, changed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (partition, owner, id) DO UPDATE SET
+                 revision = excluded.revision, operation = excluded.operation,
+                 session_id = excluded.session_id, changed_at = excluded.changed_at",
+            params![partition, self.owner.0, id.0, next, operation, session_id.to_string(), now],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+}
+
+fn empty_provenance() -> Provenance {
+    Provenance {
+        anchors: Vec::new(),
+        tickets: Vec::new(),
+        commit_sha: String::new(),
+    }
+}
+
+fn validate_text(text: &str) -> Result<&str> {
+    let text = text.trim();
+    if text.is_empty() || text.contains('\0') || text.chars().count() > MAX_FACT_CHARS {
+        return Err(MemoryError::BadInput(format!(
+            "memory holds durable facts of 1–{MAX_FACT_CHARS} characters"
+        )));
+    }
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    // Freeform prose cannot prove the absence of an arbitrary unlabeled secret.
+    // Reject common credential forms and labeled values without echoing the input.
+    let is_label = |field: &str| {
+        let field =
+            field.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace());
+        [
+            "api_key",
+            "apikey",
+            "api key",
+            "password",
+            "passwd",
+            "token",
+            "secret",
+            "authorization",
+        ]
+        .iter()
+        .any(|label| {
+            field
+                .strip_suffix(label)
+                .is_some_and(|prefix| !prefix.ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+    };
+    let labeled_assignment = lower.char_indices().any(|(i, c)| {
+        matches!(c, '=' | ':') && is_label(&lower[..i]) && !lower[i + 1..].trim().is_empty()
+    });
+    let labeled_value = lower.match_indices(" is ").any(|(i, separator)| {
+        let value = lower[i + separator.len()..].trim();
+        is_label(&lower[..i])
+            && (value.starts_with(['"', '\'', '`']) || value.split_whitespace().count() == 1)
+    });
+    let credential_token = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .any(|token| {
+            let token = token.trim_matches('.');
+            token.len() >= 12
+                && [
+                    "sk-",
+                    "ghp_",
+                    "gho_",
+                    "ghu_",
+                    "ghs_",
+                    "ghr_",
+                    "github_pat_",
+                    "xoxb-",
+                    "xoxp-",
+                    "AIza",
+                ]
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+                || (token.len() == 20
+                    && (token.starts_with("AKIA") || token.starts_with("ASIA"))
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+                || (token.starts_with("eyJ") && token.split('.').count() == 3)
+        });
+    let url_credentials = lower.split("://").skip(1).any(|tail| {
+        let authority = tail
+            .split(|c: char| c == '/' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        authority
+            .split_once('@')
+            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    });
+    if labeled_assignment
+        || labeled_value
+        || credential_token
+        || url_credentials
+        || lower.contains("bearer ")
+        || (lower.contains("-----begin ") && lower.contains("private key-----"))
+    {
+        return Err(MemoryError::Credential);
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_lifecycle_survives_reopen_and_keeps_cursors() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory.sqlite");
+        let owner = PrincipalId::new("operator");
+        let session = Uuid::new_v4();
+        let mut first = SqliteMemoryStore::open(&path).unwrap();
+        let older = first
+            .scoped(&SessionMemoryScope::Operator, &owner)
+            .unwrap()
+            .retain_fact("old fact", MemoryKind::Fact, session, 10)
+            .unwrap();
+        let newer = first
+            .scoped(&SessionMemoryScope::Operator, &owner)
+            .unwrap()
+            .retain_fact("newer fact", MemoryKind::Fact, session, 10)
+            .unwrap();
+        let page = first.list_page(&owner, None, Some(1)).unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.next_seq, Some(newer.seq));
+
+        let mut second = SqliteMemoryStore::open(&path).unwrap();
+        let mut writer = second
+            .scoped(&SessionMemoryScope::Operator, &owner)
+            .unwrap();
+        assert_eq!(
+            writer
+                .edit_fact(&older.id, 1, MemoryEdit::Update("replacement"), session, 10)
+                .unwrap(),
+            2
+        );
+        let mut stale = first.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
+        assert!(matches!(
+            stale.edit_fact(&older.id, 1, MemoryEdit::Update("losing edit"), session, 10),
+            Err(MemoryError::Conflict)
+        ));
+        let next = first.list_page(&owner, page.next_seq, Some(1)).unwrap();
+        assert_eq!(next.memories[0].seq, older.seq);
+        assert_eq!(next.memories[0].body["text"], "replacement");
+        assert_eq!(next.memories[0].history[0].by_session, session.to_string());
+        assert!(writer.recall_facts("old fact", 1).unwrap().is_empty());
+        // Filter before limiting, so the older match is still visible.
+        assert_eq!(
+            writer.recall_facts("REPLACEMENT", 1).unwrap()[0].revision,
+            2
+        );
+        let invalidated = writer
+            .edit_fact(&older.id, 2, MemoryEdit::Invalidate, session, 11)
+            .unwrap();
+        writer
+            .edit_fact(&newer.id, 1, MemoryEdit::Forget, session, 11)
+            .unwrap();
+        drop((first, second));
+
+        let mut reopened = SqliteMemoryStore::open(path).unwrap();
+        assert!(reopened
+            .list_page(&owner, None, None)
+            .unwrap()
+            .memories
+            .is_empty());
+        let mut scoped = reopened
+            .scoped(&SessionMemoryScope::Operator, &owner)
+            .unwrap();
+        assert!(scoped.recall_facts("", 25).unwrap().is_empty());
+        assert_eq!(
+            scoped
+                .edit_fact(&older.id, invalidated, MemoryEdit::Forget, session, 12)
+                .unwrap(),
+            4
+        );
+        let scrubbed: i64 = reopened.conn.query_row(
+            "SELECT count(*) FROM memories WHERE body = '{}' AND history = '[]' AND trust = 'dead'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(scrubbed, 2);
+        let audit: (i64, String, String, i64) = reopened.conn.query_row(
+            "SELECT revision, operation, session_id, changed_at FROM memory_changes WHERE id = ?1",
+            [&older.id.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(audit, (4, "forget".into(), session.to_string(), 12));
+        let count: i64 = reopened
+            .conn
+            .query_row("SELECT count(*) FROM memory_changes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn scoped_lifecycle_rejects_all_cross_partition_and_owner_edits() {
+        struct Admission;
+        impl RoomMemoryAdmission for Admission {
+            fn admitted_room_key(&self) -> &str {
+                "room"
+            }
+        }
+        let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+        let owner = PrincipalId::new("operator");
+        let session = Uuid::new_v4();
+        let project = SessionMemoryScope::for_project(Uuid::new_v4());
+        let room = store.trusted_room_scope(&Admission).unwrap();
+        let scopes = [
+            (SessionMemoryScope::Operator, owner.clone()),
+            (
+                SessionMemoryScope::Operator,
+                PrincipalId::new("another operator"),
+            ),
+            (project, owner.clone()),
+            (
+                SessionMemoryScope::for_project(Uuid::new_v4()),
+                owner.clone(),
+            ),
+            (room, room_memory_owner()),
+        ];
+        for (scope, owner) in &scopes {
+            let fact = store
+                .scoped(scope, owner)
+                .unwrap()
+                .retain_fact("scoped fact", MemoryKind::Fact, session, 10)
+                .unwrap();
+            for (other_scope, other_owner) in &scopes {
+                if (scope, owner) == (other_scope, other_owner) {
+                    continue;
+                }
+                let mut other = store.scoped(other_scope, other_owner).unwrap();
+                for edit in [
+                    MemoryEdit::Update("intrusion"),
+                    MemoryEdit::Invalidate,
+                    MemoryEdit::Forget,
+                ] {
+                    assert!(matches!(
+                        other.edit_fact(&fact.id, 1, edit, session, 11),
+                        Err(MemoryError::NotFound)
+                    ));
+                }
+            }
+            let mut scoped = store.scoped(scope, owner).unwrap();
+            assert_eq!(
+                scoped.get(&fact.id).unwrap().unwrap().body["text"],
+                "scoped fact"
+            );
+            assert_eq!(
+                scoped
+                    .edit_fact(&fact.id, 1, MemoryEdit::Forget, session, 12)
+                    .unwrap(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_lifecycle_rejects_credentials_on_both_write_paths() {
+        let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+        let owner = PrincipalId::new("operator");
+        let session = Uuid::new_v4();
+        let mut scoped = store.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
+        let fact = scoped
+            .retain_fact("Use the credential manager.", MemoryKind::Fact, session, 10)
+            .unwrap();
+        for text in [
+            "Authorization: Bearer fake-fixture-token",
+            "Bearer\tfake-fixture-token",
+            "OPENAI_API_KEY = 'synthetic fixture'",
+            "password is fixture-password",
+            "postgres://operator:fixture@example.invalid/db",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "The raw fixture is ghp_0123456789abcdef",
+            "The synthetic AWS fixture is AKIAABCDEFGHIJKLMNOP.",
+            "The synthetic JWT fixture is eyJfixture.payload.signature.",
+        ] {
+            assert!(matches!(
+                scoped.retain_fact(text, MemoryKind::Fact, session, 11),
+                Err(MemoryError::Credential)
+            ));
+            assert!(matches!(
+                scoped.edit_fact(&fact.id, 1, MemoryEdit::Update(text), session, 11),
+                Err(MemoryError::Credential)
+            ));
+        }
+        let facts = scoped.recall_facts("", 25).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].revision, 1);
+        assert_eq!(facts[0].text, "Use the credential manager.");
+        assert!(validate_text("AsiaPacificRegion uses the credential manager.").is_ok());
+    }
+
+    #[test]
+    fn scoped_lifecycle_bounds_legacy_previews_and_preserves_typed_rows() {
+        let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+        let mut legacy = super::super::tests::sample_memory("operator", "older typed record");
+        let owner = legacy.owner.clone();
+        let typed_id = store.put(legacy.clone()).unwrap().id;
+        legacy.id = MemoryId::new();
+        legacy.body = json!({"text": "é".repeat(MAX_FACT_CHARS + 1)});
+        let text_id = store.put(legacy).unwrap().id;
+        let mut scoped = store.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
+        let facts = scoped.recall_facts("", 25).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].id, text_id);
+        assert_eq!(facts[0].text.chars().count(), MAX_FACT_CHARS);
+        assert!(facts[0].truncated);
+        assert!(matches!(
+            scoped.edit_fact(&typed_id, 1, MemoryEdit::Forget, Uuid::nil(), 1),
+            Err(MemoryError::NotFound)
+        ));
+        assert!(scoped.get(&typed_id).unwrap().is_some());
+    }
+}

@@ -12,7 +12,7 @@ transcripts by session id.
 - **Scope:** `crates/ocean-agent/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
-- `src/memory_tools.rs` owns the shared operator/Room memory factory;
+- `src/memory_tools.rs` owns the local operator/project/Room memory factory;
   `src/room_history.rs` and `src/room_resources.rs` own opaque admitted tools and
   interfaces for daemon-owned authority. They do not own daemon admission,
   durable Room stores, HTTP routes or credentials.
@@ -135,6 +135,12 @@ transcripts by session id.
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
   authority boundary, not project-less sessions.
 - Turn persistence is incremental: save the accepted user message before provider execution, then save only at provider-valid round boundaries where every assistant tool call has its ordered tool result. Never persist an orphan tool-call batch.
+- For eligible operator TUI/ACP turns, persist the checkpoint history projection
+  with the original transcript under the existing session operation lease. After
+  the first successful mark, the session retains original rows across model/surface changes,
+  automatic tool-result elision, and explicit compaction. Session detail and
+  search read the original rows. Verify with `cargo test --locked -p ocean-agent
+  --lib checkpoint_rewind_`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
 - Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Selection-time and pre-stream failover reroutes persist additive optional
@@ -198,20 +204,22 @@ transcripts by session id.
   `without_tools()` remains stronger. Text-only fake providers cannot establish
   a usable strict ceiling and refuse it. This is tool selection, not caller
   authentication, filesystem confinement, memory isolation or runtime revocation.
-- Room controls carry one exclusive memory mode: operator, disabled, or an
-  opaque admitted Room handle. Only `AgentRuntime::admit_room_memory` issues the
-  latter from typed admission evidence using the same factory as ordinary
-  memory. Room tools remove ambient `retain`/`recall` and inject no operator
-  facts; memory partition isolation is store-owned, while execution revocation
-  remains daemon-owned.
+- Ordinary turns bind memory to the nearest registered project enclosing the
+  effective cwd, its registered main Git worktree if applicable, or the
+  operator partition for projectless sessions. Existing operator facts remain
+  in that partition. Only `AgentRuntime::admit_room_memory`
+  issues an opaque Room handle from typed admission evidence. Room and
+  memory-disabled turns remove ambient memory tools and operator facts.
+  Runtime tool arguments carry only fact IDs, revisions and operation inputs.
 - An opaque Room memory handle may carry `RoomMemoryAuthority`, attached by
-  every daemon admission. Actual `retain`/`recall` invokes it before its mutex
-  wait and again under the acquired memory guard immediately before put or each
-  recall page, with fixed typed refusals. No Room guard spans the Memory wait;
+  every daemon admission. All three memory tools invoke it before the mutex
+  wait and again under the acquired memory guard before SQLite I/O, with fixed
+  typed refusals. `memory_edit` also goes through the runtime permission gate.
+  No Room guard spans the memory wait;
   daemon admission mints scopes after releasing the Room guard. Observed
   revocation stops subsequent operations; authority validation and memory I/O are separate
-  stores and do not cancel already-running synchronous operations. Ordinary
-  operator tools and the partition-only constructor remain unchanged.
+  stores and do not cancel already-running synchronous operations.
+  Verify tool wiring with `cargo test --locked -p ocean-agent --lib memory`.
 - History and contributed-folder handles are non-Serde, with fixed Room, Agent
   and binding generation supplied to daemon authority on every call. Model
   arguments cannot select those identities. Folder operations also revalidate

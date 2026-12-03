@@ -12,6 +12,9 @@ pub struct Session {
     #[serde(default)]
     pub config_revision: u64,
     pub messages: Vec<Message>,
+    /// Present once a session marks a checkpoint and retains original rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_history: Option<ocean_runtime::context_checkpoint::ContextHistory>,
     /// Workspace anchor — git toplevel if the cwd is inside a repo,
     /// else the cwd itself. Used to bucket sessions per project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +108,7 @@ impl Session {
             provider,
             config_revision: 0,
             messages: Vec::new(),
+            context_history: None,
             workspace_root: None,
             cwd: None,
             git_branch: None,
@@ -1552,6 +1556,7 @@ mod history_search_tests {
             provider: "fake".into(),
             config_revision: 0,
             messages,
+            context_history: None,
             workspace_root: Some("/tmp/history-workspace".into()),
             cwd: Some("/tmp/history-workspace".into()),
             git_branch: None,

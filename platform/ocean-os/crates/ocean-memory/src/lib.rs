@@ -17,8 +17,7 @@
 //! This crate mirrors `ocean-store`'s proven SQLite pattern: sync `rusqlite`
 //! (bundled), `&mut self` held behind a `Mutex` by the caller (guard dropped
 //! before any `.await`), [`TransactionBehavior::Immediate`] for monotonic-seq
-//! allocation, and soft-delete for audit. It is **additive** — the daemon does
-//! not depend on it yet (see `ocean-agents/docs/AGENT_FILESYSTEM_ARCHITECTURE.md`).
+//! allocation, and tombstones for scoped lifecycle changes.
 //!
 //! Agent-memory versioning is MVCC inside SQLite (no external git): a per-owner
 //! monotonic `seq` plus a self-versioning `history` of
@@ -26,6 +25,8 @@
 //! drift against ground truth on load.
 
 pub mod ingest;
+mod lifecycle;
+pub use lifecycle::{MemoryEdit, RetainedFact, MAX_FACT_CHARS, MAX_FACT_ID_BYTES};
 use std::path::Path;
 
 use ocean_context::{ClaimEvent, ClaimStatus, Provenance};
@@ -223,6 +224,10 @@ pub struct RoomMemoryScope {
     partition: String,
 }
 
+/// Local memory owned by a project resolved by the session authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectMemoryScope(String);
+
 /// The memory authority attached to one agent session.
 ///
 /// `Room` contains an opaque capability rather than a raw string. This keeps
@@ -234,6 +239,8 @@ pub struct RoomMemoryScope {
 pub enum SessionMemoryScope {
     /// Existing operator/global memory.
     Operator,
+    /// Memory isolated to a registered project.
+    Project(ProjectMemoryScope),
     /// Memory is unavailable for this session. Every scoped operation fails
     /// closed and leaves the database untouched.
     Disabled,
@@ -242,12 +249,18 @@ pub enum SessionMemoryScope {
 }
 
 impl SessionMemoryScope {
+    /// Bind a project ID already resolved by the runtime from session metadata.
+    pub fn for_project(id: uuid::Uuid) -> Self {
+        Self::Project(ProjectMemoryScope(format!("project:v1:{id}")))
+    }
+
     /// Stable partition principal used for persistence and audit. `None` means
     /// memory is disabled. This is observable but not accepted as authority by
     /// any constructor, so reading it cannot be used to forge another scope.
     pub fn partition_principal(&self) -> Option<&str> {
         match self {
             Self::Operator => Some(OPERATOR_PARTITION),
+            Self::Project(project) => Some(&project.0),
             Self::Disabled => None,
             Self::Room(room) => Some(&room.partition),
         }
@@ -298,6 +311,12 @@ pub enum MemoryError {
     BadInput(String),
     /// This session was admitted without memory authority.
     Disabled,
+    /// The ID is unavailable in the fixed scope.
+    NotFound,
+    /// The caller's revision is no longer current.
+    Conflict,
+    /// User-provided fact text resembles a raw credential.
+    Credential,
 }
 
 impl std::fmt::Display for MemoryError {
@@ -307,6 +326,9 @@ impl std::fmt::Display for MemoryError {
             MemoryError::Encode(s) => write!(f, "memory encode error: {s}"),
             MemoryError::BadInput(s) => write!(f, "memory bad input: {s}"),
             MemoryError::Disabled => f.write_str("memory is disabled for this session"),
+            MemoryError::NotFound => f.write_str("memory not found in this scope"),
+            MemoryError::Conflict => f.write_str("memory revision conflict"),
+            MemoryError::Credential => f.write_str("memory cannot contain credentials"),
         }
     }
 }
@@ -402,7 +424,8 @@ pub struct SqliteMemoryStore {
 pub struct LegacyRollbackReport {
     /// Operator rows retained in the legacy `memories` table.
     pub operator_rows: u64,
-    /// Room rows moved to the private rollback archive.
+    /// Non-operator rows moved to the private rollback archive. The field name
+    /// is retained for compatibility with the rollback utility.
     pub archived_room_rows: u64,
 }
 
@@ -411,6 +434,7 @@ impl SqliteMemoryStore {
     /// `open(":memory:")` yields a fresh in-memory db for tests.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "secure_delete", true)?;
         Self::migrate(&mut conn)?;
         Ok(Self { conn })
     }
@@ -503,7 +527,7 @@ impl SqliteMemoryStore {
     /// process must not continue using partition-aware memory operations.
     ///
     /// A subsequent open by this version migrates the legacy table forward,
-    /// restores the archived room rows, and removes the archive. This makes a
+    /// restores the archived project and Room rows, and removes the archive. This makes a
     /// rollback rehearsal reversible without exposing room rows to the legacy
     /// API or discarding them.
     pub fn prepare_legacy_rollback(&mut self) -> Result<LegacyRollbackReport> {
@@ -739,7 +763,17 @@ impl SqliteMemoryStore {
              CREATE INDEX IF NOT EXISTS idx_memories_partition_owner_seq
                 ON memories(partition, owner, seq DESC);
              CREATE INDEX IF NOT EXISTS idx_memories_partition_owner_live
-                ON memories(partition, owner) WHERE deleted_at IS NULL;",
+                ON memories(partition, owner) WHERE deleted_at IS NULL;
+             CREATE TABLE IF NOT EXISTS memory_changes (
+                partition TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                operation TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                changed_at INTEGER NOT NULL,
+                PRIMARY KEY (partition, owner, id)
+             );",
         )?;
         Ok(())
     }
@@ -1232,6 +1266,7 @@ fn boxed<E: std::fmt::Display>(e: E) -> rusqlite::Error {
 mod tests {
     use super::*;
     use ocean_context::Anchor;
+    use serde_json::json;
 
     /// Test-only stand-in for the daemon's private, non-deserializable admitted
     /// binding type. Production must implement the trait only in its authority
@@ -1250,7 +1285,7 @@ mod tests {
             .unwrap()
     }
 
-    fn sample_memory(owner: &str, body: &str) -> Memory {
+    pub(super) fn sample_memory(owner: &str, body: &str) -> Memory {
         Memory {
             id: MemoryId::new(),
             scope: MemoryScope::Operator,
@@ -1330,14 +1365,15 @@ mod tests {
     #[test]
     fn operator_search_filters_and_ignores_size_of_the_store() {
         let mut store = SqliteMemoryStore::open_in_memory().unwrap();
-        // More rows than any historical client-side page-scan cap.
-        for i in 0..600 {
-            store.put(sample_memory("a", &format!("filler row {i}"))).unwrap();
-        }
         let old = store
             .put(sample_memory("a", "the oldest matching fact"))
             .unwrap();
-
+        // More rows than any historical client-side page-scan cap.
+        for i in 0..600 {
+            store
+                .put(sample_memory("a", &format!("filler row {i}")))
+                .unwrap();
+        }
         let hits = store
             .search(&PrincipalId::new("a"), "OLDEST MATCHING", Some(8))
             .unwrap();

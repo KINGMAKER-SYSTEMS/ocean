@@ -1788,11 +1788,21 @@ impl AgentRuntime {
     /// aliases do not lose ownership), and finally resolves the git common-dir's
     /// main worktree and canonically matches THAT. None on any git/lookup failure.
     pub fn owning_project_for_root(&self, workspace_root: &str) -> Option<Project> {
-        if let Ok(Some(project)) = self.project_for_workspace(workspace_root) {
+        Self::resolve_owning_project(workspace_root, &self.list_projects().ok()?, false)
+    }
+
+    fn resolve_owning_project(
+        workspace_root: &str,
+        projects: &[Project],
+        include_ancestors: bool,
+    ) -> Option<Project> {
+        let exact_owner = |root: &str| projects.iter().find(|p| p.workspace_root == root).cloned();
+        if let Some(project) = exact_owner(workspace_root) {
             return Some(project);
         }
-
-        let projects = self.list_projects().ok()?;
+        if projects.is_empty() {
+            return None;
+        }
         let workspace_canonical = std::fs::canonicalize(workspace_root).ok()?;
         let canonical_owner = |candidate: &Path| {
             projects.iter().find_map(|project| {
@@ -1802,6 +1812,20 @@ impl AgentRuntime {
         };
         if let Some(project) = canonical_owner(&workspace_canonical) {
             return Some(project);
+        }
+        if include_ancestors {
+            let nearest = projects
+                .iter()
+                .filter_map(|project| {
+                    let root = std::fs::canonicalize(&project.workspace_root).ok()?;
+                    workspace_canonical
+                        .starts_with(&root)
+                        .then_some((root.components().count(), project))
+                })
+                .min_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+            if let Some((_, project)) = nearest {
+                return Some(project.clone());
+            }
         }
 
         let out = std::process::Command::new("git")
@@ -1835,10 +1859,18 @@ impl AgentRuntime {
             return None;
         }
 
-        self.project_for_workspace(main_root_str)
-            .ok()
-            .flatten()
-            .or_else(|| canonical_owner(&main_root))
+        exact_owner(main_root_str).or_else(|| canonical_owner(&main_root))
+    }
+
+    fn local_memory_scope(&self, cwd: &str) -> ocean_memory::SessionMemoryScope {
+        use ocean_memory::SessionMemoryScope;
+        let Ok(projects) = self.list_projects() else {
+            return SessionMemoryScope::Disabled;
+        };
+        Self::resolve_owning_project(cwd, &projects, true)
+            .map_or(SessionMemoryScope::Operator, |project| {
+                SessionMemoryScope::for_project(project.id)
+            })
     }
 
     /// A cheap owning-project index: each project's `workspace_root` → the
@@ -2059,8 +2091,9 @@ impl AgentRuntime {
             .map(session::session_sync_snapshot))
     }
 
-    /// Compact a session: replace the transcript with a model-generated summary
-    /// plus a protected recent window. Uses the currently configured model in a
+    /// Compact a session to a model-generated summary and recent window.
+    /// Checkpoint-enabled sessions retain their original transcript and store
+    /// compaction in the provider projection. Uses the configured model in a
     /// one-shot no-tools call. The session is saved atomically; if interrupted
     /// mid-compact the prior state survives.
     ///
@@ -2123,7 +2156,12 @@ impl AgentRuntime {
         // Protected window FIRST: if nothing would be elided (short session),
         // compacting would only grow the transcript — return a no-op without
         // spending a model call.
-        let split = compact_protected_split(&session.messages, model.context_window);
+        let active_history = session
+            .context_history
+            .as_ref()
+            .map(|history| history.project(&session.messages));
+        let active_messages = active_history.as_deref().unwrap_or(&session.messages);
+        let split = compact_protected_split(active_messages, model.context_window);
         if split == 0 {
             let sync = session::session_sync_snapshot(&session);
             return Ok(ocean_core::CompactResponse {
@@ -2149,7 +2187,7 @@ impl AgentRuntime {
         // this keeps the request minimal), then end on an explicit user
         // instruction so providers that require a trailing user message accept
         // the request.
-        let mut summarize_messages = session.messages.clone();
+        let mut summarize_messages = active_messages.to_vec();
         let selection = &snapshot.provider_config.selection;
         if should_strip_assistant_thinking(&selection.provider, &selection.model) {
             strip_assistant_thinking_content(&mut summarize_messages);
@@ -2276,32 +2314,33 @@ impl AgentRuntime {
             ));
         }
 
-        let protected = &session.messages[split..];
         let elided_messages = split as u64;
-
-        // Build the replacement transcript: summary marker + summary + protected window.
-        let mut new_messages = vec![
-            Message::user_text(
-                "The session was compacted. Below is a summary of the \
-                 conversation that was replaced to save context.",
-            ),
-            Message::Assistant(ocean_protocol::AssistantMessage {
-                content: vec![Content::text(summary)],
-                api: model.api.clone(),
-                provider: model.provider.clone(),
-                model: model.id.clone(),
-                usage: ocean_protocol::Usage::default(),
-                stop_reason: ocean_protocol::StopReason::Stop,
-                error_message: None,
-                timestamp: ocean_protocol::now_ms(),
-            }),
-        ];
-        new_messages.extend_from_slice(protected);
-
-        // Atomically replace the session transcript (temp + fsync + rename in
-        // `session::save`); a crash mid-save leaves the prior file intact.
+        let summary = Message::Assistant(ocean_protocol::AssistantMessage {
+            content: vec![Content::text(summary)],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            usage: ocean_protocol::Usage::default(),
+            stop_reason: ocean_protocol::StopReason::Stop,
+            error_message: None,
+            timestamp: ocean_protocol::now_ms(),
+        });
         let mut updated = session;
-        updated.messages = new_messages;
+        if let Some(history) = &mut updated.context_history {
+            history.compact(split, summary);
+        } else {
+            // Preserve the legacy compact format for sessions without checkpoint history.
+            updated.messages.splice(
+                ..split,
+                [
+                    Message::user_text(
+                        "The session was compacted. Below is a summary of the \
+                                    conversation that was replaced to save context.",
+                    ),
+                    summary,
+                ],
+            );
+        }
         updated.updated_ms = ocean_protocol::now_ms();
         session::save(&self.config_dir, &updated)?;
         let sync = session::session_sync_snapshot(&updated);
@@ -2660,37 +2699,11 @@ impl AgentRuntime {
         if req.client_type.is_some() {
             session.client_type = req.client_type.clone();
         }
+        let native_cli = snapshot.model.api == "native-cli";
+        let checkpoint_tools = !native_cli
+            && matches!(req.client_type.as_deref(), Some("tui" | "acp-zed"))
+            && checkpoint_tools_allowed(&control);
 
-        let mut history = session.messages.clone();
-        // Token-budgeted compaction (the "402M-token finding"): the loop trims
-        // each REQUEST to the model window, but nothing bounded the cumulative
-        // cost below it — a 150K-token transcript that fits was re-sent on
-        // every round of every turn, forever. When stored history crosses the
-        // trigger, elide OLD tool-result bodies (the token-dominant content)
-        // outside a protected recent window. The elision lands in `history`,
-        // flows through the run, and is PERSISTED at turn end — so the prompt
-        // prefix stays byte-stable between compactions and provider prompt
-        // caching keeps working (a per-turn rolling rewrite would invalidate
-        // the cache every turn and could cost MORE than it saves).
-        let elided = compact_history(&mut history, snapshot.model.context_window);
-        if elided > 0 {
-            tracing::info!(
-                session_id = %session_id,
-                elided,
-                "compacted session history: elided old tool results past the token trigger"
-            );
-        }
-        // Most OpenAI-compatible providers do not accept Ocean's assistant
-        // `thinking` blocks on replay, so strip them before the runtime turn.
-        // Anthropic replays signed thinking; exact Kimi K3 separately requires
-        // its prior `reasoning_content`, which the OpenAI adapter reconstructs.
-        let selection = &snapshot.provider_config.selection;
-        if should_strip_assistant_thinking(&selection.provider, &selection.model) {
-            // Kimi K3 is the sole Chat Completions exception: Moonshot requires
-            // same-model reasoning_content replay across tool rounds. K2.x and
-            // every other backend above retain the cross-provider privacy drop.
-            strip_assistant_thinking_content(&mut history);
-        }
         // Per-turn surface flag (Fix 2): every user turn is prefixed with a
         // canonical `[FLAG]` so the agent always knows which surface this turn
         // arrived on — robust to session reuse across surfaces (the system
@@ -2712,11 +2725,13 @@ impl AgentRuntime {
         // identical to the prior `Message::user_text` path.
         if reuse_accepted_user {
             anyhow::ensure!(
-                matches!(history.last(), Some(Message::User { .. })),
+                matches!(session.messages.last(), Some(Message::User { .. })),
                 "fallback session is missing its accepted user turn"
             );
         } else {
-            history.push(build_user_message(user_text, req.images.as_deref()));
+            session
+                .messages
+                .push(build_user_message(user_text, req.images.as_deref()));
         }
 
         // First user turn of a fresh session names it: adopt the daemon-supplied
@@ -2732,15 +2747,36 @@ impl AgentRuntime {
             }
         }
 
-        // Acceptance is itself a durable boundary. Save the user turn before
-        // any provider call or side-effecting tool can run, so interruption in
-        // the first long browser round cannot erase what was submitted.
+        // Shape provider bytes without changing row ordinals. Checkpoint-enabled
+        // sessions retain their original bodies and reasoning for inspection.
+        let mut history = session.messages.clone();
+        let elided = compact_history(&mut history, snapshot.model.context_window);
+        if elided > 0 {
+            tracing::info!(%session_id, elided, "elided old tool results in provider context");
+        }
+        let selection = &snapshot.provider_config.selection;
+        if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+            strip_assistant_thinking_content(&mut history);
+        }
+
+        // Keep the original prefix available until a successful mark activates
+        // append-only history. Sessions that never mark retain the row cap.
+        let mut capped_messages = session.context_history.is_none().then(|| {
+            if checkpoint_tools {
+                session.messages.clone()
+            } else {
+                history.clone()
+            }
+        });
+        // Acceptance is durable before any provider or tool can run.
         {
-            let accepted = cap_session_history(history.clone());
             let accept_span =
-                tracing::info_span!("checkpoint", kind = "accepted", messages = accepted.len());
+                tracing::info_span!("checkpoint", kind = "accepted", messages = history.len());
             let _accept = accept_span.enter();
-            session.replace_messages(accepted);
+            if let Some(messages) = &capped_messages {
+                session.messages = cap_session_history(messages.clone());
+            }
+            session.updated_ms = ocean_protocol::now_ms();
             session::save(&self.config_dir, &session)?;
         }
 
@@ -2795,7 +2831,6 @@ impl AgentRuntime {
             reroute_reason: _,
             steering,
         } = control;
-        let native_cli = snapshot.model.api == "native-cli";
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
         // This is the seam that replaced the old hardcoded `default_tools()`.
@@ -2810,7 +2845,20 @@ impl AgentRuntime {
             // separately reviewed M2c profile wiring lands.
             command_output_minimization: false,
         };
-        let tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        let local_memory = if matches!(memory, PromptMemory::Operator) && !tools_disabled {
+            self.memory_factory.as_ref().and_then(|factory| {
+                let scope = self.local_memory_scope(&req.cwd);
+                tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
+                if scope == ocean_memory::SessionMemoryScope::Disabled {
+                    return None;
+                }
+                tools.extend(factory.local_tools(scope.clone(), session_id));
+                Some(scope)
+            })
+        } else {
+            None
+        };
         // `tools_disabled` is a fail-closed authorization boundary. Unlike an
         // empty/unmatched allowlist, it clears every registered capability and
         // prevents folder-agent subprocess capabilities from being added later.
@@ -2880,6 +2928,11 @@ impl AgentRuntime {
             room_turn_tools.as_ref(),
             tools_disabled,
         );
+        if let PromptMemory::Room(room) = &memory {
+            if !tools_disabled {
+                tools.extend(room.tools(session_id));
+            }
+        }
 
         // Final exact-name ceiling: includes extra tools and admitted Room tools,
         // so nothing appended above can escape a strict caller's captured policy.
@@ -2887,13 +2940,30 @@ impl AgentRuntime {
             apply_strict_tool_allowlist(tools, strict_tool_allowlist.as_deref(), tools_disabled)?;
 
         let mut system_prompt = match &memory {
-            PromptMemory::Operator => {
-                system_prompt::build_system_prompt(Some(&req.cwd), req.client_type.as_deref())
+            PromptMemory::Operator
+                if matches!(
+                    local_memory,
+                    Some(ocean_memory::SessionMemoryScope::Operator)
+                ) =>
+            {
+                system_prompt::build_system_prompt(
+                    Some(&req.cwd),
+                    req.client_type.as_deref(),
+                    &self.config_dir.join("memory.sqlite"),
+                )
             }
-            PromptMemory::Disabled => system_prompt::build_system_prompt_without_memory(
-                Some(&req.cwd),
-                req.client_type.as_deref(),
-            ),
+            PromptMemory::Operator if local_memory.is_some() => {
+                system_prompt::build_system_prompt_with_project_memory(
+                    Some(&req.cwd),
+                    req.client_type.as_deref(),
+                )
+            }
+            PromptMemory::Operator | PromptMemory::Disabled => {
+                system_prompt::build_system_prompt_without_memory(
+                    Some(&req.cwd),
+                    req.client_type.as_deref(),
+                )
+            }
             PromptMemory::Room(_) if tools_disabled => {
                 system_prompt::build_system_prompt_without_memory(
                     Some(&req.cwd),
@@ -2926,6 +2996,8 @@ impl AgentRuntime {
             // Stamp the session onto every runtime AgentEvent so the daemon SSE
             // bridge can route by session natively (OCEAN-54).
             .with_session_id(session_id.to_string());
+        cfg.checkpoint_tools = checkpoint_tools;
+        cfg.context_history = session.context_history.clone().unwrap_or_default();
         if let Some(inbox) = steering {
             cfg = cfg.with_steering(inbox);
         }
@@ -2979,9 +3051,8 @@ impl AgentRuntime {
         // Parent-side durable transcript. The runtime sends only completed-round
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
-        let mut checkpoint_messages = history.clone();
         // Everything past this index was produced by this turn.
-        let turn_start = checkpoint_messages.len();
+        let turn_start = history.len();
         let cfg_cloned = cfg.clone();
         // The agent loop runs on its own task, so the turn's span context does NOT
         // propagate automatically — a freshly spawned task starts with no parent
@@ -3055,18 +3126,36 @@ impl AgentRuntime {
                     streamed_output = true;
                     stderr.push_str(&format!("✗ permission denied for {tool_name}: {reason}\n"));
                 }
-                AgentEvent::TurnCheckpoint { messages, .. } => {
+                AgentEvent::TurnCheckpoint {
+                    messages,
+                    context_change,
+                    ..
+                } => {
                     // A checkpoint is emitted only after the runtime has paired
                     // assistant tool calls with all results in provider-valid
                     // order. Persist that valid prefix immediately, matching
                     // stock Pi's message-end durability without ever saving an
                     // orphan tool call.
-                    checkpoint_messages.extend(messages);
-                    let persisted = cap_session_history(checkpoint_messages.clone());
+                    use ocean_runtime::context_checkpoint::ContextChange;
+                    if let Some(change) = context_change {
+                        let history = session.context_history.get_or_insert_with(Default::default);
+                        if let ContextChange::Rewound(rewind) = change {
+                            history.record_rewind(rewind);
+                        }
+                        if let Some(prefix) = capped_messages.take() {
+                            session.messages = prefix;
+                        }
+                    }
+                    if let Some(capped) = &mut capped_messages {
+                        capped.extend(messages);
+                        session.messages = cap_session_history(capped.clone());
+                    } else {
+                        session.messages.extend(messages);
+                    }
                     let checkpoint_span =
-                        tracing::info_span!("checkpoint", messages = persisted.len());
+                        tracing::info_span!("checkpoint", messages = session.messages.len());
                     let _checkpoint = checkpoint_span.enter();
-                    session.replace_messages(persisted);
+                    session.updated_ms = ocean_protocol::now_ms();
                     session::save(&self.config_dir, &session)?;
                 }
                 _ => {}
@@ -3089,30 +3178,21 @@ impl AgentRuntime {
                     // to the concrete `AgentError`/protocol cause.
                     error: anyhow::Error::new(e),
                     usage: usage_of_completed_rounds(
-                        &checkpoint_messages[turn_start..],
+                        &capped_messages.as_deref().unwrap_or(&session.messages)[turn_start..],
                         snapshot.model.context_window,
                     ),
                 }
                 .into());
             }
         };
-        // Cap what we persist. The agent loop already trims per-send to the
-        // context window, but the *stored* transcript would otherwise grow
-        // forever and be reloaded in full on every future turn (the dominant
-        // source of runaway input-token cost). Keep the most recent messages.
-        //
-        // Persist under a `persist` span (OCEAN-274) — the final leaf of the turn
-        // tree (turn → runtime.prompt → agent_loop → … → persist). `save` is
-        // synchronous, so a plain span guard (no await held across it) is correct
-        // here. Only the retained message count is recorded; the transcript bytes
-        // never enter a span field.
-        let persisted = cap_session_history(run.messages.clone());
-        let persist_span = tracing::info_span!("persist", messages = persisted.len());
-        {
-            let _persist = persist_span.enter();
-            session.replace_messages(persisted);
-            session::save(&self.config_dir, &session)?;
-        }
+        // The terminal round has already been persisted through TurnCheckpoint.
+        debug_assert_eq!(
+            capped_messages
+                .as_deref()
+                .unwrap_or(&session.messages)
+                .len(),
+            run.messages.len()
+        );
 
         if stdout.trim().is_empty() {
             stdout = last_assistant_text(&run.messages).unwrap_or_default();
@@ -3548,6 +3628,27 @@ pub struct PromptControl {
 /// matches NOTHING (every entry a typo / renamed tool) returns the FULL set plus
 /// a warning, so a named agent is never left toolless by a bad config. `None` or
 /// an empty list means no narrowing.
+fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
+    use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
+    !control.tools_disabled
+        && matches!(control.memory, PromptMemory::Operator)
+        && control.authorized_capabilities.is_none()
+        && control.room_history.is_none()
+        && control.room_resources.is_none()
+        && control.room_turn_tools.is_none()
+        && [
+            control.tool_allowlist.as_deref(),
+            control.strict_tool_allowlist.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|names| {
+            [CHECKPOINT, REWIND]
+                .iter()
+                .all(|name| names.iter().any(|n| n == name))
+        })
+}
+
 fn narrow_tools(tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec<SharedTool> {
     let Some(allow) = allowlist else {
         return tools;
@@ -3637,13 +3738,10 @@ fn apply_admitted_room_tools(
         )
     });
     if !matches!(memory, PromptMemory::Operator) {
-        tools.retain(|tool| !matches!(tool.name(), "retain" | "recall"));
+        tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
     }
     if let Some(capabilities) = authorized_capabilities {
         tools.retain(|tool| capability_authorizes_tool(capabilities, tool.name()));
-    }
-    if let PromptMemory::Room(room) = memory {
-        tools.extend(room.tools());
     }
     if let Some(history) = room_history {
         tools.push(history.tool());
@@ -3958,21 +4056,16 @@ async fn build_capability_registry(
     // process-wide per (server, workspace-root).
     providers.push(Arc::new(ocean_lsp::LspProvider));
 
-    // Memory verbs (port-map "cheapest win"): `retain`/`recall` over the typed
-    // SQLite store at <config>/memory.sqlite. Fail-soft — a store that can't
-    // open logs and is skipped; the turn runs without memory tools.
-    let memory_factory = match memory_tools::MemoryToolsFactory::open(
-        &config_dir.join("memory.sqlite"),
-    ) {
-        Ok(factory) => {
-            providers.push(Arc::new(factory.operator_provider()));
-            Some(factory)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "memory store unavailable; retain/recall tools disabled");
-            None
-        }
-    };
+    // All memory verbs share the SQLite store. Session/Room authority binds
+    // their partition during turn assembly.
+    let memory_factory =
+        match memory_tools::MemoryToolsFactory::open(&config_dir.join("memory.sqlite")) {
+            Ok(factory) => Some(factory),
+            Err(e) => {
+                tracing::warn!(error = %e, "memory store unavailable; memory tools disabled");
+                None
+            }
+        };
 
     let cfg = match config::DaemonConfig::load(config_dir) {
         Ok(c) => c,
@@ -4953,6 +5046,8 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
 mod session;
 #[cfg(test)]
 mod tests {
+    mod context_checkpoint;
+
     use super::*;
 
     struct NamedTool(&'static str);
@@ -5602,6 +5697,62 @@ mod tests {
     }
 
     #[test]
+    fn local_memory_uses_resolved_project_or_operator_scope() {
+        use ocean_memory::SessionMemoryScope;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let subdir = root.join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let runtime = runtime(
+            temp.path().to_path_buf(),
+            provider_config(ProviderId::OpenAi, "test-model", true),
+        );
+        let workspace_root = root.to_str().unwrap();
+        let project = Project {
+            id: uuid::Uuid::new_v4(),
+            name: "test project".into(),
+            workspace_root: workspace_root.into(),
+            config: Default::default(),
+            created_ms: 0,
+            updated_ms: 0,
+        };
+        assert_eq!(
+            runtime.local_memory_scope(workspace_root),
+            SessionMemoryScope::Operator
+        );
+        project::save_all(temp.path(), std::slice::from_ref(&project)).unwrap();
+        assert_eq!(
+            runtime.local_memory_scope(workspace_root),
+            SessionMemoryScope::for_project(project.id)
+        );
+        assert_eq!(
+            runtime.local_memory_scope(temp.path().to_str().unwrap()),
+            SessionMemoryScope::Operator
+        );
+        assert_eq!(
+            runtime.local_memory_scope(subdir.to_str().unwrap()),
+            SessionMemoryScope::for_project(project.id)
+        );
+        let nested = Project {
+            id: uuid::Uuid::new_v4(),
+            workspace_root: subdir.to_str().unwrap().into(),
+            ..project.clone()
+        };
+        let child = subdir.join("child");
+        std::fs::create_dir(&child).unwrap();
+        project::save_all(temp.path(), &[project, nested.clone()]).unwrap();
+        assert_eq!(
+            runtime.local_memory_scope(child.to_str().unwrap()),
+            SessionMemoryScope::for_project(nested.id)
+        );
+        std::fs::write(temp.path().join("projects.json"), "{").unwrap();
+        assert_eq!(
+            runtime.local_memory_scope(workspace_root),
+            SessionMemoryScope::Disabled
+        );
+    }
+
+    #[test]
     fn without_tools_suppresses_combined_room_memory_history_and_resources() {
         struct RefusingResources;
         #[async_trait]
@@ -5648,6 +5799,7 @@ mod tests {
                 vec![
                     tool("read"),
                     tool("retain"),
+                    tool("memory_edit"),
                     tool("room_history"),
                     tool("room_list"),
                 ],
