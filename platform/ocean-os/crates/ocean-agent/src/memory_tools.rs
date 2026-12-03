@@ -7,8 +7,10 @@
 //!
 //! - `retain {text, kind?}` — persist one durable fact (operator scope).
 //! - `recall {query?, limit?}` — newest-first case-insensitive substring
-//!   search over retained memories (BM25 ranking is a later tier; substring
-//!   over a bounded scan is deterministic and good enough to be useful today).
+//!   search over retained memories (BM25 ranking is a later tier; the
+//!   substring filter runs inside SQLite — after the partition/owner
+//!   predicates, before the limit — so a query reaches older rows on a large
+//!   store instead of stopping after a fixed number of scanned rows).
 //!
 //! Storage discipline follows the crate's contract: sync `rusqlite` behind a
 //! `Mutex`, guard never held across an `.await`.
@@ -25,9 +27,6 @@ use ocean_runtime::capability::{CapabilityProvider, ProviderHealth, SessionConte
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
 
-/// Rows scanned per recall (paged; newest first). Bounds worst-case work on a
-/// large store while covering far more than a query usually needs.
-const RECALL_SCAN_CAP: usize = 500;
 /// Default (and max) matches returned.
 const RECALL_DEFAULT_LIMIT: usize = 8;
 const RECALL_MAX_LIMIT: usize = 25;
@@ -416,46 +415,27 @@ impl AgentTool for RecallTool {
             .map(|l| (l as usize).clamp(1, RECALL_MAX_LIMIT))
             .unwrap_or(RECALL_DEFAULT_LIMIT);
 
-        let mut hits: Vec<Memory> = Vec::new();
-        let mut scanned = 0usize;
-        let mut after: Option<u64> = None;
-        loop {
-            let page = {
-                let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
-                // A mutex wait is before I/O. Revalidate once this guard is held;
-                // the callback never retains its Room-store guard across this wait.
-                if let Some(authority) = &self.operation_authority {
-                    authority
-                        .authorize_operation()
-                        .map_err(|error| error.code().to_string())?;
-                }
-                match self.room_scope.as_ref() {
-                    Some(scope) => store
-                        .scoped(scope, &self.owner)
-                        .and_then(|scoped| scoped.list_page(after, Some(100))),
-                    None => store.list_page(&self.owner, after, Some(100)),
-                }
-                .map_err(|e| format!("recall: {e:?}"))?
-            };
-            for mem in &page.memories {
-                scanned += 1;
-                let text = mem
-                    .body
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if query.is_empty() || text.to_lowercase().contains(&query) {
-                    hits.push(mem.clone());
-                    if hits.len() >= limit {
-                        break;
-                    }
-                }
+        let hits: Vec<Memory> = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            // A mutex wait is before I/O. Revalidate once this guard is held;
+            // the callback never retains its Room-store guard across this wait.
+            if let Some(authority) = &self.operation_authority {
+                authority
+                    .authorize_operation()
+                    .map_err(|error| error.code().to_string())?;
             }
-            if hits.len() >= limit || !page.has_more || scanned >= RECALL_SCAN_CAP {
-                break;
+            // The substring filter runs inside SQLite so the partition/owner
+            // predicates and the content match are inseparable, and the match
+            // happens before the limit: no bounded client-side page scan can
+            // hide older rows from a query.
+            match self.room_scope.as_ref() {
+                Some(scope) => store
+                    .scoped(scope, &self.owner)
+                    .and_then(|scoped| scoped.search(&query, Some(limit))),
+                None => store.search(&self.owner, &query, Some(limit)),
             }
-            after = page.next_seq;
-        }
+            .map_err(|e| format!("recall: {e:?}"))?
+        };
 
         if hits.is_empty() {
             return Ok(AgentToolResult::text(if query.is_empty() {

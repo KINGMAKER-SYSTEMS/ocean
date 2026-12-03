@@ -1,7 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   ClientSideConnection,
@@ -27,6 +24,7 @@ import { PermissionHandler } from "./handlers/permissions";
 import { log, logError, logTraffic } from "./logger";
 import { workspaceRoot } from "./editorContext";
 import { version as extensionVersion } from "../package.json";
+import { resolveOceanAcpPath } from "./acpPath";
 
 export type ConnectionStateListener = (connected: boolean) => void;
 
@@ -130,16 +128,51 @@ export class OceanConnection {
       },
     });
 
+    // Node emits `error` (e.g. ENOENT) on the child when the binary cannot be
+    // spawned; without a listener this surfaces as an uncaught exception in the
+    // extension host and `this.process` stays set. Drop the dead process, fail
+    // the in-flight connect attempt, and surface the build/settings hint.
+    const child = this.process;
+    let failConnect: ((error: Error) => void) | undefined;
+    const spawnFailure = new Promise<never>((_, reject) => {
+      failConnect = reject;
+    });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      const rejectConnect = failConnect;
+      failConnect = undefined;
+      if (this.process === child) {
+        this.process = null;
+        this.teardownConnection();
+      }
+      logError("ocean-acp process error", error);
+      if (!rejectConnect) {
+        return;
+      }
+      const message =
+        "Failed to start ocean-acp. Build it: `cargo build -p ocean-acp --release` in platform/ocean-os, " +
+        "then set ocean.acp.path in settings.";
+      void vscode.window.showErrorMessage(message, "Copy command").then((pick) => {
+        if (pick === "Copy command") {
+          void vscode.env.clipboard.writeText("cargo build -p ocean-acp --release");
+        }
+      });
+      rejectConnect(
+        error.code === "ENOENT"
+          ? new Error(`${message} (${String(error)})`)
+          : error,
+      );
+    });
+
     this.process.stderr?.on("data", (chunk: Buffer) => {
       log(`[ocean-acp stderr] ${chunk.toString().trim()}`);
     });
 
-    this.process.on("exit", (code, signal) => {
+    child.on("exit", (code, signal) => {
       log(`ocean-acp exited (code=${code}, signal=${signal ?? "none"})`);
-      this.connection = null;
-      this.sessionId = null;
-      void vscode.commands.executeCommand("setContext", "ocean.connected", false);
-      this.onConnectionStateChange?.(false);
+      if (this.process === child) {
+        this.process = null;
+        this.teardownConnection();
+      }
     });
 
     if (!this.process.stdout || !this.process.stdin) {
@@ -162,7 +195,7 @@ export class OceanConnection {
       return this.client!;
     }, stream);
 
-    this.initResponse = await this.connection.initialize({
+    const initialize = this.connection.initialize({
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: {
         name: "ocean-vscode",
@@ -173,6 +206,17 @@ export class OceanConnection {
         terminal: true,
       },
     });
+
+    // If the process never starts (ENOENT) the initialize handshake can never
+    // complete; fail fast with the spawn error instead of hanging until the
+    // protocol timeout. Clear the failover in `finally` so a later process
+    // error (e.g. EADDRINUSE after a restart) is logged, not swallowed by an
+    // unhandled rejection in the race.
+    try {
+      this.initResponse = await Promise.race([initialize, spawnFailure]);
+    } finally {
+      failConnect = undefined;
+    }
 
     log(
       `Connected to ${this.initResponse.agentInfo?.name ?? "Ocean"} ` +
@@ -363,6 +407,13 @@ export class OceanConnection {
       throw new Error(`${message} (${String(error)})`);
     }
   }
+
+  private teardownConnection(): void {
+    this.connection = null;
+    this.sessionId = null;
+    void vscode.commands.executeCommand("setContext", "ocean.connected", false);
+    this.onConnectionStateChange?.(false);
+  }
 }
 
 function safeResolveOceanAcpPath(): string {
@@ -371,36 +422,4 @@ function safeResolveOceanAcpPath(): string {
   } catch {
     return "not found";
   }
-}
-
-function resolveOceanAcpPath(): string {
-  const config = vscode.workspace.getConfiguration("ocean");
-  const configured = config.get<string>("acp.path", "").trim();
-  if (configured && existsSync(configured)) {
-    return configured;
-  }
-
-  const candidates = [
-    join(homedir(), ".cargo", "bin", "ocean-acp"),
-    join(homedir(), "dev", "ocean-os", "target", "release", "ocean-acp"),
-    join(homedir(), "dev", "ocean-os", "target", "debug", "ocean-acp"),
-    join(homedir(), "ocean-os", "target", "release", "ocean-acp"),
-    join(homedir(), "ocean-os", "target", "debug", "ocean-acp"),
-    join(homedir(), "ocean-os-repo", "target", "release", "ocean-acp"),
-    join(homedir(), "ocean-os-repo", "target", "debug", "ocean-acp"),
-    resolve(__dirname, "..", "..", "..", "ocean-os", "target", "release", "ocean-acp"),
-    resolve(__dirname, "..", "..", "..", "ocean-os", "target", "debug", "ocean-acp"),
-    "ocean-acp",
-  ];
-
-  for (const candidate of candidates) {
-    if (candidate === "ocean-acp" || existsSync(candidate)) {
-      return candidate;
-    }
-  }
-
-  throw new Error(
-    "ocean-acp binary not found. Build it: `cargo build -p ocean-acp --release` in ocean-os, " +
-      "then set ocean.acp.path in settings.",
-  );
 }

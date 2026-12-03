@@ -1,47 +1,27 @@
 #!/usr/bin/env bash
-# Ocean Surface finish line — the one command that closes L3-J.
+# Ocean Surface finish line — preflight, then launch via run-surface.sh.
 #
-# Ensures voice auth is preconfigured (prompts once for your xAI key if the
-# key file is missing, writes it to the canonical location), confirms the
-# daemon is reachable, runs the smoke test, then launches the surface and
-# prints the URL to open.
+# Voice credentials are daemon-owned: the proxy never reads or stores an xAI
+# key (README "Voice — daemon-owned"), so this script never prompts for one.
+# It checks (1) the daemon is reachable, (2) the credentials run-surface.sh
+# requires are actually present, (3) the bundle is built, then execs
+# run-surface.sh, which serves it.
 #
 #   ./finish.sh
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
-KEY_FILE="${OCEAN_SURFACE_KEY_FILE:-$HOME/.config/ocean-surface/xai.key}"
 DAEMON="${OCEAN_DAEMON_URL:-http://127.0.0.1:4780}"
+AUTH="${OCEAN_SURFACE_AUTH:-on}"
+BIND="${OCEAN_SURFACE_BIND:-0.0.0.0:8790}"
+BIND_HOST="${BIND%:*}"
 
 bold() { printf '\033[1m%s\033[0m\n' "$1"; }
 dim()  { printf '\033[2m%s\033[0m\n' "$1"; }
 
 bold "Ocean Surface — finish line"
 
-# 1. Voice auth preconfig.
-if [ -n "${XAI_API_KEY:-}" ]; then
-  dim "Using XAI_API_KEY from the environment."
-elif [ -s "$KEY_FILE" ]; then
-  dim "Voice key already preconfigured at $KEY_FILE"
-else
-  echo
-  echo "No xAI key found. Paste your key to preconfigure voice (input hidden),"
-  echo "or just press Enter to run text-only (voice stays off)."
-  printf 'xAI key: '
-  read -rs PASTED_KEY
-  echo
-  if [ -n "$PASTED_KEY" ]; then
-    mkdir -p "$(dirname "$KEY_FILE")"
-    printf '%s' "$PASTED_KEY" > "$KEY_FILE"
-    chmod 600 "$KEY_FILE"
-    unset PASTED_KEY
-    dim "Saved to $KEY_FILE (chmod 600). It persists — you won't be asked again."
-  else
-    dim "No key entered. Launching text-only; the orb will show 'voice off'."
-  fi
-fi
-
-# 2. Daemon reachable?
+# 1. Daemon reachable?
 if ! curl -s -m 5 "$DAEMON/health" >/dev/null 2>&1; then
   echo
   bold "⚠ daemon not reachable at $DAEMON"
@@ -52,14 +32,40 @@ if ! curl -s -m 5 "$DAEMON/health" >/dev/null 2>&1; then
 fi
 dim "Daemon reachable at $DAEMON"
 
-# 3. Build the bundle so smoke + launch use current code.
+# 2. Voice is daemon-owned — no key is read, prompted for, or stored here.
+#    Point the operator at the daemon's own resolution paths instead.
+echo
+dim "Voice: credentials live with the daemon, not in this repo."
+dim "Set XAI_API_KEY in the daemon's environment (or the auth file 'xai' block) to enable STT/TTS."
+
+# 3. Operator-login preflight — the same gate run-surface.sh enforces, checked
+#    before any build so the credential failure is a message, not a FATAL.
+if [[ "$AUTH" == "off" ]] && [[ "$BIND_HOST" != "127.0.0.1" && "$BIND_HOST" != "[::1]" ]]; then
+  bold "⚠ OCEAN_SURFACE_AUTH=off is allowed only with a loopback bind."
+  echo "    Use OCEAN_SURFACE_BIND=127.0.0.1:18790, or enable operator login."
+  exit 1
+fi
+if [[ "$AUTH" != "off" ]] && { [[ -z "${OCEAN_SURFACE_USER// /}" ]] || [[ -z "${OCEAN_SURFACE_PASS// /}" ]]; }; then
+  echo
+  bold "⚠ operator login is on, but OCEAN_SURFACE_USER / OCEAN_SURFACE_PASS are not both set."
+  echo "    Export both (run-surface.sh exits FATAL without them), or for trusted localhost:"
+  echo "      OCEAN_SURFACE_BIND=127.0.0.1:18790 OCEAN_SURFACE_AUTH=off ./finish.sh"
+  exit 1
+fi
+if [[ "$AUTH" == "off" ]]; then
+  dim "Auth off (loopback bind $BIND)."
+else
+  dim "Operator login on: OCEAN_SURFACE_USER/OCEAN_SURFACE_PASS are set."
+fi
+
+# 4. Build the bundle so smoke + launch use current code.
 bold "building wasm bundle…"
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTUP_HOME="$HOME/.rustup"; export CARGO_HOME="$HOME/.cargo"
 ( cd "$REPO" && trunk build --release >/dev/null 2>&1 ) && dim "bundle built" || { bold "✗ trunk build failed"; exit 1; }
 
-# 4. Launch. run-surface.sh already builds + serves + proxies; exec into it so
-#    Ctrl-C stops cleanly. smoke.sh can be run separately against the live URL.
+# 5. Launch. run-surface.sh builds + serves + proxies; exec into it so Ctrl-C
+#    stops cleanly. smoke.sh can be run separately against the live URL.
 echo
 bold "launching — open the printed URL, then try text + push-to-talk"
 exec "$REPO/run-surface.sh"

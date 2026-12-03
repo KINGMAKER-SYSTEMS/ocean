@@ -159,6 +159,22 @@ pub fn response_bytes(
     })
 }
 
+/// Map a [`response_bytes`] stream failure back to the protocol error class.
+/// A wrapped `reqwest` transport failure stays [`crate::Error::Http`] so retry
+/// treats a mid-stream cut as a connection fault; the byte-limit overflow is a
+/// local `Io` error and is never retried as transport.
+pub fn stream_transport_error(error: std::io::Error) -> crate::Error {
+    if error.get_ref().is_some_and(|inner| inner.is::<reqwest::Error>()) {
+        if let Some(inner) = error.into_inner() {
+            if let Ok(transport) = inner.downcast::<reqwest::Error>() {
+                return crate::Error::Http(*transport);
+            }
+        }
+        return crate::Error::Io(std::io::Error::other("provider stream transport error"));
+    }
+    crate::Error::Io(error)
+}
+
 /// Consume error bodies through the same byte cap. A truncated or invalid body
 /// produces a fixed diagnostic; it must not be mistaken for a complete 400.
 pub async fn response_error_body(

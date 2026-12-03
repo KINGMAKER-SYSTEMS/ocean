@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1056,6 +1056,11 @@ impl Provider for OpenAiProvider {
             let mut stop = StopReason::Stop;
             let mut terminal_seen = false;
             let mut stop_reason_seen = false;
+            let mut tool_compatible_finish = false;
+            // Set by a `finish_reason` or the `[DONE]` sentinel. A stream that
+            // ends without either was cut off by the transport — see
+            // `unterminated_stream_error`.
+            let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
 
@@ -1068,6 +1073,10 @@ impl Provider for OpenAiProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
+                    Err(EventStreamError::Transport(e)) => {
+                        yield Err(crate::http::stream_transport_error(e));
+                        return;
+                    }
                     Err(e) => {
                         yield Err(Error::InvalidResponse(format!("sse: {e}")));
                         return;
@@ -1075,6 +1084,7 @@ impl Provider for OpenAiProvider {
                 };
                 if ev.data == "[DONE]" {
                     terminal_seen = true;
+                    saw_terminal = true;
                     break;
                 }
                 if ev.data.is_empty() {
@@ -1125,6 +1135,8 @@ impl Provider for OpenAiProvider {
                     if let Some(reason) = choice.finish_reason {
                         stop_reason_seen = matches!(reason.as_str(), "stop" | "length" | "tool_calls" | "content_filter");
                         stop = map_finish_reason(reason.as_str());
+                        tool_compatible_finish = matches!(reason.as_str(), "stop" | "function_call");
+                        saw_terminal = true;
                     }
                     if let Some(delta) = choice.delta {
                         // Reasoning / chain-of-thought (DeepSeek reasoner & v4-pro,
@@ -1222,6 +1234,19 @@ impl Provider for OpenAiProvider {
                 }
             }
 
+            // The stream ended without `[DONE]` or a `finish_reason`: the server
+            // never finished the response (gateway/proxy cut, a local server
+            // exiting after a flush). Report a transport-class error rather
+            // than fabricating a clean completion — truncated text must not be
+            // persisted as a finished assistant turn.
+            if !saw_terminal {
+                yield Err(super::unterminated_stream_error(
+                    "OpenAI-compatible",
+                    "[DONE] or finish_reason",
+                ));
+                return;
+            }
+
             if let Some(i) = thinking_index {
                 yield Ok(AssistantMessageEvent::ThinkingEnd {
                     content_index: i,
@@ -1250,6 +1275,12 @@ impl Provider for OpenAiProvider {
             // private plan into the user's transcript and then duplicate
             // it again when the real answer arrives.
             let has_tool_calls = !tool_calls.is_empty();
+            // Compatible servers sometimes finish structured calls with a plain
+            // stop (or legacy function_call). Require explicit completion: never
+            // promote missing/unknown reasons, length caps, or safety filtering.
+            if has_tool_calls && tool_compatible_finish && stop == StopReason::Stop {
+                stop = StopReason::ToolUse;
+            }
             if text_buf.is_empty() && !thinking_buf.is_empty() && !has_tool_calls {
                 let promoted_index = next_block_index;
                 next_block_index += 1;
@@ -1409,6 +1440,147 @@ impl Provider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn structured_tool_calls_require_explicit_compatible_finish() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixture = include_str!("../../tests/fixtures/openai_tool_calls_stop.sse");
+        for (finish, expected) in [
+            (Some("stop"), StopReason::ToolUse),
+            (Some("function_call"), StopReason::ToolUse),
+            (Some("tool_calls"), StopReason::ToolUse),
+            (Some("length"), StopReason::Length),
+            (Some("content_filter"), StopReason::Error),
+            (Some("unknown"), StopReason::Stop),
+            (Some(""), StopReason::Stop),
+            (None, StopReason::Stop),
+        ] {
+            for with_tools in [true, false] {
+                let events = fixture
+                    .lines()
+                    .map(|line| {
+                        let Some(data) = line.strip_prefix("data: ") else {
+                            return line.to_string();
+                        };
+                        if data == "[DONE]" {
+                            return line.to_string();
+                        }
+                        let mut chunk: Value = serde_json::from_str(data).unwrap();
+                        for choice in chunk["choices"].as_array_mut().unwrap() {
+                            if choice["finish_reason"] == "stop" {
+                                choice["finish_reason"] = serde_json::json!(finish);
+                            }
+                            if !with_tools {
+                                choice["delta"]
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("tool_calls");
+                            }
+                        }
+                        format!("data: {chunk}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n\n";
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let expected = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&buf[..n]);
+                        assert!(bytes.len() < 64 * 1024);
+                        if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&bytes[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap();
+                            break end + 4 + length;
+                        }
+                    };
+                    while bytes.len() < expected {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&buf[..n]);
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                        events.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+                let mut model = openai_model();
+                model.base_url = format!("http://{address}/v1");
+                let context = Context {
+                    messages: vec![Message::user_text("fixture")],
+                    ..Default::default()
+                };
+                let options = StreamOptions {
+                    api_key: Some("synthetic-key".into()),
+                    ..Default::default()
+                };
+                let probe = async {
+                    let mut stream = OpenAiProvider::new()
+                        .stream(&model, &context, &options)
+                        .await
+                        .unwrap();
+                    let mut done = None;
+                    let mut tool_ends = 0;
+                    while let Some(event) = stream.next().await {
+                        match event.unwrap() {
+                            AssistantMessageEvent::Done { reason, message } => {
+                                done = Some((reason, message))
+                            }
+                            AssistantMessageEvent::ToolCallEnd {
+                                id,
+                                name,
+                                arguments,
+                                ..
+                            } => {
+                                tool_ends += 1;
+                                assert_eq!(id, "call_1");
+                                assert_eq!(name, "lookup");
+                                assert_eq!(arguments, serde_json::json!({"query": "ocean"}));
+                            }
+                            AssistantMessageEvent::Error { .. } => panic!("unexpected error event"),
+                            _ => {}
+                        }
+                    }
+                    server.await.unwrap();
+                    let (reason, message) = done.expect("stream completes");
+                    let expected =
+                        if !with_tools && matches!(finish, Some("stop" | "function_call")) {
+                            StopReason::Stop
+                        } else {
+                            expected
+                        };
+                    assert_eq!(reason, expected, "finish={finish:?}, tools={with_tools}");
+                    assert_eq!(message.stop_reason, expected);
+                    assert_eq!(tool_ends, usize::from(with_tools));
+                    assert_eq!(
+                        message
+                            .content
+                            .iter()
+                            .filter(|c| matches!(c, Content::ToolCall { .. }))
+                            .count(),
+                        tool_ends
+                    );
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), probe)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
 
     // ── DSML salvage (DeepSeek tool calls leaked as text) ────────────────
 

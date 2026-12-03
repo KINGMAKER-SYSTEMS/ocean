@@ -2,12 +2,12 @@
 //! content that minted them, so a stale edit can be validated / recovered.
 //!
 //! Faithful to oh-my-pi `packages/hashline/src/snapshots.ts` (the in-memory
-//! LRU store). Two intentional deviations, both documented on the API:
+//! LRU store). One intentional deviation, documented on the API:
 //!  * `recorded_at` is a monotonic counter, not wall-clock — the workspace
 //!    forbids `Instant::now`/`Date.now` in some contexts and recency ordering
 //!    only needs monotonicity.
-//!  * The 64 MiB global byte ceiling is omitted; the path-count (30) and
-//!    versions-per-path (4) bounds are kept.
+//! The path-count (30), versions-per-path (4), and 64 MiB text-byte bounds
+//! are enforced together.
 
 use crate::hash::compute_file_hash;
 use std::collections::VecDeque;
@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 /// Maximum number of distinct paths tracked at once (LRU eviction).
 pub const DEFAULT_MAX_PATHS: usize = 30;
+/// Maximum full-file text bytes retained across all paths and versions.
+pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum full-file versions retained per path (oldest dropped first).
 pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
 
@@ -85,6 +87,7 @@ fn merge_ranges(
 /// front of the path history. Two distinct texts that collide on the short
 /// 4-hex tag are retained as separate versions.
 pub struct SnapshotStore {
+    max_bytes: usize,
     max_paths: usize,
     max_versions_per_path: usize,
     /// Per-path version history; index 0 is the head (most recent).
@@ -104,7 +107,19 @@ impl Default for SnapshotStore {
 impl SnapshotStore {
     /// Create a store with explicit bounds.
     pub fn new(max_paths: usize, max_versions_per_path: usize) -> Self {
+        Self::with_byte_limit(max_paths, max_versions_per_path, DEFAULT_MAX_BYTES)
+    }
+
+    /// Create a store with explicit path, version and retained-text byte bounds.
+    /// A version larger than `max_bytes` is not cached, but still returns its
+    /// content tag; exact-tag edits remain valid without stale recovery.
+    pub fn with_byte_limit(
+        max_paths: usize,
+        max_versions_per_path: usize,
+        max_bytes: usize,
+    ) -> Self {
         SnapshotStore {
+            max_bytes,
             max_paths: max_paths.max(1),
             max_versions_per_path: max_versions_per_path.max(1),
             versions: std::collections::HashMap::new(),
@@ -135,8 +150,11 @@ impl SnapshotStore {
         full_text: &str,
         seen_lines: impl IntoIterator<Item = (usize, usize)>,
     ) -> String {
-        let key = canonical_key(path);
         let hash = compute_file_hash(full_text);
+        if full_text.len() > self.max_bytes {
+            return hash;
+        }
+        let key = canonical_key(path);
         self.counter += 1;
         let stamp = self.counter;
 
@@ -166,6 +184,24 @@ impl SnapshotStore {
         merge_ranges(&mut snap.seen_lines, seen);
         history.insert(0, snap);
         history.truncate(self.max_versions_per_path);
+        // Reclaim least-recently-used paths first, oldest versions first within
+        // a path. The just-recorded version always fits and survives.
+        while self.total_bytes() > self.max_bytes {
+            let key = self
+                .recency
+                .back()
+                .expect("snapshot recency missing")
+                .clone();
+            let history = self
+                .versions
+                .get_mut(&key)
+                .expect("snapshot history missing");
+            history.pop();
+            if history.is_empty() {
+                self.versions.remove(&key);
+                self.recency.pop_back();
+            }
+        }
         hash
     }
 
@@ -211,6 +247,11 @@ impl SnapshotStore {
     pub fn clear(&mut self) {
         self.versions.clear();
         self.recency.clear();
+    }
+
+    /// Retained full-file text bytes (not allocator or metadata overhead).
+    pub fn total_bytes(&self) -> usize {
+        self.versions.values().flatten().map(|v| v.text.len()).sum()
     }
 
     /// Number of distinct paths currently tracked.

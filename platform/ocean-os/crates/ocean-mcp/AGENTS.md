@@ -28,6 +28,25 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   the newest messages. Preserve thread/session links and room/session cursors.
 - Bound stdio frames, HTTP replies and tool output; an oversized page is an error,
   never silently truncated JSON. Only allowed metadata crosses projections.
+- External HTTP transport replies share the 16 MiB stdio message ceiling:
+  reject oversized Content-Length and enforce a running byte cap for JSON,
+  errors and SSE before parsing. SSE framing/comments count toward the total
+  reply cap, bounding unfinished events and per-response queued data. Deliver
+  complete SSE events immediately, without waiting for EOF; later stream errors
+  cannot retract events already delivered.
+- HTTP sends submit tracked background POSTs so a silent server or open SSE
+  stream cannot block the client I/O loop. Bound connection establishment to
+  10 seconds and each POST to the client's request timeout (30 seconds by
+  default); route request POST errors only to their matching id, and abort
+  outstanding POSTs on transport close/drop. Never retry.
+- The required initialized notification awaits HTTP POST acceptance/error through
+  a completion acknowledgement owned by the tracked POST, without blocking the
+  client I/O loop. Completion uses the same per-POST deadline. Other unacknowledged
+  notification failures remain logged. Synchronous transports acknowledge their
+  send result and preserve returned errors.
+- Dropping the last client or transport aborts pending HTTP acknowledgements.
+  Cancelling an initialize caller while retaining its client does not abort the
+  individual POST; the existing per-POST deadline still bounds that work.
 - Direct prompt execution is unavailable through MCP: omit `ocean_prompt` from
   discovery and refuse direct calls before any daemon request. Reintroducing it
   requires bounded submitter-owned permission decisions, cancellation and outcome

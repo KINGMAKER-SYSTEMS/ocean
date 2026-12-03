@@ -61,9 +61,14 @@ fn stub_channel() -> mpsc::Receiver<Result<Event, Infallible>> {
 
 /// SSE stream for `GET /v1/browser/screencast`. Emits the frozen
 /// `status {"state":"no-browser"}` event once, then parks the connection with
-/// SSE comment keep-alives until the client disconnects.
-pub async fn screencast_stream() -> Sse<ReceiverStream<Result<Event, Infallible>>> {
-    Sse::new(ReceiverStream::new(stub_channel()))
+/// SSE comment keep-alives until the client disconnects or the daemon shuts down.
+pub async fn screencast_stream(
+    axum::extract::State(app): axum::extract::State<crate::AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(crate::sse_until_shutdown(
+        ReceiverStream::new(stub_channel()),
+        app.shutdown.clone(),
+    ))
 }
 
 /// `POST /v1/browser/input`. Frozen no-browser response: `200
@@ -95,7 +100,9 @@ mod tests {
     async fn screencast_stub_emits_frozen_no_browser_status() {
         use axum::response::IntoResponse;
         use http_body_util::BodyExt;
-        let body = screencast_stream().await.into_response().into_body();
+        let body = Sse::new(ReceiverStream::new(stub_channel()))
+            .into_response()
+            .into_body();
         tokio::pin!(body);
         let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
             .await

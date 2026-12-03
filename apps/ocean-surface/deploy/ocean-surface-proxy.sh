@@ -16,7 +16,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/surface-release.sh"
 
 # Toolchain on PATH (launchd starts with a minimal PATH).
-export PATH="$OWNER_HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$OWNER_HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
+export PATH="$OWNER_HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
 
 # Production release symlink, atomically advanced by ocean-surface-auto-deploy.
 # Set before the magic-word guard so validation and the served path cannot

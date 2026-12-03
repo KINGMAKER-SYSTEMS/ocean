@@ -398,7 +398,10 @@ async fn attachment_download_response(status: StatusCode, resp: reqwest::Respons
             axum::http::HeaderValue::from_static("nosniff"),
         );
     }
-    let bytes = resp.bytes().await.unwrap_or_default();
+    let bytes = match read_daemon_body(resp).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
     (status, headers, bytes).into_response()
 }
 
@@ -1447,7 +1450,10 @@ async fn proxy_turns(State(state): State<Arc<AppState>>, body: Bytes) -> impl In
     {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1474,7 +1480,10 @@ async fn proxy_sessions_post(State(state): State<Arc<AppState>>, body: Bytes) ->
     {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1494,7 +1503,10 @@ async fn proxy_sessions(State(state): State<Arc<AppState>>, req: Request) -> imp
     match state.http_json.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1539,7 +1551,10 @@ async fn proxy_get_json(state: &AppState, path: &str, query: Option<&str>) -> Re
     match state.http_json.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1592,7 +1607,10 @@ async fn proxy_send_json_as(
     match request.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1739,7 +1757,10 @@ async fn proxy_fs_dirs(State(state): State<Arc<AppState>>, req: Request) -> impl
     match state.http_json.get(url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1889,7 +1910,10 @@ async fn proxy_method_json(
     {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1993,6 +2017,14 @@ async fn csp_report(body: Bytes) -> impl IntoResponse {
 fn daemon_unreachable_body(err: &reqwest::Error) -> &'static str {
     tracing::warn!(error = %err, "daemon unreachable");
     "daemon unreachable"
+}
+
+/// Buffer a daemon reply completely before forwarding its status and headers.
+/// A truncated or timed-out body is an upstream failure, never empty success.
+async fn read_daemon_body(resp: reqwest::Response) -> Result<Bytes, Response> {
+    resp.bytes()
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response())
 }
 
 /// Timeout for buffered JSON forwards (TASK-73). Generous enough that a slow
@@ -2227,7 +2259,10 @@ async fn proxy_longhouse(State(state): State<Arc<AppState>>, req: Request) -> im
     match builder.send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (
                 StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
                 [(header::CONTENT_TYPE, "application/json")],
@@ -2374,7 +2409,10 @@ async fn proxy_rooms_persistent(
             if shape == RoomsPersistentShape::AttachmentDownload {
                 return attachment_download_response(status, resp).await;
             }
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let bytes = match read_daemon_body(resp).await {
+                Ok(bytes) => bytes,
+                Err(response) => return response,
+            };
             (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
         Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),
@@ -2714,6 +2752,7 @@ mod tests {
     // Path normalisation (the backslash hole and `upstream_url`) and the
     // auth-off cross-site gate: their own file, so slices on this module do
     // not collide with it.
+    mod daemon_body;
     mod path_csrf;
 
     use super::{

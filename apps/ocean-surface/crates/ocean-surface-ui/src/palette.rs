@@ -419,6 +419,10 @@ impl PartialEq for ScoredCommand {
     }
 }
 
+fn palette_option_id(command_id: &str) -> String {
+    format!("palette-option-{command_id}")
+}
+
 // ── PaletteView component ──────────────────────────────────────────────────
 
 /// The ⌘K command palette — a deep-menu overlay that opens on Cmd+K (macOS)
@@ -576,9 +580,20 @@ pub fn PaletteView(registry: CommandRegistry, open: RwSignal<bool>) -> impl Into
             // Backdrop — clicking outside the panel closes the palette.
             <div class="palette-overlay" on:click=move |_| open.set(false)>
                 // Panel — stop propagation so clicks inside don't close.
-                <div class="palette-panel" on:click=|ev| ev.stop_propagation()>
+                <div class="palette-panel" role="dialog" aria-modal="true" aria-label="Command palette" on:click=|ev| ev.stop_propagation()>
                     <input
                         class="palette-input"
+                        role="combobox"
+                        aria-label="Search commands"
+                        aria-autocomplete="list"
+                        aria-expanded="true"
+                        aria-controls="palette-results"
+                        aria-activedescendant=move || {
+                            flat_commands.with(|commands| {
+                                commands.get(selected_index.get())
+                                    .map(|sc| palette_option_id(sc.command.id))
+                            })
+                        }
                         type="text"
                         placeholder="Type a command…"
                         node_ref=input_ref
@@ -590,11 +605,11 @@ pub fn PaletteView(registry: CommandRegistry, open: RwSignal<bool>) -> impl Into
                         on:keydown=on_input_keydown
                     />
 
-                    <div class="palette-results">
+                    <div class="palette-results" id="palette-results" role="listbox" aria-label="Commands">
                         <Show
                             when=move || !flat_commands.get().is_empty()
                             fallback=move || view! {
-                                <div class="palette-empty">
+                                <div class="palette-empty" role="status">
                                     {move || {
                                         if query.get().trim().is_empty() {
                                             "No commands available"
@@ -607,11 +622,10 @@ pub fn PaletteView(registry: CommandRegistry, open: RwSignal<bool>) -> impl Into
                         >
                             <For
                                 each=move || filtered_groups.get()
-                                key=|(scope, _)| *scope as usize
+                                // Rebuild a group when filtering changes its rows: keyed
+                                // children otherwise retain the old options and indices.
+                                key=|(scope, cmds)| (*scope as usize, cmds.iter().map(|sc| sc.command.id).collect::<Vec<_>>())
                                 children=move |(scope, cmds)| {
-                                    // Compute global index of each command in the
-                                    // flat list so we can check selection state.
-                                    let flat = flat_commands.get();
                                     view! {
                                         <div class="palette-group">
                                             <div class="palette-group-label">
@@ -620,16 +634,20 @@ pub fn PaletteView(registry: CommandRegistry, open: RwSignal<bool>) -> impl Into
                                             {
                                                 cmds.into_iter().map(|sc| {
                                                     let cmd_id = sc.command.id;
-                                                    let global_idx = flat.iter()
-                                                        .position(|f| f.command.id == cmd_id)
-                                                        .unwrap_or(0);
                                                     let is_selected = move || {
-                                                        selected_index.get() == global_idx
+                                                        flat_commands.with(|commands| {
+                                                            commands.get(selected_index.get())
+                                                                .is_some_and(|sc| sc.command.id == cmd_id)
+                                                        })
                                                     };
                                                     let run = sc.command.run;
                                                     view! {
                                                         <div
                                                             class="palette-row"
+                                                            role="option"
+                                                            id=palette_option_id(cmd_id)
+                                                            aria-selected=move || is_selected().to_string()
+                                                            aria-disabled="false"
                                                             class:palette-row--selected=is_selected
                                                             on:click=move |_| {
                                                                 run.run(());
