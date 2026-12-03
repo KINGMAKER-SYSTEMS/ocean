@@ -169,7 +169,6 @@ impl<S> CompleteLines<S> {
         self.partial.extend_from_slice(&bytes[finished..]);
         true
     }
-
     /// End of stream. A held CR ends its line, which is complete and released;
     /// any other unfinished line is dropped, as the SSE parser would drop it.
     fn finish(&mut self, ready: &mut Vec<u8>) -> bool {
@@ -218,6 +217,7 @@ where
             }
         }
     }
+}
 
 /// A bidirectional line-delimited JSON channel to an MCP server.
 #[async_trait]
