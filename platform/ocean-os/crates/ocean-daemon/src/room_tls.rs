@@ -90,6 +90,7 @@ fn read_pem(path: &Path, private: bool) -> anyhow::Result<Zeroizing<Vec<u8>>> {
 pub(crate) struct RoomTls {
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
+    local_pin: CertificatePin,
 }
 
 impl RoomTls {
@@ -105,6 +106,7 @@ impl RoomTls {
         }
         let certs = CertificateDer::pem_slice_iter(&cert_bytes).collect::<Result<Vec<_>, _>>()?;
         ensure!(!certs.is_empty(), "empty room TLS certificate chain");
+        let local_pin = CertificatePin::from_certificate(&certs[0]);
         let key = PrivateKeyDer::from_pem_slice(&key_bytes)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -128,7 +130,13 @@ impl RoomTls {
         Ok(Self {
             client: Arc::new(client),
             server: Arc::new(server),
+            local_pin,
         })
+    }
+
+    /// Pin of the certificate presented by this node on outbound connections.
+    pub(crate) fn local_pin(&self) -> &CertificatePin {
+        &self.local_pin
     }
 
     pub(crate) async fn accept(

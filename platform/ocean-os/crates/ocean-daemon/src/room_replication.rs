@@ -5,8 +5,9 @@ use crate::{
     AppState,
 };
 use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{ConnectInfo, Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use ocean_core::RoomKey;
@@ -24,7 +25,7 @@ pub(crate) struct Submission {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page {
-    after_seq: Option<u64>,
+    pub(crate) after_seq: Option<u64>,
 }
 
 pub(crate) async fn submit(
@@ -227,46 +228,77 @@ pub(crate) async fn transcript_authenticated(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     enrollment: Option<Extension<ocean_store::AuthorityEnrollment>>,
+    connection: Option<Extension<ConnectInfo<crate::room_tls::RoomConnectionInfo>>>,
     Path(key): Path<String>,
     Query(page): Query<Page>,
-) -> (StatusCode, Json<Value>) {
+) -> Response {
     let Some(Extension(enrollment)) = enrollment else {
-        return transcript(State(state), Extension(peer), Path(key), Query(page)).await;
+        return transcript(State(state), Extension(peer), Path(key), Query(page))
+            .await
+            .into_response();
+    };
+    let Some(Extension(ConnectInfo(connection))) = connection else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let (Some(certificate), Some(closer)) = (connection.certificate, connection.closer) else {
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     if enrollment.node_key != peer.node_key
         || enrollment.user_id != peer.user_id
         || enrollment.member_id != peer.member_id
+        || certificate.as_bytes() != &enrollment.certificate_sha256
     {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"ok":false,"error":"replication_unavailable"})),
-        );
+        )
+            .into_response();
     }
-    let Ok(Some(_permit)) = state
+    let Ok(Some(permit)) = state
         .room_authority_fence
-        .acquire(enrollment.certificate_sha256, || true)
+        .acquire_stream(enrollment.certificate_sha256, closer, || true)
         .await
     else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"ok":false,"error":"room_authority_unavailable"})),
-        );
+        )
+            .into_response();
     };
     let room = RoomKey::new(key);
     let result = with_rooms(&state, |store| {
         store.authorized_replication_snapshot_bound(&room, &enrollment, page.after_seq)
     });
     match result {
-        Ok((name, roster, p)) => (
-            StatusCode::OK,
-            Json(
-                json!({"ok":true,"name":name,"roster":roster,"messages":p.messages,"next_seq":p.next_seq,"has_more":p.has_more}),
-            ),
-        ),
+        Ok((name, roster, p)) => {
+            let response = json!({"ok":true,"name":name,"roster":roster,"messages":p.messages,"next_seq":p.next_seq,"has_more":p.has_more});
+            let Ok(bytes) = serde_json::to_vec(&response) else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            if bytes.len() > MAX_REPLICATION_RESPONSE_BYTES {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+            let source = tokio_stream::iter([Ok::<_, std::convert::Infallible>(
+                hyper::body::Bytes::from(bytes),
+            )]);
+            let protected = crate::room_permit::guarded_stream(source, permit, move || {
+                with_rooms(&state, |store| {
+                    store.ordering_live_authority(&room, &enrollment)
+                })
+                .unwrap_or(false)
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(axum::body::Body::from_stream(protected))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         Err(_) => (
             StatusCode::CONFLICT,
             Json(json!({"ok":false,"error":"replication_unavailable"})),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -399,23 +431,48 @@ mod tests {
             user_id: 2,
             member_id: "bob".into(),
         };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, remote) = listener.accept().await.unwrap();
+        let connection = crate::room_tls::RoomConnectionInfo {
+            remote,
+            certificate: Some(crate::room_tls::CertificatePin::parse(&"07".repeat(32)).unwrap()),
+            closer: Some(std::sync::Arc::new(
+                crate::room_tls::ConnectionCloser::capture(&socket).unwrap(),
+            )),
+        };
         let read = || {
             transcript_authenticated(
                 State(state.clone()),
                 Extension(peer.clone()),
                 Some(Extension(enrollment.clone())),
+                Some(Extension(ConnectInfo(connection.clone()))),
                 Path("shared".into()),
                 Query(Page { after_seq: None }),
             )
         };
-        assert_eq!(read().await.0, StatusCode::OK);
+        let response = read().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // A response constructed before revocation must not emit its snapshot
+        // after a pending deny has been published. The permit remains owned by
+        // the body until it is polled or dropped.
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_begin_revoke(&[7; 32])
+            .unwrap();
+        use http_body_util::BodyExt as _;
+        assert!(response.into_body().frame().await.is_none());
         state
             .rooms
             .lock()
             .unwrap()
             .authority_revoke(&[7; 32])
             .unwrap();
-        assert_eq!(read().await.0, StatusCode::CONFLICT);
+        assert_eq!(read().await.status(), StatusCode::CONFLICT);
         let result = submit_authenticated(
             State(state.clone()),
             Extension(peer),
@@ -430,6 +487,7 @@ mod tests {
         )
         .await;
         assert_eq!(result.0, StatusCode::CONFLICT);
+        drop(client);
     }
 
     #[tokio::test]
@@ -1266,6 +1324,76 @@ struct ReplicaTarget {
     address: std::net::SocketAddr,
     #[serde(default)]
     tls_server_name: Option<String>,
+}
+
+/// Load the operator-selected direct mTLS target for a replica client read.
+/// The request supplies only a room key; it can never select a remote host,
+/// ordering identity, TLS server name, or trust material.
+pub(crate) fn configured_client_transport(
+    config_dir: &std::path::Path,
+    rooms: crate::persistent_rooms::RoomStoreHandle,
+    room: &RoomKey,
+) -> anyhow::Result<TailnetHttpTransport> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(config_dir.join("room-replicas.toml"))?;
+    let mut bytes = Vec::new();
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 64 * 1024, "replica configuration too large");
+    let config: ReplicaConfig = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    anyhow::ensure!(
+        config.ordering_rooms.len() + config.rooms.len() <= 128,
+        "too many replica targets"
+    );
+    let mut keys = std::collections::HashSet::new();
+    anyhow::ensure!(
+        config
+            .ordering_rooms
+            .iter()
+            .all(|key| !key.is_empty() && key.trim() == key && keys.insert(key.as_str()))
+            && config.rooms.iter().all(|target| !target.key.is_empty()
+                && target.key.trim() == target.key
+                && keys.insert(target.key.as_str())),
+        "invalid or duplicate replica targets"
+    );
+    drop(keys);
+    let target = config
+        .rooms
+        .into_iter()
+        .find(|target| target.key == room.as_str())
+        .ok_or_else(|| anyhow::anyhow!("replica target unavailable"))?;
+    anyhow::ensure!(
+        target.ordering_node.starts_with("nodekey:"),
+        "invalid ordering node"
+    );
+    let configured = crate::persistent_rooms::with_rooms_handle(&rooms, |store| {
+        store.room_replication_config(room)
+    })?;
+    anyhow::ensure!(
+        configured == Some((target.ordering_node.clone(), false)),
+        "replica target does not match durable ordering node"
+    );
+    let server_name = target
+        .tls_server_name
+        .filter(|name| !name.is_empty() && name.trim() == name)
+        .ok_or_else(|| anyhow::anyhow!("replica TLS server name unavailable"))?;
+    let tls_dir = std::env::var_os("OCEAN_ROOM_TLS_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("replica TLS unavailable"))?;
+    let tls = crate::room_tls::RoomTls::load(
+        &tls_dir.join("ca.pem"),
+        &tls_dir.join("node.pem"),
+        &tls_dir.join("node.key"),
+    )?;
+    Ok(TailnetHttpTransport {
+        address: target.address,
+        ordering_node: target.ordering_node,
+        provider: std::sync::Arc::new(crate::tailnet::TailscaleLocalApi::from_config()),
+        tls: Some(ReplicaTls {
+            tls,
+            server_name,
+            rooms,
+        }),
+    })
 }
 
 pub(crate) fn start_replica_sync(

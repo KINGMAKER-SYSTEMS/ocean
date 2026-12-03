@@ -179,10 +179,12 @@ mod room_federation;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
+mod room_ordering_receipt;
 mod room_ordering_sse;
 mod room_permit;
 mod room_profile;
 mod room_remote_permit;
+mod room_replica_conduit;
 mod room_replication;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
@@ -2033,6 +2035,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/rooms/persistent/{key}/replication/authority",
         "POST /v1/rooms/persistent/{key}/replication/submit",
         "POST /v1/rooms/persistent/{key}/replication/cancel",
+        "GET /v1/rooms/persistent/{key}/replication/receipts/{client_event_id}",
         "POST /v1/rooms/persistent/{key}/work",
         "GET /v1/rooms/persistent/{key}/board",
         "POST /v1/rooms/persistent/{key}/artifacts",
@@ -3548,7 +3551,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/transcript",
-            get(room_replication::transcript_authenticated),
+            get(room_replica_conduit::transcript_dispatch),
         )
         .route(
             "/v1/rooms/persistent/{key}/replication/authority",
@@ -3561,6 +3564,10 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/persistent/{key}/replication/cancel",
             post(room_replication::cancel_authenticated),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}",
+            get(room_ordering_receipt::get),
         )
         .route(
             "/v1/rooms/persistent/{key}/work",
@@ -3612,7 +3619,7 @@ fn room_routes() -> Router<AppState> {
         // and access-projection tail (S2-P1).
         .route(
             "/v1/rooms/persistent/{key}/events",
-            get(room_ordering_sse::events),
+            get(room_replica_conduit::events_dispatch),
         )
         .route(
             "/v1/rooms/persistent/{key}/read-cursor",
@@ -27568,7 +27575,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            163,
+            164,
             "route baseline changed; review the manifest"
         );
 
