@@ -36,6 +36,8 @@ use tracing::Instrument;
 
 mod config;
 pub use config::{DaemonConfig, McpSection, OffshoreSection};
+/// Bounded, attributed read-only projection of one completed turn's tool
+/// activity, for the daemon's post-turn advisor observer (OMP/AD01).
 pub mod advisor_activity;
 /// Filesystem-first agent definitions (folder = agent). Module-qualified to
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
@@ -1390,6 +1392,7 @@ impl AgentRuntime {
         let (turn, effective_state) = match self
             .dispatch_turn(req.clone(), control.clone(), &state, false)
             .await
+            .map(strip_activity)
         {
             Ok(ok) => {
                 self.provider_quarantine.clear(&attempted_provider);
@@ -1486,13 +1489,16 @@ impl AgentRuntime {
                 // The primary already persisted the accepted user row. Reuse
                 // it rather than appending the same prompt a second time.
                 let alt_provider = alt_state.provider_config.selection.provider.clone();
-                let ok = match self
+                // The primary never streamed, so it made no tool call whose
+                // activity a review would need; only the attempt that ran
+                // contributes to the advisor's view.
+                let (ok, activity) = match self
                     .dispatch_turn(req.clone(), control.clone(), &alt_state, true)
                     .await
                 {
-                    Ok(ok) => {
+                    Ok((ok, activity)) => {
                         self.provider_quarantine.clear(&alt_provider);
-                        ok
+                        (ok, activity)
                     }
                     Err(error) => {
                         self.note_auth_rejection(&error, &alt_provider);
@@ -1627,13 +1633,26 @@ impl AgentRuntime {
     /// the fallback provider without duplicating the fake-vs-real branching.
     /// Dispatch one provider attempt. The caller holds the session's turn lock
     /// across the complete primary/fallback transaction.
+    ///
+    /// The last element is the attempt's [`advisor_activity::AdvisorActivityView`]:
+    /// a bounded projection of the tool calls this attempt made, read from the
+    /// rows the attempt itself added to the transcript. It is the only thing the
+    /// daemon's advisor learns about tool activity from; the attempt re-opens no
+    /// permission decision and hands nothing onward but this read-only view.
     async fn dispatch_turn(
         &self,
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<(
+        SessionId,
+        String,
+        String,
+        TokenUsage,
+        &'static str,
+        advisor_activity::AdvisorActivityView,
+    )> {
         validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
         // Validate before any provider attempt, persistence, or subprocess launch.
         // A plain fixed error is deliberately ineligible for provider failover.

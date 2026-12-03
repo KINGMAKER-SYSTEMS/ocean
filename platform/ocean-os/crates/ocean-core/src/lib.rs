@@ -227,6 +227,12 @@ pub struct PromptResponse {
     /// summed across rounds. Zero when the provider reported none.
     #[serde(default)]
     pub usage: TokenUsage,
+    /// Bounded, secret-free rendering of the tool calls the primary agent made
+    /// this turn, for the daemon's post-turn advisor observer (OMP/AD01). Empty
+    /// when the turn ran no tools. Internal to the daemon: it is skipped on the
+    /// wire and older clients simply never see it.
+    #[serde(default, skip_serializing)]
+    pub tool_activity: String,
 }
 
 /// Response payload for `POST /v1/sessions/{id}/compact`.

@@ -10,7 +10,10 @@
 //! no-session, no-tools call ([`super::AgentRuntime::complete_once`]), so this
 //! view is the only way it learns what the primary agent did, and it can never
 //! act on what it sees. The primary turn's permission decisions are not
-//! re-opened and its decision token is not inherited.
+//! re-opened and its decision token is not inherited. [`AgentRuntime::run_prompt`]
+//! projects the rows the turn itself added (from its `turn_start` boundary, so
+//! no earlier turn leaks in) and the daemon renders them into the advisor's
+//! user prompt beside the operator prompt and final answer.
 //!
 //! Bounds are byte ceilings, not a token estimate: each argument and result
 //! body is cut to a fixed length with an explicit marker, and only the most
@@ -34,6 +37,9 @@ pub const ADVISOR_ACTIVITY_MAX_CALLS: usize = 48;
 pub const ADVISOR_ACTIVITY_MAX_VIEW_BYTES: usize = 24 * 1_024;
 const TRUNCATED_MARKER: &str = "…[truncated]";
 const OMITTED_MARKER: &str = "[image omitted]";
+/// Leading text of the synthetic error result the agent loop records for a
+/// call the permission gate refused (`ocean-runtime` `agent_loop`).
+const PERMISSION_DENIED_PREFIX: &str = "permission denied:";
 
 /// One primary-agent tool call and its outcome, as the advisor reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +157,9 @@ pub fn advisor_activity_view(messages: &[Message]) -> AdvisorActivityView {
         };
         let body = text_of(&result.content);
         call.is_error = result.is_error;
+        // The runtime writes a refused call's synthetic result with this fixed
+        // prefix (no tool ran), so the transcript alone identifies a denial.
+        call.permission_denied = result.is_error && body.starts_with(PERMISSION_DENIED_PREFIX);
         call.result = Some(cut(body, ADVISOR_ACTIVITY_MAX_RESULT_BYTES));
     }
     finalize(calls.into_iter().map(|(_, call)| call).collect())
@@ -409,6 +418,51 @@ mod tests {
         let view = advisor_activity_view(&messages);
         assert_eq!(view.calls[0].result.as_deref(), Some(OMITTED_MARKER));
         assert!(!view.render().contains("AAAA"), "image bytes never render");
+    }
+
+    #[test]
+    fn a_refused_call_is_marked_from_the_runtimes_synthetic_result() {
+        let messages = [
+            assistant(vec![call(
+                "a",
+                "bash",
+                serde_json::json!({"command": "rm -rf build"}),
+            )]),
+            result("a", "bash", "permission denied: not on the allowlist", true),
+            // An ordinary tool error is NOT a denial, even a loud one.
+            assistant(vec![call(
+                "b",
+                "bash",
+                serde_json::json!({"command": "ls"}),
+            )]),
+            result("b", "bash", "exit code 2", true),
+            // A non-error that merely mentions the phrase is not a denial.
+            assistant(vec![call("c", "read", Value::Null)]),
+            result("c", "read", "permission denied: docs/notes.md", false),
+        ];
+        let view = advisor_activity_view(&messages);
+        assert!(view.calls[0].permission_denied);
+        assert!(view.calls[0].is_error);
+        assert!(!view.calls[1].permission_denied);
+        assert!(view.calls[1].is_error);
+        assert!(!view.calls[2].permission_denied);
+        let rendered = view.render();
+        assert!(rendered.contains("permission denied; the call did not run"));
+        assert!(
+            !rendered.contains("not on the allowlist"),
+            "refusal detail is not re-sent"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_error_result_is_rendered_as_an_error() {
+        let messages = [
+            assistant(vec![call("a", "bash", Value::Null)]),
+            result("a", "bash", "No matching hashline tag found.", true),
+        ];
+        assert!(advisor_activity_view(&messages)
+            .render()
+            .contains("error: "));
     }
 
     #[test]
