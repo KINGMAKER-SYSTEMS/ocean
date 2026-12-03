@@ -182,8 +182,9 @@ impl ArtifactStore {
             let Ok(text) = String::from_utf8(bytes) else {
                 continue;
             };
-            self.seq += 1;
-            artifact.created_seq = self.seq;
+            // Keep the durable eviction key unchanged across recoveries.
+            // New writes must sort after every retained artifact on disk.
+            self.seq = self.seq.max(artifact.created_seq);
             let bytes = text.len();
             artifact.text = text;
             self.total_bytes += bytes;
@@ -931,6 +932,50 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn recovery_preserves_creation_order_after_eviction_and_repeated_restarts() {
+        let state = tempfile::tempdir().unwrap();
+        let session = "creation-order-fixture";
+        let mut ids = VecDeque::new();
+        {
+            let mut store = ArtifactStore::default().with_durable(state.path(), session);
+            for seq in 1..=2 * MAX_ENTRIES {
+                let id = store.put("bash", format!("output {seq}"));
+                ids.push_back((id, seq as u64));
+                if ids.len() > MAX_ENTRIES {
+                    ids.pop_front();
+                }
+            }
+        }
+
+        // Recreate every handle between writes, as on restart or idle cache eviction.
+        for seq in 2 * MAX_ENTRIES + 1..=3 * MAX_ENTRIES {
+            let mut store = ArtifactStore::default().with_durable(state.path(), session);
+            let recovered: Vec<_> = store
+                .list()
+                .iter()
+                .map(|artifact| (artifact.id.clone(), artifact.created_seq))
+                .collect();
+            assert_eq!(recovered, ids.iter().cloned().collect::<Vec<_>>());
+
+            let id = store.put("bash", format!("output {seq}"));
+            assert_eq!(store.get(&id).unwrap().created_seq, seq as u64);
+            ids.push_back((id, seq as u64));
+            let (oldest, _) = ids.pop_front().unwrap();
+            assert!(store.get(&oldest).is_none());
+            assert_eq!(
+                read_durable_artifact(state.path(), session, &oldest),
+                Err(DurableReadError::NotFound)
+            );
+        }
+        let store = ArtifactStore::default().with_durable(state.path(), session);
+        for (id, seq) in ids {
+            let artifact = store.get(&id).expect("newest outputs survive recovery");
+            assert_eq!(artifact.created_seq, seq);
+            assert_eq!(artifact.text, format!("output {seq}"));
         }
     }
 

@@ -155,7 +155,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
-- Issue #517 / PR #560: recovery restores decoded text and byte accounting;
+- Issue #517 / PR #560: recovery preserves durable creation counters and resumes
+  the store sequence from their maximum, keeping oldest-first eviction stable
+  across repeated restarts after retention pressure. Regression:
+  `artifacts::tests::recovery_preserves_creation_order_after_eviction_and_repeated_restarts`.
+  Recovery restores decoded text and byte accounting;
   expired bodies are reduced to at most 64 empty expiration markers per session
   (older markers become missing), without blocking retained entries. Encoded
   artifact pages, including legacy oversized line windows, fit below the 32-KiB
