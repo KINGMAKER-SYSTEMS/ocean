@@ -105,6 +105,7 @@ mod room_client_status;
 mod room_connection;
 mod room_delivery;
 mod room_ordering_open;
+mod room_trigger_delivery;
 mod room_profile;
 mod room_replication;
 mod room_store_owner;
@@ -117,6 +118,7 @@ pub use room_client_status::{ReplicaClientReceipt, ReplicaClientStatus};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_delivery::PendingReplicaDelivery;
 pub use room_ordering_open::OrderingRoomPage;
+pub use room_trigger_delivery::OrderingMessageTrigger;
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,
 };

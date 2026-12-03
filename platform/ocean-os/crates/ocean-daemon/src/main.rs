@@ -181,6 +181,8 @@ mod room_federation;
 mod room_maintenance;
 mod room_operator;
 mod room_ordering_receipt;
+#[cfg(test)]
+mod room_trigger_delivery;
 mod room_ordering_read;
 mod room_mutation_response;
 mod room_ordering_sse;

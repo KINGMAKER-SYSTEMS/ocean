@@ -281,6 +281,7 @@ impl SqliteRoomStore {
     pub(crate) fn migrate_room_replication(&self) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute_batch(ROOM_REPLICATION_DDL)?;
+        tx.execute_batch(room_trigger_delivery::DDL)?;
         // Every open/restart starts replicas held. Increment the generation
         // so an older concurrent sync can never clear the new hold.
         let exhausted: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_replication_import_holds h JOIN rooms r ON r.id=h.room_id WHERE r.closed_at IS NULL AND h.generation=9223372036854775807)", [], |r| r.get(0))?;
@@ -947,6 +948,7 @@ impl SqliteRoomStore {
             },
             now,
         )?;
+        room_trigger_delivery::enqueue_on(&tx, room, &message)?;
         tx.execute("INSERT INTO room_replication_submissions(room_id,event_id,source_node,author_id,body,seq) VALUES(?1,?2,?3,?4,?5,?6)",params![room.as_str(),event_id,source_node,member,body,i64::try_from(message.seq).map_err(|_| RoomStoreError::Encode("sequence overflow".into()))?])?;
         tx.execute("INSERT INTO room_replication_submission_types(room_id,event_id,kind) VALUES(?1,?2,'message')",params![room.as_str(),event_id])?;
         Self::touch_on(&tx, room, now)?;

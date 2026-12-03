@@ -3393,3 +3393,13 @@ area: [backend]: Revocation recovery
 
 Extended the unregistered reservation protocol to snapshot, SSE and authoritative receipt reads. The focused daemon delivery suite passed 2/2 using real downstream and ordering TLS sockets and separate stores, including stream disconnect and durable cleanup. This is a cooperative same-host fixture; production replica and delivery routes remain closed and no two-node acceptance is claimed. Updated the daemon devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:48] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Durable remote message trigger claims
+area: [backend]: Room execution intake
+
+Added an atomic trigger outbox with bounded append-time policy/roster snapshots and claim-once handling; exact retries do not duplicate entries and uncertain claims remain held after restart. Store tests passed 4/4 and test-only daemon consumer regression 1/1. The consumer is not hosted, direct message admission remains denied and real execution awaits credential isolation. Updated daemon/store devlogs; no child index changed.
+_________________________________________________________________________________
