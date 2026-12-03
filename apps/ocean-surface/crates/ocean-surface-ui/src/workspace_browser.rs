@@ -92,25 +92,9 @@ fn map_point_to_frame(
 /// shortcuts (Cmd/Ctrl+C, Tab when unfocused, …) come from forwarding keys the
 /// daemon rejects while `prevent_default`ing them anyway.
 ///
-/// `key` is the DOM `KeyboardEvent.key` string, `chords` says whether any of
-/// meta/ctrl/alt were held. Routing:
-///
-/// * `Release` — Escape drops the pane's focus back to the document (the
-///   app-level Escape rail runs; the key is not forwarded), regardless of
-///   modifiers. Escape's default is prevented so nothing else scrolls/fires
-///   mid-release.
-/// * `Type(text)` — one scalar char: `type{text}`. `chars().count() == 1`,
-///   never byte length, so `é`, `ñ`, CJK, and emoji scalars type correctly.
-///   Bare Shift produces `key == "Shift"`, a multi-char string, so it can
-///   never masquerade as printable text. With a modifier chord the printable
-///   `key` (e.g. `c` under Cmd) would type a stray character into the remote
-///   page, so chords never type.
-/// * `Named(key)` — a named key the daemon's frozen table accepts, forwarded
-///   as `key{key}`.
-/// * `Bypass` — everything else: bare modifiers (Shift/Ctrl/Alt/Meta), any
-///   meta/ctrl/alt chord, and named keys outside the daemon's table (F-keys,
-///   Home, Delete, …). The event is not forwarded and NOT default-prevented,
-///   so Tab/Shift+Tab move real focus and host shortcuts run.
+/// Escape releases focus. Resolved single-scalar text (including AltGraph and
+/// macOS Option) is inserted; Cmd/Ctrl shortcuts and non-text Alt combinations
+/// retain host behavior. Only unmodified daemon-supported named keys forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KeyForward {
     Release,
@@ -132,25 +116,39 @@ const DAEMON_NAMED_KEYS: [&str; 8] = [
     "ArrowRight",
 ];
 
-fn key_forward_decision(key: &str, chords: bool) -> KeyForward {
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyModifiers {
+    meta: bool,
+    ctrl: bool,
+    alt: bool,
+    alt_graph: bool,
+    mac: bool,
+}
+
+fn key_forward_decision(key: &str, modifiers: KeyModifiers) -> KeyForward {
     if key == "Escape" {
-        // Escape always releases focus — even chorded. It is the keyboard
-        // escape hatch; conditioning it on modifiers would half-trap.
         return KeyForward::Release;
     }
-    if chords {
-        // Cmd/Ctrl/Alt combos are host commands (Cmd+C, Cmd+W, …), not remote
-        // input. Plain-keypress shortcuts have no chord, so none are lost.
+    // AltGraph may also report Ctrl+Alt. Do not mistake that layout state for
+    // a shortcut, but never infer AltGraph from Ctrl+Alt alone.
+    // Firefox can report Option as AltGraph on macOS; Control remains a
+    // shortcut modifier there, including VoiceOver's Control+Option chords.
+    if modifiers.meta || (modifiers.ctrl && (modifiers.mac || !modifiers.alt_graph)) {
+        return KeyForward::Bypass;
+    }
+    let text_modifier = modifiers.alt_graph || (modifiers.mac && modifiers.alt);
+    if modifiers.alt && !text_modifier {
         return KeyForward::Bypass;
     }
     if key.chars().count() == 1 {
-        // Exactly one Unicode scalar: printable text. `len() == 1` would be a
-        // UTF-8 byte length and misroute `é` (2 bytes) to the named-key path.
         return KeyForward::Type(key.chars().next().expect("count() == 1"));
     }
+    // Named keys cannot carry modifier semantics through the daemon's key API.
+    // Dead/composing keys also stay local; they are not resolved scalar text.
+    if modifiers.alt || modifiers.alt_graph || modifiers.ctrl {
+        return KeyForward::Bypass;
+    }
     match DAEMON_NAMED_KEYS.iter().find(|k| **k == key) {
-        // Only forward named keys the daemon dispatches; anything else would
-        // be a failed request and an "input failed" flash per keystroke.
         Some(&named) => KeyForward::Named(named),
         None => KeyForward::Bypass,
     }
@@ -338,13 +336,23 @@ pub fn WorkspaceBrowser(daemon: Daemon) -> impl IntoView {
     };
 
     let on_key = {
+        let mac = web_sys::window()
+            .and_then(|window| window.navigator().platform().ok())
+            .is_some_and(|platform| platform.starts_with("Mac"));
         move |ev: web_sys::KeyboardEvent| {
             let key = ev.key();
             // Route first, prevent default only for what we forward or
             // consume — never for bypassed keys, so Tab still moves focus
             // (WCAG 2.1.2: no keyboard trap) and Cmd/Ctrl+C runs the host's
             // copy instead of typing `c` into the remote page.
-            match key_forward_decision(&key, ev.meta_key() || ev.ctrl_key() || ev.alt_key()) {
+            let modifiers = KeyModifiers {
+                meta: ev.meta_key(),
+                ctrl: ev.ctrl_key(),
+                alt: ev.alt_key(),
+                alt_graph: ev.get_modifier_state("AltGraph"),
+                mac,
+            };
+            match key_forward_decision(&key, modifiers) {
                 KeyForward::Release => {
                     // Escape releases the pane's focus; default-prevented so
                     // nothing further fires mid-release. The key itself is
@@ -538,20 +546,44 @@ mod tests {
 
     #[test]
     fn ascii_printables_type() {
-        assert_eq!(key_forward_decision("a", false), KeyForward::Type('a'));
-        assert_eq!(key_forward_decision("Z", false), KeyForward::Type('Z'));
-        assert_eq!(key_forward_decision(" ", false), KeyForward::Type(' '));
-        assert_eq!(key_forward_decision("1", false), KeyForward::Type('1'));
+        assert_eq!(
+            key_forward_decision("a", KeyModifiers::default()),
+            KeyForward::Type('a')
+        );
+        assert_eq!(
+            key_forward_decision("Z", KeyModifiers::default()),
+            KeyForward::Type('Z')
+        );
+        assert_eq!(
+            key_forward_decision(" ", KeyModifiers::default()),
+            KeyForward::Type(' ')
+        );
+        assert_eq!(
+            key_forward_decision("1", KeyModifiers::default()),
+            KeyForward::Type('1')
+        );
     }
 
     #[test]
     fn multibyte_scalars_type_not_named_key() {
         // `é` is 2 UTF-8 bytes: byte-length routing sent it as a named key
         // the daemon rejects. Char count says one printable scalar.
-        assert_eq!(key_forward_decision("é", false), KeyForward::Type('é'));
-        assert_eq!(key_forward_decision("ñ", false), KeyForward::Type('ñ'));
-        assert_eq!(key_forward_decision("日", false), KeyForward::Type('日'));
-        assert_eq!(key_forward_decision("😀", false), KeyForward::Type('😀'));
+        assert_eq!(
+            key_forward_decision("é", KeyModifiers::default()),
+            KeyForward::Type('é')
+        );
+        assert_eq!(
+            key_forward_decision("ñ", KeyModifiers::default()),
+            KeyForward::Type('ñ')
+        );
+        assert_eq!(
+            key_forward_decision("日", KeyModifiers::default()),
+            KeyForward::Type('日')
+        );
+        assert_eq!(
+            key_forward_decision("😀", KeyModifiers::default()),
+            KeyForward::Type('😀')
+        );
     }
 
     #[test]
@@ -559,7 +591,7 @@ mod tests {
         // A bare modifier's `key` is multi-char, but pin the routing anyway.
         for modifier in ["Shift", "Control", "Alt", "Meta"] {
             assert_eq!(
-                key_forward_decision(modifier, false),
+                key_forward_decision(modifier, KeyModifiers::default()),
                 KeyForward::Bypass,
                 "bare {modifier} must not be forwarded"
             );
@@ -567,16 +599,99 @@ mod tests {
     }
 
     #[test]
-    fn modifier_chords_bypass_instead_of_typing_the_plain_key() {
-        // Under Cmd/Ctrl/Alt the DOM `key` is still `c` for Cmd+C; forwarding
-        // it typed a stray `c` into the remote page.
-        for key in ["c", "v", "a", "w", "t", "1"] {
+    fn host_shortcuts_bypass_instead_of_typing() {
+        for modifiers in [
+            KeyModifiers {
+                meta: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                alt: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                ctrl: true,
+                alt: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                ctrl: true,
+                alt: true,
+                mac: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                ctrl: true,
+                alt: true,
+                mac: true,
+                alt_graph: true,
+                ..KeyModifiers::default()
+            },
+            KeyModifiers {
+                meta: true,
+                alt_graph: true,
+                ..KeyModifiers::default()
+            },
+        ] {
+            for key in ["c", "v", "a", "w", "t", "1", "@", "Tab"] {
+                assert_eq!(
+                    key_forward_decision(key, modifiers),
+                    KeyForward::Bypass,
+                    "host chord {key} with {modifiers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alt_graph_resolved_text_types_with_or_without_ctrl_alt_flags() {
+        for (ctrl, alt) in [(true, true), (false, true), (false, false)] {
+            let modifiers = KeyModifiers {
+                ctrl,
+                alt,
+                alt_graph: true,
+                ..KeyModifiers::default()
+            };
+            for ch in ['@', '€', 'ł'] {
+                assert_eq!(
+                    key_forward_decision(&ch.to_string(), modifiers),
+                    KeyForward::Type(ch)
+                );
+            }
+            for key in ["AltGraph", "Dead", "Tab", "ArrowLeft"] {
+                assert_eq!(key_forward_decision(key, modifiers), KeyForward::Bypass);
+            }
             assert_eq!(
-                key_forward_decision(key, true),
-                KeyForward::Bypass,
-                "chorded {key} must bypass"
+                key_forward_decision("Escape", modifiers),
+                KeyForward::Release
             );
         }
+    }
+
+    #[test]
+    fn mac_option_types_resolved_text_but_not_named_keys() {
+        let modifiers = KeyModifiers {
+            alt: true,
+            mac: true,
+            ..KeyModifiers::default()
+        };
+        for ch in ['@', 'å', 'œ', '∑'] {
+            assert_eq!(
+                key_forward_decision(&ch.to_string(), modifiers),
+                KeyForward::Type(ch)
+            );
+        }
+        for key in ["Alt", "Dead", "ArrowLeft", "Tab"] {
+            assert_eq!(key_forward_decision(key, modifiers), KeyForward::Bypass);
+        }
+        assert_eq!(
+            key_forward_decision("Escape", modifiers),
+            KeyForward::Release
+        );
     }
 
     #[test]
@@ -591,7 +706,7 @@ mod tests {
             "ArrowRight",
         ] {
             assert_eq!(
-                key_forward_decision(key, false),
+                key_forward_decision(key, KeyModifiers::default()),
                 KeyForward::Named(key),
                 "daemon dispatches {key}"
             );
@@ -614,7 +729,7 @@ mod tests {
             "ContextMenu",
         ] {
             assert_eq!(
-                key_forward_decision(key, false),
+                key_forward_decision(key, KeyModifiers::default()),
                 KeyForward::Bypass,
                 "daemon rejects {key}"
             );
@@ -623,9 +738,21 @@ mod tests {
 
     #[test]
     fn escape_releases_focus_rather_than_forwarding() {
-        assert_eq!(key_forward_decision("Escape", false), KeyForward::Release);
+        assert_eq!(
+            key_forward_decision("Escape", KeyModifiers::default()),
+            KeyForward::Release
+        );
         // Even chorded, Escape stays a release — never a forwarded key.
-        assert_eq!(key_forward_decision("Escape", true), KeyForward::Release);
+        assert_eq!(
+            key_forward_decision(
+                "Escape",
+                KeyModifiers {
+                    meta: true,
+                    ..KeyModifiers::default()
+                }
+            ),
+            KeyForward::Release
+        );
     }
 
     /// The overlay's `key` POST body is built from `DAEMON_NAMED_KEYS`, whose

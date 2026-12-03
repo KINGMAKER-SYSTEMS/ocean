@@ -118,6 +118,7 @@ html.is-resizing {
 }
 
 .workspace-tab__label {
+  align-self: stretch;
   appearance: none;
   background: transparent;
   border: none;
