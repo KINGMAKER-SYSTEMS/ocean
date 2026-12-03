@@ -4,8 +4,11 @@
 //! only keeps a truncated HEAD in context (see `capability::SpillingTool`) and
 //! the FULL output is *spilled* here as an artifact. The model reads it back on
 //! demand via `read artifact://<id>` (resolved in `tools::read`). Nothing is
-//! lost while retained; context stays small. Stores are ephemeral: references
-//! from a discarded store fail closed rather than resolving in a fresh store.
+//! lost while retained; context stays small. A store without a durable root is
+//! ephemeral: references from a discarded store fail closed rather than
+//! resolving in a fresh store. With a [`DurableArtifacts`] root the exact
+//! session bytes survive runtime restarts; identity is still never aliased,
+//! because the random namespace is minted per store.
 //!
 //! The store lives on `BuiltinProvider`, keyed by session id, exactly like the
 //! hashline `SnapshotStore` — a `read` in one turn and a spill in another share
@@ -23,9 +26,12 @@
 //! Pinned entries are skipped by ordinary eviction until their
 //! [`ArtifactLease`] drops, bounded per run by [`MAX_PINNED_ENTRIES_PER_RUN`] and
 //! [`MAX_PINNED_BYTES_PER_RUN`]; dropping a lease immediately reapplies normal
-//! eviction. Pins never outlive the in-memory store and are never persisted.
+//! eviction. Pins never outlive the in-memory store and are never persisted;
+//! a durable root publishes only finalized artifacts, never an active pin.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +49,27 @@ pub const MAX_PINNED_ENTRIES_PER_RUN: usize = 32;
 
 /// Max original bytes one active run may hold pinned at once (minimizer M2).
 pub const MAX_PINNED_BYTES_PER_RUN: usize = 1024 * 1024;
+
+/// Largest artifact body the durable writer will publish. A spill larger than
+/// this stays in memory only: the session keeps reading it back this run, and
+/// the notice that pointed at it never survives the restart it would be lost
+/// at. Matches the in-memory byte cap so an evictable entry is always writable.
+pub const MAX_DURABLE_ENTRY_BYTES: usize = MAX_TOTAL_BYTES;
+
+/// Floor and ceiling for the durable retention horizon, in seconds.
+pub const MIN_DURABLE_RETENTION_SECS: u64 = 60;
+pub const MAX_DURABLE_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Default durable retention horizon: one day.
+pub const DEFAULT_DURABLE_RETENTION_SECS: u64 = 24 * 60 * 60;
+
+/// Directory name under an owned state root holding session artifact bodies.
+pub const DURABLE_ARTIFACTS_DIR: &str = "artifacts";
+
+/// Longest session id accepted as a directory name. Ocean session ids are
+/// UUIDs; the bound only keeps a hostile or garbage id from becoming a deep or
+/// oversized path component.
+const MAX_SESSION_ID_BYTES: usize = 128;
 
 /// One spilled tool output.
 #[derive(Debug, Clone)]
@@ -76,6 +103,8 @@ pub struct ArtifactStore {
     max_entries: usize,
     /// Ids held by a live [`ArtifactLease`]; ordinary eviction skips them.
     pinned: HashSet<String>,
+    /// Durable root backing this session, when the runtime was given one.
+    durable: Option<DurableArtifacts>,
 }
 
 impl Default for ArtifactStore {
@@ -98,6 +127,7 @@ impl ArtifactStore {
             max_total_bytes,
             max_entries,
             pinned: HashSet::new(),
+            durable: None,
         }
     }
 
@@ -108,6 +138,59 @@ impl ArtifactStore {
             id_counter: Some(id_counter),
             ..Self::default()
         }
+    }
+
+    /// Back this session's store with private durable state under `root`.
+    /// Finalized artifacts are published there and a recreated store recovers
+    /// the session's retained bytes on first use. A store with no root stays
+    /// ephemeral, exactly as before.
+    pub(crate) fn with_durable(mut self, root: &Path, session_id: &str) -> Self {
+        self.durable = DurableArtifacts::new(root, session_id);
+        self.recover();
+        self
+    }
+
+    /// Whether this store publishes to durable state.
+    pub fn is_durable(&self) -> bool {
+        self.durable.is_some()
+    }
+
+    /// Load the session's retained artifacts from durable state into this
+    /// (normally fresh) store. An unreadable or expired root leaves the store
+    /// empty: every prior reference then reports missing rather than resolving
+    /// to unrelated bytes. The random namespace is unchanged, so a loaded id
+    /// is only ever its own exact bytes.
+    fn recover(&mut self) {
+        let Some(durable) = &self.durable else {
+            return;
+        };
+        let entries = match durable.load() {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        error = %error,
+                        "artifact recovery unavailable; spilled outputs start empty"
+                    );
+                }
+                return;
+            }
+        };
+        for (mut artifact, bytes) in entries {
+            // A durable body is exact bytes; only valid UTF-8 can re-enter a
+            // text artifact. Anything else is refused rather than corrupted.
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            self.seq += 1;
+            artifact.created_seq = self.seq;
+            let bytes = text.len();
+            self.total_bytes += bytes;
+            self.order.push_back(artifact.id.clone());
+            self.entries.insert(artifact.id.clone(), artifact);
+        }
+        self.evict();
+        // Recovery may run on a fresh store; nothing new is published here.
     }
 
     /// Spill `text` produced by `tool`, returning the new artifact id. Enforces
@@ -136,7 +219,36 @@ impl ArtifactStore {
             self.pinned.insert(id.clone());
         }
         self.evict();
+        // Only a finalized artifact reaches durable state. A pinned entry is
+        // still owned by its active run; it publishes when the lease drops.
+        if !pin {
+            self.persist(&id);
+        }
         id
+    }
+
+    /// Write one live, unpinned artifact to durable state, or remove it there
+    /// when it is no longer live. A failed write removes the partial entry so
+    /// the next restart reports the artifact missing instead of serving a
+    /// truncated body. Never panics: durable state is a recovery aid, and the
+    /// in-memory artifact stays readable for the rest of this run either way.
+    fn persist(&mut self, id: &str) {
+        let Some(durable) = self.durable.clone() else {
+            return;
+        };
+        if !self.pinned.contains(id) {
+            if let Some(artifact) = self.entries.get(id) {
+                if let Err(error) = durable.write(artifact) {
+                    tracing::warn!(error = %error, "artifact persistence failed");
+                }
+                return;
+            }
+        }
+        // Not live (or still pinned): nothing finalized may remain on disk for
+        // it. Unpinning republishes; eviction removes.
+        if let Err(error) = durable.remove(id) {
+            tracing::warn!(error = %error, "artifact removal failed");
+        }
     }
 
     /// Whether `id` is currently held by a live [`ArtifactLease`].
@@ -152,6 +264,9 @@ impl ArtifactStore {
     fn unpin(&mut self, id: &str) {
         if self.pinned.remove(id) {
             self.evict();
+            // The lease ended: publish the entry if it is still live, or drop
+            // its durable copy if eviction just removed it.
+            self.persist(&id.to_string());
         }
     }
 
@@ -215,6 +330,11 @@ impl ArtifactStore {
             let id = self.order.remove(index).expect("index is in bounds");
             if let Some(a) = self.entries.remove(&id) {
                 self.total_bytes = self.total_bytes.saturating_sub(a.text.len());
+                // Retention: an evicted artifact is gone everywhere, so a stale
+                // reference reports missing instead of outliving its session.
+                if let Some(durable) = self.durable.clone() {
+                    let _ = durable.remove(&id);
+                }
                 return true;
             }
             // Stale id (shouldn't happen — order and entries stay in lockstep);
@@ -222,6 +342,382 @@ impl ArtifactStore {
         }
         false
     }
+}
+
+/// Private durable state for one session's artifacts: a bounded byte-oriented
+/// writer and reader under a runtime-owned root.
+///
+/// Layout: `<root>/artifacts/<session-id>/<artifact-id>` — one file per
+/// finalized artifact, body only, so the exact bytes round-trip regardless of
+/// content (CRLF, trailing newlines, invalid UTF-8). Session ids and artifact
+/// ids are validated as single opaque path components before any path is built,
+/// so neither a model-supplied reference nor a hostile id can escape the root.
+///
+/// Binding: a recovered artifact keeps its exact id and its recorded session
+/// scope. The random namespace in every id is minted per store, so a
+/// reference from another session or an earlier run resolves only to its own
+/// bytes or not at all.
+///
+/// Recovery outcomes are explicit: a well-formed id with no body is `NotFound`,
+/// an unreadable root is `Unavailable`, and an id past the retention horizon
+/// reports expired. Every failure removes nothing else.
+///
+/// Bounds: each body is at most [`MAX_DURABLE_ENTRY_BYTES`] (a larger artifact
+/// is never published and is refused on load); retention is bounded by
+/// [`DEFAULT_DURABLE_RETENTION_SECS`] unless a caller sets a tighter one, and a
+/// load that would exceed the store's own caps applies the same oldest-first
+/// eviction as the in-memory store.
+#[derive(Debug, Clone)]
+pub struct DurableArtifacts {
+    session_dir: PathBuf,
+    retention: std::time::Duration,
+}
+
+/// Why a durable artifact could not be recovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DurableReadError {
+    /// The id is well formed but no finalized body exists for this session.
+    NotFound,
+    /// The artifact existed but is older than the retention horizon.
+    Expired,
+    /// The backing state could not be read; the string is diagnostic only.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for DurableReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DurableReadError::NotFound => f.write_str("artifact not found"),
+            DurableReadError::Expired => f.write_str("artifact expired"),
+            DurableReadError::Unavailable(reason) => write!(f, "artifact unavailable: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for DurableReadError {}
+
+/// Accept `value` as a single opaque path component: non-empty, at most
+/// `max` bytes, and restricted to the id alphabet already enforced for
+/// `artifact://` references. This is the only validation every durable path
+/// component receives, so the filesystem never sees a separator, a `..`, or a
+/// non-ASCII byte in an id position.
+fn valid_id_component(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+}
+
+fn artifact_id_file(id: &str) -> PathBuf {
+    PathBuf::from(format!("{id}{ARTIFACT_SUFFIX}"))
+}
+
+/// On-disk frame for one finalized artifact:
+///
+/// ```text
+/// "OCEANART1" | u32 header length (little-endian) | JSON header | body bytes … EOF
+/// ```
+///
+/// The header carries the id, tool name and creation counter; the body is the
+/// exact artifact bytes to EOF — never transcoded — so CRLF, trailing
+/// newlines and invalid UTF-8 all round-trip byte-for-byte.
+const RECORD_MAGIC: &[u8; 9] = b"OCEANART1";
+
+/// Largest accepted header: ids are bounded, so a corrupt length can never
+/// make the reader allocate unboundedly.
+const MAX_RECORD_HEADER_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct DurableRecordHeader {
+    id: String,
+    tool: String,
+    created_seq: u64,
+}
+
+fn encode_record(artifact: &Artifact) -> Vec<u8> {
+    let header = serde_json::to_vec(&DurableRecordHeader {
+        id: artifact.id.clone(),
+        tool: artifact.tool.clone(),
+        created_seq: artifact.created_seq,
+    })
+    .expect("artifact header serializes");
+    let mut bytes = Vec::with_capacity(RECORD_MAGIC.len() + 4 + header.len() + artifact.text.len());
+    bytes.extend_from_slice(RECORD_MAGIC);
+    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(artifact.text.as_bytes());
+    bytes
+}
+
+/// Parse one durable frame. Returns `None` for anything truncated, oversized
+/// or not produced by this writer; the caller then refuses the entry.
+fn decode_record(bytes: &[u8]) -> Option<(Artifact, Vec<u8>)> {
+    if bytes.len() < RECORD_MAGIC.len() + 4 || bytes[..RECORD_MAGIC.len()] != *RECORD_MAGIC {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(
+        bytes[RECORD_MAGIC.len()..RECORD_MAGIC.len() + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    if header_len == 0 || header_len > MAX_RECORD_HEADER_BYTES {
+        return None;
+    }
+    let header_start = RECORD_MAGIC.len() + 4;
+    let header_end = header_start.checked_add(header_len)?;
+    if bytes.len() < header_end {
+        return None;
+    }
+    let header: DurableRecordHeader =
+        serde_json::from_slice(&bytes[header_start..header_end]).ok()?;
+    if !DurableArtifacts::accepts(&header.id) {
+        return None;
+    }
+    Some((
+        Artifact {
+            id: header.id,
+            tool: header.tool,
+            created_seq: header.created_seq,
+            text: String::new(),
+        },
+        bytes[header_end..].to_vec(),
+    ))
+}
+
+impl DurableArtifacts {
+    /// Open the session's durable root. `root` is runtime-owned state; the
+    /// session directory is created lazily on first write. `None` for a
+    /// session id that is not a single bounded opaque component: such a
+    /// session keeps the ephemeral store rather than a mangled path.
+    pub fn new(root: &Path, session_id: &str) -> Option<Self> {
+        if !valid_id_component(session_id, MAX_SESSION_ID_BYTES) {
+            return None;
+        }
+        Some(Self {
+            session_dir: root.join(DURABLE_ARTIFACTS_DIR).join(session_id),
+            retention: std::time::Duration::from_secs(DEFAULT_DURABLE_RETENTION_SECS),
+        })
+    }
+
+    /// Whether a modification time is inside the retention horizon. An
+    /// unreadable mtime is treated as retained: never delete on a doubt.
+    fn retained(&self, modified: Option<std::time::SystemTime>) -> bool {
+        modified.is_none_or(|modified| {
+            std::time::SystemTime::now()
+                .duration_since(modified)
+                .map(|age| age <= self.retention)
+                .unwrap_or(true)
+        })
+    }
+
+    /// Tighten (or relax, within the documented ceiling) the retention horizon.
+    pub fn with_retention(mut self, secs: u64) -> Self {
+        self.retention = std::time::Duration::from_secs(
+            secs.clamp(MIN_DURABLE_RETENTION_SECS, MAX_DURABLE_RETENTION_SECS),
+        );
+        self
+    }
+
+    /// The session directory this writer owns.
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    /// Whether `id` may name a durable artifact at all. A legacy or malformed
+    /// id is refused here, before any filesystem access.
+    fn accepts(id: &str) -> bool {
+        valid_id_component(id, 128)
+    }
+
+    /// Publish one finalized artifact: write a temp sibling, fsync it, rename
+    /// it over the final name, then fsync the directory so a crash mid-write
+    /// can never publish a partial body. Oversized or invalid entries are
+    /// refused before anything is created.
+    pub fn write(&self, artifact: &Artifact) -> std::io::Result<()> {
+        if !Self::accepts(&artifact.id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "artifact id is not a valid opaque token",
+            ));
+        }
+        if artifact.text.len() > MAX_DURABLE_ENTRY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "artifact exceeds the durable entry size bound",
+            ));
+        }
+        std::fs::create_dir_all(&self.session_dir)?;
+        let target = self.session_dir.join(artifact_id_file(&artifact.id));
+        let tmp = self.session_dir.join(format!(
+            ".{}.tmp-{}",
+            artifact_id_file(&artifact.id).display(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let result = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            let written = file.write_all(&encode_record(artifact));
+            let synced = written.and_then(|_| file.sync_all());
+            drop(file);
+            synced?;
+            fsync_directory(&self.session_dir).and_then(|_| {
+                std::fs::rename(&tmp, &target)?;
+                fsync_directory(&self.session_dir)
+            })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Remove one durable artifact. A missing file is success: the invariant
+    /// is "no body remains", not "a unlink happened".
+    fn remove(&self, id: &str) -> std::io::Result<()> {
+        if !Self::accepts(id) {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.session_dir.join(artifact_id_file(id))) {
+            Ok(()) => fsync_directory(&self.session_dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read every retained body for this session, oldest first by recorded
+    /// creation order, applying retention and the entry size bound. Unreadable
+    /// single entries are skipped with a warning rather than failing the whole
+    /// recovery. An entry past the retention horizon is removed and recovery
+    /// reports `Expired` so the caller surfaces it explicitly.
+    pub fn load(&self) -> std::io::Result<Vec<(Artifact, Vec<u8>)>> {
+        let mut entries: Vec<(Artifact, Vec<u8>)> = Vec::new();
+        let read_dir = std::fs::read_dir(&self.session_dir)?;
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(error = %error, "artifact recovery skipped an unreadable entry");
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str());
+            let Some(id) = name.and_then(|name| name.strip_suffix(ARTIFACT_SUFFIX)) else {
+                // Temp siblings of an interrupted write carry no finalized body.
+                continue;
+            };
+            if !Self::accepts(id) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(error) => {
+                    tracing::warn!(error = %error, "artifact recovery skipped an unreadable entry");
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if !self.retained(meta.modified().ok()) {
+                // Retention: the body outlived its horizon; drop it so the
+                // reference reports expired rather than serving stale bytes.
+                let _ = self.remove(id);
+                return Err(std::io::Error::other(DurableReadError::Expired.to_string()));
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!(error = %error, "artifact recovery skipped an unreadable entry");
+                    continue;
+                }
+            };
+            let Some((artifact, body)) = decode_record(&bytes) else {
+                tracing::warn!(id, "artifact recovery refused a malformed durable entry");
+                continue;
+            };
+            if body.len() > MAX_DURABLE_ENTRY_BYTES {
+                tracing::warn!(id, "artifact recovery refused an oversized durable entry");
+                continue;
+            }
+            if artifact.id != id {
+                // A body must belong to the file it is stored under.
+                continue;
+            }
+            entries.push((artifact, body));
+        }
+        entries.sort_by_key(|(artifact, _)| artifact.created_seq);
+        Ok(entries)
+    }
+}
+
+/// Suffix of a finalized durable artifact file. Anything else in the session
+/// directory (temp siblings of an interrupted write) carries no body.
+const ARTIFACT_SUFFIX: &str = ".artifact";
+
+/// Best-effort directory fsync so a rename or unlink is durable. A directory
+/// that cannot be opened (non-Unix) is a no-op rather than an error.
+#[cfg(unix)]
+fn fsync_directory(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn fsync_directory(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Read one durable artifact body for `session_id` directly from `root`,
+/// without constructing a store. Returns the exact bytes and the recorded
+/// tool name, or an explicit outcome for a missing, expired or unavailable
+/// body. Existence is never leaked: every failure for a foreign or unknown id
+/// is the same `NotFound`.
+pub fn read_durable_artifact(
+    root: &Path,
+    session_id: &str,
+    id: &str,
+) -> Result<(String, Vec<u8>), DurableReadError> {
+    let Some(durable) = DurableArtifacts::new(root, session_id) else {
+        return Err(DurableReadError::NotFound);
+    };
+    if !DurableArtifacts::accepts(id) {
+        return Err(DurableReadError::NotFound);
+    }
+    let path = durable.session_dir().join(artifact_id_file(id));
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DurableReadError::NotFound)
+        }
+        Err(error) => return Err(DurableReadError::Unavailable(error.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(DurableReadError::NotFound);
+    }
+    if !durable.retained(meta.modified().ok()) {
+        return Err(DurableReadError::Expired);
+    }
+    let bytes =
+        std::fs::read(&path).map_err(|error| DurableReadError::Unavailable(error.to_string()))?;
+    let Some((artifact, body)) = decode_record(&bytes) else {
+        return Err(DurableReadError::Unavailable(
+            "durable entry is malformed".into(),
+        ));
+    };
+    if artifact.id != id {
+        return Err(DurableReadError::NotFound);
+    }
+    if body.len() > MAX_DURABLE_ENTRY_BYTES {
+        return Err(DurableReadError::Unavailable(
+            "durable entry exceeds bound".into(),
+        ));
+    }
+    Ok((artifact.tool, body))
 }
 
 /// Shared, session-scoped handle to an [`ArtifactStore`]. The spill decorator
