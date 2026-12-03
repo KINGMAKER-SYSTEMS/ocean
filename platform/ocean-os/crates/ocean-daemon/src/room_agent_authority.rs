@@ -905,12 +905,14 @@ fn target_proof(
     room: &RoomKey,
     package_id: &str,
 ) -> Result<Option<TargetProof>, RoomStoreError> {
-    let record = store
-        .get(room)?
-        .ok_or_else(|| RoomStoreError::UnknownRoom(room.clone()))?;
+    // Roster only, never `get`: the Local branch below reads the participant
+    // list and nothing else from the record, and this proof runs on every
+    // binding write. `room_participants` answers UnknownRoom for a closed or
+    // absent room exactly as `get` did, so every caller's 404 is unchanged.
+    let roster = store.room_participants(room)?;
     let access = store.room_access(room)?;
     if access.state == RoomAccessState::Local {
-        let target = record.room.participants.iter().find(|participant| {
+        let target = roster.iter().find(|participant| {
             participant.id == package_id && participant.kind == RoomParticipantKind::Agent
         });
         let Some(target) = target else {
@@ -1324,7 +1326,7 @@ pub(super) async fn room_agent_bindings(
 ) -> (StatusCode, Json<Value>) {
     let room = RoomKey::new(key.trim());
     match with_rooms(&state, |store| {
-        if store.get(&room)?.is_none() {
+        if !store.is_open(&room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
         let owner = room_owner_proof(store, &room)?;
@@ -1361,7 +1363,7 @@ pub(super) async fn room_agent_binding(
 ) -> (StatusCode, Json<Value>) {
     let room = RoomKey::new(key.trim());
     match with_rooms(&state, |store| {
-        if store.get(&room)?.is_none() {
+        if !store.is_open(&room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
         let binding = store.room_agent_binding(&room, agent_member_id.trim())?;

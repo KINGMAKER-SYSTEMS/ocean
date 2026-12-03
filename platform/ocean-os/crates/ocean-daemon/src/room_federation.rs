@@ -1014,7 +1014,7 @@ impl FederationSupervisor {
             .control
             .mutate(|| {
                 with_rooms_handle(&self.inner.rooms, |store| {
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     let credential = store.room_credential(key)?.ok_or_else(|| {
@@ -1102,7 +1102,7 @@ impl FederationSupervisor {
                             agent: agent_member_id.into(),
                         });
                     }
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     let credential = store.room_credential(key)?.ok_or_else(|| {
@@ -1183,22 +1183,23 @@ impl FederationSupervisor {
         recipient_name: Option<String>,
         ttl_minutes: u32,
     ) -> Result<InviteResponse, IntentError> {
-        let open = with_rooms_handle(&self.inner.rooms, |store| {
-            store.get(key).map(|record| record.is_some())
-        })
-        .map_err(|_| IntentError::Store)?;
+        let open = with_rooms_handle(&self.inner.rooms, |store| store.is_open(key))
+            .map_err(|_| IntentError::Store)?;
         if !open {
             return Err(IntentError::NotFound);
         }
         let slot = self.slot_for(key).await;
         let _credential_guard = slot.credential_lock.lock().await;
-        let (room, access, existing) = with_rooms_handle(&self.inner.rooms, |store| {
+        let (room_name, access, existing) = with_rooms_handle(&self.inner.rooms, |store| {
+            // `inspect_room_identity`, never `get`: only the room's name is
+            // needed to title the register request, and `get` would decode the
+            // oldest MAX_TRANSCRIPT_LIMIT transcript rows to carry it.
             let room = store
-                .get(key)?
+                .inspect_room_identity(key)?
                 .ok_or_else(|| ocean_store::RoomStoreError::UnknownRoom(key.clone()))?;
             let access = store.room_access(key)?;
             let credential = store.room_credential(key)?;
-            Ok::<_, ocean_store::RoomStoreError>((room.room, access, credential))
+            Ok::<_, ocean_store::RoomStoreError>((room.name, access, credential))
         })
         .map_err(|error| match error {
             ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
@@ -1234,7 +1235,7 @@ impl FederationSupervisor {
                         .post(url)
                         .timeout(REQUEST_TIMEOUT)
                         .bearer_auth(&owner_token)
-                        .json(&serde_json::json!({"title": room.name})),
+                        .json(&serde_json::json!({"title": room_name})),
                 )
                 .await?;
             match response.status() {
@@ -1262,7 +1263,7 @@ impl FederationSupervisor {
                 local_human_member_id: envelope.owner.member_id,
             };
             with_rooms_handle(&self.inner.rooms, |store| {
-                if store.get(key)?.is_none() {
+                if !store.is_open(key)? {
                     return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                 }
                 match store.room_credential(key)? {
@@ -1471,14 +1472,20 @@ impl FederationSupervisor {
         let slot = self.slot_for(&key).await;
         let _guard = slot.credential_lock.lock().await;
         with_rooms_handle(&self.inner.rooms, |store| {
-            match (store.get(&key)?, store.get_including_closed(&key)?) {
-                (None, Some(_)) => {
+            // Two existence probes, not two record loads: neither arm reads a
+            // roster or a transcript, and `get` would have decoded the oldest
+            // MAX_TRANSCRIPT_LIMIT rows into each answer.
+            match (
+                store.is_open(&key)?,
+                store.room_exists_including_closed(&key)?,
+            ) {
+                (false, true) => {
                     return Err(ocean_store::RoomStoreError::AlreadyExists(key.clone()))
                 }
-                (None, None) => {
+                (false, false) => {
                     store.create(key.clone(), key.as_str(), None, chrono::Utc::now())?;
                 }
-                (Some(_), _) => {}
+                (true, _) => {}
             }
             if store.room_access(&key)?.state == RoomAccessState::Revoked {
                 return Err(ocean_store::RoomStoreError::FederationCorruption(
@@ -1561,7 +1568,7 @@ impl FederationSupervisor {
             guard = slot.read_cursor_lock.lock() => guard,
         };
         let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if store.get(key)?.is_none() {
+            if !store.is_open(key)? {
                 return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
             }
             Ok::<_, ocean_store::RoomStoreError>((
@@ -1706,7 +1713,7 @@ impl FederationSupervisor {
             guard = slot.read_cursor_lock.lock() => guard,
         };
         let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if store.get(key)?.is_none() {
+            if !store.is_open(key)? {
                 return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
             }
             Ok::<_, ocean_store::RoomStoreError>((
@@ -1834,7 +1841,7 @@ impl FederationSupervisor {
     ) -> Result<RoomAccessProjection, IntentError> {
         let slot = self.slot_for(key).await;
         let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if store.get(key)?.is_none() {
+            if !store.is_open(key)? {
                 return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
             }
             Ok::<_, ocean_store::RoomStoreError>((
@@ -1920,7 +1927,7 @@ impl FederationSupervisor {
                     return Err(GuardedMutationError::Generation);
                 }
                 let result = with_rooms_handle(&self.inner.rooms, |store| {
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     for (member, agent) in envelope.members.iter().zip(&agents) {
@@ -1961,7 +1968,7 @@ impl FederationSupervisor {
                     return Err(GuardedMutationError::Generation);
                 }
                 let result = with_rooms_handle(&self.inner.rooms, |store| {
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     store.update_room_access_safe(key, None, Some(&members), None)
