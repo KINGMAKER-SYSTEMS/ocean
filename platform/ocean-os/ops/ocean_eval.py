@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Run pinned coding evaluations through a disposable Ocean daemon."""
+
+import argparse
+import contextlib
+from decimal import Decimal, InvalidOperation
+import fcntl
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+
+FIXTURES = Path(__file__).resolve().with_name("eval-fixtures")
+MODELS = {
+    "scripted": ("openai-compatible/qa01-scripted",),
+    "fake": ("fake-ok",),
+}
+PROFILES = ("cli", "tui", "acp-zed", "surface-web")
+ARTIFACTS = ("patch.diff", "trace.jsonl", "test.log", "daemon.log")
+
+
+class EvalError(RuntimeError):
+    pass
+
+
+class DeadlineExceeded(EvalError):
+    pass
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_json(path, data):
+    """Publish a checkpoint before any subsequent side effect."""
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as output:
+        json.dump(data, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    temporary.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def clean_env(home):
+    return {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "TMPDIR": str(home),
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_TERMINAL_PROMPT": "0",
+        "NO_PROXY": "127.0.0.1,localhost",
+    }
+
+
+def git(cwd, *args, **options):
+    return subprocess.run(
+        ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", cwd, *args],
+        env=clean_env(cwd),
+        check=True,
+        timeout=60,
+        **options,
+    )
+
+
+def validate_suite(suite):
+    if not re.fullmatch(r"[0-9a-f]{40}", suite["revision"]):
+        raise EvalError("suite requires a full SHA-1 commit")
+    if not suite["cases"]:
+        raise EvalError("suite must contain at least one case")
+    seen = set()
+    for case in suite["cases"]:
+        name = case["id"]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name) or name in seen:
+            raise EvalError(f"invalid or duplicate case ID: {name!r}")
+        seen.add(name)
+        if not case["prompt"].strip():
+            raise EvalError(f"{name}: a prompt is required")
+        command = case["test"]
+        if not isinstance(command, list) or not command or not all(
+            isinstance(arg, str) and "\x00" not in arg for arg in command
+        ):
+            raise EvalError(f"{name}: test must be a nonempty argv array")
+        write = case.get("write")
+        if write is not None:
+            if set(write) != {"path", "content"} or not isinstance(write["content"], str):
+                raise EvalError(f"{name}: write requires path and content")
+            parts = write["path"].split("/")
+            if any(part.lower() in {"", ".", "..", ".git"} for part in parts):
+                raise EvalError(f"{name}: write path must be relative to the fixture")
+
+
+def validate_candidate(suite, endpoint, model, profile, timeout, cost):
+    if model not in MODELS.get(endpoint, ()):
+        raise EvalError(f"{model!r} is unavailable on the selected offline endpoint")
+    if endpoint == "scripted" and any(not case.get("write") for case in suite["cases"]):
+        raise EvalError("scripted endpoint requires a write in every case")
+    if profile not in PROFILES or type(timeout) is not int or not 1 <= timeout <= 3600:
+        raise EvalError("invalid candidate profile or timeout")
+    if cost != 0:
+        raise EvalError("offline evaluations require a zero USD budget")
+
+
+def snapshot_repo(run, source, revision):
+    repo = run / "repo.git"
+    repo.mkdir()
+    git(repo, "init", "--quiet", "--bare", "--object-format=sha1", "--template=")
+    if source:
+        git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", source, revision)
+    else:
+        with (FIXTURES / "smoke.fast-import").open("rb") as seed:
+            git(repo, "fast-import", "--quiet", stdin=seed)
+    resolved = git(repo, "rev-parse", "--verify", f"{revision}^{{commit}}",
+                   capture_output=True).stdout.decode().strip()
+    if resolved != revision:
+        raise EvalError("fixture pin must identify a commit")
+    git(repo, "update-ref", "refs/heads/eval-base", revision)
+
+
+def binary_digest(binary):
+    with binary.open("rb") as contents:
+        return hashlib.file_digest(contents, "sha256").hexdigest()
+
+
+def initialize(args, run):
+    suite = read_json(args.suite or FIXTURES / "smoke.json")
+    validate_suite(suite)
+    model = args.model or MODELS[args.endpoint][0]
+    validate_candidate(suite, args.endpoint, model, args.profile, args.timeout, args.max_cost_usd)
+    binary = args.daemon.resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise EvalError("daemon must be an executable file")
+    # Run roots must be neutral. Git also sees bare repos via --git-dir.
+    probe = subprocess.run(
+        ["git", "-C", run.parent, "rev-parse", "--git-dir"],
+        env=clean_env(run.parent), capture_output=True, timeout=10,
+    )
+    if probe.returncode == 0:
+        raise EvalError("place the run directory outside Git repositories")
+    source = args.repo.resolve(strict=True) if args.repo else None
+    if (args.suite is None) != (source is None):
+        raise EvalError("supply --suite and --repo together")
+    run.mkdir(mode=0o700)
+    snapshot_repo(run, source, suite["revision"])
+    (run / ".lock").touch(mode=0o600, exist_ok=False)
+    save_json(run / "run.json", {
+        "schema": 1, "suite": suite, "daemon": str(binary),
+        "daemon_sha256": binary_digest(binary), "endpoint": args.endpoint,
+        "model": model, "profile": args.profile, "timeout_seconds": args.timeout,
+        "max_cost_usd": 0,
+    })
+
+
+def scripted_reply(model, messages, write):
+    if messages and messages[-1]["role"] == "tool":
+        delta = {"content": "Done."}
+        reason = "stop"
+    else:
+        delta = {"tool_calls": [{
+            "index": 0, "id": "call_qa01_write", "type": "function",
+            "function": {"name": "write", "arguments": json.dumps(write)},
+        }]}
+        reason = "tool_calls"
+    chunk = {"model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+    return f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+
+
+@contextlib.contextmanager
+def provider_endpoint(config, case):
+    if config["endpoint"] == "fake":
+        yield {}
+        return
+
+    model = config["model"].split("/", 1)[1]
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                if self.path != "/v1/chat/completions" or not 0 < length <= 1_048_576:
+                    raise ValueError("unsupported request")
+                request = json.loads(self.rfile.read(length))
+                if request["model"] != model or request["stream"] is not True:
+                    raise ValueError("unsupported model or response mode")
+                body = scripted_reply(model, request["messages"], case["write"])
+            except (ValueError, KeyError, TypeError):
+                self.send_error(400)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield {
+                "OCEAN_OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                "OCEAN_OPENAI_API_KEY": "offline-fixture",
+            }
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def guard(argv):
+    """Reap the owned process group when the runner closes its lifetime pipe."""
+    try:
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as error:
+        print(error, file=sys.stderr)
+        return 127 if isinstance(error, FileNotFoundError) else 126
+    with child:
+        try:
+            while child.poll() is None:
+                if select.select([sys.stdin], [], [], 0.1)[0]:
+                    break
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+        status = child.wait()
+        return status if status >= 0 else 128 - status
+
+
+@contextlib.contextmanager
+def guarded_process(argv, cwd, env, log, lock):
+    with subprocess.Popen(
+        [sys.executable, "-IB", __file__, "_guard", *argv],
+        cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log,
+        start_new_session=True, pass_fds=(lock.fileno(),),
+    ) as child:
+        try:
+            yield child
+        finally:
+            child.stdin.close()
+            child.wait()
+
+
+@contextlib.contextmanager
+def deadline(seconds):
+    def expire(_signum, _frame):
+        raise DeadlineExceeded(f"case exceeded {seconds} seconds")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@contextlib.contextmanager
+def daemon_connection(port, member, timeout=2):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        identity = request(connection, "GET", "/v1/identity")
+        if identity.get("member_id") != member:
+            raise EvalError("loopback listener is not the disposable candidate daemon")
+        if connection.sock is None:
+            raise EvalError("candidate closed the verified connection")
+        yield connection
+    finally:
+        connection.close()
+
+
+def request(connection, method, path, data=None):
+    body = None if data is None else json.dumps(data)
+    connection.request(method, path, body, {"Content-Type": "application/json"})
+    with connection.getresponse() as response:
+        payload = json.load(response)
+        if not 200 <= response.status < 300 or payload.get("ok") is False:
+            raise EvalError(f"daemon rejected {method} {path}: {payload}")
+        return payload
+
+
+def mutate(port, member, path, data):
+    with daemon_connection(port, member) as connection:
+        return request(connection, "POST", path, data)
+
+
+def wait_for_daemon(child, port, member):
+    while child.poll() is None:
+        try:
+            with daemon_connection(port, member) as connection:
+                health = request(connection, "GET", "/health")
+            if health.get("service") != "ocean-daemon":
+                raise EvalError("candidate did not identify as ocean-daemon")
+            return health.get("rev")
+        except ConnectionRefusedError:
+            time.sleep(0.05)
+    raise EvalError("candidate daemon exited during startup; see daemon.log")
+
+
+def approve_fixture_write(port, member, session, turn, write, token):
+    while True:
+        with daemon_connection(port, member) as connection:
+            pending = request(connection, "GET", "/v1/permissions")["permissions"]
+            for permission in pending:
+                if permission.get("session_id") != session or permission["request_id"] != turn:
+                    continue
+                if permission["tool"] != "write" or permission["args"] != write:
+                    raise EvalError("candidate requested an unexpected permission")
+                pid = permission["permission_id"]
+                mutate(port, member, f"/v1/permissions/{pid}/decision", {
+                    "permission_id": pid, "decision": "allow", "decision_token": token,
+                })
+                return True
+        with daemon_connection(port, member) as connection:
+            requests = request(connection, "GET", "/v1/requests")["requests"]
+        if any(r["request_id"] == turn and r["state"] in {"completed", "errored", "cancelled"}
+               for r in requests):
+            return False
+        time.sleep(0.05)
+
+
+def read_trace(response, trace, session, turn):
+    # Ocean emits single-line JSON SSE data. Read through the scoped terminator.
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        event = json.loads(line[5:])
+        if event.get("session_id") != session or event.get("turn_id") != turn:
+            continue
+        trace.write(json.dumps(event) + "\n")
+        trace.flush()
+        if event["type"] == "turn_finished":
+            return event
+    raise EvalError("agent event stream ended without a terminal event")
+
+
+def collect_trace(port, member, folder, session, turn):
+    with (
+        daemon_connection(port, member, timeout=None) as connection,
+        (folder / "trace.jsonl").open("w") as trace,
+    ):
+        connection.request("GET", f"/v1/agent/events?session_id={session}&replay=1")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise EvalError(f"agent event stream returned {response.status}")
+            return read_trace(response, trace, session, turn)
+
+
+def validate_write(worktree, write):
+    target = worktree / write["path"]
+    if target.resolve() != target or (target.exists() and not target.is_file()):
+        raise EvalError("scripted write target must be a regular file within the fixture")
+
+
+def execute_turn(config, case, worktree, folder, lock):
+    member = "qa01-" + secrets.token_hex(16)
+    home = folder / "home"
+    home.mkdir(mode=0o700)
+    profile = home / "ocean"
+    profile.mkdir(mode=0o700)
+    env = clean_env(home)
+    env.update(
+        OCEAN_UNSUPERVISED="1", OCEAN_YOLO="0", OCEAN_MODEL=config["model"],
+        OCEAN_CONFIG_DIR=str(profile), OCEAN_DB_PATH=str(profile / "rooms.db"),
+        OCEAN_AUTH_FILE=str(profile / "auth.json"),
+        OCEAN_CODEX_AUTH_FILE=str(profile / "codex-auth.json"),
+        CLAUDE_CONFIG_DIR=str(home / "claude"), OCEAN_MEMBER_ID=member,
+    )
+    with provider_endpoint(config, case) as provider, (folder / "daemon.log").open("wb") as log:
+        env.update(provider)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        env["OCEAN_BIND"] = f"127.0.0.1:{port}"
+        with guarded_process([config["daemon"]], home, env, log, lock) as child:
+            revision = wait_for_daemon(child, port, member)
+            created = mutate(port, member, "/v1/agent/sessions", {
+                "workspace_root": str(worktree), "client_type": config["profile"],
+            })
+            if created["cwd"] != str(worktree) or created["client_type"] != config["profile"]:
+                raise EvalError("daemon session did not bind the fixture workspace and profile")
+            session = created["session_id"]
+            token = secrets.token_hex(32)
+            ack = mutate(port, member, "/v1/agent/turns", {
+                "session_id": session, "cwd": str(worktree), "prompt": case["prompt"],
+                "client_type": config["profile"], "model_id": config["model"],
+                "decision_token": token, "advisor": {"enabled": False},
+            })
+            if ack["session_id"] != session:
+                raise EvalError("daemon turn acknowledgement changed sessions")
+            turn = ack["turn_id"]
+            approved = config["endpoint"] == "scripted" and approve_fixture_write(
+                port, member, session, turn, case["write"], token,
+            )
+            finished = collect_trace(port, member, folder, session, turn)
+            if finished["status"] == "completed" and config["endpoint"] == "scripted" and not approved:
+                raise EvalError("scripted write completed without fixture approval")
+            return {"daemon_revision": revision, "terminal_event": finished}
+
+
+def save_patch(folder, worktree, revision):
+    git(worktree, "add", "-A")
+    with (folder / "patch.diff").open("wb") as patch:
+        git(worktree, "diff", "--cached", "--binary", "--no-ext-diff", revision, stdout=patch)
+
+
+def evaluate_case(run, config, case, lock):
+    folder = run / case["id"]
+    folder.mkdir(mode=0o700, exist_ok=True)
+    repo = run / "repo.git"
+    worktree = folder / "worktree"
+    revision = config["suite"]["revision"]
+    state_file = folder / "state.json"
+    state = read_json(state_file) if state_file.exists() else {}
+    stage = state.get("stage")
+
+    if stage in {"turn_started", "test_started"}:
+        return {"status": "interrupted", "score": None, "error": f"interrupted at {stage}"}
+    with deadline(config["timeout_seconds"]):
+        if stage is None:
+            # A worktree left by interrupted preparation has never run a turn.
+            if worktree.exists():
+                git(repo, "worktree", "remove", "--force", worktree)
+            git(repo, "worktree", "add", "--quiet", "--detach", worktree, revision)
+            if config["endpoint"] == "scripted":
+                validate_write(worktree, case["write"])
+            if binary_digest(Path(config["daemon"])) != config["daemon_sha256"]:
+                raise EvalError("candidate binary changed since run creation")
+            save_json(state_file, {"stage": "turn_started"})
+            state = execute_turn(config, case, worktree, folder, lock)
+            state["stage"] = "turn_finished"
+            save_json(state_file, state)
+        evidence = {k: v for k, v in state.items() if k != "stage"}
+        save_patch(folder, worktree, revision)
+        if state["terminal_event"]["status"] != "completed":
+            return {**evidence, "status": "error", "score": None, "error": "daemon turn failed"}
+        save_json(state_file, {**state, "stage": "test_started"})
+        with (folder / "test.log").open("wb") as log:
+            with guarded_process(case["test"], worktree, clean_env(folder), log, lock) as child:
+                status = child.wait()
+        if status >= 126:
+            return {**evidence, "status": "error", "score": None, "test_exit_code": status}
+        return {
+            **evidence, "status": "passed" if status == 0 else "failed",
+            "score": int(status == 0), "test_exit_code": status,
+        }
+
+
+def run_cases(run, lock):
+    config = read_json(run / "run.json")
+    if config["schema"] != 1:
+        raise EvalError("unsupported run schema")
+    suite = config["suite"]
+    validate_suite(suite)
+    validate_candidate(
+        suite, config["endpoint"], config["model"], config["profile"],
+        config["timeout_seconds"], config["max_cost_usd"],
+    )
+    results = []
+    for case in suite["cases"]:
+        folder = run / case["id"]
+        result_file = folder / "result.json"
+        if result_file.exists():
+            result = read_json(result_file)
+        else:
+            try:
+                result = evaluate_case(run, config, case, lock)
+            except DeadlineExceeded as error:
+                result = {"status": "timeout", "score": None, "error": str(error)}
+            except (
+                EvalError, OSError, ValueError, KeyError, TypeError,
+                http.client.HTTPException, subprocess.SubprocessError,
+            ) as error:
+                result = {"status": "error", "score": None, "error": str(error)}
+            result.update(
+                id=case["id"], cost_usd=0,
+                artifacts={name: f"{case['id']}/{name}" for name in ARTIFACTS
+                           if (folder / name).is_file()},
+            )
+            save_json(result_file, result)
+        worktree = folder / "worktree"
+        if worktree.exists():
+            git(run / "repo.git", "worktree", "remove", "--force", worktree)
+        results.append(result)
+        summary = {
+            "schema": 1, "revision": config["suite"]["revision"],
+            "candidate": {key: config[key] for key in ("daemon_sha256", "endpoint", "model", "profile")},
+            "timeout_seconds": config["timeout_seconds"], "max_cost_usd": 0,
+            "cost_usd": 0, "cases": results,
+        }
+        save_json(run / "results.json", summary)
+    print(json.dumps(summary, indent=2))
+    if any(result["score"] is None for result in results):
+        return 2
+    return int(any(result["score"] == 0 for result in results))
+
+
+def timeout_value(value):
+    seconds = int(value)
+    if not 1 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError("timeout must be 1–3600 seconds")
+    return seconds
+
+
+def cost_value(value):
+    try:
+        return Decimal(value)
+    except InvalidOperation as error:
+        raise argparse.ArgumentTypeError("expected a USD amount") from error
+
+
+def main(argv):
+    if argv[:1] == ["_guard"]:
+        return guard(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    start = modes.add_parser("run", help="create and evaluate a new run")
+    start.add_argument("directory", type=Path)
+    start.add_argument("--daemon", type=Path, required=True)
+    start.add_argument("--suite", type=Path)
+    start.add_argument("--repo", type=Path)
+    start.add_argument("--endpoint", choices=MODELS, default="scripted")
+    start.add_argument("--model")
+    start.add_argument("--profile", choices=PROFILES, default="cli")
+    start.add_argument("--timeout", type=timeout_value, default=30, metavar="SECONDS")
+    start.add_argument("--max-cost-usd", type=cost_value, default=0)
+    resume = modes.add_parser("resume", help="continue a checkpointed run")
+    resume.add_argument("directory", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        run = args.directory.resolve()
+        if args.mode == "run":
+            initialize(args, run)
+        if run.stat().st_uid != os.getuid() or run.stat().st_mode & 0o077:
+            raise EvalError("run directory must be private and owned by the current user")
+        with (run / ".lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return run_cases(run, lock)
+    except KeyboardInterrupt:
+        return 130
+    except (EvalError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print(f"ocean-eval: {error}", file=sys.stderr)
+        return 2
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    sys.exit(main(sys.argv[1:]))
