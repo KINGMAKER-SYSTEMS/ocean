@@ -135,6 +135,9 @@ pub struct RoomMailDraftDecisionRecord {
 }
 
 /// What a decision request named versus what the draft holds.
+// `StaleVersion` carries two full versions; the refused outcomes are returned
+// once per decision and never stored, so the size is not worth boxing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MailDraftDecisionOutcome {
     /// The decision was recorded.
@@ -376,7 +379,8 @@ impl SqliteRoomStore {
         let rows = stmt.query_map(params![room.as_str(), draft_id], |row| {
             version_from_row(room, row)
         })?;
-        let mut versions = rows.collect::<std::result::Result<Vec<_>, _>>>()
+        let mut versions = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(RoomStoreError::from)?;
         versions.sort_unstable_by_key(|version| version.version);
         Ok(versions)
