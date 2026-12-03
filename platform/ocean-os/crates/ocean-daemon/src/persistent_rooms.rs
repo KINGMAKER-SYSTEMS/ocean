@@ -385,6 +385,14 @@ pub(super) fn append_authorized_room_agent_reply(
     cancel: &CancellationToken,
 ) -> Result<RoomMessage, ocean_store::RoomStoreError> {
     let session = session_id.to_string();
+    // A scheduled-tick turn has nobody to reply to: its output is a new
+    // top-level post, bounded by the binding's daily cap (#502). A threaded
+    // reply is never capped here.
+    let daily_cap = thread_parent_seq
+        .is_none()
+        .then_some(admission.settings_snapshot.schedule.as_ref())
+        .flatten()
+        .map(|schedule| schedule.daily_cap);
     let append = with_rooms(state, |store| {
         require_current_output_on(store, admission, cancel).map_err(ThreadAppendError::from)?;
         store.append_authorized_agent_reply(
@@ -396,6 +404,7 @@ pub(super) fn append_authorized_room_agent_reply(
             Utc::now(),
             thread_parent_seq,
             &session,
+            daily_cap,
         )
     });
     let (reply, audit) = match append {
@@ -404,6 +413,15 @@ pub(super) fn append_authorized_room_agent_reply(
             tracing::warn!(room = %admission.room, agent = %admission.agent_member_id,
                 parent_seq, reason_code = "stale_thread_parent",
                 "stale thread parent for authorized agent reply; posting top-level");
+            // Degraded to top-level, so the same cap applies as for a
+            // scheduled post; the fallback may itself be refused.
+            let daily_cap = daily_cap.or_else(|| {
+                admission
+                    .settings_snapshot
+                    .schedule
+                    .as_ref()
+                    .map(|schedule| schedule.daily_cap)
+            });
             with_rooms(state, |store| {
                 require_current_output_on(store, admission, cancel)
                     .map_err(ThreadAppendError::from)?;
@@ -416,6 +434,7 @@ pub(super) fn append_authorized_room_agent_reply(
                     Utc::now(),
                     None,
                     &session,
+                    daily_cap,
                 )
             })
             .map_err(ocean_store::RoomStoreError::from)?
@@ -3605,6 +3624,10 @@ fn authorized_room_transcript_context(
     })
 }
 
+/// The transcript row that convened a turn, or [`SCHEDULED_TURN_SEQ`] when a
+/// scheduled tick woke the agent with no row to reply to (#502).
+const SCHEDULED_TURN_SEQ: u64 = 0;
+
 fn build_room_prompt(
     room: &RoomKey,
     agent: &RoomParticipant,
@@ -3612,19 +3635,32 @@ fn build_room_prompt(
     triggered_by_seq: u64,
 ) -> String {
     let mut out = String::new();
+    // A scheduled turn has nobody to reply to. Its output becomes a NEW
+    // top-level post, so the prompt must not tell the agent to answer a
+    // mention that never happened.
+    let wake = if triggered_by_seq == SCHEDULED_TURN_SEQ {
+        "You were woken by your schedule, not by a mention. Nobody asked you \
+anything: report what you found or did since your last wake, or say plainly \
+that there is nothing to report. Your reply will be posted as a new top-level \
+message in the room for everyone to see, so address the room — do not narrate \
+that you are an agent or that you were woken by a schedule."
+    } else {
+        "You were just @-mentioned. Read the recent transcript below and reply \
+directly to the mention. Your reply will be posted back into the room for \
+everyone to see, so address the room — do not narrate that you are an agent \
+or that you were mentioned."
+    };
     out.push_str(&format!(
         "You are \"{}\" (participant id `{}`), an agent in the Ocean room \"{}\". \
-You were just @-mentioned. Read the recent transcript below and reply directly \
-to the mention. Your reply will be posted back into the room for everyone to \
-see, so address the room — do not narrate that you are an agent or that you \
-were mentioned.\n\n",
+{wake}\n\n",
         agent.display_name,
         agent.id,
         room.as_str(),
     ));
     out.push_str("--- recent room transcript ---\n");
+    let mark_mention = triggered_by_seq != SCHEDULED_TURN_SEQ;
     for m in tail {
-        let marker = if m.seq == triggered_by_seq {
+        let marker = if mark_mention && m.seq == triggered_by_seq {
             "  «— mention"
         } else {
             ""
@@ -3830,6 +3866,11 @@ async fn watch_room_request(
 /// Register a generation-bound turn before any room context read, write its
 /// durable allow audit, then emit the legacy convene footprint and start the
 /// runtime. Refusals never reach the footprint or request registry.
+///
+/// `triggered_by_seq == SCHEDULED_TURN_SEQ` marks a scheduled-tick wake: it
+/// has no row to reply to, so nothing is read as an invocation, the work card
+/// and the reply attach to no thread, and the reply lands as a new top-level
+/// post (#502).
 #[allow(clippy::too_many_arguments)]
 async fn spawn_room_agent_turn(
     state: AppState,
@@ -4012,12 +4053,20 @@ async fn spawn_room_agent_turn(
     // G3: the card and the reply attach to the ROOT of the line that
     // convened the agent. When the trigger row is itself a thread reply,
     // its own `thread_parent_seq` is the root; a top-level trigger is its
-    // own root.
-    let thread_root = with_rooms(&state, |store| {
-        room_message_at_seq(store, &room, triggered_by_seq)
-    })
-    .and_then(|m| m.thread_parent_seq)
-    .unwrap_or(triggered_by_seq);
+    // own root. A scheduled wake (#502) convened nobody, so there is no
+    // thread: its single output becomes a new top-level post.
+    let scheduled = triggered_by_seq == SCHEDULED_TURN_SEQ;
+    let thread_root = if scheduled {
+        None
+    } else {
+        Some(
+            with_rooms(&state, |store| {
+                room_message_at_seq(store, &room, triggered_by_seq)
+            })
+            .and_then(|m| m.thread_parent_seq)
+            .unwrap_or(triggered_by_seq),
+        )
+    };
     // Team-platform P3: one live work card per agent turn, folded from the
     // turn's own session events. It is durable BEFORE this returns `Ok`: a
     // resumed `room_ask` answer settles its parked run `Done` on that `Ok`, and
@@ -4030,7 +4079,7 @@ async fn spawn_room_agent_turn(
             &agent.id,
             session_id,
             registered_request,
-            triggered_by_seq,
+            (!scheduled).then_some(triggered_by_seq),
             thread_root,
             prompt_req.cwd.clone(),
         )
@@ -4133,8 +4182,9 @@ async fn spawn_room_agent_turn(
             None => control,
         };
         // Room tools post into this run's thread. Local rooms only: federated
-        // threads are not writable yet.
-        let control = if federated_member_id.is_none() {
+        // threads are not writable yet. A scheduled wake has no thread, so its
+        // one output is the turn's own top-level reply (#502).
+        let control = if federated_member_id.is_none() && !scheduled {
             let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
                 admission: admission.clone(),
@@ -4210,6 +4260,7 @@ async fn spawn_room_agent_turn(
         if result.ok {
             let body = clamp_room_message_body(result.stdout.trim());
             let mut reply_seq = None;
+            let mut reply_refused: Option<&'static str> = None;
             // A `room_ask` already posted the question and parked the run.
             if !body.is_empty() && !parked {
                 if let Some(member_id) = federated_member_id.as_deref() {
@@ -4248,11 +4299,27 @@ async fn spawn_room_agent_turn(
                         &state,
                         &admission,
                         body.as_ref(),
-                        Some(thread_root),
+                        thread_root,
                         session_id,
                         &cancel,
                     ) {
                         Ok(message) => reply_seq = Some(message.seq),
+                        Err(ocean_store::RoomStoreError::ScheduledPostCapReached { .. }) => {
+                            // The agent ran, but it already started its daily
+                            // cap of top-level posts today. Nothing is posted;
+                            // the card records why (#502).
+                            if room_agent_authority::append_remote_output_outcome(
+                                &state,
+                                &admission,
+                                "refused",
+                                "scheduled_post_cap_reached",
+                            )
+                            .is_err()
+                            {
+                                tracing::warn!(%request_id, error_code = "room_turn_outcome_audit_failed", "Room output refusal audit unavailable");
+                            }
+                            reply_refused = Some("scheduled_post_cap_reached");
+                        }
                         Err(_) => {
                             if room_agent_authority::append_remote_output_outcome(
                                 &state,
@@ -4268,7 +4335,10 @@ async fn spawn_room_agent_turn(
                     }
                 }
             }
-            with_tracker(&mut |t| t.finish_done(body.as_ref(), reply_seq));
+            match reply_refused {
+                Some(reason) => with_tracker(&mut |t| t.finish_failed(reason)),
+                None => with_tracker(&mut |t| t.finish_done(body.as_ref(), reply_seq)),
+            }
         } else if federated_member_id.is_none() {
             if append_authorized_room_agent_failure(&state, &admission, session_id, &cancel)
                 .is_err()

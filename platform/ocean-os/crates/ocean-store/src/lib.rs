@@ -524,6 +524,14 @@ pub enum RoomStoreError {
         from: &'static str,
         to: &'static str,
     },
+    /// A scheduled room-agent turn tried to start another top-level post after
+    /// its binding's daily cap. Nothing was written; the owner raised the cap
+    /// or the next UTC day resets it (#502).
+    ScheduledPostCapReached {
+        room: RoomKey,
+        agent: String,
+        cap: u32,
+    },
     /// An underlying SQLite error.
     Db(rusqlite::Error),
     /// A stored value could not be (de)serialized.
@@ -558,6 +566,10 @@ impl std::fmt::Display for RoomStoreError {
                 write!(f, "room '{k}' is not federated (no access projection)")
             }
             Self::FederationCorruption(m) => write!(f, "federation corruption: {m}"),
+            Self::ScheduledPostCapReached { room, agent, cap } => write!(
+                f,
+                "room '{room}' agent '{agent}' reached its scheduled post cap ({cap} per day)"
+            ),
             Self::UnknownAgentBinding { room, agent } => write!(
                 f,
                 "room '{room}': agent '{agent}' has no authorization binding"
@@ -5091,6 +5103,14 @@ impl SqliteRoomStore {
     /// decision to this concrete `message_seq`; consumers never have to infer
     /// authority from chronology. A generation/status change after admission
     /// refuses the write, which is the final checkpoint backstop.
+    ///
+    /// A scheduled-tick turn has nobody to reply to, so its single output is a
+    /// NEW top-level post (`thread_parent_seq == None`). `daily_cap` bounds
+    /// exactly that case — the binding's cap on top-level `message` rows this
+    /// agent authored in this room during the current UTC day — and is refused
+    /// with [`RoomStoreError::ScheduledPostCapReached`] having written nothing.
+    /// A threaded reply (a mention, thread reply or invoke turn) is never
+    /// counted and never capped here.
     #[allow(clippy::too_many_arguments)]
     pub fn append_authorized_agent_reply(
         &mut self,
@@ -5102,6 +5122,7 @@ impl SqliteRoomStore {
         now: DateTime<Utc>,
         thread_parent_seq: Option<u64>,
         session_id: &str,
+        daily_cap: Option<u32>,
     ) -> std::result::Result<(RoomMessage, RoomMessage), ThreadAppendError> {
         if !self.room_is_open(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()).into());
@@ -5114,6 +5135,8 @@ impl SqliteRoomStore {
                 .map_err(ThreadAppendError::Store)?;
         if let Some(parent_seq) = thread_parent_seq {
             Self::validate_thread_parent_on(&tx, key, parent_seq)?;
+        } else if let Some(cap) = daily_cap {
+            Self::refuse_scheduled_post_over_cap_on(&tx, key, agent_member_id, cap, now)?;
         }
         let reply = Self::insert_message_on(
             &tx,
@@ -5158,6 +5181,47 @@ impl SqliteRoomStore {
         Self::touch_on(&tx, key, now)?;
         tx.commit()?;
         Ok((reply, audit))
+    }
+
+    /// Refuse a scheduled top-level post once this agent has already started
+    /// `cap` top-level `message` rows in this room during the UTC day `now`
+    /// falls in. Runs inside the append transaction, so two scheduled turns
+    /// racing on the last slot cannot both land: the second counts the first.
+    fn refuse_scheduled_post_over_cap_on(
+        conn: &rusqlite::Transaction<'_>,
+        key: &RoomKey,
+        agent_member_id: &str,
+        cap: u32,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let day_start = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is a valid time")
+            .and_utc();
+        let started: u32 = conn.query_row(
+            "SELECT COUNT(*) FROM messages
+              WHERE room_id = ?1 AND author_id = ?2 AND author_kind = ?3
+                AND kind = ?4 AND thread_parent_seq IS NULL
+                AND created_at >= ?5 AND created_at <= ?6",
+            params![
+                key.as_str(),
+                agent_member_id,
+                encode_participant_kind(RoomParticipantKind::Agent),
+                encode_message_kind(RoomMessageKind::Message),
+                fmt_ts(day_start),
+                fmt_ts(now),
+            ],
+            |r| r.get(0),
+        )?;
+        if started >= cap {
+            return Err(RoomStoreError::ScheduledPostCapReached {
+                room: key.clone(),
+                agent: agent_member_id.to_string(),
+                cap,
+            });
+        }
+        Ok(())
     }
 
     /// Record a failed local room-agent turn only while its admitted authority
@@ -10152,6 +10216,7 @@ mod tests {
                 now(),
                 None,
                 "session-generation-1",
+                None,
             )
             .unwrap();
         let body: serde_json::Value = serde_json::from_str(&audit.body).unwrap();
@@ -10178,6 +10243,7 @@ mod tests {
                 now(),
                 None,
                 "session-generation-1",
+                None,
             )
             .unwrap_err();
         assert!(matches!(
@@ -10185,6 +10251,94 @@ mod tests {
             ThreadAppendError::Store(RoomStoreError::AgentBindingStatusConflict { .. })
         ));
         assert_eq!(s.transcript(&key, None).unwrap().len(), before);
+    }
+
+    fn scheduled_reply<'a>(
+        s: &'a mut SqliteRoomStore,
+        key: &RoomKey,
+        at: DateTime<Utc>,
+        cap: Option<u32>,
+    ) -> std::result::Result<(RoomMessage, RoomMessage), ThreadAppendError> {
+        s.append_authorized_agent_reply(
+            key,
+            "agent-1",
+            1,
+            "admission-scheduled",
+            "scheduled report",
+            at,
+            None,
+            "session-generation-1",
+            cap,
+        )
+    }
+
+    #[test]
+    fn scheduled_top_level_posts_stop_at_the_daily_cap_and_reset_next_day() {
+        let (mut s, key) = room_with_agent("agent-1");
+        // A fixed calendar day (2032-01-15), so the test does not depend on
+        // when it runs.
+        let day = chrono::NaiveDate::from_ymd_opt(2032, 1, 15).unwrap();
+        let at = |h: u32| day.and_hms_opt(h, 0, 0).unwrap().and_utc();
+
+        // Below the cap, each scheduled output is a NEW top-level post.
+        for hour in [1, 2] {
+            let (reply, audit) = scheduled_reply(&mut s, &key, at(hour), Some(2)).unwrap();
+            assert_eq!(reply.thread_parent_seq, None);
+            assert_eq!(reply.author_id, "agent-1");
+            assert_eq!(reply.author_kind, RoomParticipantKind::Agent);
+            assert_eq!(reply.kind, RoomMessageKind::Message);
+            let body: serde_json::Value = serde_json::from_str(&audit.body).unwrap();
+            assert_eq!(body["message_seq"], reply.seq.to_string());
+        }
+        // The third post of the same UTC day is refused with nothing written.
+        let before = s.transcript(&key, None).unwrap().len();
+        let error = scheduled_reply(&mut s, &key, at(3), Some(2)).unwrap_err();
+        assert!(matches!(
+            error,
+            ThreadAppendError::Store(RoomStoreError::ScheduledPostCapReached { cap: 2, .. })
+        ));
+        assert_eq!(s.transcript(&key, None).unwrap().len(), before);
+        // Later rows the agent posted in a thread are not top-level posts and
+        // never count against the cap.
+        let root = s
+            .append_message_threaded(
+                &key,
+                "human-1",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "thread root",
+                at(4),
+                None,
+                None,
+            )
+            .unwrap()
+            .seq;
+        s.append_authorized_agent_reply(
+            &key,
+            "agent-1",
+            1,
+            "admission-threaded",
+            "threaded reply",
+            at(5),
+            Some(root),
+            "session-generation-1",
+            Some(2),
+        )
+        .unwrap();
+        // Each authorized reply also lands one System audit row.
+        assert_eq!(s.transcript(&key, None).unwrap().len(), before + 1 + 2);
+        // A cap of 0 refuses every scheduled post.
+        assert!(matches!(
+            scheduled_reply(&mut s, &key, at(6), Some(0)).unwrap_err(),
+            ThreadAppendError::Store(RoomStoreError::ScheduledPostCapReached { cap: 0, .. })
+        ));
+        // The next UTC day starts the count over.
+        let (reply, _) =
+            scheduled_reply(&mut s, &key, at(1) + chrono::Duration::days(1), Some(2)).unwrap();
+        assert_eq!(reply.thread_parent_seq, None);
+        // No cap means no limit: the same day may post again.
+        scheduled_reply(&mut s, &key, at(1) + chrono::Duration::days(1), None).unwrap();
+        scheduled_reply(&mut s, &key, at(1) + chrono::Duration::days(1), None).unwrap();
     }
 
     #[test]
@@ -15983,6 +16137,10 @@ mod tests {
         let set = RoomAgentSettings {
             instructions: Some("Prefer small PRs.".into()),
             model: Some("glm-5.3".into()),
+            schedule: Some(ocean_core::RoomAgentSchedule {
+                every_minutes: 60,
+                daily_cap: 24,
+            }),
         };
         s.put_room_agent_settings(&key, "helper", &set).unwrap();
         assert_eq!(s.room_agent_settings(&key, "helper").unwrap(), set);

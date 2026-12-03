@@ -1248,6 +1248,24 @@ pub struct RoomAgentSettings {
     /// agent's own model when unresolvable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A scheduled-tick wake for this agent in this room. `None` (the
+    /// default) means the agent is never woken by a schedule and can only be
+    /// convened by a mention, a thread reply or an explicit invoke (#501/#502).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<RoomAgentSchedule>,
+}
+
+/// When a room agent is woken by the scheduler, and how often it may post on
+/// its own. Set by the room owner per (room, agent); off unless configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomAgentSchedule {
+    /// Minutes between scheduled wakes.
+    pub every_minutes: u32,
+    /// Most top-level posts this agent may start per UTC day on a schedule.
+    /// A scheduled turn whose single output would exceed the cap is not
+    /// posted, so the room never fills with agent-authored posts.
+    pub daily_cap: u32,
 }
 
 /// Per-room viewer preferences on the owning daemon (team-platform P6).

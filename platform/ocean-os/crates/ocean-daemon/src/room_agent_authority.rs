@@ -209,6 +209,10 @@ pub(super) enum AdmissionTrigger {
     Explicit,
     Mention,
     ThreadReply,
+    /// A scheduled-tick wake (#501/#502). Admissible only for a binding whose
+    /// per-room settings carry a schedule, so an agent with no schedule is
+    /// never woken by itself.
+    Schedule,
     Unknown,
 }
 
@@ -217,10 +221,10 @@ impl AdmissionTrigger {
         match event {
             RoomTriggerEvent::Mention { .. } => Self::Mention,
             RoomTriggerEvent::ThreadReply { .. } => Self::ThreadReply,
+            RoomTriggerEvent::Schedule => Self::Schedule,
             RoomTriggerEvent::BuildFailed
             | RoomTriggerEvent::CiFailure
-            | RoomTriggerEvent::ComponentEvent { .. }
-            | RoomTriggerEvent::Schedule => Self::Unknown,
+            | RoomTriggerEvent::ComponentEvent { .. } => Self::Unknown,
         }
     }
 
@@ -229,7 +233,7 @@ impl AdmissionTrigger {
             (self, policy),
             (Self::Explicit, _)
                 | (
-                    Self::Mention,
+                    Self::Mention | Self::Schedule,
                     ActivationPolicy::Mention | ActivationPolicy::TaskAndThread
                 )
                 | (Self::ThreadReply, ActivationPolicy::TaskAndThread)
@@ -2027,6 +2031,25 @@ pub(super) async fn admit_room_agent(
         )?;
         return Err(ApiError::conflict("activation_policy_refused"));
     }
+    let settings_snapshot = with_rooms(state, |store| {
+        store.room_agent_settings(room, agent_member_id)
+    })
+    .map_err(ApiError::from)?;
+    // A scheduled-tick wake needs a schedule on this binding. Without one the
+    // agent is never woken by itself: no schedule, no scheduled turn (#501).
+    if matches!(trigger, AdmissionTrigger::Schedule) && settings_snapshot.schedule.is_none() {
+        append_admission_audit(
+            state,
+            room,
+            &admission_id,
+            &package,
+            agent_member_id,
+            Some(&binding),
+            "refused",
+            "schedule_not_configured",
+        )?;
+        return Err(ApiError::conflict("schedule_not_configured"));
+    }
     // Phase 2b (manifest §6): a required credential slot that does not resolve
     // on this node refuses the turn. The audit names the slot, never a value.
     let blocking = with_rooms(state, |store| {
@@ -2053,10 +2076,6 @@ pub(super) async fn admit_room_agent(
         .into_iter()
         .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
         .collect();
-    let settings_snapshot = with_rooms(state, |store| {
-        store.room_agent_settings(room, agent_member_id)
-    })
-    .map_err(ApiError::from)?;
     let mut admission = RoomAgentAdmission {
         admission_id,
         room: room.clone(),
