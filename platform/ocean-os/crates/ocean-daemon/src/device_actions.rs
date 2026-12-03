@@ -548,6 +548,45 @@ fn reservation_lock(requester: &str, grant: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// Check the day's cap and the cooldown and write the reservation, as one
+/// critical section per (requester, grant). Synchronous on purpose: the lock
+/// is taken and released inside this function, so it is never held across the
+/// ssh await. Two turns on the same grant cannot both read the same headroom:
+/// the second waits for the first's reservation row, then sees that row. A
+/// refusal writes no reservation; the caller records the refusal as usual.
+fn reserve(
+    ledger: Option<&Path>,
+    action_spec: &DeviceActionSpec,
+    requester: &str,
+    grant: &str,
+    record: &DeviceActionRecord,
+) -> Result<(), &'static str> {
+    let lock = reservation_lock(requester, grant);
+    let _serialized = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let today = Utc::now().date_naive();
+    if let Some(cap) = action_spec.daily_cap {
+        let used = ledger_usage(ledger, today, requester, grant);
+        if used.used >= u64::from(cap) {
+            return Err("daily_cap_reached");
+        }
+    }
+    if let Some(minutes) = action_spec.cooldown_minutes {
+        let used = ledger_usage(ledger, today, requester, grant);
+        if let Some(last) = used.last {
+            let cooled = last + chrono::Duration::minutes(i64::from(minutes));
+            if Utc::now() < cooled {
+                return Err("cooldown_active");
+            }
+        }
+    }
+    // The reservation claims the cap now. It is never shown in the room.
+    let mut reservation = record.clone();
+    reservation.result = "reserved".into();
+    reservation.status = RESERVATION_STATUS.into();
+    append_ledger(ledger, &reservation);
+    Ok(())
+}
+
 /// Append one attempt to the ledger. Append-only and best-effort: a ledger
 /// write that fails is logged, and never changes the outcome already decided.
 fn append_ledger(path: Option<&Path>, record: &DeviceActionRecord) {
@@ -705,12 +744,13 @@ pub(crate) fn ssh_command(
 fn shell_word(word: &str) -> String {
     let mut quoted = String::with_capacity(word.len() + 2);
     quoted.push('\'');
-    for part in word.split('\'') {
+    for (index, part) in word.split('\'').enumerate() {
+        if index > 0 {
+            quoted.push_str("'\\''");
+        }
         quoted.push_str(part);
-        quoted.push_str("'\\''");
     }
-    // The last splice closed the word already; drop its reopening quote.
-    quoted.truncate(quoted.len() - 2);
+    quoted.push('\'');
     quoted
 }
 
@@ -1067,7 +1107,9 @@ pub(crate) fn device_tool(binding: DeviceToolBinding) -> Option<SharedTool> {
 /// 3. the reason, when the action requires one, is present and bounded;
 /// 4. every argument passes its rule and the fixed argv is built;
 /// 5. the day's cap and the cooldown, read from the ledger and reserved
-///    atomically per (requester, grant) before anything is awaited;
+///    atomically per (requester, grant) before anything is awaited; the
+///    reservation lock is released as soon as the reservation row is written
+///    and is never held across the await in step 6;
 /// 6. the authority is re-checked immediately before the side effect.
 ///
 /// A device command failure is reported once; it is never retried.
@@ -1081,7 +1123,7 @@ async fn do_run(
     reason: &str,
     record: &mut DeviceActionRecord,
 ) -> Result<(Outcome, Option<String>, Option<Vec<String>>), Outcome> {
-    let mut requester = binding.authorize(grant)?;
+    let requester = binding.authorize(grant)?;
     let Some((device_spec, action_spec)) = binding.registry.find(device, action) else {
         return Err(Outcome::Refused("device_grant_required"));
     };
@@ -1101,50 +1143,21 @@ async fn do_run(
         .map_err(|_| Outcome::Refused("invalid_argument"))?;
     // Reserve the day's cap and the cooldown under one lock keyed by
     // (requester, grant), across every room, and write the reservation to the
-    // ledger before ssh is awaited. Two turns on the same grant therefore
-    // cannot both read the same headroom: the second sees the first's row.
-    // The guard is held until the attempt settles (or the future is dropped).
-    let _serialized = if action_spec.daily_cap.is_some() || action_spec.cooldown_minutes.is_some() {
-        let guard = reservation_lock(&requester.requester, grant);
-        let serialized = guard.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(cap) = action_spec.daily_cap {
-            let used = ledger_usage(
-                binding.ledger.as_deref(),
-                Utc::now().date_naive(),
-                &requester.requester,
-                grant,
-            );
-            if used.used >= u64::from(cap) {
-                return Err(Outcome::Refused("daily_cap_reached"));
-            }
-        }
-        if let Some(minutes) = action_spec.cooldown_minutes {
-            let used = ledger_usage(
-                binding.ledger.as_deref(),
-                Utc::now().date_naive(),
-                &requester.requester,
-                grant,
-            );
-            if let Some(last) = used.last {
-                let cooled = last + chrono::Duration::minutes(i64::from(minutes));
-                if Utc::now() < cooled {
-                    return Err(Outcome::Refused("cooldown_active"));
-                }
-            }
-        }
-        // The reservation claims the cap now. It is never shown in the room.
-        let mut reservation = record.clone();
-        reservation.result = "reserved".into();
-        reservation.status = RESERVATION_STATUS.into();
-        append_ledger(binding.ledger.as_deref(), &reservation);
-        Some(serialized)
-    } else {
-        None
-    };
-    drop(_serialized);
+    // ledger before ssh is awaited. The lock covers exactly the
+    // check-and-reserve and is released before this function awaits, so no
+    // turn holds it while ssh runs.
+    if action_spec.daily_cap.is_some() || action_spec.cooldown_minutes.is_some() {
+        reserve(
+            binding.ledger.as_deref(),
+            action_spec,
+            &requester.requester,
+            grant,
+            record,
+        )
+        .map_err(Outcome::Refused)?;
+    }
     // A revocation during validation must not slip through.
-    requester = binding.authorize(grant)?;
-    let _ = requester;
+    binding.authorize(grant)?;
     let run = binding
         .runner
         .run(&device_spec.alias, &device_spec.identity_file, &argv)
