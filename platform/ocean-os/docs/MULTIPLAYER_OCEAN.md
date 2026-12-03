@@ -3,7 +3,7 @@
 **Status:** operator direction from Johnny (`Risingtides-dev`), revised 2026-12-01.
 **Authorizes:** this shape, including the phase 1 slice below. The operator authorized Phase 1 implementation on `multiplayer-phase1`. This revision replaces the earlier draft that kept the factory as a private client and postponed Tailscale.
 
-**Implementation status:** Phase 1 is incomplete. A narrow direct mutual-TLS path admits bounded ordering-room open, human and replication transcript pages, message SSE, exact receipts, replicated message submission/cancellation and work intake when the daemon holds the supported-writer exclusive store lock. LocalAPI WhoIs alone is not connection-bound authorization. Other remote Room operations and replica client access remain closed; the replica conduit cannot yet prove downstream delivery has drained at ordering-node revocation. The macOS daemon can reach LocalAPI through the installed Tailscale CLI. Factory intake and durable transitions exist; the serial dispatch loop and offline macOS confinement fixture are not hosted or production runners. The canary gate uses separate policy and push identities but its GitHub runner refuses merges until trusted check provenance and push-credential authority are verified. No two-machine shared-room acceptance or protected hosted canary has passed. See `PHASE1_REPORT.md` and [the acceptance procedure](MULTIPLAYER_OCEAN_ACCEPTANCE.md).
+**Implementation status:** Phase 1 is incomplete. The direct mTLS ordering listener admits a narrow allowlist: bounded open and projected transcript pages, message SSE, exact receipts, message submission/cancellation and work intake. It requires a current enrolled certificate and room roster binding plus exclusive supported-writer ownership; WhoIs alone cannot bind an established connection. The CLI reaches the ordering node directly. Native Surface reads its owner-configured ordering room through a typed mTLS bridge; direct Surface message submission remains disabled until trigger consumption is production-ready. Neither path authorizes replica client access. Replica client reads, writes, SSE and recovery remain closed pending a safe live authority and delivery fence. The serial dispatcher, worker journal, isolation fixtures and no-PR canary gate are unhosted or fail closed; they do not execute production work. The GitHub runner refuses pushes while check and credential authority are unverified. No two-machine shared-room acceptance or protected hosted canary has passed. See `PHASE1_REPORT.md` and [the acceptance procedure](MULTIPLAYER_OCEAN_ACCEPTANCE.md).
 
 Coworkers send work into Ocean rooms. Their agents work in the same room. The factory is Ocean. The tailnet is the network.
 
@@ -11,7 +11,7 @@ Shipped behavior stays in [`ARCHITECTURE.md`](ARCHITECTURE.md) until a phase cha
 
 ## 1. Baseline before this branch
 
-Verified against this tree and against `Risingtides-dev/factory` `main` on 2026-12-01.
+This section records the 2026-12-01 baseline before the multiplayer branch. Present-tense statements in this section describe that baseline, not the current branch. The implementation-status note above and owning devlogs describe current behavior.
 
 One local `ocean-daemon` on `:4780` is the authority. TUI, CLI, ACP, and Surface are clients ([`ARCHITECTURE.md`](ARCHITECTURE.md)). Rooms already exist: `ocean-store` holds the roster, transcript, access row, and outbox; Surface speaks `/v1/rooms/persistent/*` (`apps/ocean-surface/docs/OCEAN_ROOMS_PRODUCT.md`). A local human post is authored as the single daemon owner from `GET /v1/me`. `GET /v1/identity` reads `member.toml` and is not caller authentication (`crates/ocean-daemon/src/identity.rs`, [`TEAM_ONBOARDING.md`](TEAM_ONBOARDING.md)). Room routes do not authenticate the caller. Definition of done item 3.1 records that gap. Several mutations are operator-ungated by the router contract in `crates/ocean-daemon/src/main.rs` (`OPERATOR_UNGATED_ROOM_MUTATIONS`). Per-reader cursor and prefs routes are loopback-trust on purpose (`ocean-daemon` AGENTS.md).
 
@@ -41,6 +41,8 @@ Contributed folders are local and read-only in the tools that shipped. `Resource
 `platform/ocean-os/AGENTS.md` and `crates/AGENTS.md` forbid a core fleet scheduler and a `spawn_worker` runtime. This direction amends that sentence for one crate, `ocean-factory`, when phase 1 is implemented. It does not put scheduling inside `ocean-runtime` or revive named subagents in the agent loop. `plugins/ocean-subagents/` stays a tool plugin over ordinary turns. It is not the factory.
 
 ## 2. Goals
+
+The remaining sections describe the authorized target unless explicitly marked as current implementation.
 
 - Any coworker on the tailnet can send work into a room, and agents in that room work beside them.
 - The caller on a room route is a tailnet identity, checked before the handler runs.
@@ -79,7 +81,7 @@ tailnet identity A                        tailnet identity B
               result appended to the room log
 ```
 
-Every coworker runs Ocean. There is no factory process beside it.
+The target has every coworker run Ocean without a separate factory process. The separate factory has not yet been retired.
 
 ## 5. Rooms where coworkers send work
 
@@ -105,7 +107,7 @@ LocalAPI WhoIs identifies the current address mapping, not the node key that aut
 
 Ordering read pages preflight at most 32 rows and 512 KiB of text per transaction, omit host-local workspace and session details, and project structured System audit rows. A replica containing older raw audit records fails closed on a conflicting replay; no automatic rewrite is provided. Legacy ordering rooms with conflicting federation state or history remain durably quarantined until an explicit recovery mechanism exists. Replica client ingress and remote `/v1/me` remain closed.
 
-A room handler runs only when both are true:
+The target requires each admitted room handler to satisfy both conditions:
 
 1. the connection proves an enrolled certificate bound to the node and user;
 2. that node is bound to a human member of this room, or it is the local node acting for its own enrolled user.
@@ -136,13 +138,15 @@ The replacement is tailnet replication of the log `ocean-store` already owns (`m
 
 ## 7. The factory becomes Ocean
 
-The Python process is deleted. The behavior moves into the daemon process as a crate the daemon hosts. It is not an HTTP client of itself, which is what `factory/ocean.py` is.
+The target moves the Python behavior into a daemon-hosted crate, not an HTTP client of the same daemon. The Python runner has not been deleted; the current daemon only has policy-bound work intake and does not host the dispatcher.
 
 ### 7.1 Where the code goes
 
+This is a migration map, not an inventory of implemented modules. The daemon host, worker transport, several listed adapters and reclaim logic remain unimplemented.
+
 | Factory today | Ocean owner | Notes |
 | --- | --- | --- |
-| `dispatcher.py` state machine | `crates/ocean-factory/src/dispatch.rs` | Same transitions: claim, admit, reap, watch, merge, stuck. Deterministic. Hosted in-process by `crates/ocean-daemon/src/factory.rs`. |
+| `dispatcher.py` state machine | `crates/ocean-factory/src/dispatch.rs` | Same transitions: claim, admit, reap, watch, merge, stuck. Deterministic. The daemon host in `crates/ocean-daemon/src/factory.rs` is still required; the existing serial loop is unhosted. |
 | Job queue and resume memory | `crates/ocean-store/` tables `factory_jobs`, `factory_attempts` | New store module `factory_jobs.rs`. The daemon holds job state because the factory is Ocean. This reverses the private job-spine note that the daemon holds no job row. |
 | `harnesses.py` `claude-cli` | `crates/ocean-factory/src/harness/claude_cli.rs` | Same argv shape, sandbox flags still rejected at load. |
 | `harnesses.py` `codex-cli` | `crates/ocean-factory/src/harness/codex_cli.rs` | Sandbox stays `read-only` or `workspace-write`. |
@@ -157,7 +161,7 @@ The Python process is deleted. The behavior moves into the daemon process as a c
 | `launchd.py`, `watchdog.py` | deleted | The supervised daemon (`ops/install-ocean-daemon.sh`, LaunchAgent `dev.risingtides.ocean-daemon`) is the process. Heartbeat failure restarts that agent, not a second one. |
 | `reclaim.py` | `crates/ocean-factory/src/reclaim.rs` | Same rule: only superseded build units, fail closed on unreadable process use. |
 
-`crates/AGENTS.md` gains an `ocean-factory` row when the crate exists. `publish = false` is inherited like every other member. The daemon module `factory.rs` is a thin host: start the loop, expose job status on the room, do not reimplement transitions.
+`crates/AGENTS.md` indexes the existing `ocean-factory` crate and it inherits `publish = false`. The eventual daemon host should start the loop and expose job status without reimplementing transitions; the current `factory.rs` only admits work.
 
 Workers still do not push, open PRs, or merge. The dispatch loop does, after CI. A harness that cannot start spends no attempt, on the adapter's own word or a failed doctor, which is the rule already in `HarnessResult.unavailable`.
 
@@ -187,11 +191,11 @@ Room-agent write tools arrive with this steward, not before. Until then, agents 
 
 ## 9. Cursor harness
 
-`crates/ocean-factory/src/harness/cursor.rs` is the Cursor adapter. It is a harness inside Ocean, the same interface as `claude_cli` and `ocean_turn`. The ACP extension stays the way a person uses Ocean from the editor. The SDK harness is the way a room sends work to a Cursor agent.
+The target Cursor adapter is a harness inside Ocean, alongside `claude-cli` and an in-process Ocean turn. The ACP extension remains the editor interface. The current `cursor-sidecar/` is a pinned local SDK adapter; no daemon-hosted Cursor execution path exists.
 
 Phase 1 uses the local SDK on the assigned node: `Agent.create({ local: { cwd } })` with `cwd` set to the job clone. Local agents do not branch or push, which matches "workers do not push." The pinned SDK supports `sandboxOptions: { enabled: true }`; the sidecar enables it and leaves `settingSources` empty. The offline macOS sandbox fixture tests some filesystem, descriptor and network denials but is not a production launcher. Host credential-read confinement, checkout identity, and explicit provider credential custody remain unproven, so daemon execution remains disabled.
 
-Cloud SDK runs (`cloud: { repos }`) are a later switch on the same harness. They push a branch, so they are off in phase 1. When enabled, they may push only the branch the dispatcher reserved, with `autoCreatePR` false. `github_merge.rs` still waits for required checks and merges with `--match-head-commit`. Omitting `cloud` silently runs local; the harness passes `local` explicitly.
+Cloud SDK runs (`cloud: { repos }`) are a later switch on the same harness. They push a branch, so they are off in phase 1. When enabled, they may push only the branch the dispatcher reserved, with `autoCreatePR` false. The intended GitHub gate must still verify required checks at the observed head and preserve expected-base CAS and server protection. Omitting `cloud` silently runs local; the harness passes `local` explicitly.
 
 Ocean turns remain the path for models the daemon already routes. Cursor is the path for a Cursor account. Neither calls the other's credentials.
 
@@ -247,4 +251,4 @@ When phase 1 is implemented, the root and `crates/AGENTS.md` sentences that forb
 
 Not reproduced by booting the app. Public `Build` on `main` succeeded on 2026-12-01 (run 641, `94ed159b`).
 
-The multiplayer failure is structural. Invite mint without a federation client is 503 `federation_unavailable`. Room routes do not authenticate the caller. Surface does not render the board. [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md) still links `Risingtides-dev/ocean-os` instead of this monorepo. The factory that actually merges work is a Python client outside Ocean, its Cursor harness ships disabled, and Ocean turns cannot leave the dispatcher machine. Phase 1 is the repair for the auth gap, the missing second coworker, and the split factory.
+At the baseline, the multiplayer failure was structural. Invite mint without a federation client returned 503 `federation_unavailable`; Room routes lacked connection-bound caller authentication and Surface did not render the board. The current branch has partial direct ordering authentication and a board projection, with the remaining limitations listed above. [`OCEAN_PROJECT_MAP.md`](OCEAN_PROJECT_MAP.md) still links `Risingtides-dev/ocean-os` instead of this monorepo. The factory that actually merges work is a Python client outside Ocean, its Cursor harness ships disabled, and Ocean turns cannot leave the dispatcher machine. Phase 1 is the repair for the auth gap, the missing second coworker, and the split factory.
