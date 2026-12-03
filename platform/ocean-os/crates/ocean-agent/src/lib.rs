@@ -3902,8 +3902,14 @@ impl PromptControl {
     /// handle supplies (`room_history`, `room_list`, `room_read`, and the
     /// `room_mail_*` readers). Proves the opaque handles reached a turn's
     /// control without exposing the handles.
-    #[cfg(test)]
-    pub(crate) fn room_reader_tool_names(&self) -> Vec<String> {
+    ///
+    /// Observation only; it confers no authority. Compiled only for this
+    /// crate's own tests or under the `test-observe` feature, which production
+    /// builds never enable. A `cfg(test)` item here is not visible in a
+    /// dependent crate's test build, so dependent crates enable the feature
+    /// from their dev-dependencies.
+    #[cfg(any(test, feature = "test-observe"))]
+    pub fn room_reader_tool_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         if self.room_history.is_some() {
             names.push("room_history".to_string());
