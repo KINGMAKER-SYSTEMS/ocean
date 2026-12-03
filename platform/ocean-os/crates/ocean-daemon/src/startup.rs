@@ -10,7 +10,10 @@
 //!   (`OCEAN_RETRY_MAX_ATTEMPTS`, the call timeouts, the Longhouse timeout, the
 //!   shutdown grace) that isn't a number, a bad `OCEAN_LONGHOUSE_MODE`, an
 //!   `OCEAN_ASSISTANTS_DIR` that exists but isn't a directory. The daemon
-//!   refuses to boot rather than carry a typo to first use.
+//!   refuses to boot rather than carry a typo to first use. A Longhouse mode the
+//!   daemon cannot honour (`local` / `remote`: nothing in the daemon contacts
+//!   `OCEAN_LONGHOUSE_URL`) is refused the same way, so the boot summary never
+//!   names a mode that is not in effect (issue #313).
 //! - **Warn** on a *partially / inconsistently configured feature* — LiveKit
 //!   key without secret, an outbound trunk without LiveKit creds, telephony
 //!   configured but no publish token — so the operator sees the gap at boot,
@@ -40,6 +43,13 @@ pub struct StartupConfig {
     /// defaulting to the loopback when unset/empty. `main` listens on this
     /// value directly, so the validated and the used address cannot diverge.
     pub bind: SocketAddr,
+    /// The Longhouse mode the daemon will actually run in (issue #313):
+    /// `Embedded` (the default) mounts the `/v1/longhouse/*` routes and the
+    /// `longhouse__*` capability tools; `Disabled` mounts neither. `local` and
+    /// `remote` never reach here — they are refused as unsupported, because no
+    /// daemon code contacts `OCEAN_LONGHOUSE_URL`. `main` consumes this value
+    /// instead of re-reading the variable, exactly like [`StartupConfig::bind`].
+    pub longhouse_mode: LonghouseMode,
 }
 
 /// A single fatal config problem: an env var is set but its value is malformed.
@@ -62,11 +72,11 @@ pub fn validate_startup_config() -> anyhow::Result<StartupConfig> {
     let mut errors: Vec<ConfigError> = Vec::new();
 
     let bind = resolve_bind(&mut errors);
+    let longhouse_mode = validate_longhouse(&mut errors);
     validate_allowed_hosts(&mut errors);
     validate_livekit_url(&mut errors);
     validate_caller_number(&mut errors);
     validate_u64_envs(&mut errors);
-    validate_longhouse(&mut errors);
     validate_assistants_dir(&mut errors);
 
     if !errors.is_empty() {
@@ -92,13 +102,16 @@ pub fn validate_startup_config() -> anyhow::Result<StartupConfig> {
     // Past fail-fast: nothing malformed. Now surface partial-feature gaps and the
     // readiness summary so the operator sees, at boot, exactly what's live.
     warn_partial_features();
-    log_readiness_summary();
+    log_readiness_summary(longhouse_mode);
 
     // Unreachable when `resolve_bind` recorded a malformed value: the error
     // return above already aborted boot.
     let bind = bind.unwrap_or_else(|| DEFAULT_BIND.parse().expect("default bind is valid"));
 
-    Ok(StartupConfig { bind })
+    Ok(StartupConfig {
+        bind,
+        longhouse_mode,
+    })
 }
 
 /// Read an env var as a trimmed, non-empty `Option<String>`. Unset, empty, and
@@ -240,16 +253,33 @@ fn validate_u64_envs(errors: &mut Vec<ConfigError>) {
 
 /// Longhouse mode + URL. `OCEAN_LONGHOUSE_MODE`, when set, must be one of the
 /// recognized modes (otherwise `LonghouseConfig::from_env` silently keeps the
-/// default `embedded`, masking the operator's intent). `OCEAN_LONGHOUSE_URL`,
-/// when set, must look like an http(s)/wss URL.
-fn validate_longhouse(errors: &mut Vec<ConfigError>) {
+/// default `embedded`, masking the operator's intent). Only `disabled` and
+/// `embedded` are honoured by this daemon (issue #313): nothing in the daemon
+/// contacts `OCEAN_LONGHOUSE_URL`, so `local` / `remote` would boot, log a mode
+/// that has no effect and then keep running embedded — refuse them rather than
+/// lie. `OCEAN_LONGHOUSE_URL`, when set, must look like an http(s)/wss URL.
+///
+/// Returns the mode the daemon will run in, so `main` and the readiness summary
+/// consume one resolved value instead of each re-reading the variable.
+fn validate_longhouse(errors: &mut Vec<ConfigError>) -> LonghouseMode {
     if let Some(mode) = opt("OCEAN_LONGHOUSE_MODE") {
-        if LonghouseMode::parse(&mode).is_none() {
-            errors.push(ConfigError {
+        match LonghouseMode::parse(&mode) {
+            Some(mode @ (LonghouseMode::Disabled | LonghouseMode::Embedded)) => {
+                // The URL check below still applies: a set-but-garbage URL is a
+                // typo worth naming even when the mode ignores it.
+            }
+            Some(_) => errors.push(ConfigError {
+                var: "OCEAN_LONGHOUSE_MODE",
+                value: mode.clone(),
+                reason: "local and remote are not supported by this daemon; use \
+                         disabled or embedded (OCEAN_LONGHOUSE_URL is never contacted)"
+                    .to_string(),
+            }),
+            None => errors.push(ConfigError {
                 var: "OCEAN_LONGHOUSE_MODE",
                 value: mode,
                 reason: "must be one of: disabled | embedded | local | remote".to_string(),
-            });
+            }),
         }
     }
     if let Some(url) = opt("OCEAN_LONGHOUSE_URL") {
@@ -261,6 +291,11 @@ fn validate_longhouse(errors: &mut Vec<ConfigError>) {
             });
         }
     }
+
+    opt("OCEAN_LONGHOUSE_MODE")
+        .and_then(|raw| LonghouseMode::parse(&raw))
+        .filter(|mode| matches!(mode, LonghouseMode::Disabled | LonghouseMode::Embedded))
+        .unwrap_or_default()
 }
 
 /// `OCEAN_ASSISTANTS_DIR`, when set, points at the editable per-surface profile
