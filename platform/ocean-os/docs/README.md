@@ -41,6 +41,7 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 - [`../crates/ocean-search/README.md`](../crates/ocean-search/README.md) — standalone,
   bounded typed-search M1 contract and its explicit trusted-root/non-confinement boundary.
 - [`PLUGINS.md`](PLUGINS.md) — subprocess plugin contract and local scaffolding, build, and validation.
+- [Persistent execution kernel protocol](specs/2026-12-03-execution-kernel-protocol.md) — EX01 private Python/JavaScript wire and callback admission; runtime integration is tracked separately.
 - [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md) — detailed
   session/surface ecosystem invariants.
 - [`examples/agents/README.md`](examples/agents/README.md) — folder-as-agent

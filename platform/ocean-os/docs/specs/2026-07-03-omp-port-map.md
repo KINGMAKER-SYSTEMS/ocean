@@ -98,9 +98,12 @@ Source: `packages/coding-agent/src/tools/` · behavior contracts in `prompts/too
   per-command filters, TOML definitions, and a caller-owned raw-output artifact reference.
   Ocean M1 implements only a standalone fixed-filter library for cargo/git/gh/npm/npx/pytest;
   command capture and any artifact-backed integration remain a separate checkpoint.
-- **eval** — persistent kernels (IPython, JS VM, Ruby, Julia); state survives across calls AND
-  subagents; prelude: `tool.<name>(args)` re-enters session tools from code, `completion()`,
-  `parallel()`, `budget`. Heavy port; consider embedded deno/python later.
+- **eval** — OMP's persistent interpreter state and `tool.<name>(args)` bridge
+  informed [EX01's Python/JavaScript kernel protocol](2026-12-03-execution-kernel-protocol.md).
+  Ocean scopes state to one admitted session and language, with extension-owned
+  processes and callbacks admitted through the originating Ocean turn. EX01
+  supplies the wire and admission fixtures. The interpreter implementations and
+  permission-gated runtime dispatch remain EX02/EX03 work.
 - **job** — background lifecycle; results self-deliver on completion; `poll` blocks until any
   watched job or a steering message. **ssh** — remote exec, `ssh://` paths in read/write/grep.
 - **debug** — full DAP client (breakpoints/step/stack/variables/evaluate; gdb, lldb-dap,
