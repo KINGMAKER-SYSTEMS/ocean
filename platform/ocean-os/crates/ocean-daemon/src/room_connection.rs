@@ -88,6 +88,7 @@ mod tests {
         let app = crate::app_router(
             crate::BrowserOrigins::default(),
             crate::AllowedHosts::default(),
+            true,
         )
         .with_state(state.clone());
         (state, app)
