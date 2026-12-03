@@ -34,7 +34,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   environment, and clients that mirror the daemon's store (`ocean-tui`
   session discovery) inject values through it in tests instead of mutating
   process environment variables. Keep both names pointing at one body; a
-  precedence change here moves every consumer.
+  precedence change here moves every consumer. Its tests inject a native
+  absolute HOME (`std::env::temp_dir()`): Windows refuses a rooted-but-not-
+  absolute path there and falls to `USERPROFILE` or no directory, which would
+  fail the shared precedence test on that platform.
 - Grok and Cursor are subscription-native CLI routes with CLI-owned auth and no
   Ocean credential. Discover `grok` / `cursor-agent` on PATH, then selected-home
   `.local/bin`. Readiness may run only bounded, output-capped `grok models` or

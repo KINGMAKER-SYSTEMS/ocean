@@ -4565,7 +4565,13 @@ mod profile_path_tests {
     fn config_dir_from_matches_the_daemon_selection_order() {
         let ocean = OsStr::new("explicit-ocean");
         let xdg = OsStr::new("explicit-xdg");
-        let home = OsStr::new("/users/fixture");
+        // Native absolute HOME: on Windows `home_dir_with` accepts only a
+        // `Path::is_absolute()` HOME (drive prefix + root), so a rooted
+        // `/users/fixture` literal would be rejected and, with no profile
+        // supplied, the last selection would be `None`. `temp_dir()` is
+        // absolute on every platform. No I/O: the directory is never created.
+        let home = std::env::temp_dir().join("ocean-providers-config-home");
+        let home: &OsStr = home.as_os_str();
         assert_eq!(
             config_dir_from(Some(ocean), Some(xdg), Some(home), None),
             Some(PathBuf::from(ocean)),
@@ -4582,6 +4588,33 @@ mod profile_path_tests {
             "HOME keeps the historical default"
         );
         assert_eq!(config_dir_from(None, None, None, None), None);
+    }
+
+    /// Windows selects only an absolute implicit home, so the HOME fixture
+    /// in `config_dir_from_matches_the_daemon_selection_order` must be native
+    /// absolute for the shared precedence test to hold here. A rooted
+    /// `/users/fixture` is refused and yields to the absolute profile.
+    #[cfg(windows)]
+    #[test]
+    fn windows_config_dir_from_refuses_a_rooted_home_for_the_profile() {
+        let profile = std::env::temp_dir()
+            .join("ocean-providers-config-profile")
+            .into_os_string();
+        assert_eq!(
+            config_dir_from(
+                None,
+                None,
+                Some(OsStr::new("/users/fixture")),
+                Some(&profile)
+            ),
+            Some(PathBuf::from(&profile).join(".config/ocean-rs")),
+            "a rooted-but-not-absolute HOME yields to USERPROFILE"
+        );
+        assert_eq!(
+            config_dir_from(None, None, Some(OsStr::new("/users/fixture")), None),
+            None,
+            "without a profile there is no implicit home"
+        );
     }
 
     #[test]
