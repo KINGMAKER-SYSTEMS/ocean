@@ -40,8 +40,8 @@ and [`run-tauri.sh`](../run-tauri.sh).
   app and steals focus: use only a dedicated login/CI environment with the
   explicit opt-in and daemon fixture described in the script.
 - [`native-events.test.mjs`](native-events.test.mjs) —
-  `node --test scripts/native-events.test.mjs` tests native event registration
-  and cleanup using mocked Tauri APIs.
+  `node --test scripts/native-events.test.mjs` tests native event registration,
+  readiness and replay ordering, and cleanup using mocked Tauri APIs.
 - [`sw-wasm-magic.test.mjs`](sw-wasm-magic.test.mjs) —
   `node scripts/sw-wasm-magic.test.mjs` tests service-worker WASM integrity checks.
 - [`surface-scripts.test.mjs`](surface-scripts.test.mjs) —

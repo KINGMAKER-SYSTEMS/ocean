@@ -366,34 +366,15 @@ pub async fn watch_workspace_root(path: &str) -> Option<PathWatch> {
 /// Component-owned path listener. Late registration after cleanup immediately
 /// unregisters itself; its callback cannot reach disposed reactive signals.
 pub fn subscribe_path_changed(cb: impl Fn(PathEvent) + 'static) -> impl FnOnce() + Send + Sync {
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{atomic::AtomicBool, Arc},
+    let listener = if running_in_tauri() {
+        NativeSubscription::start("path-changed", None, move |payload| {
+            cb(jsval_to::<PathEvent>(&payload));
+        })
+    } else {
+        None
     };
-    let alive = Arc::new(AtomicBool::new(true));
-    let listener = Rc::new(RefCell::new(None));
-    if running_in_tauri() {
-        let alive = alive.clone();
-        let listener = listener.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            let callback_alive = alive.clone();
-            let registered = tauri_listen_scoped("path-changed", move |payload| {
-                if callback_alive.load(Ordering::Relaxed) {
-                    cb(jsval_to::<PathEvent>(&payload));
-                }
-            })
-            .await;
-            if alive.load(Ordering::Relaxed) {
-                *listener.borrow_mut() = registered;
-            }
-        });
-    }
     let listener = send_wrapper::SendWrapper::new(listener);
-    move || {
-        alive.store(false, Ordering::Relaxed);
-        listener.borrow_mut().take();
-    }
+    move || drop(listener)
 }
 
 /// One requested path the native watcher could not admit, mirroring the
@@ -491,59 +472,38 @@ pub fn on_path_changed(cb: impl Fn(PathEvent) + 'static) {
     if !running_in_tauri() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(tauri_listen("path-changed", move |payload| {
-        let event = jsval_to::<PathEvent>(&payload);
-        cb(event);
+    wasm_bindgen_futures::spawn_local(tauri_listen("path-changed", None, move |payload| {
+        cb(jsval_to::<PathEvent>(&payload));
     }));
 }
 
 /// Subscribe to shell `menu-command` events, fired when the user picks an item
 /// from the native app-menu "Commands" submenu. The payload is the command id
 /// string (e.g. `"toggle-files"`); the handler routes it to
-/// `CommandRegistry::run`. No-op on non-Tauri hosts — the browser PWA and the
-/// extension have no native menubar, so there is nothing to listen for. As with
-/// `on_path_changed`, multiple subscribers are allowed and callbacks run on the
-/// main thread.
+/// `CommandRegistry::run`. Once Tauri confirms the subscription, `ui_ready`
+/// allows the shell to replay any queued selections. No-op on non-Tauri hosts.
 pub fn on_menu_command(handler: impl Fn(String) + 'static) {
     if !running_in_tauri() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(tauri_listen("menu-command", move |payload| {
-        let id = jsval_to::<String>(&payload);
-        handler(id);
-    }));
-}
-
-/// Tell the Tauri shell the webview has attached its `menu-command` listener,
-/// so native app-menu selections should stop being queued and any that fired
-/// pre-attach replayed. Called once from the app-menu Effect in app.rs,
-/// strictly after `on_menu_command` registers its subscriber — both IPCs
-/// share the webview's single FIFO channel, so the subscriber lands before
-/// the shell drains. No-op on non-Tauri hosts — the replay buffer only
-/// exists behind the shell.
-pub async fn notify_ui_ready() {
-    if !running_in_tauri() {
-        return;
-    }
-    let _ = tauri_invoke("ui_ready", &JsValue::NULL).await;
+    wasm_bindgen_futures::spawn_local(tauri_listen(
+        "menu-command",
+        Some("ui_ready"),
+        move |payload| handler(jsval_to::<String>(&payload)),
+    ));
 }
 
 /// Subscribe to shell `deep-link` events, then acknowledge readiness so the
-/// shell can replay URLs received during cold start. Registration and the
-/// acknowledgement use the webview's FIFO IPC channel, ensuring the listener
-/// exists before replay begins. No-op outside Tauri.
+/// shell can replay URLs received during cold start. No-op outside Tauri.
 pub fn on_deep_link(handler: impl Fn(String) + 'static) {
     if !running_in_tauri() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(async move {
-        tauri_listen("deep-link", move |payload| {
-            let url = jsval_to::<String>(&payload);
-            handler(url);
-        })
-        .await;
-        let _ = tauri_invoke("deep_link_ready", &JsValue::NULL).await;
-    });
+    wasm_bindgen_futures::spawn_local(tauri_listen(
+        "deep-link",
+        Some("deep_link_ready"),
+        move |payload| handler(jsval_to::<String>(&payload)),
+    ));
 }
 
 /// Read local repo state for the repo containing `root`. `None` on non-Tauri
@@ -810,7 +770,7 @@ pub fn on_daemon_status(cb: impl Fn(DaemonStatus) + 'static) {
     if !running_in_tauri() {
         return;
     }
-    wasm_bindgen_futures::spawn_local(tauri_listen("daemon-status", move |payload| {
+    wasm_bindgen_futures::spawn_local(tauri_listen("daemon-status", None, move |payload| {
         let status = jsval_to::<DaemonStatus>(&payload);
         cb(status);
     }));
@@ -1110,46 +1070,72 @@ async fn tauri_invoke(cmd: &str, args: &JsValue) -> Result<JsValue, JsValue> {
     JsFuture::from(Promise::from(result)).await
 }
 
-/// Preserve the existing app-lifetime subscription contract on the same Tauri
-/// event plugin primitive used by component-owned subscriptions.
-async fn tauri_listen<F>(event_name: &str, handler: F)
+/// Keep confirmed app-lifetime subscriptions on the same Tauri event plugin
+/// used by component-owned subscriptions.
+async fn tauri_listen<F>(event: &str, ready_command: Option<&str>, handler: F)
 where
     F: Fn(JsValue) + 'static,
 {
-    if let Some(listener) = tauri_listen_scoped(event_name, handler).await {
-        std::mem::forget(listener); // preserve existing app-lifetime subscribers
+    let Some(listener) = NativeSubscription::start(event, ready_command, handler) else {
+        return;
+    };
+    if JsFuture::from(listener.registration.ready())
+        .await
+        .is_ok_and(|ready| ready.as_bool() == Some(true))
+    {
+        std::mem::forget(listener);
     }
 }
 
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/host/native_events.mjs")]
 extern "C" {
+    type NativeEventRegistration;
+
+    #[wasm_bindgen::prelude::wasm_bindgen(method, getter)]
+    fn ready(this: &NativeEventRegistration) -> Promise;
+
+    #[wasm_bindgen::prelude::wasm_bindgen(method, catch)]
+    fn dispose(this: &NativeEventRegistration) -> Result<(), JsValue>;
+
     #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = listenNativeEvent)]
-    fn listen_native_event(event: &str, handler: &Function) -> Result<Function, JsValue>;
+    fn listen_native_event(
+        event: &str,
+        handler: &Function,
+        ready_command: Option<&str>,
+    ) -> Result<NativeEventRegistration, JsValue>;
 }
 
 struct NativeSubscription {
-    dispose: Function,
+    registration: NativeEventRegistration,
     _callback: Closure<dyn Fn(JsValue)>,
+}
+
+impl NativeSubscription {
+    fn start(
+        event: &str,
+        ready_command: Option<&str>,
+        handler: impl Fn(JsValue) + 'static,
+    ) -> Option<Self> {
+        let callback = Closure::wrap(Box::new(handler) as Box<dyn Fn(JsValue)>);
+        match listen_native_event(event, callback.as_ref().unchecked_ref(), ready_command) {
+            Ok(registration) => Some(Self {
+                registration,
+                _callback: callback,
+            }),
+            Err(error) => {
+                log::warn!("Failed to subscribe to native event {event}: {error:?}");
+                None
+            }
+        }
+    }
 }
 
 impl Drop for NativeSubscription {
     fn drop(&mut self) {
         // Cancel synchronously before dropping the Rust callback. The bridge
         // also retires a native listener whose admission resolves after this.
-        let _ = self.dispose.call0(&JsValue::NULL);
+        let _ = self.registration.dispose();
     }
-}
-
-async fn tauri_listen_scoped<F>(event_name: &str, handler: F) -> Option<NativeSubscription>
-where
-    F: Fn(JsValue) + 'static,
-{
-    let callback = Closure::wrap(Box::new(handler) as Box<dyn Fn(JsValue)>);
-    let dispose = listen_native_event(event_name, callback.as_ref().unchecked_ref()).ok()?;
-    Some(NativeSubscription {
-        dispose,
-        _callback: callback,
-    })
 }
 
 /// Round-trip a JsValue through JSON to a Rust `Deserialize` type.
