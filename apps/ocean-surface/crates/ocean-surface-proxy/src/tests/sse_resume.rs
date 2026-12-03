@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 use super::*;
 
@@ -76,9 +77,24 @@ struct DaemonFrame {
     session: &'static str,
     delta: &'static str,
     /// Byte offset in [`DaemonFrame::wire`] where the daemon's writer flushes
-    /// mid-frame, and how long it then holds the rest back, so the proxy
-    /// receives the frame in two TCP writes — and, with a pause, in two reads.
-    split: Option<(usize, Duration)>,
+    /// mid-frame, and what it does before writing the rest, so the proxy
+    /// receives the frame in two TCP writes — and, when the tail is held, in
+    /// two reads separated by a hold the test controls.
+    split: Option<(usize, TailRelease)>,
+}
+
+/// What the daemon's writer does between flushing a frame's torn prefix and
+/// writing its tail.
+#[derive(Clone)]
+enum TailRelease {
+    /// Write the tail at once: the split is only a write boundary.
+    Immediate,
+    /// Hold the tail until the test signals `release`. Unlike a timed pause,
+    /// the hold is one signal seen from both sides — while the gate is closed
+    /// the tail is provably unwritten — so a test proves the prefix was
+    /// delivered on its own by observing it, never by timing a pause against
+    /// a browser-side clock that only started once the head had arrived.
+    Held(Arc<Notify>),
 }
 
 fn frame(id: u32, session: &'static str, delta: &'static str) -> DaemonFrame {
@@ -88,6 +104,13 @@ fn frame(id: u32, session: &'static str, delta: &'static str) -> DaemonFrame {
         delta,
         split: None,
     }
+}
+
+/// Where [`DaemonFrame::write`] tears `wire`: one byte INTO the three-byte em
+/// dash, so the flushed prefix is not valid UTF-8 on its own — the exact
+/// shape a per-chunk decoder corrupts.
+fn torn_at(wire: &str) -> usize {
+    wire.find('\u{2014}').expect("em dash") + 1
 }
 
 impl DaemonFrame {
@@ -111,19 +134,19 @@ impl DaemonFrame {
     }
 
     /// Write the frame the way the daemon's SSE encoder would, optionally
-    /// flushing mid-frame at `split` and holding the rest back for the pause.
+    /// flushing mid-frame at `split` and holding the rest back per `tail`.
     /// Each piece is its own chunk and is flushed, so the split is a real TCP
     /// write boundary for the proxy.
     async fn write(&self, socket: &mut TcpStream) -> std::io::Result<()> {
         let wire = self.wire();
-        match self.split {
-            Some((at, pause)) => {
-                write_chunk(socket, &wire.as_bytes()[..at]).await?;
-                tokio::time::sleep(pause).await;
-                write_chunk(socket, &wire.as_bytes()[at..]).await
-            }
-            None => write_chunk(socket, wire.as_bytes()).await,
+        let Some((at, tail)) = &self.split else {
+            return write_chunk(socket, wire.as_bytes()).await;
+        };
+        write_chunk(socket, &wire.as_bytes()[..*at]).await?;
+        if let TailRelease::Held(release) = tail {
+            release.notified().await;
         }
+        write_chunk(socket, &wire.as_bytes()[*at..]).await
     }
 }
 
@@ -346,13 +369,14 @@ async fn spawn_daemon(
 /// until the peer goes away. Split UTF-8, streaming backpressure and
 /// disconnect cleanup are three properties of this one lane.
 async fn spawn_split_then_stall_daemon() -> Daemon {
-    spawn_one_torn_frame_then_stall_daemon(Duration::ZERO).await
+    spawn_one_torn_frame_then_stall_daemon(TailRelease::Immediate).await
 }
 
-/// The same one-frame lane, with the frame's tail held back for `pause` after
-/// the split is flushed. The proxy sees the torn prefix on its own, so the
-/// delta's end reaches the browser BEFORE the rest of its frame does.
-async fn spawn_one_torn_frame_then_stall_daemon(pause: Duration) -> Daemon {
+/// The same one-frame lane, with the frame's tail held back after the split
+/// is flushed for as long as `tail` says. With the tail held, the proxy sees
+/// the torn prefix on its own, so the delta's end reaches the browser BEFORE
+/// the rest of its frame does, and stays there until the test releases it.
+async fn spawn_one_torn_frame_then_stall_daemon(tail: TailRelease) -> Daemon {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(DaemonSeen::default());
@@ -365,7 +389,7 @@ async fn spawn_one_torn_frame_then_stall_daemon(pause: Duration) -> Daemon {
                 return;
             }
             let mut first = frame(1, MINE, SPLIT_DELTA);
-            first.split = Some((first.wire().find('\u{2014}').expect("em dash") + 1, pause));
+            first.split = Some((torn_at(&first.wire()), tail));
             if first.write(&mut socket).await.is_err() {
                 return;
             }
@@ -481,6 +505,23 @@ impl Browser {
         self.body = dechunk(&self.raw);
     }
 
+    /// Read until `ready` holds for the de-chunked stream. `waiting_for`
+    /// names what was expected if the proxy never delivers it.
+    async fn wait_until(&mut self, waiting_for: &str, ready: impl Fn(&[u8]) -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ready(&self.body) {
+                self.pump().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {waiting_for}; stream: {:?}",
+                String::from_utf8_lossy(&self.body)
+            )
+        });
+    }
+
     /// Read until the complete SSE record starting with `opening` — up to and
     /// including its blank-line terminator — is in the de-chunked stream, and
     /// return that record's bytes.
@@ -493,22 +534,25 @@ impl Browser {
     /// counted as delivered before its frame finished.
     async fn read_frame(&mut self, opening: &str) -> &[u8] {
         let opening = opening.as_bytes();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if complete_frame(&self.body, opening).is_some() {
-                    break;
-                }
-                self.pump().await;
-            }
+        self.wait_until("a complete record starting with the frame id", |body| {
+            complete_frame(body, opening).is_some()
         })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "timed out waiting for a complete record starting {opening:?}; stream: {:?}",
-                String::from_utf8_lossy(&self.body)
-            )
-        });
+        .await;
         complete_frame(&self.body, opening).expect("just checked")
+    }
+
+    /// Read until `needle` — raw event-stream bytes, NOT a record boundary —
+    /// has arrived in the de-chunked stream, and return everything read so
+    /// far. The bytes after `needle` may still be in flight; only the caller
+    /// knows whether that is expected. This is how a test observes a torn
+    /// prefix delivered on its own while the rest of its frame is provably
+    /// held back, instead of inferring it from a clock.
+    async fn read_until(&mut self, needle: &[u8]) -> &[u8] {
+        self.wait_until("the expected event-stream bytes", |body| {
+            body.windows(needle.len()).any(|w| w == needle)
+        })
+        .await;
+        &self.body
     }
 }
 
@@ -751,27 +795,37 @@ async fn split_utf8_delta_survives_the_proxy_byte_stream() {
 #[tokio::test]
 async fn frame_torn_after_its_delta_is_read_only_once_complete() {
     // The daemon's delta for frame 1 lands in one chunk; its remaining fields
-    // and the blank-line terminator are held back for 400ms. The proxy sees
-    // the torn prefix on its own — the split is a real chunk boundary — so the
-    // delta's end reaches the browser well before the rest of the frame does.
-    // A reader that stopped at the delta would decode nothing (the record has
-    // no terminator yet) or, reading only ids, count a frame that never
-    // finished; this one waits for the terminator and reads the whole record.
-    let daemon = spawn_one_torn_frame_then_stall_daemon(Duration::from_millis(400)).await;
+    // and the blank-line terminator are held back until this test releases
+    // them. While held, the tail is provably unwritten, so what the browser
+    // sees is the torn prefix and nothing else — the split is a real chunk
+    // boundary the proxy passed through on its own, not a pause measured
+    // against a browser-side clock. A reader that stopped at the delta would
+    // decode nothing (the record has no terminator yet) or, reading only ids,
+    // count a frame that never finished; this one reports no complete frame,
+    // then waits for the terminator and reads it whole.
+    let release = Arc::new(Notify::new());
+    let daemon = spawn_one_torn_frame_then_stall_daemon(TailRelease::Held(release.clone())).await;
     let (mut browser, status) = Browser::connect(&daemon.url, scoped_target(), &[cookie()]).await;
     assert_eq!(status, 200);
-    let started = tokio::time::Instant::now();
+
+    let wire = frame(1, MINE, SPLIT_DELTA).wire();
+    let prefix = &wire.as_bytes()[..torn_at(&wire)];
+    assert_eq!(
+        browser.read_until(prefix).await,
+        prefix,
+        "the torn prefix is delivered on its own, up to the byte inside the em dash"
+    );
+    assert!(
+        complete_frame(&browser.body, frame_start(1).as_bytes()).is_none(),
+        "a record without its terminator is not a frame"
+    );
+
+    release.notify_one();
     let record = browser.read_frame(&frame_start(1)).await;
     assert_eq!(
         deltas(&sse_frames(record)),
         vec![SPLIT_DELTA.to_string()],
         "the held-back tail arrives and the frame decodes whole"
-    );
-    // The hold must have been real: a frame read before the pause could have
-    // elapsed would mean the proxy buffered the prefix until the tail came.
-    assert!(
-        started.elapsed() >= Duration::from_millis(400),
-        "the frame completed before the daemon released its tail"
     );
     drop(browser);
     wait_for_upstream_close(&daemon).await;
