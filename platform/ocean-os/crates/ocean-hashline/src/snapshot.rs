@@ -130,6 +130,21 @@ impl SnapshotStore {
         }
     }
 
+    /// Fork temporary patch-validation history without evicting recovery inputs.
+    ///
+    /// Session limits must not discard original or intermediate tags while a
+    /// single patch is still being validated. This private fork retains every
+    /// staged version until dropped; its extra memory scales with the patch.
+    /// Never publish it as the session store: record only committed writes in
+    /// the original, bounded store instead.
+    pub fn clone_for_preflight(&self) -> Self {
+        let mut fork = self.clone();
+        fork.max_paths = usize::MAX;
+        fork.max_versions_per_path = usize::MAX;
+        fork.max_bytes = usize::MAX;
+        fork
+    }
+
     fn touch_recency(&mut self, key: &Path) {
         if let Some(pos) = self.recency.iter().position(|p| p == key) {
             self.recency.remove(pos);

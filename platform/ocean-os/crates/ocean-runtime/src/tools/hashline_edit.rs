@@ -93,7 +93,7 @@ impl AgentTool for HashlineEditTool {
             .snapshots
             .lock()
             .map_err(|_| "snapshot store poisoned".to_string())?
-            .clone();
+            .clone_for_preflight();
         let mut pending: Vec<(PathBuf, String, String)> = Vec::new();
         let mut applied: Vec<String> = Vec::new();
         for section in &patch.sections {

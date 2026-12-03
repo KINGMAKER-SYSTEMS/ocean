@@ -255,6 +255,30 @@ fn store_caps_versions_per_path() {
 }
 
 #[test]
+fn preflight_fork_retains_history_without_changing_session_limits() {
+    let mut store = SnapshotStore::with_byte_limit(1, 1, 8);
+    store.record("a.rs", "original", [(1, 1)]);
+    let mut fork = store.clone_for_preflight();
+    fork.record("a.rs", "intermediate", [(1, 1)]);
+    fork.record("a.rs", "final", [(1, 1)]);
+    fork.record("b.rs", "another path", []);
+    let original = fork.by_content("a.rs", "original").unwrap();
+    assert!(original.has_seen(1));
+    assert!(fork.by_content("a.rs", "intermediate").is_some());
+    assert_eq!(fork.head("a.rs").unwrap().text, "final");
+    assert_eq!(fork.tracked_paths(), 2);
+    assert!(fork.total_bytes() > 8);
+
+    assert_eq!(store.head("a.rs").unwrap().text, "original");
+    assert!(store.head("b.rs").is_none());
+    store.record("a.rs", "final", []);
+    assert!(store.by_content("a.rs", "original").is_none());
+    store.record("b.rs", "other", []);
+    assert!(store.head("a.rs").is_none());
+    assert!(store.total_bytes() <= 8);
+}
+
+#[test]
 fn store_evicts_least_recent_path() {
     let mut store = SnapshotStore::new(2, 4);
     store.record("a.rs", "a\n", []);

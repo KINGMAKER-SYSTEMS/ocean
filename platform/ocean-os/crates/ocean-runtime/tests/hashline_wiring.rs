@@ -473,6 +473,60 @@ async fn hashline_preflight_recovers_original_and_intermediate_tags() {
     }
 }
 
+/// Preflight must retain original and staged tags beyond session-store limits.
+#[tokio::test]
+async fn hashline_preflight_retains_tags_beyond_version_limit() {
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::AgentTool;
+    use std::sync::Mutex;
+
+    for mode in ["original", "intermediate"] {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-hl-retained-{mode}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let original: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+        let path = dir.join("same.txt");
+        std::fs::write(&path, &original).unwrap();
+        let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
+        snapshots
+            .lock()
+            .unwrap()
+            .record("same.txt", &original, [(1, 80)]);
+        let edit = HashlineEditTool::new(
+            Some(dir.clone()),
+            snapshots.clone(),
+            Arc::new(Mutex::new(NoopLoopGuard::default())),
+        );
+        let original_hash = compute_file_hash(&original);
+        let mut expected = original.clone();
+        let mut tag = original_hash.clone();
+        let mut patch = String::new();
+        let mut hashes = std::collections::HashSet::from([original_hash.clone()]);
+        // Seven changing sections exceed the default four-version history.
+        // Edits are spaced apart so zero-fuzz recovery has unchanged context.
+        for line in [1, 11, 21, 31, 41, 51, 61] {
+            patch.push_str(&format!(
+                "[same.txt#{tag}]\nSWAP {line}:\n+changed {line}\n"
+            ));
+            expected = expected.replace(&format!("line {line}\n"), &format!("changed {line}\n"));
+            let hash = compute_file_hash(&expected);
+            assert!(hashes.insert(hash.clone()), "fixture tags must not collide");
+            if mode == "intermediate" && line == 1 {
+                tag = hash;
+            }
+        }
+        let result = edit.execute("edit", json!({"patch": patch})).await.unwrap();
+        assert!(body(&result).contains("(recovered:"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let store = snapshots.lock().unwrap();
+        assert_eq!(store.head("same.txt").unwrap().text, expected);
+        // Successful writes still obey the shared session store's normal limits.
+        assert!(!store.recognizes("same.txt", &original_hash));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Private recovery history must be discarded if a later section is invalid,
 /// even after recovery succeeded and another file was staged.
 #[tokio::test]
