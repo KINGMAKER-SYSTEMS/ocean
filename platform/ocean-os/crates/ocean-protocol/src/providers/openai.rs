@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1032,6 +1032,10 @@ impl Provider for OpenAiProvider {
             let mut tool_block_indexes: std::collections::BTreeMap<usize, usize> = Default::default();
             let mut stop = StopReason::Stop;
             let mut tool_compatible_finish = false;
+            // Set by a `finish_reason` or the `[DONE]` sentinel. A stream that
+            // ends without either was cut off by the transport — see
+            // `unterminated_stream_error`.
+            let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
 
@@ -1044,12 +1048,17 @@ impl Provider for OpenAiProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
+                    Err(EventStreamError::Transport(e)) => {
+                        yield Err(Error::Http(e));
+                        return;
+                    }
                     Err(e) => {
                         yield Err(Error::InvalidResponse(format!("sse: {e}")));
                         return;
                     }
                 };
                 if ev.data == "[DONE]" {
+                    saw_terminal = true;
                     break;
                 }
                 if ev.data.is_empty() {
@@ -1100,6 +1109,7 @@ impl Provider for OpenAiProvider {
                     if let Some(reason) = choice.finish_reason {
                         stop = map_finish_reason(reason.as_str());
                         tool_compatible_finish = matches!(reason.as_str(), "stop" | "function_call");
+                        saw_terminal = true;
                     }
                     if let Some(delta) = choice.delta {
                         // Reasoning / chain-of-thought (DeepSeek reasoner & v4-pro,
@@ -1195,6 +1205,19 @@ impl Provider for OpenAiProvider {
                         }
                     }
                 }
+            }
+
+            // The stream ended without `[DONE]` or a `finish_reason`: the server
+            // never finished the response (gateway/proxy cut, a local server
+            // exiting after a flush). Report a transport-class error rather
+            // than fabricating a clean completion — truncated text must not be
+            // persisted as a finished assistant turn.
+            if !saw_terminal {
+                yield Err(super::unterminated_stream_error(
+                    "OpenAI-compatible",
+                    "[DONE] or finish_reason",
+                ));
+                return;
             }
 
             if let Some(i) = thinking_index {

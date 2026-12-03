@@ -11,6 +11,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
 - `src/native_claude.rs` owns read-only native Claude login discovery.
+- `src/native_cli.rs` owns Grok/Cursor executable discovery and safe readiness
+  probes; native turn execution remains in `ocean-protocol`.
 
 ## Local Contracts
 
@@ -27,6 +29,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Directory selection performs no I/O; only Agent retains its historical cwd
   fallback. Native Claude uses its captured environment and never borrows a
   different account after an explicit home/config selection.
+- Grok and Cursor are subscription-native CLI routes with CLI-owned auth and no
+  Ocean credential. Discover `grok` / `cursor-agent` on PATH, then selected-home
+  `.local/bin`. Readiness may run only bounded, output-capped `grok models` or
+  `cursor-agent status`; never read their credential files or send a prompt.
+  Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
+  `grok-4.6` and `grok-4.5`; Cursor uses
+  its CLI-owned `auto` model until its safe status surface reports model ids.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
 - Preserve forward model/catalog routes and feature credential isolation.

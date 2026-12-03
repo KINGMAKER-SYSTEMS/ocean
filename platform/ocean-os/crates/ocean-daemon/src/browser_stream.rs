@@ -117,14 +117,18 @@ fn state() -> Arc<Mutex<StreamState>> {
 /// `status {"state":"no-browser"}` and re-tries attach every 2s while none is.
 /// Multiple concurrent clients share ONE screencast broadcast — the cast is
 /// started on first connect and stopped when the last client disconnects, so a
-pub async fn screencast_stream() -> Sse<ReceiverStream<Result<Event, Infallible>>> {
+pub async fn screencast_stream(
+    axum::extract::State(app): axum::extract::State<crate::AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(CLIENT_CHANNEL_DEPTH);
     let state = state();
-    // Per-request token: dropped when this SSE stream's rx ends on client
-    // disconnect, letting run_client tear down its CDP listener + screencast.
-    let shutdown = CancellationToken::new();
-    tokio::spawn(run_client(state, tx, shutdown));
-    Sse::new(ReceiverStream::new(rx))
+    // Share daemon cancellation with the producer and HTTP stream so shutdown
+    // closes the connection even if a browser operation is still pending.
+    tokio::spawn(run_client(state, tx, app.shutdown.clone()));
+    Sse::new(crate::sse_until_shutdown(
+        ReceiverStream::new(rx),
+        app.shutdown.clone(),
+    ))
 }
 
 /// `POST /v1/browser/input`. Dispatches the parsed event to the agent's page.
