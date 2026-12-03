@@ -131,7 +131,15 @@ fn ready_council_models(response: CouncilModelsResponse) -> Vec<ModelInfo> {
     response
         .models
         .into_iter()
-        .filter(|m| m.ready == Some(true))
+        // Longhouse ModelHandle uses openai_compat (Chat Completions) for
+        // every worker. Readiness alone does not imply that transport works.
+        // Fail closed for unknown providers and OpenAI Responses-only models.
+        .filter(|m| {
+            m.ready == Some(true)
+                && (matches!(m.provider.as_str(), "deepseek" | "kimi" | "minimax" | "glm")
+                    || (m.provider == "openai"
+                        && matches!(m.id.as_str(), "gpt-4o" | "gpt-4o-mini")))
+        })
         .collect()
 }
 
@@ -147,7 +155,7 @@ async fn fetch_council_models(base: String) -> Result<Vec<ModelInfo>, String> {
         .map_err(|e| e.to_string())?;
     let models = ready_council_models(response);
     if models.is_empty() {
-        return Err("No ready models available for a council".into());
+        return Err("No ready council-compatible models available".into());
     }
     Ok(models)
 }
@@ -596,8 +604,8 @@ mod tests {
     fn council_roster_uses_only_ready_model_ids() {
         let response = serde_json::from_value(serde_json::json!({
             "models": [
-                {"id": "deepseek-v4-flash", "ready": false},
-                {"id": "kimi-k2.6", "ready": true},
+                {"id": "deepseek-v4-flash", "provider": "deepseek", "ready": false},
+                {"id": "kimi-k2.6", "provider": "kimi", "ready": true},
                 {"id": "unknown-readiness"}
             ],
             "routes": [{"id": "kimi/kimi-k2.6", "ready": true}]
@@ -612,6 +620,53 @@ mod tests {
         );
         assert!(convene_body("question", &[]).is_err());
         assert!(convene_body("question", &[" ".into()]).is_err());
+    }
+
+    #[test]
+    fn council_roster_excludes_unsupported_transports_even_when_ready() {
+        let decode =
+            |models| serde_json::from_value(serde_json::json!({ "models": models })).unwrap();
+        let unsupported = serde_json::json!([
+            {"id": "claude-sonnet-5-5", "provider": "claude-code", "ready": true},
+            {"id": "claude-opus-5-5", "provider": "anthropic", "ready": true},
+            {"id": "gemini-4-carbon", "provider": "google", "ready": true},
+            {"id": "gpt-6.1-sol", "provider": "openai-codex", "ready": true},
+            {"id": "gpt-6.1-sol", "provider": "openai-chatgpt", "ready": true},
+            {"id": "gpt-6.1-sol", "provider": "openai", "ready": true},
+            {"id": "k3", "provider": "kimi-coding", "ready": true},
+            {"id": "grok-4.7", "provider": "grok", "ready": true},
+            {"id": "auto", "provider": "cursor", "ready": true},
+            {"id": "future-model", "provider": "future-provider", "ready": true},
+            {"id": "missing-provider", "ready": true}
+        ]);
+        assert!(ready_council_models(decode(unsupported.clone())).is_empty());
+
+        let mut mixed = unsupported.as_array().unwrap().clone();
+        for (id, provider) in [
+            ("kimi-k2.6", "kimi"),
+            ("deepseek-v4-pro", "deepseek"),
+            ("MiniMax-M3", "minimax"),
+            ("glm-5.4", "glm"),
+            ("gpt-4o", "openai"),
+            ("gpt-4o-mini", "openai"),
+        ] {
+            mixed.push(serde_json::json!({"id": id, "provider": provider, "ready": true}));
+        }
+        let roster: Vec<_> = ready_council_models(decode(serde_json::json!(mixed)))
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            roster,
+            [
+                "kimi-k2.6",
+                "deepseek-v4-pro",
+                "MiniMax-M3",
+                "glm-5.4",
+                "gpt-4o",
+                "gpt-4o-mini"
+            ]
+        );
     }
 
     #[test]

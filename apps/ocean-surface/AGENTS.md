@@ -1728,6 +1728,9 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
 
 `council.rs` loads ready legacy model ids from `GET /v1/models.models`
 (the daemon convene endpoint does not accept provider-qualified `routes` ids).
+The picker limits ready entries to council-supported Chat Completions providers
+(DeepSeek, Kimi, MiniMax, GLM, and OpenAI GPT-4o/GPT-4o Mini); unknown providers
+and Responses, Anthropic, Gemini, coding-plan, and native CLI transports are excluded.
 Operators explicitly check a nonempty roster before submitting. Admission errors
 in HTTP 200 responses are displayed, and failed requests preserve the question.
 Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui council::tests`.
