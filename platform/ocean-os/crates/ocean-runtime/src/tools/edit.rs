@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use tokio::fs;
 
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::resource_uri::refuse_mutation;
 use crate::types::{AgentTool, AgentToolResult};
 
 pub struct EditTool {
@@ -81,6 +82,8 @@ impl AgentTool for EditTool {
             ));
         }
 
+        // A resource URI is never an edit target (RS01).
+        refuse_mutation(path, "edit")?;
         let display_path = path.to_string();
         let path = resolve_against_cwd(self.cwd.as_deref(), path);
 

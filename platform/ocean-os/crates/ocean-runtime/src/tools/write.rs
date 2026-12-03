@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use tokio::fs;
 
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::resource_uri::refuse_mutation;
 use crate::types::{AgentTool, AgentToolResult};
 
 pub struct WriteTool {
@@ -61,6 +62,9 @@ impl AgentTool for WriteTool {
             .get("content")
             .and_then(|v| v.as_str())
             .ok_or("missing 'content'")?;
+        // A resource URI is never a write target (RS01). Refuse before any
+        // directory is created, so `artifact://x` cannot land as a file.
+        refuse_mutation(path, "write")?;
         let display_path = path.to_string();
         let path = resolve_against_cwd(self.cwd.as_deref(), path);
         if let Some(parent) = Path::new(&path).parent() {
