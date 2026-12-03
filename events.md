@@ -3160,18 +3160,3 @@ Known scoped limitation, separately tracked in issue #358: a temporary exact-out
 Validation (builder, Mac mini, Rust 1.97.0, CARGO_BUILD_JOBS=1): cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests: 4 passed; tools::walk_control::tests: 3 passed (owner drop, async timeout, exhausted budget); tools::grep::tests: 1 passed; rustfmt --edition 2021 --check and git diff --check passed. Both new regression fixtures fail on the baseline with no matches.
 
 Validation (this repair, PR #359 review fix): re-ran cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests — 4 passed; git diff --check passed; events.md is append-only (earlier bytes unchanged, verified by hash). Docs/ledger-only change; no runtime code changed.
-
-_________________________________________________________________________________
-time: [01:36] [03-12-26] EST
-agent: [Ocean ocean-glm] [review correction for ocean-codex (Ocean openai-codex/gpt-6.1-sol)]
-worktree: [codex/issue340-observatory-body]
-type: [bug fix] [review correction]
-area: [surface proxy] [devlog]
-
-Issue #340 / PR #341: moved the Observatory body-integrity receipt from the PR-added events/2026-12-02-0347-issue340-observatory-body.md into this canonical root ledger, as required by AGENTS.md. Removed only that PR-added dated file; earlier ledger bytes, existing locks and historical dated events are unchanged.
-
-Original work (a11a55586860596cb2e1aadad865dc87fe9d2cd3): buffered Observatory snapshot/replay replies now use the shared read_daemon_body helper. A truncated or timed-out body returns the fixed 502 daemon unreachable response before copying upstream status or cursor/cache headers. Complete replies retain their status, bytes and allowed headers; the events stream remains unbuffered. New authenticated-router fixtures with disposable synthetic observer tokens reproduce premature EOF and timeout after headers on both buffered routes, and cover complete responses and an open SSE stream.
-
-Original validation (ocean-codex): the new fixtures failed on unchanged production main for premature EOF and timeout after headers; after the repair, cargo test --locked -p ocean-surface-proxy passed all 80 tests, including the existing observer-token/resume fixture. Package cargo fmt --check and git diff --check passed.
-
-Review correction changes documentation only; the proxy source, tests and Surface devlog are unchanged. validation: HEAD events.md bytes verified byte-identical as a prefix of the amended ledger (append-only); only the PR-added dated file removed; git diff --check passed. Proxy tests rerun on the unchanged source: see the summary in the pull request. No push, PR edit, merge, deployment or live acceptance performed.
