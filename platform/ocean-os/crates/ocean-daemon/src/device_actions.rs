@@ -17,9 +17,9 @@
 //! command failure is reported once and never retried: the command may have
 //! taken effect, and a second run could double a write.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -51,6 +51,13 @@ const MAX_REASON_CHARS: usize = 500;
 /// A ledger past either bound proves no headroom: capped actions refuse.
 const MAX_LEDGER_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LEDGER_SCAN_LINES: u64 = 20_000;
+/// The `status` of a reservation row: written before ssh so a concurrent
+/// attempt in another room sees the cap already spent.
+const RESERVATION_STATUS: &str = "reserved";
+/// Serializes the cap/cooldown check and its reservation per (requester,
+/// grant) across every room of this daemon.
+static RESERVATION_LOCKS: LazyLock<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 // ---------------------------------------------------------------------------
 // Registry
@@ -530,6 +537,17 @@ pub(crate) fn ledger_path() -> Option<PathBuf> {
     })
 }
 
+/// The per-(requester, grant) lock that serializes the cap/cooldown check and
+/// its reservation across every room of this daemon.
+fn reservation_lock(requester: &str, grant: &str) -> Arc<Mutex<()>> {
+    RESERVATION_LOCKS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entry((requester.to_string(), grant.to_string()))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 /// Append one attempt to the ledger. Append-only and best-effort: a ledger
 /// write that fails is logged, and never changes the outcome already decided.
 fn append_ledger(path: Option<&Path>, record: &DeviceActionRecord) {
@@ -601,10 +619,15 @@ pub(crate) fn usage_from_reader(
         };
         let field = |name: &str| value.get(name).and_then(Value::as_str);
         // Only an attempt that reached the device spends the cap or starts the
-        // cooldown; a refusal before ssh touched nothing.
+        // cooldown; a refusal before ssh touched nothing. A `reserved` row is
+        // an attempt that claimed the cap and may be on the device right now,
+        // so it counts before it settles.
+        let status = field("status");
         if field("requester") != Some(requester)
             || field("grant") != Some(grant)
-            || field("status") != Some("ok") && field("status") != Some("failed")
+            || !(status == Some("ok")
+                || status == Some("failed")
+                || status == Some(RESERVATION_STATUS))
         {
             continue;
         }
@@ -646,11 +669,17 @@ pub(crate) trait DeviceRunner: Send + Sync {
     ) -> Result<DeviceRun, String>;
 }
 
-/// `ssh -i <key> -o BatchMode=yes -o ConnectTimeout=10 -- <alias> -- <argv>`.
+/// `ssh -i <key> -o BatchMode=yes -o ConnectTimeout=10 -- <alias> <argv>`.
 ///
-/// The first `--` ends ssh's own options, so no remote word can be parsed as
-/// one. Each argv word is its own argument: nothing is joined into a shell
-/// string here, and the device-side forced-command gate receives them verbatim.
+/// The one `--` ends ssh's own options, so no remote word can be parsed as
+/// one. ssh takes a destination and then a remote command; it has no second
+/// delimiter, so a remote word `--` would reach the device verbatim.
+///
+/// ssh joins the remote words into one string that the remote login shell
+/// re-splits, so separate local arguments do not preserve a validated boundary:
+/// `a lighthouse` would arrive as two arguments. Every word is therefore
+/// POSIX shell-quoted into exactly one remote word. The device-side
+/// forced-command gate receives the validated argv back, word for word.
 pub(crate) fn ssh_command(
     alias: &str,
     identity_file: &str,
@@ -666,9 +695,31 @@ pub(crate) fn ssh_command(
         .arg("ConnectTimeout=10")
         .arg("--")
         .arg(alias)
-        .arg("--");
-    command.args(argv);
+        .arg(remote_command(argv));
     command
+}
+
+/// Quote one word so a POSIX shell reads it back as exactly this word: wrap
+/// it in single quotes and splice each embedded `'` as `'\''`. An empty word
+/// becomes `''`. Nothing else is interpreted.
+fn shell_word(word: &str) -> String {
+    let mut quoted = String::with_capacity(word.len() + 2);
+    quoted.push('\'');
+    for part in word.split('\'') {
+        quoted.push_str(part);
+        quoted.push_str("'\\''");
+    }
+    // The last splice closed the word already; drop its reopening quote.
+    quoted.truncate(quoted.len() - 2);
+    quoted
+}
+
+/// The one remote string ssh hands to the device's login shell.
+pub(crate) fn remote_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|word| shell_word(word))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct SshRunner;
@@ -876,13 +927,15 @@ impl DeviceToolBinding {
         }
     }
 
-    /// Ledger first, then the room line. Both are best-effort: the decision
-    /// was already made, and a closed room must not turn it into an error.
+    /// Ledger first, then the room line, then the wake. All best-effort: the
+    /// decision was already made, and a closed room must not turn it into an
+    /// error. The wake is published only after `with_rooms` has returned, so
+    /// the allocating transaction has committed and the store guard is released.
     fn record(&self, record: &DeviceActionRecord, argv: Option<&[String]>) {
         append_ledger(self.ledger.as_deref(), record);
         let line = record.room_line(argv);
         let room = self.admission.room.clone();
-        let _ = crate::persistent_rooms::with_rooms(&self.state, |store| {
+        let committed = crate::persistent_rooms::with_rooms(&self.state, |store| {
             store.append_message_threaded(
                 &room,
                 "system",
@@ -893,7 +946,11 @@ impl DeviceToolBinding {
                 None,
                 None,
             )
-        });
+        })
+        .ok();
+        if let Some(message) = committed {
+            crate::persistent_rooms::publish_room_wake(&self.state, &room, &message);
+        }
     }
 }
 
@@ -931,6 +988,20 @@ impl AgentTool for DeviceActionTool {
             "required": ["device", "action"],
             "additionalProperties": false
         })
+    }
+
+    /// A device action is permission-requiring whenever any action the tool
+    /// offers writes. The room grant only widens what the binding may ask for;
+    /// it never stands in for the ordinary permission-mode gate, so in the
+    /// default Automatic mode a `writes = true` action still waits for the
+    /// operator's approval like any other mutating tool. A binding holding
+    /// only read actions is a read-only tool.
+    fn requires_permission(&self) -> bool {
+        self.binding
+            .registry
+            .granted(&self.binding.grants)
+            .iter()
+            .any(|(_, action)| action.writes)
     }
 
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
@@ -995,7 +1066,8 @@ pub(crate) fn device_tool(binding: DeviceToolBinding) -> Option<SharedTool> {
 /// 2. the registry declares the action (an undeclared grant grants nothing);
 /// 3. the reason, when the action requires one, is present and bounded;
 /// 4. every argument passes its rule and the fixed argv is built;
-/// 5. the day's cap and the cooldown, read from the ledger;
+/// 5. the day's cap and the cooldown, read from the ledger and reserved
+///    atomically per (requester, grant) before anything is awaited;
 /// 6. the authority is re-checked immediately before the side effect.
 ///
 /// A device command failure is reported once; it is never retried.
@@ -1027,31 +1099,49 @@ async fn do_run(
     let argv = action_spec
         .build_argv(args)
         .map_err(|_| Outcome::Refused("invalid_argument"))?;
-    if let (Some(cap), true) = (action_spec.daily_cap, true) {
-        let used = ledger_usage(
-            binding.ledger.as_deref(),
-            Utc::now().date_naive(),
-            &requester.requester,
-            grant,
-        );
-        if used.used >= u64::from(cap) {
-            return Err(Outcome::Refused("daily_cap_reached"));
-        }
-    }
-    if let Some(minutes) = action_spec.cooldown_minutes {
-        let used = ledger_usage(
-            binding.ledger.as_deref(),
-            Utc::now().date_naive(),
-            &requester.requester,
-            grant,
-        );
-        if let Some(last) = used.last {
-            let cooled = last + chrono::Duration::minutes(i64::from(minutes));
-            if Utc::now() < cooled {
-                return Err(Outcome::Refused("cooldown_active"));
+    // Reserve the day's cap and the cooldown under one lock keyed by
+    // (requester, grant), across every room, and write the reservation to the
+    // ledger before ssh is awaited. Two turns on the same grant therefore
+    // cannot both read the same headroom: the second sees the first's row.
+    // The guard is held until the attempt settles (or the future is dropped).
+    let _serialized = if action_spec.daily_cap.is_some() || action_spec.cooldown_minutes.is_some() {
+        let guard = reservation_lock(&requester.requester, grant);
+        let serialized = guard.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(cap) = action_spec.daily_cap {
+            let used = ledger_usage(
+                binding.ledger.as_deref(),
+                Utc::now().date_naive(),
+                &requester.requester,
+                grant,
+            );
+            if used.used >= u64::from(cap) {
+                return Err(Outcome::Refused("daily_cap_reached"));
             }
         }
-    }
+        if let Some(minutes) = action_spec.cooldown_minutes {
+            let used = ledger_usage(
+                binding.ledger.as_deref(),
+                Utc::now().date_naive(),
+                &requester.requester,
+                grant,
+            );
+            if let Some(last) = used.last {
+                let cooled = last + chrono::Duration::minutes(i64::from(minutes));
+                if Utc::now() < cooled {
+                    return Err(Outcome::Refused("cooldown_active"));
+                }
+            }
+        }
+        // The reservation claims the cap now. It is never shown in the room.
+        let mut reservation = record.clone();
+        reservation.result = "reserved".into();
+        reservation.status = RESERVATION_STATUS.into();
+        append_ledger(binding.ledger.as_deref(), &reservation);
+        Some(serialized)
+    } else {
+        None
+    };
+    drop(_serialized);
     // A revocation during validation must not slip through.
     requester = binding.authorize(grant)?;
     let _ = requester;
@@ -1329,6 +1419,7 @@ max_length = 200
             &["rail".into(), "operator".into(), "status".into()],
         );
         assert_eq!(command.as_std().get_program(), "ssh");
+        // One remote string, shell-quoted word for word; no second `--`.
         assert_eq!(
             words(&command),
             vec![
@@ -1340,14 +1431,12 @@ max_length = 200
                 "ConnectTimeout=10",
                 "--",
                 "adb-rail",
-                "--",
-                "rail",
-                "operator",
-                "status",
+                "rail operator status",
             ]
         );
         // A remote word that looks like an ssh option stays a remote word:
-        // the first `--` already ended ssh's options.
+        // the one `--` already ended ssh's options, and the quoting keeps it
+        // one word on the device.
         let hostile = ssh_command(
             "adb-rail",
             "key",
@@ -1364,10 +1453,62 @@ max_length = 200
                 "ConnectTimeout=10",
                 "--",
                 "adb-rail",
-                "--",
-                "-oProxyCommand=evil",
-                "--",
+                "'-oProxyCommand=evil' '--'",
             ]
+        );
+    }
+
+    /// Prove the quoting round-trips through a real POSIX shell: the exact
+    /// words the registry validated come back as the exact same argv, and
+    /// nothing in them is interpreted.
+    #[test]
+    fn remote_command_round_trips_through_a_posix_shell() {
+        let words = [
+            "a lighthouse".to_string(),
+            "it's".to_string(),
+            "warm light -- dramatic".to_string(),
+            "$(id)".to_string(),
+            "`id`".to_string(),
+            "a;b".to_string(),
+            "x|y".to_string(),
+            "a\nb".to_string(),
+            "-oProxyCommand=evil".to_string(),
+            "--".to_string(),
+            "".to_string(),
+            "tab\there".to_string(),
+            "*".to_string(),
+            "~".to_string(),
+            "we\"ird".to_string(),
+            "back\\slash".to_string(),
+        ];
+        let script = remote_command(&words);
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s\\n' {script}"))
+            .output()
+            .expect("sh runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        // The trailing newline yields one empty last element.
+        assert_eq!(&lines[..words.len()], &words[..]);
+        assert_eq!(lines.last().map(String::as_str), Some(""));
+        // The render prompt from the registry fixture survives as one word.
+        let render = ["agent_render.py", "submit", "--prompt", "a lighthouse"].map(String::from);
+        assert_eq!(
+            remote_command(&render),
+            "agent_render.py submit --prompt 'a lighthouse'"
+        );
+        // Plain words stay readable: only a word that needs quoting is quoted.
+        assert_eq!(
+            remote_command(&["rail".into(), "status".into()]),
+            "rail status"
         );
     }
 
