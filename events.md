@@ -3573,3 +3573,13 @@ area: [writing]: Phase 1 design and acceptance
 
 Updated the design and acceptance procedure for the direct ordering mTLS and native Surface read paths, closed replica access, unhosted workers, and fail-closed canary gate. Distinguished same-host fixture evidence from independent two-node acceptance and preserved the earlier denial smoke and local Git fixture as historical evidence. The docs devlog remains accurate and its child index is unchanged. Diff whitespace check passed; the full docs check is queued.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:19] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [testing]: Acceptance evidence and audit coverage
+area: [testing]: Room validation
+
+Recorded the isolated two-daemon run, including the real seeded ordering room, same-node denials and durable certificate retirement, with explicit limits on shared-room and revocation claims. Fixed the daemon audit test's stale source inventory to cover all 16 store modules; the focused test passed 1/1 and no new audit literal required a runtime projection change. The daemon and docs devlogs remain accurate and their indexes are unchanged.
+_________________________________________________________________________________

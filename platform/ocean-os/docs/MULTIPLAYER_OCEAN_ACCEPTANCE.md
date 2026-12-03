@@ -35,6 +35,34 @@ A local disposable bare Git remote advanced base
 head were rejected by the fixture. This was not a hosted-protection test or a
 factory job receipt.
 
+## 2026-12-02 same-host run
+
+A later isolated run used two candidate daemons on the mini with separate Room
+and title databases, test configurations and certificate identities. Both
+health checks returned 200. With the daemons stopped, the supported store API
+seeded A's actual ordering room with two human members and two transcript
+markers. A then accepted a fresh B certificate enrollment. Enrolled A and an
+unenrolled certificate were each denied with 401 for room open, transcript,
+SSE and message submission from the mini's own Tailscale address. The two
+markers remained unchanged. This is evidence of the self-source fence, not a
+successful authenticated room request.
+
+A's operator revoked the fresh B certificate, restarted A, and received 409
+when attempting to re-enroll that retired certificate. An earlier part of the
+same run also denied B's enrolled certificate from the same host before and
+after revocation and restart. Because self-source denial already applied, those
+responses do not prove revocation of a previously authorized read, write or
+stream. B did not synchronize the seeded room. The run did not prove a shared
+room, cross-node dispatch, worker execution, or the hosted canary. It stopped
+only the candidate daemon processes it started.
+
+At the time of the run the owner's server was offline, while the owner's Air
+was unavailable through the existing SSH authentication and verified host-key
+paths. No host-key or authentication checks were weakened. The local,
+uncommitted evidence is `platform/ocean-os/target/phase1-acceptance-20261202/run4/evidence.json`
+and `platform/ocean-os/target/phase1-acceptance-20261202/run4/room-evidence.json`;
+`target/` artifacts are not durable repository records.
+
 ## Current access and recovery boundaries
 
 The ordering daemon can admit its explicit direct mTLS route allowlist for an

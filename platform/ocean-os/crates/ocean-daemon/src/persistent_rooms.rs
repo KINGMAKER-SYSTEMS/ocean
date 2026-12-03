@@ -15109,6 +15109,14 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_creation.rs"),
             include_str!("../../ocean-store/src/room_replication.rs"),
             include_str!("../../ocean-store/src/factory_jobs.rs"),
+            include_str!("../../ocean-store/src/factory_canary.rs"),
+            include_str!("../../ocean-store/src/factory_worker.rs"),
+            include_str!("../../ocean-store/src/room_authority.rs"),
+            include_str!("../../ocean-store/src/room_client_status.rs"),
+            include_str!("../../ocean-store/src/room_delivery.rs"),
+            include_str!("../../ocean-store/src/room_ordering_open.rs"),
+            include_str!("../../ocean-store/src/room_store_owner.rs"),
+            include_str!("../../ocean-store/src/room_trigger_delivery.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))
