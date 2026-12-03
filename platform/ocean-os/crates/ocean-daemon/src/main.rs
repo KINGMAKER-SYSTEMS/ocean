@@ -7494,12 +7494,6 @@ async fn agent_turn_admission(
         // this turn's wall_ms/ok into the metrics (OCEAN-303).
         drop(in_flight);
         bg_state.metrics.record_turn(res.wall_ms, res.ok);
-        if let Err(error) = bg_state
-            .runtime
-            .record_turn_completed_with_lease(&session_lease, &res)
-        {
-            tracing::warn!(%session_id, %error, "could not persist the last turn outcome");
-        }
         // Wait for the bridge to drain (the sender has been dropped by now).
         let _ = bridge.await;
         // The bridge has drained, so every steer delivery relay for this turn

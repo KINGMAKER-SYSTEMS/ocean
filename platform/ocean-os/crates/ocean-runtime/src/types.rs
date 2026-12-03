@@ -440,7 +440,7 @@ pub struct AgentConfig {
 impl AgentConfig {
     /// Default total per-turn deadline when `turn_timeout_secs` is `None`.
     pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 300;
-    pub const DEFAULT_MAX_TURNS: u32 = 32;
+    pub const DEFAULT_MAX_TURNS: u32 = 200;
 
     pub fn new(model: Model, system_prompt: impl Into<String>) -> Self {
         Self {
