@@ -44,6 +44,29 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 - `python3 -m py_compile plugins/ocean-subagents/ocean-subagents.py`
 - `sh -n plugins/ocean-subagents/install.sh`
 
+## Review repair — WK03 attempt 3
+
+- Accepted spawn replies include the plugin-local run id, and the watchdog is armed after run publication and dispatch settlement without requiring a lifecycle read.
+- Schema-1 adoption is disabled pending a host producer fence and proven legacy-writer exit; loading legacy state refuses without modifying it. A cooperating lock alone cannot fence older writers.
+- Regression checks cover returned identifiers and automatic timeout cancellation; current-schema watchdog fixtures include the required dispatch journal.
+
+## Review repair — WK03 attempt 4
+
+- Schema-1 startup and `--check` fail closed before daemon I/O; host quiescence remains unbuilt, with no migration override or shared-custody rollout claim.
+- Accepted spawn and send publish their run and accepted dispatch in one atomic snapshot, so restart cannot retain an extra prepared hold after publication. Unknown acknowledgements remain held and are never replayed.
+- Refusal settlement independently retains only the newest 200 refused records, even with zero runs; unresolved records are never pruned by this budget.
+- Regression coverage includes legacy refusal without state mutation, post-publication process-death injection for spawn and send, capacity release after restart/completion, and refusal-only retention.
+
+## Review repair — WK03 attempt 5
+
+- Publishing a follow-up compacts accepted journal records to the current request per retained run, independently of finished-run pruning. Prepared, attempting and unresolved holds are never compacted.
+- Regression coverage exercises ten follow-ups on one run, verifies the accepted-record bound after each publication and restart, and preserves every unresolved phase unchanged.
+
+## Conflict reconciliation — WK03 attempt 6
+
+- Durable dispatch preserves main's structured-result contract: spawn validates and persists the format, follow-ups inherit it and atomically clear prior parsed/raw results, and payload digests include the format.
+- Structured-result regression coverage checks accepted journal compaction and persisted result reset across restart.
+
 ## Child devlog Index
 
 No child devlogs.
