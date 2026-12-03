@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import subprocess
 import sqlite3
 import stat
 import threading
@@ -40,7 +41,14 @@ SKIP_DIR_NAMES = frozenset({
     'dist', 'build', 'target', 'coverage', '.next', '.turbo', '.cache',
     'application support', 'containers', 'group containers',
     'applications', 'music', 'movies', 'pictures', 'public',
+    # Never walk these: previous home-root discovery blocked on Desktop/iCloud/USB.
+    'desktop', 'documents', 'downloads', 'icloud',
+    'mobile documents', 'cloudstorage',
 })
+FORBIDDEN_SCAN_MARKERS = ('desktop', 'documents', 'downloads', 'icloud', 'mobile documents', 'cloudstorage')
+MAX_WORKTREES_PER_REPO = 20
+DEFAULT_GITHUB_REFRESH = 900
+GITHUB_CACHE_NAME = 'github-repos.json'
 ACTIVE = {'dispatching', 'unresolved', 'queued', 'running', 'waiting_for_permission', 'cancelling'}
 STATE_MAP = {'completed': 'completed', 'errored': 'failed', 'cancelled': 'cancelled',
              'queued': 'queued', 'running': 'running', 'waiting_for_permission': 'waiting_for_permission', 'cancelling': 'cancelling'}
@@ -113,6 +121,241 @@ def sanitize_relpath(rel):
     return name
 
 
+
+def _forbidden_scan_path(path):
+    parts = [part.lower() for part in Path(path).parts]
+    if any(part in FORBIDDEN_SCAN_MARKERS for part in parts):
+        return True
+    rendered = str(path)
+    return 'Mobile Documents' in rendered or 'CloudStorage' in rendered
+
+
+def parse_github_remote(url):
+    """Return owner/repo for a GitHub remote, or None. Strips userinfo so tokens never leak."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    raw = url.strip()
+    raw = re.sub(r'^(https?://)[^/]*@', r'\1', raw, flags=re.I)
+    raw = re.sub(r'^ssh://[^@/]+@', 'ssh://git@', raw, flags=re.I)
+    patterns = (
+        r'(?:https?://|git://)(?:www\.)?github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$',
+        r'^git@github\.com:([^/]+)/([^/]+?)(?:\.git)?/?$',
+        r'^ssh://git@github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$',
+    )
+    for pattern in patterns:
+        match = re.match(pattern, raw, flags=re.I)
+        if match:
+            owner, repo = match.group(1), match.group(2)
+            repo = repo.removesuffix('.git')
+            if owner and repo and '/' not in repo:
+                return (owner.lower() + '/' + repo.lower())
+    return None
+
+
+def _git_config_path(repo):
+    git = Path(repo) / '.git'
+    try:
+        if git.is_file():
+            line = git.read_text(encoding='utf-8', errors='replace').strip()
+            if line.lower().startswith('gitdir:'):
+                gitdir = Path(line.split(':', 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (Path(repo) / gitdir).resolve()
+            else:
+                return None
+        elif git.is_dir():
+            gitdir = git
+        else:
+            return None
+        commondir = gitdir / 'commondir'
+        if commondir.is_file():
+            common = Path(commondir.read_text(encoding='utf-8', errors='replace').strip())
+            if not common.is_absolute():
+                common = (gitdir / common).resolve()
+            return common / 'config'
+        return gitdir / 'config'
+    except OSError:
+        return None
+
+
+def is_linked_worktree(repo):
+    return (Path(repo) / '.git').is_file()
+
+
+def git_remote_urls(repo):
+    config = _git_config_path(repo)
+    if config is None or not config.is_file():
+        return []
+    try:
+        text = config.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return []
+    urls = []
+    for match in re.finditer(r'^\s*url\s*=\s*(.+?)\s*$', text, flags=re.M | re.I):
+        urls.append(match.group(1).strip())
+    return urls
+
+
+def matching_github_slugs(repo, catalog):
+    if not catalog:
+        return []
+    found = []
+    for url in git_remote_urls(repo):
+        slug = parse_github_remote(url)
+        if slug and slug in catalog and slug not in found:
+            found.append(slug)
+    return found
+
+
+def load_github_cache(path):
+    if path is None:
+        return None
+    path = Path(path)
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding='utf-8'))
+        rows = data.get('repos') if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            return None
+        return {str(item).lower() for item in rows if isinstance(item, str) and '/' in item}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def save_github_cache(path, catalog):
+    if path is None:
+        return
+    path = Path(path)
+    body = (json.dumps({'repos': sorted(catalog), 'fetched_at': int(time.time())}, indent=2) + '\n').encode()
+    tmp = path.with_name(path.name + '.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, body)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def fetch_github_catalog(cache_path=None, gh_binary=None, timeout=90):
+    """Load GitHub repos the operator can access via gh. Never logs remotes or tokens."""
+    cached = load_github_cache(cache_path)
+    command = gh_binary or os.environ.get('OCEAN_GH') or '/opt/homebrew/bin/gh'
+    if not command or not Path(command).is_file():
+        which = shutil_which('gh')
+        command = which or command
+    try:
+        completed = subprocess.run(
+            [command, 'api', '--paginate',
+             'user/repos?per_page=100&affiliation=owner,collaborator,organization_member'],
+            capture_output=True, timeout=timeout, check=False, text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired, FileNotFoundError):
+        if cached is not None:
+            return cached
+        raise Refused('github catalog is unavailable')
+    if completed.returncode != 0:
+        if cached is not None:
+            return cached
+        raise Refused('github catalog is unavailable')
+    try:
+        rows = json.loads(completed.stdout or '[]')
+    except ValueError:
+        if cached is not None:
+            return cached
+        raise Refused('github catalog is unavailable')
+    if not isinstance(rows, list):
+        if cached is not None:
+            return cached
+        raise Refused('github catalog is unavailable')
+    catalog = set()
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get('full_name'), str) and '/' in row['full_name']:
+            catalog.add(row['full_name'].lower())
+    if not catalog and cached is not None:
+        return cached
+    try:
+        save_github_cache(cache_path, catalog)
+    except OSError:
+        pass
+    return catalog
+
+
+def shutil_which(name):
+    for folder in os.environ.get('PATH', '').split(os.pathsep):
+        candidate = Path(folder) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _github_base_name(slug, name_counts):
+    repo = slug.split('/', 1)[1]
+    if name_counts.get(repo, 0) > 1 or not WORKSPACE_NAME_RE.fullmatch(repo):
+        return slug
+    return repo
+
+
+def _worktree_suffix(path):
+    name = sanitize_relpath(Path(path).name) or 'worktree'
+    return name
+
+
+def assign_github_names(entries, max_workspaces, max_worktrees_per_repo=MAX_WORKTREES_PER_REPO):
+    """entries: list of (path, slug, is_worktree). Prefer the main checkout for each slug."""
+    by_slug = {}
+    for path, slug, is_worktree in entries:
+        by_slug.setdefault(slug, []).append((path, is_worktree))
+    name_counts = {}
+    for slug in by_slug:
+        repo = slug.split('/', 1)[1]
+        name_counts[repo] = name_counts.get(repo, 0) + 1
+    result = {}
+    used = set()
+    # Stable slug order
+    for slug in sorted(by_slug):
+        rows = by_slug[slug]
+        mains = sorted(path for path, worktree in rows if not worktree)
+        worktrees = sorted(path for path, worktree in rows if worktree)
+        if not mains and worktrees:
+            mains = [worktrees.pop(0)]
+        elif len(mains) > 1:
+            # Prefer the shortest path as the main checkout; extras are suffixes.
+            mains.sort(key=lambda item: (len(Path(item).parts), item))
+            worktrees = mains[1:] + worktrees
+            mains = [mains[0]]
+        worktrees = worktrees[:max_worktrees_per_repo]
+        base = _github_base_name(slug, name_counts)
+        if base not in used and WORKSPACE_NAME_RE.fullmatch(base):
+            result[base] = mains[0]
+            used.add(base)
+        else:
+            prefixed = slug
+            if prefixed not in used and WORKSPACE_NAME_RE.fullmatch(prefixed):
+                result[prefixed] = mains[0]
+                used.add(prefixed)
+                base = prefixed
+            else:
+                continue
+        if len(result) >= max_workspaces:
+            break
+        for path in worktrees:
+            if len(result) >= max_workspaces:
+                break
+            suffix = _worktree_suffix(path)
+            name = base + '/' + suffix
+            if name in used or not WORKSPACE_NAME_RE.fullmatch(name):
+                digest = hashlib.sha256(path.encode()).hexdigest()[:8]
+                name = base + '/' + suffix + '-' + digest
+            if name in used or not WORKSPACE_NAME_RE.fullmatch(name):
+                continue
+            result[name] = path
+            used.add(name)
+    return result
+
+
 def discover_git_repos(root, limit):
     """Yield resolved git repositories under root, without leaving it."""
     found = []
@@ -149,7 +392,7 @@ def discover_git_repos(root, limit):
                 child = Path(dirpath) / name
                 lowered = name.lower()
                 if (name.startswith('.') or lowered in SKIP_DIR_NAMES or child.is_symlink()
-                        or lowered.endswith(BUNDLE_DIR_SUFFIXES)):
+                        or lowered.endswith(BUNDLE_DIR_SUFFIXES) or _forbidden_scan_path(child)):
                     continue
                 keep.append(name)
         dirnames[:] = keep
@@ -164,7 +407,8 @@ def _most_specific_root(path, roots):
     return matches[0]
 
 
-def build_workspace_map(workspaces, workspace_roots=None, max_workspaces=MAX_WORKSPACES):
+def build_workspace_map(workspaces, workspace_roots=None, max_workspaces=MAX_WORKSPACES,
+                        github_discovery=False, github_catalog=None):
     if type(max_workspaces) is not int or not 1 <= max_workspaces <= MAX_WORKSPACES:
         raise Refused('invalid workspace capacity')
     if workspaces is None:
@@ -188,7 +432,10 @@ def build_workspace_map(workspaces, workspace_roots=None, max_workspaces=MAX_WOR
             key = root_name(name)
             if key in roots:
                 raise Refused('invalid workspace root')
-            roots[key] = _resolved_dir(value)
+            resolved = _resolved_dir(value)
+            if _forbidden_scan_path(resolved):
+                continue
+            roots[key] = resolved
 
     discovered = []
     explicit_paths = set(explicit.values())
@@ -219,6 +466,24 @@ def build_workspace_map(workspaces, workspace_roots=None, max_workspaces=MAX_WOR
                 continue
             seen_paths.add(path)
             discovered.append((rname, rel, path))
+
+    if github_discovery:
+        catalog = set(github_catalog or ())
+        github_entries = []
+        seen_github = set()
+        # Explicit grants survive only when they resolve to a matching GitHub checkout.
+        for path in list(dict.fromkeys(list(explicit.values()) + [item[2] for item in discovered])):
+            if path in seen_github:
+                continue
+            slugs = matching_github_slugs(path, catalog)
+            if not slugs:
+                continue
+            seen_github.add(path)
+            github_entries.append((path, slugs[0], is_linked_worktree(path)))
+        result = assign_github_names(github_entries, max_workspaces)
+        if not result:
+            raise Refused('configure at least one workspace grant or a workspace root with repositories')
+        return result
 
     discovered.sort(key=lambda item: (item[0], item[1], item[2]))
     bare_counts = {}
@@ -399,7 +664,8 @@ class Store:
 class Controller:
     def __init__(self, daemon, store, workspaces, agent=None, models=None, native_helper=None,
                  workspace_roots=None, max_active_tasks=None, allow_shared_workspace=None,
-                 max_workspaces=None):
+                 max_workspaces=None, github_discovery=False, github_catalog=None,
+                 github_cache=None, github_command=None, github_refresh_seconds=0):
         if max_active_tasks is None:
             max_active_tasks = DEFAULT_MAX_ACTIVE
         if allow_shared_workspace is None:
@@ -410,7 +676,20 @@ class Controller:
             raise Refused('invalid max_active_tasks')
         if type(allow_shared_workspace) is not bool:
             raise Refused('invalid allow_shared_workspace')
-        self.workspaces = build_workspace_map(workspaces, workspace_roots, max_workspaces)
+        if type(github_discovery) is not bool:
+            raise Refused('invalid github_discovery')
+        if github_refresh_seconds is None:
+            github_refresh_seconds = DEFAULT_GITHUB_REFRESH if github_discovery else 0
+        if type(github_refresh_seconds) is not int or not 0 <= github_refresh_seconds <= 86400:
+            raise Refused('invalid github_refresh_seconds')
+        self._explicit_workspaces = workspaces or {}
+        self._workspace_roots = workspace_roots
+        self._max_workspaces = max_workspaces
+        self.github_discovery = github_discovery
+        self.github_cache = Path(github_cache) if github_cache is not None else None
+        self.github_command = github_command
+        self.github_refresh_seconds = github_refresh_seconds
+        self._github_catalog = set(github_catalog) if github_catalog is not None else None
         self.max_active_tasks = max_active_tasks
         self.allow_shared_workspace = allow_shared_workspace
         self.daemon, self.store = daemon, store
@@ -419,6 +698,38 @@ class Controller:
         self.native_helper = self._helper(native_helper) if native_helper is not None else None
         self.lock = threading.RLock()
         self.stopped = threading.Event()
+        self.refresh_event = threading.Event()
+        self.workspaces = self._build_workspaces()
+
+    def _catalog(self, refresh=False):
+        if not self.github_discovery:
+            return None
+        if self._github_catalog is not None and not refresh:
+            return self._github_catalog
+        # Tests may inject a catalog without a gh binary or cache path.
+        if refresh and self.github_command is None and self.github_cache is None and self._github_catalog is not None:
+            return self._github_catalog
+        catalog = fetch_github_catalog(self.github_cache, self.github_command)
+        self._github_catalog = catalog
+        return catalog
+
+    def _build_workspaces(self, refresh_catalog=False):
+        return build_workspace_map(
+            self._explicit_workspaces, self._workspace_roots, self._max_workspaces,
+            github_discovery=self.github_discovery,
+            github_catalog=self._catalog(refresh=refresh_catalog) if self.github_discovery else None,
+        )
+
+    def refresh_workspaces(self):
+        rebuilt = self._build_workspaces(refresh_catalog=True)
+        with self.lock:
+            if self.store is not None:
+                for job in self.store.jobs():
+                    name = job.get('workspace')
+                    if job.get('status') in ACTIVE and name in self.workspaces and name not in rebuilt:
+                        rebuilt[name] = self.workspaces[name]
+            self.workspaces = rebuilt
+        return {'workspaces': sorted(self.workspaces)}
 
     def _capacity(self, workspace, active):
         if len(active) >= self.max_active_tasks:
