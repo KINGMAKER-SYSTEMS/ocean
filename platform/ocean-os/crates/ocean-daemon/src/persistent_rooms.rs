@@ -566,6 +566,7 @@ const RENDERED_AUDIT_TYPES: &[&str] = &[
     "room.agent.authority",
     "room.agent.bootstrap",
     "room.agent.output",
+    "room.device.action",
     "room.participant.retired",
     "room.profile.created",
     "room.profile.updated",
@@ -625,6 +626,33 @@ pub(super) fn room_history_text(
         Some("room.agent.authority") => format!("[room agent authority audit]{agent}"),
         Some("room.agent.bootstrap") => format!("[room agent bootstrap audit]{agent}"),
         Some("room.agent.output") => format!("[room agent output audit]{agent}"),
+        // A guarded device action (#526). The reason is the model's own words,
+        // so it never renders: the reader gets the action and its outcome, and
+        // the device action log holds the rest.
+        Some("room.device.action") => {
+            let word = |field: &str| {
+                value
+                    .as_ref()
+                    .and_then(|v| v.get(field))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 40
+                            && s.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_')
+                    })
+                    .map(str::to_owned)
+            };
+            let what = word("capability").unwrap_or_else(|| "device".into());
+            match (word("outcome"), word("reason_code"), refused) {
+                (Some(outcome), _, _) if outcome == "allowed" => {
+                    format!("[room device action allowed: {what}]{agent}")
+                }
+                (_, Some(code), _) => {
+                    format!("[room device action refused: {what} {code}]{agent}")
+                }
+                _ => format!("[room device action audit: {what}]{agent}"),
+            }
+        }
         Some("room.participant.retired") => {
             let side = |field: &str| {
                 value
@@ -4133,16 +4161,19 @@ async fn spawn_room_agent_turn(
             None => control,
         };
         // Room tools post into this run's thread. Local rooms only: federated
-        // threads are not writable yet.
+        // threads are not writable yet. A guarded device action (#526) rides
+        // the same handle, present only when this room's binding granted it.
         let control = if federated_member_id.is_none() {
-            let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
+            let binding = crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
                 admission: admission.clone(),
                 session_id,
                 cancel: cancel.clone(),
                 thread_root,
                 tracker: tracker.clone(),
-            });
+            };
+            let mut tools = crate::room_tools::room_turn_tools(binding.clone());
+            tools.extend(crate::room_tools::granted_device_tools(&binding));
             match state.runtime.admit_room_turn_tools(&admission, tools) {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,
@@ -14105,6 +14136,28 @@ env = { FIXTURE = "1" }
         assert_eq!(
             text(r#"{"type":"room.participant.retired","from":"surface-operator","to":"smaths"}"#),
             "Participant retired: surface-operator -> smaths"
+        );
+        // #526: a device action line names the action and its outcome, never
+        // the model's reason or any free text.
+        assert_eq!(
+            text(
+                r#"{"type":"room.device.action","agent_member_id":"rt-ops","capability":"rail_kill_switch","outcome":"allowed","reason_code":"paused","reason":"token https://x","before":"off","after":"on: hq: y (r#1)"}"#
+            ),
+            "[room device action allowed: rail_kill_switch] rt-ops"
+        );
+        assert_eq!(
+            text(
+                r#"{"type":"room.device.action","agent_member_id":"rt-ops","capability":"studio_comfyui_restart","outcome":"refused","reason_code":"render_running","detail":"ComfyUI is rendering now"}"#
+            ),
+            "[room device action refused: studio_comfyui_restart render_running] rt-ops"
+        );
+        // A capability that is not a bare identifier collapses to the fixed
+        // label rather than rendering what arrived.
+        assert_eq!(
+            text(
+                r#"{"type":"room.device.action","capability":"[click](https://evil.co)","outcome":"refused"}"#
+            ),
+            "[room device action audit: device]"
         );
     }
 

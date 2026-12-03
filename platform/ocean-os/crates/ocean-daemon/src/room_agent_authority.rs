@@ -58,6 +58,31 @@ const DECISION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-decision-v1\0";
 // are separately admitted and never widen this ambient intersection.
 const PHASE1_SAFE_CAPABILITIES: &[&str] = &[];
 
+/// Guarded HQ device actions a room owner may grant on a binding (#526).
+///
+/// These ride the one existing grant path — `room_capability_grants` on the
+/// authorize/reauthorize bodies — and nothing else: there is no second grant
+/// route, env switch or per-room override. Each names a daemon-built turn tool
+/// ([`crate::room_tools::granted_device_tools`]) that re-checks the grant on
+/// every call, so a binding that lacks it never sees the tool and a tool built
+/// under a grant that was later withdrawn refuses.
+///
+/// - `studio_comfyui_restart`: restart ComfyUI on the Mac Studio.
+/// - `rail_kill_switch`: turn the posting rail's stop on or off.
+///
+/// Both are off by default, need a reason, and are capped per binding per day
+/// with a cooldown; every attempt is logged. The commands are fixed here, never
+/// agent-supplied. No payment, posting or publishing path is grantable.
+pub(super) const GRANTABLE_DEVICE_CAPABILITIES: &[&str] =
+    &["studio_comfyui_restart", "rail_kill_switch"];
+
+/// A capability that is grantable here: a guarded device action. Anything else
+/// stays behind the Phase 1 confinement ceiling.
+pub(super) fn is_grantable_capability(capability: &str) -> bool {
+    PHASE1_SAFE_CAPABILITIES.contains(&capability)
+        || GRANTABLE_DEVICE_CAPABILITIES.contains(&capability)
+}
+
 // Derived structs accept positional arrays as well as maps. Keep the route
 // object-only while letting the strict DTO see every original map entry,
 // including duplicate keys that a Value intermediary would collapse.
@@ -733,7 +758,7 @@ fn validate_capability_grants(
         if !package.requested_capabilities.contains(grant) {
             return Err(ApiError::bad_request("capability_not_requested"));
         }
-        if !PHASE1_SAFE_CAPABILITIES.contains(&grant.as_str()) {
+        if !is_grantable_capability(grant) {
             return Err(ApiError::conflict("capability_not_grantable"));
         }
     }
@@ -1160,7 +1185,7 @@ pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
     let operator_intersection = binding.effective_capabilities();
     let effective_capabilities = operator_intersection
         .iter()
-        .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
+        .filter(|capability| is_grantable_capability(capability))
         .cloned()
         .collect::<Vec<_>>();
     json!({
@@ -1196,7 +1221,7 @@ fn package_preview_projection(
         "definition_digest": package.definition_digest,
         "definition_revision": package.definition_revision,
         "requested_capabilities": package.requested_capabilities,
-        "grantable_capabilities": PHASE1_SAFE_CAPABILITIES,
+        "grantable_capabilities": GRANTABLE_DEVICE_CAPABILITIES,
         "unavailable_capabilities": package.requested_capabilities.iter().map(|capability| {
             json!({
                 "capability": capability,
@@ -2051,7 +2076,7 @@ pub(super) async fn admit_room_agent(
     let effective_capabilities = binding
         .effective_capabilities()
         .into_iter()
-        .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
+        .filter(|capability| is_grantable_capability(capability))
         .collect();
     let settings_snapshot = with_rooms(state, |store| {
         store.room_agent_settings(room, agent_member_id)
@@ -2563,17 +2588,42 @@ mod tests {
             display_name: "Builder".into(),
             definition_digest: "sha256:test".into(),
             definition_revision: None,
-            requested_capabilities: vec!["read".into(), "bash".into(), "web_fetch".into()],
+            requested_capabilities: vec![
+                "read".into(),
+                "bash".into(),
+                "web_fetch".into(),
+                "studio_comfyui_restart".into(),
+                "rail_kill_switch".into(),
+            ],
             instructions_layer: None,
             tool_allowlist: vec!["read".into()],
             model: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
         };
-        for capability in &package.requested_capabilities {
+        for ambient in ["read", "bash", "web_fetch", "fs.read", "net.fetch"] {
             let error =
-                validate_capability_grants(&package, std::slice::from_ref(capability)).unwrap_err();
+                validate_capability_grants(&package, std::slice::from_ref(&ambient.to_string()))
+                    .unwrap_err();
             assert_eq!(error.code(), "capability_not_grantable");
+        }
+        // #526: each guarded device action is grantable, and only when the
+        // package itself asks for it. Payments, posting and publishing have no
+        // grantable name at all.
+        for device in GRANTABLE_DEVICE_CAPABILITIES {
+            validate_capability_grants(&package, std::slice::from_ref(&device.to_string()))
+                .unwrap();
+            assert!(!PHASE1_SAFE_CAPABILITIES.contains(device));
+        }
+        let quiet = ResolvedPackage {
+            requested_capabilities: vec!["read".into()],
+            ..package
+        };
+        let error =
+            validate_capability_grants(&quiet, &["rail_kill_switch".to_string()]).unwrap_err();
+        assert_eq!(error.code(), "capability_not_requested");
+        for never in ["payments", "post", "publish", "ssh"] {
+            assert!(!is_grantable_capability(never));
         }
     }
 

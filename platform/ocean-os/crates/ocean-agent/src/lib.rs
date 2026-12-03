@@ -3632,9 +3632,11 @@ fn apply_admitted_room_tools(
             "room_history"
                 | "room_post_update"
                 | "room_ask"
+                | "studio_comfyui_restart"
+                | "rail_kill_switch"
                 | room_resources::ROOM_LIST_TOOL
                 | room_resources::ROOM_READ_TOOL
-        )
+        ) && !ROOM_TURN_TOOL_NAMES.contains(&tool.name())
     });
     if !matches!(memory, PromptMemory::Operator) {
         tools.retain(|tool| !matches!(tool.name(), "retain" | "recall"));
@@ -3659,10 +3661,25 @@ fn apply_admitted_room_tools(
 
 /// Daemon-admitted room voice tools. Names are reserved, while each concrete
 /// implementation owns generation/session/cancellation validation at its write.
+///
+/// The first two are every Local turn's own thread voice. The rest are
+/// grant-only handles (guarded HQ device actions, #526): each is admitted only
+/// when the room's binding grants its capability, and the daemon owns that
+/// grant check before the tool is ever built.
 #[derive(Clone)]
 pub struct AdmittedRoomTurnTools {
     tools: Vec<SharedTool>,
 }
+
+/// Reserved room-turn tool names, in admission order. A name here is stripped
+/// from every ambient provider so nothing can impersonate an admitted handle,
+/// and it bounds what one turn may carry.
+pub const ROOM_TURN_TOOL_NAMES: [&str; 4] = [
+    "room_post_update",
+    "room_ask",
+    "studio_comfyui_restart",
+    "rail_kill_switch",
+];
 
 impl AdmittedRoomTurnTools {
     fn from_admission(
@@ -3678,11 +3695,10 @@ impl AdmittedRoomTurnTools {
         let mut names = std::collections::HashSet::new();
         anyhow::ensure!(
             !tools.is_empty()
-                && tools.len() <= 2
-                && tools.iter().all(
-                    |tool| matches!(tool.name(), "room_post_update" | "room_ask")
-                        && names.insert(tool.name())
-                ),
+                && tools.len() <= ROOM_TURN_TOOL_NAMES.len()
+                && tools.iter().all(|tool| {
+                    ROOM_TURN_TOOL_NAMES.contains(&tool.name()) && names.insert(tool.name())
+                }),
             "invalid room turn tools"
         );
         Ok(Self { tools })
