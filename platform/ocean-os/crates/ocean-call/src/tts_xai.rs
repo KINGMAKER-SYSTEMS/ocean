@@ -268,26 +268,8 @@ pub mod live {
 
         /// Synthesize with an explicit voice profile.
         pub fn with_voice(api_key: impl Into<String>, voice: impl Into<String>) -> Self {
-            // Bound the TTS POST (OCEAN-256), mirroring the batch STT client's
-            // bounds: with a bare `Client::new()` a stalled xAI response leaves
-            // `.send().await` (and `.bytes().await`) pending forever, which parks
-            // `Voice::speak` — and with it the whole call loop — so the call never
-            // reaches `CallEnded` and stays shown as in progress. This is a
-            // non-streaming POST (JSON in, WAV out), so a full request timeout is
-            // correct and safe here:
-            //   connect 10s — establish the TLS connection;
-            //   request 60s — synthesis of a long reply plus the WAV body
-            //   transfer, generous but bounded so a hang can't freeze the call.
-            // The call loop additionally races `Voice::speak` against its own
-            // deadline (`session_task::SPEAK_TIMEOUT`), so even a voice without
-            // an internal bound cannot stall teardown.
-            let client = reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
             Self {
-                client,
+                client: reqwest::Client::new(),
                 api_key: api_key.into(),
                 voice: voice.into(),
             }

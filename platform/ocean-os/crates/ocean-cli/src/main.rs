@@ -512,12 +512,11 @@ async fn permission_bridge(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let base = cli.url.trim_end_matches('/');
     let client = reqwest::Client::new();
     match cli.cmd {
         Cmd::Health => {
             let res: HealthResponse = client
-                .get(format!("{base}/health"))
+                .get(format!("{}/health", cli.url))
                 .send()
                 .await?
                 .error_for_status()?
@@ -565,7 +564,7 @@ async fn main() -> anyhow::Result<()> {
                 None
             } else {
                 match client
-                    .get(format!("{base}/v1/events"))
+                    .get(format!("{}/v1/events", cli.url.trim_end_matches('/')))
                     .header("Accept", "text/event-stream")
                     .send()
                     .await
@@ -573,7 +572,7 @@ async fn main() -> anyhow::Result<()> {
                 {
                     Ok(resp) => Some(tokio::spawn(permission_bridge(
                         client.clone(),
-                        base.to_owned(),
+                        cli.url.clone(),
                         request_id,
                         decision_token.clone(),
                         mode,
@@ -606,7 +605,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let res: anyhow::Result<PromptResponse> = async {
                 let response = client
-                    .post(format!("{base}/v1/prompt"))
+                    .post(format!("{}/v1/prompt", cli.url))
                     .json(&req)
                     .send()
                     .await?;
@@ -634,7 +633,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Sessions => {
             let cwd = resolve_cwd(cli.project.as_deref());
-            let url = format!("{}/v1/sessions?cwd={}", base, urlencoding(&cwd));
+            let url = format!(
+                "{}/v1/sessions?cwd={}",
+                cli.url.trim_end_matches('/'),
+                urlencoding(&cwd)
+            );
             let text = client
                 .get(url)
                 .send()
@@ -647,7 +650,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Session { id } => {
             let response = client
-                .get(format!("{base}/v1/sessions/{id}"))
+                .get(format!("{}/v1/sessions/{id}", cli.url))
                 .send()
                 .await?;
             let status = response.status();
@@ -665,7 +668,12 @@ async fn main() -> anyhow::Result<()> {
                 ExtensionCmd::Inspect { id, project_id } => (id, project_id, "inspect"),
                 ExtensionCmd::Doctor { id, project_id } => (id, project_id, "doctor"),
             };
-            let mut url = format!("{}/v1/extensions/{}/{}", base, urlencoding(&id), action);
+            let mut url = format!(
+                "{}/v1/extensions/{}/{}",
+                cli.url.trim_end_matches('/'),
+                urlencoding(&id),
+                action
+            );
             if let Some(project_id) = project_id {
                 url.push_str("?project_id=");
                 url.push_str(&project_id.to_string());

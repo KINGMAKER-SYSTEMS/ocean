@@ -85,21 +85,12 @@ impl AgentTool for HashlineEditTool {
             return Err("empty patch: no `[path#HASH]` sections".to_string());
         }
 
-        // Validate the entire patch before touching disk or publishing snapshots.
-        // Keep section order, including multiple sections targeting the same file.
-        let mut pending: Vec<(PathBuf, String, String)> = Vec::new();
         let mut applied: Vec<String> = Vec::new();
         for section in &patch.sections {
             let resolved = resolve_against_cwd(self.cwd.as_deref(), &section.path);
-            let resolved = fs::canonicalize(&resolved)
+            let current = fs::read_to_string(&resolved)
                 .await
                 .map_err(|e| format!("read {}: {e}", section.path))?;
-            let current = match pending.iter().rev().find(|(path, _, _)| path == &resolved) {
-                Some((_, _, text)) => text.clone(),
-                None => fs::read_to_string(&resolved)
-                    .await
-                    .map_err(|e| format!("read {}: {e}", section.path))?,
-            };
 
             // One-section patch to hand to apply_patch.
             let single = Patch {
@@ -109,18 +100,12 @@ impl AgentTool for HashlineEditTool {
                 Ok(t) => t,
                 Err(ApplyError::Mismatch(mm)) => {
                     // Stale tag → try zero-fuzz recovery against the snapshot.
-                    // While the store lock is held, also ask the store whether
-                    // it ever minted this tag: the pure `apply_patch` path has
-                    // no snapshot store and always reports
-                    // `hash_recognized: false`, which would misreport a genuine
-                    // external change as a fabricated tag.
-                    let (recovered, hash_recognized) = {
+                    let recovered = {
                         let store = self
                             .snapshots
                             .lock()
                             .map_err(|_| "snapshot store poisoned".to_string())?;
-                        let recognized = store.recognizes(&section.path, &section.expected_hash);
-                        (Recovery::try_recover(&store, section, &current), recognized)
+                        Recovery::try_recover(&store, section, &current)
                     };
                     match recovered {
                         Some((merged, warn)) => {
@@ -128,7 +113,7 @@ impl AgentTool for HashlineEditTool {
                             merged
                         }
                         None => {
-                            let hint = if hash_recognized {
+                            let hint = if mm.hash_recognized {
                                 "the file changed since you read it"
                             } else {
                                 "that tag was never seen — re-read the file, don't invent the tag"
@@ -158,30 +143,21 @@ impl AgentTool for HashlineEditTool {
                 applied.push(format!("{} (no-op: file already matched)", section.path));
                 continue;
             }
-            pending.push((resolved, section.path.clone(), new_text));
-            if !applied.iter().any(|a| a.starts_with(&section.path)) {
-                applied.push(section.path.clone());
-            }
-        }
-
-        let mut written = Vec::new();
-        for (resolved, path, new_text) in pending {
-            // Preflight is not a filesystem transaction: a write can still fail.
-            // Report committed paths so callers do not blindly replay them.
-            fs::write(&resolved, &new_text).await.map_err(|e| {
-                format!(
-                    "write {path}: {e}; already written: {written:?}; \
-                     the failing file may be partially written — re-read before retrying"
-                )
-            })?;
-            written.push(path.clone());
             if let Ok(mut guard) = self.guard.lock() {
-                guard.reset(&path);
+                guard.reset(&section.path);
             }
-            // Refresh snapshots only for content actually written to disk.
+
+            fs::write(&resolved, &new_text)
+                .await
+                .map_err(|e| format!("write {}: {e}", section.path))?;
+
+            // Refresh the snapshot so a follow-up edit anchors on the new content.
             if let Ok(mut store) = self.snapshots.lock() {
                 let n = new_text.lines().count().max(1);
-                store.record(&path, &new_text, [(1, n)]);
+                store.record(&section.path, &new_text, [(1, n)]);
+            }
+            if !applied.iter().any(|a| a.starts_with(&section.path)) {
+                applied.push(section.path.clone());
             }
         }
 

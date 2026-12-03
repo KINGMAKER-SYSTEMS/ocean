@@ -74,19 +74,15 @@ pub enum Op {
 }
 
 impl Op {
-    /// The inclusive 1-indexed anchor span `(start, end)` this op references
-    /// (used for stale-mismatch context rendering and recovery remapping).
-    /// `Head`/`Tail` inserts have no concrete anchor. Returned as a pair, not
-    /// a per-line vector: a range op spans real lines, and materializing one
-    /// entry per line lets an unvalidated `start.=end` (see
-    /// [`crate::tokenizer`]) allocate an unbounded vector before any
-    /// file-bounds check can run.
-    pub fn anchor_span(&self) -> Option<(usize, usize)> {
+    /// The 1-indexed anchor lines this op references (used for stale-mismatch
+    /// context rendering and recovery remapping). `Head`/`Tail` inserts have no
+    /// concrete anchor.
+    pub fn anchor_lines(&self) -> Vec<usize> {
         match self {
-            Op::Swap { start, end, .. } | Op::Del { start, end } => Some((*start, *end)),
+            Op::Swap { start, end, .. } | Op::Del { start, end } => (*start..=*end).collect(),
             Op::Ins { pos, .. } => match pos {
-                InsertPos::Pre(l) | InsertPos::Post(l) => Some((*l, *l)),
-                InsertPos::Head | InsertPos::Tail => None,
+                InsertPos::Pre(l) | InsertPos::Post(l) => vec![*l],
+                InsertPos::Head | InsertPos::Tail => vec![],
             },
         }
     }
