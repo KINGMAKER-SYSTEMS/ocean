@@ -10429,8 +10429,8 @@ mod tests {
         assert_eq!(s.transcript(&key, None).unwrap().len(), before);
     }
 
-    fn scheduled_reply<'a>(
-        s: &'a mut SqliteRoomStore,
+    fn scheduled_reply(
+        s: &mut SqliteRoomStore,
         key: &RoomKey,
         at: DateTime<Utc>,
         cap: Option<u32>,
@@ -16424,6 +16424,10 @@ mod tests {
     fn schedule_position_round_trips_and_is_cleared_with_the_schedule() {
         let (mut s, key) = room_with_agent("agent-1");
         let due = now() + chrono::Duration::minutes(60);
+        // Only an agent whose settings carry a schedule is enumerated, so the
+        // schedule is saved before a position is planned for it.
+        s.put_room_agent_settings(&key, "agent-1", &settings_with(schedule(60, 4)))
+            .unwrap();
         // A position pins the binding generation it was planned for.
         let planned = s
             .put_room_agent_schedule_state(&key, "agent-1", 1, due, "2032-01-15", 3)
