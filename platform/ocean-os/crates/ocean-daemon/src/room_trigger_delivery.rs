@@ -64,6 +64,23 @@ pub(crate) async fn dispatch_once(
     .await
 }
 
+/// Process a bounded recovery pass. Only never-claimed items are listed;
+/// claimed/held items survive restart without automatic replay.
+pub(crate) async fn dispatch_pending_once(state: &AppState) -> anyhow::Result<usize> {
+    let pending = with_rooms(state, |store| {
+        store.pending_ordering_message_triggers_global(128)
+    })?;
+    let mut completed = 0;
+    for (room, seq) in pending {
+        match dispatch_once(state, &room, seq).await {
+            Ok(true) => completed += 1,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%room, seq, %error, "ordering message trigger held"),
+        }
+    }
+    Ok(completed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +164,17 @@ mod tests {
         })
         .await
         .unwrap());
+        let pending = submit("third");
+        assert_eq!(
+            state
+                .rooms
+                .lock()
+                .unwrap()
+                .pending_ordering_message_triggers_global(128)
+                .unwrap(),
+            vec![(room.clone(), pending.seq)]
+        );
+        assert_eq!(dispatch_pending_once(&state).await.unwrap(), 1);
+        assert_eq!(dispatch_pending_once(&state).await.unwrap(), 0);
     }
 }

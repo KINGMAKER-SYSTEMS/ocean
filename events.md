@@ -3423,3 +3423,13 @@ area: [backend]: Harness isolation prerequisites
 
 Disabled Cursor SDK local agent retries, bounded clone diagnostics by discarding unneeded captured stderr, and added opt-in per-call single-attempt controls across provider HTTP and runtime round retries, including redirects and transport NACKs. Cursor tests passed 4/4 and typecheck, checkout 5/5, real-loopback protocol tests 2/2 across provider paths, and runtime round-retry 5/5. AgentRuntime failover, explicit credentials, provider frame bounds and production worker confinement remain unresolved; no harness was enabled. Updated factory/protocol/runtime devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:58] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Fence trigger recovery by current room authority
+area: [backend]: Room execution intake
+
+Restricted pending-trigger inventory and atomic claims to eligible Local ordering rooms without federation quarantine or pending roster/close changes. A bounded test-only recovery pass claims only never-claimed entries; claimed and held work remains excluded. Store tests passed 5/5 and daemon recovery test 1/1. The consumer remains unstarted pending safe execution. Updated daemon/store devlogs; no child index changed.
+_________________________________________________________________________________

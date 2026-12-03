@@ -92,7 +92,16 @@ impl SqliteRoomStore {
         limit: usize,
     ) -> Result<Vec<(RoomKey, u64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT q.room_id,q.message_seq,octet_length(q.room_id) FROM room_ordering_trigger_delivery q JOIN rooms r ON r.id=q.room_id WHERE q.state='pending' AND r.closed_at IS NULL ORDER BY q.room_id,q.message_seq LIMIT ?1"
+            "SELECT q.room_id,q.message_seq,octet_length(q.room_id) FROM room_ordering_trigger_delivery q \
+             JOIN rooms r ON r.id=q.room_id JOIN room_replication p ON p.room_id=r.id \
+             WHERE q.state='pending' AND r.closed_at IS NULL AND p.local_role='ordering' \
+             AND COALESCE((SELECT state FROM room_access WHERE room_id=r.id),'local')='local' \
+             AND NOT EXISTS(SELECT 1 FROM room_federation WHERE room_id=r.id) \
+             AND NOT EXISTS(SELECT 1 FROM messages WHERE room_id=r.id AND federated IS NOT NULL) \
+             AND NOT EXISTS(SELECT 1 FROM room_ordering_legacy_quarantine WHERE room_id=r.id) \
+             AND NOT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=r.id) \
+             AND NOT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=r.id) \
+             ORDER BY q.room_id,q.message_seq LIMIT ?1"
         )?;
         let mut rows = stmt.query([limit.clamp(1, 128) as i64])?;
         let mut pending = Vec::new();
@@ -135,6 +144,14 @@ impl SqliteRoomStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending_authority: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_pending_close WHERE room_id=?1) OR EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1)",
+            [room.as_str()], |row| row.get(0),
+        )?;
+        if pending_authority || !room_ordering_open::ordering_local_eligible_on(&tx, room)? {
+            tx.commit()?;
+            return Ok(None);
+        }
         let length: Option<i64> = tx.query_row("SELECT octet_length(q.snapshot) FROM room_ordering_trigger_delivery q JOIN rooms r ON r.id=q.room_id WHERE q.room_id=?1 AND q.message_seq=?2 AND q.state='pending' AND r.closed_at IS NULL", params![room.as_str(),seq], |r| r.get(0)).optional()?;
         let Some(length) = length else {
             tx.commit()?;
@@ -355,6 +372,50 @@ mod tests {
             vec![(room.clone(), message.seq)]
         );
         store.close(&room).unwrap();
+        assert!(store
+            .pending_ordering_message_triggers_global(128)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .claim_ordering_message_trigger(&room, message.seq)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn quarantined_or_roster_pending_room_is_not_claimed_or_recovered() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut store, room, enrollment) = setup(&temp.path().join("rooms.db"));
+        let message = submit(&mut store, &room, &enrollment, &"34".repeat(32));
+        store
+            .conn
+            .execute(
+                "INSERT INTO room_ordering_legacy_quarantine(room_id) VALUES(?1)",
+                [room.as_str()],
+            )
+            .unwrap();
+        assert!(store
+            .pending_ordering_message_triggers_global(128)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .claim_ordering_message_trigger(&room, message.seq)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.pending_ordering_message_triggers(&room, 128).unwrap(),
+            vec![message.seq]
+        );
+        // Only a test fixture clears the durable quarantine; production has no
+        // automatic recovery path for a legacy federation conflict.
+        store
+            .conn
+            .execute(
+                "DELETE FROM room_ordering_legacy_quarantine WHERE room_id=?1",
+                [room.as_str()],
+            )
+            .unwrap();
+        store.authority_begin_roster_revoke(&room, "alice").unwrap();
         assert!(store
             .pending_ordering_message_triggers_global(128)
             .unwrap()
