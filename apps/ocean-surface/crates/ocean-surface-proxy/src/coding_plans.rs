@@ -28,9 +28,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{
-    daemon_unreachable_body, has_dot_segment, owner_operator_key, read_daemon_body, AppState,
-};
+use crate::{daemon_unreachable_body, has_dot_segment, owner_operator_key, AppState};
 
 /// Every one of these requests is bodiless; anything larger is not ours.
 const BODY_LIMIT: usize = 4096;
@@ -102,10 +100,7 @@ pub(crate) async fn forward(state: &AppState, req: Request) -> Response {
         Ok(resp) => {
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let bytes = match read_daemon_body(resp).await {
-                Ok(bytes) => bytes,
-                Err(response) => return response,
-            };
+            let bytes = resp.bytes().await.unwrap_or_default();
             (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
         Err(err) => (StatusCode::BAD_GATEWAY, daemon_unreachable_body(&err)).into_response(),

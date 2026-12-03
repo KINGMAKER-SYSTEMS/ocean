@@ -16,6 +16,7 @@ members = [
   "crates/ocean-providers",
   "crates/ocean-longhouse",
   "crates/ocean-heartbeat",
+  "crates/ocean-factory",
   "crates/ocean-daemon",
   "crates/ocean-cli",
   "crates/ocean-tui",
@@ -51,6 +52,7 @@ default-members = [
   "crates/ocean-providers",
   "crates/ocean-longhouse",
   "crates/ocean-heartbeat",
+  "crates/ocean-factory",
   "crates/ocean-daemon",
   "crates/ocean-cli",
   "crates/ocean-tui",
@@ -119,6 +121,7 @@ chromiumoxide = { version = "0.9" }
 base64 = "0.22"
 ocean-longhouse = { path = "crates/ocean-longhouse" }
 ocean-store = { path = "crates/ocean-store" }
+ocean-factory = { path = "crates/ocean-factory" }
 # Bundled SQLite (no system libsqlite3 dependency). Sync, no async-runtime
 # coupling — matches the daemon's std::sync::Mutex room registry style.
 rusqlite = { version = "0.32", features = ["bundled", "chrono", "uuid"] }

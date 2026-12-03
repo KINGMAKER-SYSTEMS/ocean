@@ -78,113 +78,6 @@ impl SessionTodos {
     }
 }
 
-const MAX_SESSION_STORES: usize = 128;
-const MAX_SESSION_STORE_BYTES: usize = 256 * 1024 * 1024;
-
-#[derive(Clone)]
-struct SessionStoreBundle {
-    snapshots: crate::tools::read::SharedSnapshots,
-    artifacts: SharedArtifacts,
-    noop_guard: crate::tools::hashline_edit::SharedNoopGuard,
-}
-
-impl SessionStoreBundle {
-    fn new(artifact_ids: Arc<std::sync::atomic::AtomicU64>) -> Self {
-        Self {
-            snapshots: Arc::new(std::sync::Mutex::new(
-                ocean_hashline::SnapshotStore::default(),
-            )),
-            artifacts: Arc::new(std::sync::Mutex::new(ArtifactStore::with_id_counter(
-                artifact_ids,
-            ))),
-            noop_guard: Arc::new(std::sync::Mutex::new(
-                ocean_hashline::NoopLoopGuard::default(),
-            )),
-        }
-    }
-}
-
-impl SessionStoreBundle {
-    fn is_idle(&self) -> bool {
-        Arc::strong_count(&self.snapshots) == 1
-            && Arc::strong_count(&self.artifacts) == 1
-            && Arc::strong_count(&self.noop_guard) == 1
-    }
-
-    fn total_bytes(&self) -> usize {
-        // Never block the provider on an executing tool (which may hold more
-        // than one store lock). Busy/poisoned stores conservatively trigger
-        // pressure; active handles still prevent their eviction.
-        let snapshots = self.snapshots.try_lock().map(|s| s.total_bytes());
-        let artifacts = self.artifacts.try_lock().map(|s| s.total_bytes());
-        let guard = self.noop_guard.try_lock().map(|s| s.total_bytes());
-        match (snapshots, artifacts, guard) {
-            (Ok(s), Ok(a), Ok(g)) => s.saturating_add(a).saturating_add(g),
-            _ => usize::MAX,
-        }
-    }
-}
-
-/// LRU cache of reconstructible session state. Limits are maintained on every
-/// acquisition, including cache hits, so growth through shared tool handles is
-/// observed next turn. Active bundles are never detached: limits are soft while
-/// turns hold handles, and the next acquisition reclaims released bundles.
-/// Byte accounting covers retained text/path payload, not allocator overhead.
-struct SessionStores {
-    entries: std::collections::HashMap<String, SessionStoreBundle>,
-    /// Oldest first; avoids a wrapping timestamp and ties in LRU ordering.
-    recency: std::collections::VecDeque<String>,
-    max_sessions: usize,
-    max_bytes: usize,
-    artifact_ids: Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl Default for SessionStores {
-    fn default() -> Self {
-        Self {
-            entries: std::collections::HashMap::new(),
-            recency: std::collections::VecDeque::new(),
-            max_sessions: MAX_SESSION_STORES,
-            max_bytes: MAX_SESSION_STORE_BYTES,
-            artifact_ids: Arc::default(),
-        }
-    }
-}
-
-impl SessionStores {
-    fn get_or_insert(&mut self, session_id: &str) -> SessionStoreBundle {
-        // Touch before pruning, preferring other idle sessions over this one.
-        if let Some(pos) = self.recency.iter().position(|id| id == session_id) {
-            self.recency.remove(pos);
-            self.recency.push_back(session_id.to_owned());
-        }
-        loop {
-            let extra = usize::from(!self.entries.contains_key(session_id));
-            let bytes = self.entries.values().fold(0usize, |total, bundle| {
-                total.saturating_add(bundle.total_bytes())
-            });
-            if self.entries.len() + extra <= self.max_sessions && bytes <= self.max_bytes {
-                break;
-            }
-            let candidate = self
-                .recency
-                .iter()
-                .position(|id| self.entries[id].is_idle());
-            let Some(pos) = candidate else { break };
-            let id = self.recency.remove(pos).expect("session recency missing");
-            self.entries.remove(&id);
-        }
-        if !self.entries.contains_key(session_id) {
-            self.entries.insert(
-                session_id.to_owned(),
-                SessionStoreBundle::new(self.artifact_ids.clone()),
-            );
-            self.recency.push_back(session_id.to_owned());
-        }
-        self.entries[session_id].clone()
-    }
-}
-
 /// Per-turn context a provider may use to decide which tools to offer.
 ///
 /// `AgentTool::execute` itself takes no context (tools resolve cwd from the
@@ -311,9 +204,23 @@ pub trait CapabilityProvider: Send + Sync {
 /// scope so separate sessions cannot observe one another's memory.
 pub struct BuiltinProvider {
     tools: Vec<SharedTool>,
-    /// Snapshot, artifact and no-op state share one eviction lifetime. Active
-    /// tool handles pin the whole bundle to avoid splitting session identity.
-    session_stores: std::sync::Mutex<SessionStores>,
+    /// Session-scoped hashline snapshot stores, keyed by session id. Lives on
+    /// the provider (which the runtime `Arc`s for its whole life) so a `read`
+    /// in one turn and a `hashline_edit` in a later turn share one store.
+    snapshots:
+        std::sync::Mutex<std::collections::HashMap<String, crate::tools::read::SharedSnapshots>>,
+    /// Session-scoped artifact spill stores, keyed by session id (W3). Lives on
+    /// the provider (Arc'd for the runtime's life) so a spill in one turn and a
+    /// `read artifact://` in a later turn share one store — same shape as
+    /// `snapshots` above.
+    artifacts: std::sync::Mutex<std::collections::HashMap<String, SharedArtifacts>>,
+    /// Session-scoped no-op loop guards, keyed by session id. Same lifetime
+    /// shape as `snapshots`: a `hashline_edit` that repeats the identical
+    /// changeless patch across turns of one session accumulates against one
+    /// guard and trips to a hard error.
+    noop_guards: std::sync::Mutex<
+        std::collections::HashMap<String, crate::tools::hashline_edit::SharedNoopGuard>,
+    >,
     /// In-memory todo tools keyed by bound session. The Files tray projects the
     /// same tool effects, so retaining this handle makes cross-turn pinning real
     /// instead of displaying items the next turn cannot complete.
@@ -324,31 +231,44 @@ impl BuiltinProvider {
     pub fn new() -> Self {
         Self {
             tools: default_tools(),
-            session_stores: std::sync::Mutex::new(SessionStores::default()),
+            snapshots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            artifacts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            noop_guards: std::sync::Mutex::new(std::collections::HashMap::new()),
             todos: std::sync::Mutex::new(SessionTodos::default()),
         }
     }
 
     /// Get-or-create the snapshot store for a session (W1 hashline).
     fn snapshots_for(&self, session_id: &str) -> crate::tools::read::SharedSnapshots {
-        self.stores_for(session_id).snapshots
+        let mut map = self.snapshots.lock().expect("snapshots map poisoned");
+        map.entry(session_id.to_string())
+            .or_insert_with(|| {
+                // LRU bounds match OMP: ~30 paths, 4 versions each.
+                std::sync::Arc::new(std::sync::Mutex::new(ocean_hashline::SnapshotStore::new(
+                    30, 4,
+                )))
+            })
+            .clone()
     }
 
     /// Get-or-create the artifact spill store for a session (W3).
     fn artifacts_for(&self, session_id: &str) -> SharedArtifacts {
-        self.stores_for(session_id).artifacts
+        let mut map = self.artifacts.lock().expect("artifacts map poisoned");
+        map.entry(session_id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(ArtifactStore::default())))
+            .clone()
     }
 
     /// Get-or-create the no-op loop guard for a session.
     fn noop_guard_for(&self, session_id: &str) -> crate::tools::hashline_edit::SharedNoopGuard {
-        self.stores_for(session_id).noop_guard
-    }
-
-    fn stores_for(&self, session_id: &str) -> SessionStoreBundle {
-        self.session_stores
-            .lock()
-            .expect("session stores poisoned")
-            .get_or_insert(session_id)
+        let mut map = self.noop_guards.lock().expect("noop guards map poisoned");
+        map.entry(session_id.to_string())
+            .or_insert_with(|| {
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    ocean_hashline::NoopLoopGuard::default(),
+                ))
+            })
+            .clone()
     }
 
     /// Get-or-create the todo tool for one bound session. Returns a typed
@@ -1320,140 +1240,5 @@ mod tests {
             got.len(),
             "no duplicate tool names reach the loop"
         );
-    }
-}
-
-#[cfg(test)]
-mod session_store_tests {
-    use super::*;
-
-    fn cache(max_sessions: usize, max_bytes: usize) -> SessionStores {
-        SessionStores {
-            max_sessions,
-            max_bytes,
-            ..SessionStores::default()
-        }
-    }
-
-    #[test]
-    fn session_stores_count_cap_and_hits_refresh_lru() {
-        let mut cache = cache(2, usize::MAX);
-        drop(cache.get_or_insert("a"));
-        drop(cache.get_or_insert("b"));
-        drop(cache.get_or_insert("a"));
-        drop(cache.get_or_insert("c"));
-        assert_eq!(cache.entries.len(), 2);
-        assert!(cache.entries.contains_key("a"));
-        assert!(!cache.entries.contains_key("b"));
-        assert_eq!(
-            cache.recency.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["a", "c"]
-        );
-    }
-
-    #[test]
-    fn session_stores_byte_cap_observes_growth_on_cache_hits() {
-        let mut cache = cache(10, 8);
-        let a = cache.get_or_insert("a");
-        a.snapshots.lock().unwrap().record("a.rs", "aaaa", []);
-        drop(a);
-        let b = cache.get_or_insert("b");
-        b.artifacts.lock().unwrap().put("tool", "bbbbb");
-        drop(b);
-        // A hit, not only a new session, must run byte-pressure maintenance.
-        let b = cache.get_or_insert("b");
-        assert_eq!(cache.entries.len(), 1);
-        assert!(!cache.entries.contains_key("a"));
-        assert_eq!(b.artifacts.lock().unwrap().total_bytes(), 5);
-    }
-
-    #[test]
-    fn session_stores_eviction_drops_all_three_stores_and_recreates_fresh_state() {
-        let mut cache = cache(1, usize::MAX);
-        let a = cache.get_or_insert("a");
-        a.snapshots.lock().unwrap().record("a.rs", "text", []);
-        let old_id = a.artifacts.lock().unwrap().put("tool", "artifact");
-        a.noop_guard
-            .lock()
-            .unwrap()
-            .observe_noop("a.rs", "patch")
-            .unwrap();
-        let snapshots = Arc::downgrade(&a.snapshots);
-        let artifacts = Arc::downgrade(&a.artifacts);
-        let guard = Arc::downgrade(&a.noop_guard);
-        drop(a);
-        drop(cache.get_or_insert("b"));
-        assert!(snapshots.upgrade().is_none());
-        assert!(artifacts.upgrade().is_none());
-        assert!(guard.upgrade().is_none());
-        let a = cache.get_or_insert("a");
-        assert_eq!(a.snapshots.lock().unwrap().tracked_paths(), 0);
-        assert!(a.artifacts.lock().unwrap().is_empty());
-        let new_id = a.artifacts.lock().unwrap().put("tool", "new artifact");
-        assert_ne!(old_id, new_id);
-        assert!(a.artifacts.lock().unwrap().get(&old_id).is_none());
-        assert!(a
-            .noop_guard
-            .lock()
-            .unwrap()
-            .observe_noop("a.rs", "patch")
-            .is_ok());
-    }
-
-    #[test]
-    fn session_stores_any_active_handle_pins_whole_bundle() {
-        // Each individual store type must pin its siblings, including across
-        // overflow and repeated acquisitions for the same session.
-        for kind in 0..3 {
-            let mut cache = cache(1, 0);
-            let a = cache.get_or_insert("a");
-            a.snapshots.lock().unwrap().record("a.rs", "text", []);
-            let snapshots = Arc::downgrade(&a.snapshots);
-            let artifacts = Arc::downgrade(&a.artifacts);
-            let guard = Arc::downgrade(&a.noop_guard);
-            let pin: Box<dyn std::any::Any> = match kind {
-                0 => Box::new(a.snapshots.clone()),
-                1 => Box::new(a.artifacts.clone()),
-                _ => Box::new(a.noop_guard.clone()),
-            };
-            drop(a);
-            drop(cache.get_or_insert("b"));
-            let again = cache.get_or_insert("a");
-            assert!(Arc::ptr_eq(&again.snapshots, &snapshots.upgrade().unwrap()));
-            assert!(Arc::ptr_eq(&again.artifacts, &artifacts.upgrade().unwrap()));
-            assert!(Arc::ptr_eq(&again.noop_guard, &guard.upgrade().unwrap()));
-            drop(again);
-            drop(pin);
-            drop(cache.get_or_insert("c"));
-            assert_eq!(cache.entries.len(), 1);
-            assert!(snapshots.upgrade().is_none());
-            assert!(artifacts.upgrade().is_none());
-            assert!(guard.upgrade().is_none());
-        }
-    }
-
-    #[test]
-    fn session_stores_byte_cap_includes_noop_guard_paths() {
-        let mut cache = cache(10, 1);
-        let a = cache.get_or_insert("a");
-        a.noop_guard
-            .lock()
-            .unwrap()
-            .observe_noop("path", "patch")
-            .unwrap();
-        drop(a);
-        drop(cache.get_or_insert("b"));
-        assert!(!cache.entries.contains_key("a"));
-    }
-
-    #[test]
-    fn session_stores_active_lock_does_not_block_acquisition() {
-        let mut cache = cache(1, 8);
-        let a = cache.get_or_insert("a");
-        let _lock = a.snapshots.lock().unwrap();
-        let b = cache.get_or_insert("b");
-        assert!(cache.entries.contains_key("a"));
-        assert!(cache.entries.contains_key("b"));
-        drop(b);
     }
 }

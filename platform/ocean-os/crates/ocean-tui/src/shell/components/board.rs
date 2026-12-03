@@ -34,6 +34,7 @@ use crate::shell::{
 pub struct BoardRow {
     pub clock: EventClock,
     pub author_id: String,
+    pub author_kind: ocean_core::RoomParticipantKind,
     pub body: String,
 }
 
@@ -46,7 +47,18 @@ impl BoardRow {
                 .map(|meta| EventClock::Confirmed(meta.global_sequence))
                 .unwrap_or(EventClock::Pending(message.seq)),
             author_id: message.author_id.clone(),
+            author_kind: message.author_kind,
             body: message.body.clone(),
+        }
+    }
+
+    fn authorized(&self) -> bool {
+        match ocean_board::decode(&self.body) {
+            ocean_board::Decoded::Card(card) if card.card_id.starts_with("factory:") => {
+                self.author_kind == ocean_core::RoomParticipantKind::Bot
+                    && self.author_id == "ocean-factory"
+            }
+            _ => true,
         }
     }
 
@@ -156,7 +168,12 @@ impl BoardComponent {
     }
 
     fn refold(&mut self) {
-        self.board = ocean_board::project(self.rows.iter().map(BoardRow::as_event));
+        self.board = ocean_board::project(
+            self.rows
+                .iter()
+                .filter(|row| row.authorized())
+                .map(BoardRow::as_event),
+        );
         self.clamp_selection();
     }
 
@@ -662,6 +679,7 @@ mod tests {
         BoardRow {
             clock: EventClock::Confirmed(clock),
             author_id: author.to_string(),
+            author_kind: ocean_core::RoomParticipantKind::Human,
             body: envelope.encode().expect("fixture envelopes are valid"),
         }
     }
@@ -670,12 +688,51 @@ mod tests {
         BoardRow {
             clock: EventClock::Confirmed(clock),
             author_id: author.to_string(),
+            author_kind: ocean_core::RoomParticipantKind::Human,
             body: text.to_string(),
         }
     }
 
     fn fold(rows: &[BoardRow]) -> Board {
-        project(rows.iter().map(BoardRow::as_event))
+        project(
+            rows.iter()
+                .filter(|row| row.authorized())
+                .map(BoardRow::as_event),
+        )
+    }
+
+    #[test]
+    fn factory_cards_ignore_spoofed_creates_and_updates() {
+        let create = |id: &str| {
+            CardEnvelope::new(
+                id,
+                CardOp::Create {
+                    title: "real".into(),
+                    column: "backlog".into(),
+                },
+            )
+        };
+        let mut bot = row(1, "ocean-factory", create("factory:job"));
+        bot.author_kind = ocean_core::RoomParticipantKind::Bot;
+        let spoof = row(
+            2,
+            "ocean-factory",
+            CardEnvelope::new(
+                "factory:job",
+                CardOp::Move {
+                    column: "done".into(),
+                },
+            ),
+        );
+        let mut other_bot = row(3, "other", CardEnvelope::new("factory:job", CardOp::Close));
+        other_bot.author_kind = ocean_core::RoomParticipantKind::Bot;
+        let fake = row(4, "alice", create("factory:invented"));
+        let ordinary = row(5, "alice", create("ordinary"));
+        let board = fold(&[bot, spoof, other_bot, fake, ordinary]);
+        assert_eq!(board.cards["factory:job"].column, "backlog");
+        assert!(!board.cards["factory:job"].closed);
+        assert!(!board.cards.contains_key("factory:invented"));
+        assert_eq!(board.cards["ordinary"].title, "real");
     }
 
     /// The phase-2 contract: folding a hydrate prefix and then the live tail
@@ -769,6 +826,7 @@ mod tests {
             BoardRow {
                 clock: EventClock::Confirmed(2),
                 author_id: "newer-seat".into(),
+                author_kind: ocean_core::RoomParticipantKind::Human,
                 body: r#"{"kind":"ocean.board.card","v":99,"card_id":"x","op":"teleport"}"#
                     .to_string(),
             },
@@ -786,6 +844,7 @@ mod tests {
         let pending = BoardRow {
             clock: EventClock::Pending(7),
             author_id: "ec".into(),
+            author_kind: ocean_core::RoomParticipantKind::Human,
             body: CardEnvelope::new(
                 card,
                 CardOp::Move {
