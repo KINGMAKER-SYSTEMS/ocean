@@ -3737,6 +3737,7 @@ fn apply_admitted_room_tools(
             "room_history"
                 | "room_post_update"
                 | "room_ask"
+                | DEVICE_ACTION_TOOL
                 | room_resources::ROOM_LIST_TOOL
                 | room_resources::ROOM_READ_TOOL
         )
@@ -3759,8 +3760,16 @@ fn apply_admitted_room_tools(
     tools
 }
 
-/// Daemon-admitted room voice tools. Names are reserved, while each concrete
-/// implementation owns generation/session/cancellation validation at its write.
+/// Reserved name of the daemon's grantable device-action tool (#526). The
+/// daemon owns the implementation; this crate only reserves the name against
+/// ambient providers and admits it through [`AdmittedRoomTurnTools`].
+pub const DEVICE_ACTION_TOOL: &str = "device_action";
+
+/// Daemon-admitted room voice and device tools. Names are reserved, while each
+/// concrete implementation owns generation/session/cancellation validation at
+/// its write. At most one `device_action` tool: the daemon merges every
+/// granted action into one catalog, so the model never chooses between
+/// near-identical device tools.
 #[derive(Clone)]
 pub struct AdmittedRoomTurnTools {
     tools: Vec<SharedTool>,
@@ -3780,11 +3789,13 @@ impl AdmittedRoomTurnTools {
         let mut names = std::collections::HashSet::new();
         anyhow::ensure!(
             !tools.is_empty()
-                && tools.len() <= 2
-                && tools.iter().all(
-                    |tool| matches!(tool.name(), "room_post_update" | "room_ask")
-                        && names.insert(tool.name())
-                ),
+                && tools.len() <= 3
+                && tools.iter().all(|tool| {
+                    matches!(
+                        tool.name(),
+                        "room_post_update" | "room_ask" | DEVICE_ACTION_TOOL
+                    ) && names.insert(tool.name())
+                }),
             "invalid room turn tools"
         );
         Ok(Self { tools })
@@ -3795,6 +3806,17 @@ impl PromptControl {
     pub fn with_room_turn_tools(mut self, tools: AdmittedRoomTurnTools) -> Self {
         self.room_turn_tools = Some(tools);
         self
+    }
+
+    /// Whether this turn was admitted with the grantable device-action tool.
+    /// Display and test assertion only; the handle itself stays opaque.
+    pub fn has_device_action_tool(&self) -> bool {
+        self.room_turn_tools.as_ref().is_some_and(|tools| {
+            tools
+                .tools
+                .iter()
+                .any(|tool| tool.name() == DEVICE_ACTION_TOOL)
+        })
     }
 
     pub fn room_turn_tool_names(&self) -> Vec<String> {

@@ -767,6 +767,9 @@ impl Outcome {
 pub(crate) struct DeviceToolBinding {
     pub(crate) state: AppState,
     pub(crate) admission: Arc<RoomAgentAdmission>,
+    /// The device registry as it stood at admission: aliases, keys and argv
+    /// stay fixed for the turn, so an operator edit mid-turn cannot change
+    /// what a running turn sends. The next turn reads the edit.
     pub(crate) registry: Arc<DeviceRegistry>,
     /// The device grants the binding held when the turn was admitted. It only
     /// decides which actions the tool offers; every call re-checks the live
@@ -951,6 +954,25 @@ impl AgentTool for DeviceActionTool {
             Err(outcome) => Err(outcome.refusal()),
         }
     }
+}
+
+/// Build the one device tool for an admitted room turn, or `None` when the
+/// admission holds no device grant the registry declares. The room turn
+/// attaches it beside `room_post_update` / `room_ask` through the opaque
+/// `AdmittedRoomTurnTools` handle, so it is offered only when the binding
+/// holds at least one device grant and is suppressed by `without_tools()`.
+pub(crate) fn admitted_device_tool(
+    state: AppState,
+    admission: &RoomAgentAdmission,
+) -> Option<SharedTool> {
+    device_tool(DeviceToolBinding {
+        state,
+        admission: Arc::new(admission.clone()),
+        registry: admission.device_registry.clone(),
+        grants: admission.device_action_grants.clone(),
+        ledger: ledger_path(),
+        runner: Arc::new(SshRunner),
+    })
 }
 
 /// Build the one device tool, or `None` when the binding holds no grant the

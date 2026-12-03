@@ -899,6 +899,8 @@ struct RoomTurnCapture {
         Vec<ocean_agent::agentdir::SubprocessCapability>,
     )>,
     extra_tools: Vec<String>,
+    /// Whether the admitted turn was offered the grantable `device_action` tool.
+    device_action_tool: bool,
 }
 
 #[cfg(test)]
@@ -913,6 +915,7 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         model: control.agent_model.clone(),
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
+        device_action_tool: control.has_device_action_tool(),
     };
     match ROOM_TURN_CAPTURES.lock() {
         Ok(mut captures) => captures.push(capture),
@@ -4134,15 +4137,27 @@ async fn spawn_room_agent_turn(
         };
         // Room tools post into this run's thread. Local rooms only: federated
         // threads are not writable yet.
+        // Device actions (#526): one `device_action` tool when the admission
+        // holds a device grant the registry declares. It rides the same opaque
+        // handle as the room tools and only ever on a local room turn, where
+        // the room line can be written. A federated room exposes no device
+        // path: its threads are not writable yet, so an attempt there could not
+        // be recorded in the room.
+        let device_tool = federated_member_id
+            .is_none()
+            .then(|| crate::device_actions::admitted_device_tool(state.clone(), &admission))
+            .flatten();
         let control = if federated_member_id.is_none() {
-            let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
-                state: state.clone(),
-                admission: admission.clone(),
-                session_id,
-                cancel: cancel.clone(),
-                thread_root,
-                tracker: tracker.clone(),
-            });
+            let mut tools =
+                crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
+                    state: state.clone(),
+                    admission: admission.clone(),
+                    session_id,
+                    cancel: cancel.clone(),
+                    thread_root,
+                    tracker: tracker.clone(),
+                });
+            tools.extend(device_tool);
             match state.runtime.admit_room_turn_tools(&admission, tools) {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,
