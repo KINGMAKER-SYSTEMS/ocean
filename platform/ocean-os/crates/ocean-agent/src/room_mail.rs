@@ -95,7 +95,10 @@ impl RoomMailScope {
 /// own value; Ocean bounds length but never rewrites content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailThread {
-    /// Stable provider id. The model passes it back to read a message.
+    /// Stable provider thread id. Some providers use distinct thread and
+    /// message ids, so this value cannot always be passed to
+    /// [`RoomMailSource::read_message`]; use [`Self::latest_message_id`] for
+    /// that, and search when a provider lists no readable message.
     pub id: String,
     pub subject: String,
     /// Most recent message date, exactly as the provider rendered it.
@@ -104,6 +107,10 @@ pub struct MailThread {
     pub message_count: u64,
     /// Provider link to the thread, when the provider offers one.
     pub link: Option<String>,
+    /// Stable provider id of the thread's newest message, when the provider's
+    /// listing carries one. This is the id `room_mail_read` accepts; it may
+    /// differ from the thread's own id.
+    pub latest_message_id: Option<String>,
 }
 
 /// One message as the provider returns it.
@@ -339,6 +346,11 @@ fn thread_json(thread: &MailThread) -> Value {
             .collect::<Vec<_>>(),
         "message_count": thread.message_count.to_string(),
         "link": thread.link.as_deref().map(|link| truncate_chars(link, MAX_HEADER_CHARS)),
+        // Readable message id, when the provider's listing carries one. Null
+        // otherwise, never the thread id under a message id's name, so the
+        // model is not handed a thread id and told it is a message id.
+        "latest_message_id": thread.latest_message_id.as_deref()
+            .map(|id| truncate_chars(id, MAX_HEADER_CHARS)),
     })
 }
 
@@ -355,13 +367,17 @@ fn message_json(message: &MailMessage) -> Value {
 }
 
 fn page_json<T>(items: &[T], has_more: bool, limit: usize, render: impl Fn(&T) -> Value) -> Value {
+    // Overflow is decided on the page the backend returned, before `take`:
+    // a backend that hands back more than the bounded request with
+    // `has_more: false` must not be reported as a complete page.
+    let overflow = items.len() > limit;
     let items: Vec<Value> = items.iter().take(limit).map(&render).collect();
     json!({
         // `ok` with an empty `items` is a real "nothing here" from the
         // provider; a refusal is a typed error instead and never this shape.
         "status": "ok",
         "items": items,
-        "has_more": has_more || items.len() > limit,
+        "has_more": has_more || overflow,
     })
 }
 
@@ -378,10 +394,13 @@ impl AgentTool for MailListTool {
     fn description(&self) -> &str {
         "List the newest threads of the mailbox bound to you in this Room. \
          Read-only. Every field is the provider's own value; cite sender, \
-         subject and date exactly as returned. An empty items list means the \
-         mailbox is empty; an error means it could not be read — never invent a \
-         message for either case. The Room, agent, mailbox and authority are \
-         fixed by admission and cannot be selected in arguments."
+         subject and date exactly as returned. Pass a thread's \
+         latest_message_id to room_mail_read; a thread id is not always a \
+         readable message id. When a listed thread has no latest_message_id, \
+         use room_mail_search to find its messages. An empty items list means \
+         the mailbox is empty; an error means it could not be read — never \
+         invent a message for either case. The Room, agent, mailbox and \
+         authority are fixed by admission and cannot be selected in arguments."
     }
 
     fn parameters(&self) -> Value {
@@ -431,11 +450,12 @@ impl AgentTool for MailReadTool {
 
     fn description(&self) -> &str {
         "Read one message of the mailbox bound to you in this Room by the \
-         provider's message id, as returned by room_mail_list or \
-         room_mail_search. Read-only. The sender, subject, date and body are \
-         the provider's own values; quote them exactly. room_mail_not_found \
-         means the id is not in this mailbox — do not describe a message for \
-         it. The Room, agent, mailbox and authority are fixed by admission."
+         provider's message id, as returned by room_mail_search or as a \
+         thread's latest_message_id in room_mail_list. Read-only. The sender, \
+         subject, date and body are the provider's own values; quote them \
+         exactly. room_mail_not_found means the id is not in this mailbox — do \
+         not describe a message for it. The Room, agent, mailbox and authority \
+         are fixed by admission."
     }
 
     fn parameters(&self) -> Value {
@@ -484,10 +504,11 @@ impl AgentTool for MailSearchTool {
 
     fn description(&self) -> &str {
         "Search the mailbox bound to you in this Room with the provider's own \
-         search. Read-only. Results carry the provider's sender, subject and \
-         date; cite them exactly. An empty items list means the search matched \
-         nothing; an error means the search could not run. The Room, agent, \
-         mailbox and authority are fixed by admission."
+         search. Read-only. Results carry the provider's message id, sender, \
+         subject and date; cite them exactly and pass an id to room_mail_read. \
+         An empty items list means the search matched nothing; an error means \
+         the search could not run. The Room, agent, mailbox and authority are \
+         fixed by admission."
     }
 
     fn parameters(&self) -> Value {
@@ -575,6 +596,7 @@ mod tests {
             senders: vec!["Ada Lovelace <ada@example.test>".into()],
             message_count: 2,
             link: Some(format!("https://mail.example.test/t/{id}")),
+            latest_message_id: Some(id.into()),
         }
     }
 
@@ -735,6 +757,8 @@ mod tests {
             listed["items"][0]["link"],
             "https://mail.example.test/t/m-2"
         );
+        // The listing names a message the read tool accepts.
+        assert_eq!(listed["items"][0]["latest_message_id"], "m-2");
 
         // read-message: the exact message the id names.
         let read: Value = serde_json::from_str(text(
@@ -831,6 +855,140 @@ mod tests {
         .unwrap();
         assert_eq!(none["status"], "ok");
         assert_eq!(none["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_thread_listing_exposes_a_readable_message_id() {
+        // A provider whose thread ids are not message ids must still leave the
+        // model a readable id: the listing carries the newest message's id
+        // under its own name, and never presents the thread id as one.
+        let provider = Arc::new(FakeProvider::default());
+        provider.honored_generation.store(7, Ordering::Release);
+        *provider.threads.lock().unwrap() = vec![MailThread {
+            id: "t-invoice".into(),
+            subject: "Invoice 4401".into(),
+            last_date: "2026-12-02T09:15:00Z".into(),
+            senders: vec!["Ada Lovelace <ada@example.test>".into()],
+            message_count: 3,
+            link: Some("https://mail.example.test/t/t-invoice".into()),
+            latest_message_id: Some("msg-4401-3".into()),
+        }];
+        *provider.messages.lock().unwrap() = vec![MailMessage {
+            id: "msg-4401-3".into(),
+            thread_id: "t-invoice".into(),
+            sender: "Ada Lovelace <ada@example.test>".into(),
+            subject: "Re: Invoice 4401".into(),
+            date: "2026-12-02T09:15:00Z".into(),
+            body: "Final answer.\n".into(),
+            link: Some("https://mail.example.test/m/msg-4401-3".into()),
+        }];
+        let tools = tools(provider.clone());
+
+        let listed: Value =
+            serde_json::from_str(text(&provider.run(&*tools[0], json!({})).await.unwrap()))
+                .unwrap();
+        assert_eq!(listed["items"][0]["id"], "t-invoice");
+        assert_eq!(listed["items"][0]["latest_message_id"], "msg-4401-3");
+
+        // The advertised list-then-read flow closes: that id reads the message.
+        let read: Value = serde_json::from_str(text(
+            &provider
+                .run(&*tools[1], json!({"message_id": "msg-4401-3"}))
+                .await
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(read["id"], "msg-4401-3");
+        assert_eq!(read["thread_id"], "t-invoice");
+        assert_eq!(read["body"], "Final answer.\n");
+
+        // A thread id passed as a message id is `not_found`, never a message.
+        assert_eq!(
+            provider
+                .run(&*tools[1].clone(), json!({"message_id": "t-invoice"}))
+                .await
+                .unwrap_err(),
+            "room_mail_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_with_no_message_id_tells_the_model_to_search() {
+        // When the provider's listing carries no message id the field is
+        // null, never the thread id under a message id's name, so the model is
+        // not handed a thread id and told it is a message id; the tool
+        // descriptions route it to search instead.
+        let provider = Arc::new(FakeProvider::default());
+        provider.honored_generation.store(7, Ordering::Release);
+        let bare_thread = MailThread {
+            latest_message_id: None,
+            ..thread("t-only", "Quarterly review")
+        };
+        *provider.threads.lock().unwrap() = vec![bare_thread];
+        let tools = tools(provider.clone());
+
+        let listed: Value =
+            serde_json::from_str(text(&provider.run(&*tools[0], json!({})).await.unwrap()))
+                .unwrap();
+        assert_eq!(listed["items"][0]["id"], "t-only");
+        assert_eq!(listed["items"][0]["latest_message_id"], Value::Null);
+        assert_ne!(listed["items"][0]["latest_message_id"], "t-only");
+
+        let list = &tools[0];
+        assert!(
+            list.description().contains("latest_message_id"),
+            "the list description must route the model to a readable id"
+        );
+        assert!(
+            list.description()
+                .contains("a thread id is not always a readable message id"),
+            "the list description must say a thread id is not a message id"
+        );
+        assert!(list.description().contains("room_mail_search"));
+        let read = &tools[1];
+        assert!(read
+            .description()
+            .contains("as a thread's latest_message_id in room_mail_list"));
+        assert!(read.description().contains("room_mail_search"));
+        let search = &tools[2];
+        assert!(search
+            .description()
+            .contains("pass an id to room_mail_read"));
+    }
+
+    #[tokio::test]
+    async fn an_overlong_provider_page_reports_overflow() {
+        // A backend that returns more than the bounded request while claiming
+        // `has_more: false` must not be reported as a complete page: overflow
+        // is computed on the returned slice before the page is truncated.
+        let provider = FakeProvider::stocked();
+        let tools = tools(provider.clone());
+
+        let limited: Value = serde_json::from_str(text(
+            &provider.run(&*tools[0], json!({"limit": 1})).await.unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(limited["items"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["items"][0]["id"], "m-2");
+        assert_eq!(limited["has_more"], true);
+
+        // Within the limit the page is complete exactly as the provider said.
+        let full: Value =
+            serde_json::from_str(text(&provider.run(&*tools[0], json!({})).await.unwrap()))
+                .unwrap();
+        assert_eq!(full["items"].as_array().unwrap().len(), 2);
+        assert_eq!(full["has_more"], false);
+
+        // A larger stock is bounded to the limit and still reports overflow.
+        *provider.threads.lock().unwrap() = (0..60)
+            .map(|n| thread(&format!("m-{n}"), "Overflow"))
+            .collect();
+        let bounded: Value = serde_json::from_str(text(
+            &provider.run(&*tools[0], json!({"limit": 5})).await.unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(bounded["items"].as_array().unwrap().len(), 5);
+        assert_eq!(bounded["has_more"], true);
     }
 
     #[tokio::test]

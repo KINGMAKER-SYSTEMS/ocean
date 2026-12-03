@@ -603,8 +603,8 @@ fn select_project_instruction(
 #[cfg(test)]
 mod tests {
     use super::{
-        append_room_history_context, append_room_memory_context, assemble_system_prompt,
-        load_surface_profile_from, surface_dir, surface_flag,
+        append_room_history_context, append_room_mail_context, append_room_memory_context,
+        assemble_system_prompt, load_surface_profile_from, surface_dir, surface_flag,
     };
     use ocean_context::{ClaimStatus, Provenance};
     use ocean_memory::{
@@ -1515,6 +1515,24 @@ mod tests {
         assert!(history.contains("room_history {before_seq?, limit?}"));
         assert!(history.contains("fixed to this admitted Room, agent, and authority generation"));
         assert!(history.contains("cannot read another Room, operator memory, or files"));
+    }
+
+    #[test]
+    fn room_mail_guidance_is_explicit_and_opt_in() {
+        let root = empty_assistants_root();
+        let ordinary = build_system_prompt_from(None, Some("tui"), Some(root.path()), None);
+        assert!(!ordinary.contains("## Mailbox"));
+        assert!(!ordinary.contains("room_mail_read"));
+
+        let mut mail = ordinary.clone();
+        append_room_mail_context(&mut mail);
+        assert!(mail.starts_with(&ordinary));
+        assert!(mail.contains("## Mailbox"));
+        assert!(mail.contains("`room_mail_list {limit?}`"));
+        assert!(mail.contains("`room_mail_read {message_id}`"));
+        assert!(mail.contains("`room_mail_search {query, limit?}`"));
+        assert!(mail.contains("They are read-only"));
+        assert!(mail.contains("fixed by admission"));
     }
 
     #[test]
