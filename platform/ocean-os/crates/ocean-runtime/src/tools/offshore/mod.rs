@@ -386,6 +386,7 @@ mod tests {
             code_intelligence: true,
             artifacts: false,
             command_output_minimization: false,
+            mutation_sink: None,
         };
         let fetch = provider
             .tools(&ctx)
@@ -410,6 +411,7 @@ mod tests {
             code_intelligence: true,
             artifacts: false,
             command_output_minimization: false,
+            mutation_sink: None,
         };
         let fetch = provider
             .tools(&unbound)

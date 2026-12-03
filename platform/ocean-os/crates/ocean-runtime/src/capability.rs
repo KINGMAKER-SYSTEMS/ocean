@@ -192,7 +192,7 @@ impl SessionStores {
 /// *only* a selection hint: a provider can vary its toolset by workspace or
 /// session. Built-ins ignore it. Kept deliberately small; grow it (room id,
 /// selected skills) rather than inventing a parallel context type.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionContext {
     /// Working directory for this turn.
     pub cwd: PathBuf,
@@ -229,7 +229,27 @@ pub struct SessionContext {
     /// Deferred consumer of committed code-tool writes (IDE01). When set, the
     /// built-in `write`, `edit` and `hashline_edit` report each committed file
     /// to it; `None` (the default) leaves their results unchanged.
+    ///
+    /// Not `Debug`-printed: the sink is an opaque trait object, so the manual
+    /// `Debug` impl below reports only whether one is bound.
     pub mutation_sink: Option<crate::types::SharedMutationSink>,
+}
+
+impl std::fmt::Debug for SessionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionContext")
+            .field("cwd", &self.cwd)
+            .field("session_id", &self.session_id)
+            .field("hashline", &self.hashline)
+            .field("artifacts", &self.artifacts)
+            .field("code_intelligence", &self.code_intelligence)
+            .field(
+                "command_output_minimization",
+                &self.command_output_minimization,
+            )
+            .field("mutation_sink", &self.mutation_sink.is_some())
+            .finish()
+    }
 }
 
 impl SessionContext {
@@ -1183,6 +1203,7 @@ mod tests {
             artifacts: false,
             code_intelligence: true,
             command_output_minimization: false,
+            mutation_sink: None,
         };
         let got = provider.tools(&no_sess).await;
         let wait = got
@@ -1244,6 +1265,7 @@ mod tests {
             artifacts: false,
             code_intelligence: true,
             command_output_minimization: false,
+            mutation_sink: None,
         };
         let got = provider.tools(&no_sess).await;
         let tool = got

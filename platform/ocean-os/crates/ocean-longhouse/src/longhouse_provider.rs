@@ -324,6 +324,7 @@ mod tests {
             artifacts: false,
             code_intelligence: true,
             command_output_minimization: false,
+            mutation_sink: None,
         }
     }
 

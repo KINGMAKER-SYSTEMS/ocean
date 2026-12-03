@@ -55,6 +55,7 @@ mod task26_tests {
             artifacts: false,
             code_intelligence,
             command_output_minimization: false,
+            mutation_sink: None,
         }
     }
 

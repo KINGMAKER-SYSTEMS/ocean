@@ -1827,7 +1827,7 @@ fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
 /// them — the "next yield" point — so the model reads it on the next round.
 /// The note is checkpointed right away, like a delivered steering message.
 /// No-op without a sink or when the sink has nothing to say.
-fn drain_mutations(
+async fn drain_mutations(
     config: &AgentConfig,
     events: &Option<mpsc::UnboundedSender<AgentEvent>>,
     sid: &Option<String>,

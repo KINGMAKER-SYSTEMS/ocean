@@ -43,6 +43,14 @@ impl WriteTool {
         self.mutation_sink = Some(sink);
         self
     }
+
+    /// [`Self::with_mutation_sink`] for an optional sink: `None` leaves the
+    /// tool unbound, so a session without a deferred consumer keeps its
+    /// byte-identical legacy results.
+    pub fn with_opt_mutation_sink(mut self, sink: Option<SharedMutationSink>) -> Self {
+        self.mutation_sink = sink;
+        self
+    }
 }
 
 #[async_trait]

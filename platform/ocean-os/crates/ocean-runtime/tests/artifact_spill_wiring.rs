@@ -71,6 +71,7 @@ fn spill_ctx(session: &str) -> SessionContext {
         artifacts: true,
         code_intelligence: true,
         command_output_minimization: false,
+        mutation_sink: None,
     }
 }
 
@@ -256,6 +257,7 @@ async fn profile_off_is_byte_identical_and_no_artifact_scheme() {
         artifacts: false,
         code_intelligence: true,
         command_output_minimization: false,
+        mutation_sink: None,
     };
 
     let echo = tool_named(&registry, &ctx, "echo").await;
