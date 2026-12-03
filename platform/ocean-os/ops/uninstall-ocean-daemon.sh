@@ -4,8 +4,9 @@
 # and the built binary untouched.
 #
 # After this, the daemon is NO LONGER supervised — it will NOT come back on crash
-# or reboot until you either re-install or hand-launch it again
-# (cd <repo> && OCEAN_YOLO=1 ./target/release/ocean-daemon).
+# or reboot until you either re-install or hand-launch it again from a NEUTRAL
+# directory (the daemon refuses to start inside a git repo):
+#   cd ~ && OCEAN_YOLO=1 <repo>/target/release/ocean-daemon
 set -euo pipefail
 
 LABEL="dev.risingtides.ocean-daemon"

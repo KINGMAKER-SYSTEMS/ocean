@@ -379,5 +379,39 @@ class ToolchainPinContract(unittest.TestCase):
                                 f"{path.name} must prefer rustup's proxies: {match.group(1)}")
 
 
+class OpsDocContract(unittest.TestCase):
+    """ops/README.md and the uninstall script may only teach install and
+    hand-launch steps the current daemon and installer actually accept."""
+
+    README = SOURCE.with_name("README.md")
+    UNINSTALL = SOURCE.with_name("uninstall-ocean-daemon.sh")
+    TEMPLATE = SOURCE.parent.parent / "deploy" / f"{LABEL}.plist"
+
+    def test_tracked_plist_is_a_rendered_by_installer_template(self):
+        # The premise of the README warning: the tracked plist cannot be
+        # bootstrapped as-is, only install-ocean-daemon.sh renders it.
+        self.assertIn("__OCEAN_HOME__", self.TEMPLATE.read_text())
+        installer = SOURCE.read_text()
+        self.assertRegex(installer, r'sed "s\|__OCEAN_HOME__\|')
+
+    def test_readme_never_teaches_copying_the_plist_template_into_launchagents(self):
+        readme = self.README.read_text()
+        # A template copied into ~/Library/LaunchAgents keeps __OCEAN_HOME__ and
+        # execs a non-existent launcher under KeepAlive.
+        self.assertNotRegex(
+            readme,
+            r"cp\s+deploy/dev\.risingtides\.ocean-daemon\.plist\s+~/Library/LaunchAgents",
+        )
+        self.assertNotIn("Equivalent manual steps", readme)
+        self.assertIn("__OCEAN_HOME__", readme)
+
+    def test_uninstall_hint_launches_from_a_neutral_directory(self):
+        # The daemon refuses to boot from inside a git working tree, so a
+        # hand-launch hint must cd out of the repo first.
+        hint = self.UNINSTALL.read_text()
+        self.assertNotIn("cd <repo>", hint)
+        self.assertIn("cd ~ && OCEAN_YOLO=1 <repo>/target/release/ocean-daemon", hint)
+
+
 if __name__ == "__main__":
     unittest.main()
