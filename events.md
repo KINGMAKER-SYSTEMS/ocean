@@ -3493,3 +3493,13 @@ area: [backend]: Local room transport
 
 Added a test-only Unix mTLS listener/client fixture and default-off descriptor-relative bind helper experiment without proxying or pathname chmod/unlink. Unix listener test passed 1/1, CLI 17/17, TLS 6/6 and helper integration 2/2. No listener is wired to startup: macOS SCM_RIGHTS close-on-exec inheritance, helper custody, client discovery, stale cleanup and production worker key/socket isolation remain unproved. Updated daemon/CLI devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:31] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Constrained provider broker prerequisite
+area: [backend]: Harness isolation
+
+Added an unhosted loopback provider broker with a job capability, fixed provider routes, bounded streams, no proxy/redirect/retry, credential injection outside the worker and process-local exact-request replay refusal. Broker tests passed 6/6 and sandbox probes 2/2; probes demonstrated the current offline profile cannot establish same-UID credential isolation or race-safe checkout custody. Semantic re-encoding, restart, all loopback aliases, CLI overrides and production launcher remain unproved; no harness was enabled. Updated factory devlog; no child index changed.
+_________________________________________________________________________________

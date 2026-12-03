@@ -8,6 +8,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tokio-util.workspace = true
+futures = "0.3"
+uuid.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 ocean-store.workspace = true
