@@ -50,6 +50,9 @@ fs2.workspace = true
 # Safe descriptor-relative contributed-folder reads; already in the lockfile.
 rustix = { version = "1.1.4", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tracing-subscriber.workspace = true
 # Isolated, auto-cleaned temp roots for the system_prompt tests so they never
