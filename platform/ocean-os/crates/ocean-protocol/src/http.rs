@@ -40,6 +40,7 @@
 //! We deliberately do **not** set a total `timeout()`, precisely so long
 //! streaming completions are never cut off.
 
+use futures::{Stream, StreamExt};
 use std::time::Duration;
 
 /// Environment variable overriding the provider connection-establishment cap.
@@ -133,6 +134,53 @@ pub fn single_attempt_streaming_client() -> reqwest::Client {
         .no_proxy()
         .build()
         .expect("build single-attempt streaming reqwest client")
+}
+
+/// Bound raw response bytes before the SSE parser can buffer an arbitrarily
+/// large event. The counter spans the complete response, not individual chunks.
+pub fn response_bytes(
+    response: reqwest::Response,
+    limit: Option<usize>,
+) -> impl Stream<Item = std::io::Result<bytes::Bytes>> + Send {
+    let mut total = 0usize;
+    response.bytes_stream().map(move |chunk| {
+        let chunk = chunk.map_err(std::io::Error::other)?;
+        if let Some(limit) = limit {
+            total = total
+                .checked_add(chunk.len())
+                .ok_or_else(|| std::io::Error::other("provider response byte limit exceeded"))?;
+            if total > limit {
+                return Err(std::io::Error::other(
+                    "provider response byte limit exceeded",
+                ));
+            }
+        }
+        Ok(chunk)
+    })
+}
+
+/// Consume error bodies through the same byte cap. A truncated or invalid body
+/// produces a fixed diagnostic; it must not be mistaken for a complete 400.
+pub async fn response_error_body(
+    response: reqwest::Response,
+    limit: Option<usize>,
+    redact: bool,
+) -> String {
+    if redact {
+        return "provider error response withheld".into();
+    }
+    if limit.is_none() {
+        return response.text().await.unwrap_or_default();
+    }
+    let mut bytes = Vec::new();
+    let mut stream = Box::pin(response_bytes(response, limit));
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(_) => return "provider error response unavailable".into(),
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| "provider error response unavailable".into())
 }
 
 /// The pre-configured builder behind [`streaming_client`], exposed so a caller

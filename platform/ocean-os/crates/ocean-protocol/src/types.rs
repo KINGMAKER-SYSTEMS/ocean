@@ -224,6 +224,17 @@ pub struct StreamOptions {
     /// durable jobs whose remote execution outcome can be uncertain. This is
     /// scoped to this call and does not alter the process-wide retry policy.
     pub single_attempt: bool,
+    /// Maximum raw bytes accepted from one provider response, including SSE
+    /// framing or an HTTP error body. `None` retains ordinary stream behavior.
+    /// This limits decoder input; callers must also bound prompt and output.
+    pub response_byte_limit: Option<usize>,
+    /// Replace provider error bodies with a fixed message. This prevents an
+    /// untrusted upstream from placing echoed secrets in runtime diagnostics.
+    pub redact_provider_errors: bool,
+    /// Disable the global prompt capture hook for this request.
+    pub suppress_prompt_capture: bool,
+    /// Require a provider terminal frame before reporting a complete response.
+    pub require_terminal_response: bool,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,

@@ -927,7 +927,11 @@ impl Provider for OpenAiProvider {
         let api_key = resolve_api_key(
             &model.provider,
             options.api_key.as_deref(),
-            std::env::var("OPENAI_API_KEY").ok(),
+            if options.api_key.is_none() {
+                std::env::var("OPENAI_API_KEY").ok()
+            } else {
+                None
+            },
         )?;
         let base_url = options
             .base_url
@@ -942,8 +946,18 @@ impl Provider for OpenAiProvider {
         }
         let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
         let body = build_body(model, context, options)?;
-        crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
+        if !options.suppress_prompt_capture {
+            crate::prompt_capture::capture_request_body(
+                &model.api,
+                &model.provider,
+                &model.id,
+                &body,
+            );
+        }
         let cancel = options.cancel.clone();
+        let response_byte_limit = options.response_byte_limit;
+        let redact_provider_errors = options.redact_provider_errors;
+        let require_terminal_response = options.require_terminal_response;
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
 
         let resp = with_retry_observed(
@@ -993,7 +1007,12 @@ impl Provider for OpenAiProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let body = r.text().await.unwrap_or_default();
+                    let body = crate::http::response_error_body(
+                        r,
+                        response_byte_limit,
+                        redact_provider_errors,
+                    )
+                    .await;
                     let err = Error::ProviderError {
                         status: status.as_u16(),
                         body,
@@ -1022,7 +1041,7 @@ impl Provider for OpenAiProvider {
         let s = stream! {
             yield Ok(AssistantMessageEvent::Start);
 
-            let mut sse = resp.bytes_stream().eventsource();
+            let mut sse = crate::http::response_bytes(resp, response_byte_limit).eventsource();
 
             // Block layout: thinking → text → tool calls (in upstream tc.index order).
             // We assign content_indexes in arrival order via `next_block_index` and
@@ -1035,6 +1054,8 @@ impl Provider for OpenAiProvider {
             let mut tool_calls: std::collections::BTreeMap<usize, PartialToolCall> = Default::default();
             let mut tool_block_indexes: std::collections::BTreeMap<usize, usize> = Default::default();
             let mut stop = StopReason::Stop;
+            let mut terminal_seen = false;
+            let mut stop_reason_seen = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
 
@@ -1053,6 +1074,7 @@ impl Provider for OpenAiProvider {
                     }
                 };
                 if ev.data == "[DONE]" {
+                    terminal_seen = true;
                     break;
                 }
                 if ev.data.is_empty() {
@@ -1068,7 +1090,7 @@ impl Provider for OpenAiProvider {
                 // Mid-stream error frame (OpenRouter/Together/etc.). Surface it
                 // rather than ending the turn as a clean empty success.
                 if let Some(err) = chunk.error {
-                    let msg = err.describe();
+                    let msg = if redact_provider_errors { "provider stream error withheld".to_owned() } else { err.describe() };
                     tracing::warn!(error = %msg, "OpenAI-compatible stream returned an in-stream error");
                     let am = AssistantMessage {
                         content: vec![],
@@ -1101,6 +1123,7 @@ impl Provider for OpenAiProvider {
                 }
                 for choice in chunk.choices {
                     if let Some(reason) = choice.finish_reason {
+                        stop_reason_seen = matches!(reason.as_str(), "stop" | "length" | "tool_calls" | "content_filter");
                         stop = map_finish_reason(reason.as_str());
                     }
                     if let Some(delta) = choice.delta {
@@ -1355,6 +1378,11 @@ impl Provider for OpenAiProvider {
                     arguments: arguments.clone(),
                 });
                 out_content.push(Content::ToolCall { id, name, arguments });
+            }
+
+            if require_terminal_response && !(terminal_seen && stop_reason_seen) {
+                yield Err(Error::InvalidResponse("provider terminal frame missing".into()));
+                return;
             }
 
             let message = AssistantMessage {

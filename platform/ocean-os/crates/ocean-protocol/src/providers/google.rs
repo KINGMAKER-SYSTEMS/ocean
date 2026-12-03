@@ -409,6 +409,11 @@ impl Provider for GoogleProvider {
         context: &Context,
         options: &StreamOptions,
     ) -> Result<AssistantMessageEventStream> {
+        if options.require_terminal_response {
+            return Err(Error::UnsupportedProvider(
+                "terminal response verification unavailable for Google".into(),
+            ));
+        }
         let api_key = options
             .api_key
             .clone()
@@ -426,8 +431,17 @@ impl Provider for GoogleProvider {
             api_key,
         );
         let body = build_body(context, &body_options(model, options));
-        crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
+        if !options.suppress_prompt_capture {
+            crate::prompt_capture::capture_request_body(
+                &model.api,
+                &model.provider,
+                &model.id,
+                &body,
+            );
+        }
         let cancel = options.cancel.clone();
+        let response_byte_limit = options.response_byte_limit;
+        let redact_provider_errors = options.redact_provider_errors;
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
 
         let resp = with_retry_observed(
@@ -473,7 +487,12 @@ impl Provider for GoogleProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let body_text = r.text().await.unwrap_or_default();
+                    let body_text = crate::http::response_error_body(
+                        r,
+                        response_byte_limit,
+                        redact_provider_errors,
+                    )
+                    .await;
                     let err = Error::ProviderError {
                         status: status.as_u16(),
                         body: body_text,
@@ -497,7 +516,7 @@ impl Provider for GoogleProvider {
 
         let s = stream! {
             yield Ok(AssistantMessageEvent::Start);
-            let mut sse = resp.bytes_stream().eventsource();
+            let mut sse = crate::http::response_bytes(resp, response_byte_limit).eventsource();
 
             let mut text_buf = String::new();
             let mut text_started = false;

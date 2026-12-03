@@ -8,8 +8,8 @@ const MAX_TOTAL_BYTES: usize = 96 * 1024;
 /// Exact UTF-8 contents of the two optional root files, without ancestor reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactoryInstructions {
-    pub agents: Option<String>,
-    pub claude: Option<String>,
+    pub(crate) agents: Option<String>,
+    pub(crate) claude: Option<String>,
 }
 
 /// Capture only the two fixed direct children of an already-open checkout

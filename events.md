@@ -3463,3 +3463,13 @@ area: [backend]: Execution isolation prerequisite
 
 Added a non-Debug, explicitly supplied credential envelope with bounded fields and exact official provider/API/auth route validation. Focused tests passed 2/2. This does not prove model authorization, entitlement, provenance, zeroization or egress security and does not host a worker. Updated the agent devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:15] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Bound restricted provider turns
+area: [backend]: Execution isolation prerequisite
+
+Added an unhosted text-only turn with an explicit credential, no tools/hooks/ambient instructions or failover, single-attempt request settings and bounded prompt/output. Provider paths now support per-call raw response limits, prompt/error diagnostic suppression and required terminal frames; truncated streams remain uncertain. Focused protocol single-attempt/terminal tests passed 7/7, real SSE redaction 1/1 and agent factory tests 6/6. This cannot edit a checkout and is not production dispatch; verified immutable lease, model authorization and host isolation remain prerequisites. Updated agent/protocol devlogs; no child index changed.
+_________________________________________________________________________________

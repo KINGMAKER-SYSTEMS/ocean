@@ -156,6 +156,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   caller-level failover, bound provider output, or make a worker confined.
   Ordinary calls retain the process retry policy. Verify `cargo test -p
   ocean-protocol --test single_attempt`.
+- `StreamOptions::response_byte_limit` optionally caps raw SSE response bytes
+  before event decoding and bounds error-body reads across all HTTP providers.
+  Oversized or invalid error bodies return a fixed diagnostic. `None` retains
+  ordinary behavior. It does not bound caller-provided prompt size, a caller's
+  outer buffering, or establish worker isolation. Verify `cargo test -p
+  ocean-protocol --test single_attempt`.
+- `StreamOptions::require_terminal_response` requires an Anthropic message-stop
+  and known stop reason, OpenAI chat DONE and known finish reason, or Responses
+  completed/incomplete frame; Google fails closed. Truncated EOF is an error.
+  Verify `cargo test -p ocean-protocol --test terminal_response`.
+- `StreamOptions::suppress_prompt_capture` suppresses the global request-body
+  capture hook for that call. `redact_provider_errors` withholds HTTP error
+  bodies and Anthropic/OpenAI stream error details and raw provider diagnostic
+  frames; it is not a general sandbox or a guarantee for arbitrary providers.
 - Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
   `timeout_error`, or `overloaded_error` carry their 429/500/504/529 availability
   class as a typed stream error. Caller/content and unknown SSE errors remain

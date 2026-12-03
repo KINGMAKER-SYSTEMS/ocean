@@ -41,6 +41,7 @@ pub use config::{DaemonConfig, McpSection, OffshoreSection};
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
 pub mod factory_credential;
+pub mod factory_turn;
 pub mod factory_prompt;
 mod durable;
 mod memory_tools;
