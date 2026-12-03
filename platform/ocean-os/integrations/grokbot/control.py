@@ -127,6 +127,22 @@ def discover_git_repos(root, limit):
         except ValueError:
             dirnames[:] = []
             continue
+        current = Path(dirpath)
+        if current.is_symlink():
+            dirnames[:] = []
+            continue
+        # A git working tree is one grant; do not spend the walk budget inside it.
+        if (current / '.git').exists():
+            dirnames[:] = []
+            try:
+                resolved = current.resolve(strict=True)
+            except OSError:
+                continue
+            if resolved.is_dir() and _inside(resolved, root):
+                found.append(resolved)
+                if len(found) >= limit:
+                    break
+            continue
         keep = []
         if depth < MAX_DISCOVERY_DEPTH:
             for name in dirnames:
@@ -137,20 +153,6 @@ def discover_git_repos(root, limit):
                     continue
                 keep.append(name)
         dirnames[:] = keep
-        current = Path(dirpath)
-        if current.is_symlink():
-            continue
-        if not (current / '.git').exists():
-            continue
-        try:
-            resolved = current.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved.is_dir() or not _inside(resolved, root):
-            continue
-        found.append(resolved)
-        if len(found) >= limit:
-            break
     return found
 
 

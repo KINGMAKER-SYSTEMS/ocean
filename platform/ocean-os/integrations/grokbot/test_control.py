@@ -404,6 +404,17 @@ class WorkspaceRootTests(unittest.TestCase):
         c=Controller(self.daemon,self.store,grants)
         self.assertEqual(len(c.workspaces),40)
 
+    def test_discovery_does_not_walk_into_a_repo_before_siblings(self):
+        first=_git_repo(self.home/'root'/'alpha-monorepo')
+        deep=first
+        for i in range(20):
+            deep=deep/'src'/('c%d'%i)
+            deep.mkdir(parents=True)
+        sibling=_git_repo(self.home/'root'/'zebra')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'root':str(self.home/'root')})
+        self.assertEqual(set(c.workspaces),{'alpha-monorepo','zebra'})
+        self.assertEqual(c.workspaces['zebra'],str(sibling.resolve()))
+
     def test_discovery_skips_bundle_directories_and_caps_depth(self):
         visible=_git_repo(self.home/'root'/'harbor')
         buried=self.home/'root'
