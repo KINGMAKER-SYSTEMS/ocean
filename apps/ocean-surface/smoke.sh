@@ -17,7 +17,8 @@ DAEMON="${DAEMON:-http://127.0.0.1:4780}"
 
 # Operator credentials for the proxy's auth gate. Unset when either variable
 # is empty; `curl -u :` with an empty user would still send a Basic header
-# that fails the constant-time check.
+# that fails the constant-time check. Guard array expansion below because Bash
+# 3.2 treats an empty array as unset under nounset.
 if [ -n "${OCEAN_SURFACE_USER:-}" ] && [ -n "${OCEAN_SURFACE_PASS:-}" ]; then
   AUTH_ARGS=(-u "$OCEAN_SURFACE_USER:$OCEAN_SURFACE_PASS")
 else
@@ -31,11 +32,11 @@ info() { printf '  \033[2m·\033[0m %s\n' "$1"; }
 hdr()  { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
 hdr "1. proxy reachable"
-PH="$(curl -s -m 5 "${AUTH_ARGS[@]}" "$PROXY/health" 2>/dev/null)"
+PH="$(curl -s -m 5 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$PROXY/health" 2>/dev/null)"
 if echo "$PH" | grep -q '"ok":true'; then ok "GET /health"; else bad "GET /health → $PH"; fi
 
 hdr "2. zero-config bootstrap"
-CFG="$(curl -s -m 5 "${AUTH_ARGS[@]}" "$PROXY/api/config" 2>/dev/null)"
+CFG="$(curl -s -m 5 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$PROXY/api/config" 2>/dev/null)"
 if echo "$CFG" | grep -q '"daemon_url"'; then
   ok "GET /api/config served"
   info "$CFG"
@@ -63,7 +64,7 @@ rm -f "$SSE_LOG"
 
 hdr "4. live TTS (daemon voice)"
 TTS_OUT="$(mktemp).mp3"
-TCODE="$(curl -s -m 30 "${AUTH_ARGS[@]}" -o "$TTS_OUT" -w '%{http_code}' -X POST "$PROXY/api/tts" \
+TCODE="$(curl -s -m 30 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -o "$TTS_OUT" -w '%{http_code}' -X POST "$PROXY/api/tts" \
   -H 'Content-Type: application/json' -d '{"text":"smoke test"}' 2>/dev/null)"
 SIZE="$(wc -c < "$TTS_OUT" 2>/dev/null | tr -d ' ')"
 if [ "$TCODE" = "200" ] && [ "${SIZE:-0}" -gt 500 ]; then ok "POST /api/tts → ${SIZE} bytes mp3"; else bad "tts http $TCODE size ${SIZE:-0}"; fi
@@ -73,7 +74,7 @@ hdr "5. live STT (daemon voice)"
 if command -v ffmpeg >/dev/null 2>&1; then
   CLIP="$(mktemp).webm"
   ffmpeg -f lavfi -i "sine=frequency=440:duration=1" -ac 1 -c:a libopus "$CLIP" -y >/dev/null 2>&1
-  SRESP="$(curl -s -m 30 "${AUTH_ARGS[@]}" -X POST "$PROXY/api/stt" --data-binary "@$CLIP" -H 'Content-Type: audio/webm' 2>/dev/null)"
+  SRESP="$(curl -s -m 30 ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} -X POST "$PROXY/api/stt" --data-binary "@$CLIP" -H 'Content-Type: audio/webm' 2>/dev/null)"
   if echo "$SRESP" | grep -q '"ok":true'; then ok "POST /api/stt accepted (round-trip to daemon)"; info "$SRESP"; else bad "stt → $SRESP"; fi
   rm -f "$CLIP"
 else info "ffmpeg not found — skipping synthetic STT clip; test in browser with a real mic"; fi
