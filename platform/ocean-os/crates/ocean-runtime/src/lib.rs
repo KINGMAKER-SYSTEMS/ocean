@@ -11,6 +11,7 @@ pub mod output_economy;
 
 pub mod artifacts;
 pub mod capability;
+pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
 pub mod tools;

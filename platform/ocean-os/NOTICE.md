@@ -55,6 +55,12 @@ CT01 adapts the explicit-ID memory edit actions from
 That MIT revision also credits © 2026 Stencil Labs, Inc. Ocean implements the
 actions in Rust over its own partition and revision checks.
 
+For CT04, Ocean's checkpoint, exploration, and retained report follow
+[Oh My Pi's rewind mechanism at `d5b3c781329f957ebf124b7582b4222144cfc684`](https://upd.dev/can1357/oh-my-pi/src/commit/d5b3c781329f957ebf124b7582b4222144cfc684/docs/tools/rewind.md)
+under the MIT notice above. Ocean-authored Rust stores verified transcript
+ranges and a provider projection over ordered session rows. No donor source
+was copied.
+
 Narrow donor paths and exclusions are recorded in source headers and
 crate-local notices where available, especially under `ocean-minimizer`,
 `ocean-walker`, and `ocean-search`.

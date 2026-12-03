@@ -10221,6 +10221,7 @@ mod tests {
             AgentEvent::TurnCheckpoint {
                 session_id: None,
                 messages: vec![],
+                context_change: None,
             },
             AgentEvent::AssistantMessage {
                 session_id: None,

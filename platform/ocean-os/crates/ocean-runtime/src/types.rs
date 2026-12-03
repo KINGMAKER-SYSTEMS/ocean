@@ -398,6 +398,10 @@ pub struct AgentConfig {
     /// Use bounded discovery for large catalogs on standard tool-call routes.
     /// The input tools must already reflect every session capability ceiling.
     pub tool_discovery: bool,
+    /// Offer the permission-gated context tools for this operator turn.
+    pub checkpoint_tools: bool,
+    /// Provider projection recorded with this session's durable transcript.
+    pub context_history: crate::context_checkpoint::ContextHistory,
     pub system_prompt: String,
     pub permission: Arc<dyn PermissionPolicy>,
     /// Session this run belongs to, when known. Every [`AgentEvent`] the loop
@@ -434,6 +438,8 @@ impl AgentConfig {
             turn_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
+            checkpoint_tools: false,
+            context_history: Default::default(),
             system_prompt: system_prompt.into(),
             permission: Arc::new(AllowAllPolicy),
             session_id: None,
@@ -554,6 +560,7 @@ pub enum AgentEvent {
     TurnCheckpoint {
         session_id: Option<String>,
         messages: Vec<Message>,
+        context_change: Option<crate::context_checkpoint::ContextChange>,
     },
     AssistantMessage {
         session_id: Option<String>,
@@ -763,6 +770,7 @@ mod tests {
             AgentEvent::TurnCheckpoint {
                 session_id: None,
                 messages: vec![message.clone()],
+                context_change: None,
             },
             AgentEvent::AssistantMessage {
                 session_id: None,
