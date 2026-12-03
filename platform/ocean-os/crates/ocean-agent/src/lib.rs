@@ -62,11 +62,17 @@ pub use agentdir::{AgentDef, ResolveError as AgentDirResolveError};
 mod project;
 pub use project::{git_head_info, WorktreeInfo};
 mod room_history;
+mod room_mail;
 mod room_resources;
 pub use room_history::{
     AdmittedRoomHistory, RoomHistoryAdmission, RoomHistoryAuthorKind, RoomHistoryPage,
     RoomHistoryRequest, RoomHistoryRow, RoomHistoryScope, RoomHistorySource,
     RoomHistorySourceError,
+};
+pub use room_mail::{
+    AdmittedRoomMail, MailListRequest, MailMessage, MailPage, MailSearchRequest, MailThread,
+    RoomMailAdmission, RoomMailError, RoomMailScope, RoomMailSource, MAIL_LIST_TOOL,
+    MAIL_READ_TOOL, MAIL_SEARCH_TOOL, MAIL_TOOL_NAMES,
 };
 pub use room_resources::{
     confine as confine_room_resource_path, AdmittedRoomResources, ConfineRefusal, ResolvedResource,
@@ -647,6 +653,19 @@ impl AgentRuntime {
         tools: Vec<SharedTool>,
     ) -> anyhow::Result<AdmittedRoomTurnTools> {
         AdmittedRoomTurnTools::from_admission(admission, tools)
+    }
+
+    /// Mint one opaque read-only mailbox handle (issue #553) from final
+    /// admission evidence and the daemon-owned provider backend. The backend
+    /// receives the fixed Room/agent/generation scope on every read and must
+    /// re-check current admission itself; model arguments cannot replace any
+    /// part of it, and no write, send, or delete operation exists on the handle.
+    pub fn admit_room_mail(
+        &self,
+        admission: &impl RoomMailAdmission,
+        source: Arc<dyn RoomMailSource>,
+    ) -> anyhow::Result<AdmittedRoomMail> {
+        AdmittedRoomMail::from_admission(admission, source)
     }
 
     /// Mint one opaque contributed-folder handle (Rooms Phase 2d) from final
@@ -2868,6 +2887,7 @@ impl AgentRuntime {
             memory,
             room_history,
             room_resources,
+            room_mail,
             room_turn_tools,
             tools_disabled,
             hashline_edits,
@@ -2978,6 +2998,7 @@ impl AgentRuntime {
             &memory,
             room_history.as_ref(),
             room_resources.as_ref(),
+            room_mail.as_ref(),
             room_turn_tools.as_ref(),
             tools_disabled,
         );
@@ -3017,6 +3038,9 @@ impl AgentRuntime {
         }
         if room_resources.is_some() && !tools_disabled {
             system_prompt::append_room_resources_context(&mut system_prompt);
+        }
+        if room_mail.is_some() && !tools_disabled {
+            system_prompt::append_room_mail_context(&mut system_prompt);
         }
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
@@ -3618,6 +3642,10 @@ pub struct PromptControl {
     /// room has no grant that admits this agent. Its two reserved tools are
     /// appended only after the ambient capability intersection.
     room_resources: Option<AdmittedRoomResources>,
+    /// Opaque read-only mailbox authority (issue #553). `None` unless this
+    /// Room agent is bound to a mailbox. Its three reserved read tools are
+    /// appended only after the ambient capability intersection.
+    room_mail: Option<AdmittedRoomMail>,
     room_turn_tools: Option<AdmittedRoomTurnTools>,
     /// Fail-closed per-turn control that suppresses every tool source, including
     /// dynamically registered and folder-agent subprocess capabilities.
@@ -3693,6 +3721,7 @@ fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
         && control.authorized_capabilities.is_none()
         && control.room_history.is_none()
         && control.room_resources.is_none()
+        && control.room_mail.is_none()
         && control.room_turn_tools.is_none()
         && [
             control.tool_allowlist.as_deref(),
@@ -3768,33 +3797,35 @@ fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool 
 
 /// Apply final Room authority after every ambient provider has been assembled.
 ///
-/// `room_history` is a reserved tool name: an ambient provider can never
-/// impersonate the opaque admitted reader. Room-owned memory/history tools are
-/// appended after the ambient intersection so an empty Phase 1 ceiling can
-/// coexist with these narrow read authorities. `tools_disabled` is stronger
-/// than every admitted handle.
+/// `room_history` and the three `room_mail_*` names are reserved tool names: an
+/// ambient provider can never impersonate an opaque admitted reader. Room-owned
+/// memory/history/mail tools are appended after the ambient intersection so an
+/// empty Phase 1 ceiling can coexist with these narrow read authorities.
+/// `tools_disabled` is stronger than every admitted handle.
 fn apply_admitted_room_tools(
     mut tools: Vec<SharedTool>,
     authorized_capabilities: Option<&[String]>,
     memory: &PromptMemory,
     room_history: Option<&AdmittedRoomHistory>,
     room_resources: Option<&AdmittedRoomResources>,
+    room_mail: Option<&AdmittedRoomMail>,
     room_turn_tools: Option<&AdmittedRoomTurnTools>,
     tools_disabled: bool,
 ) -> Vec<SharedTool> {
     if tools_disabled {
         return Vec::new();
     }
-    tools.retain(|tool| {
-        !matches!(
-            tool.name(),
-            "room_history"
-                | "room_post_update"
-                | "room_ask"
-                | room_resources::ROOM_LIST_TOOL
-                | room_resources::ROOM_READ_TOOL
-        )
-    });
+    let reserved = [
+        "room_history",
+        "room_post_update",
+        "room_ask",
+        room_resources::ROOM_LIST_TOOL,
+        room_resources::ROOM_READ_TOOL,
+        room_mail::MAIL_LIST_TOOL,
+        room_mail::MAIL_READ_TOOL,
+        room_mail::MAIL_SEARCH_TOOL,
+    ];
+    tools.retain(|tool| !reserved.contains(&tool.name()));
     if !matches!(memory, PromptMemory::Operator) {
         tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
     }
@@ -3806,6 +3837,9 @@ fn apply_admitted_room_tools(
     }
     if let Some(resources) = room_resources {
         tools.extend(resources.tools());
+    }
+    if let Some(mail) = room_mail {
+        tools.extend(mail.tools());
     }
     if let Some(voice) = room_turn_tools {
         tools.extend(voice.tools.iter().cloned());
@@ -3865,8 +3899,9 @@ impl PromptControl {
     }
 
     /// Test-only observation of the reserved reader names an admitted Room
-    /// handle supplies (`room_history`, `room_list`, `room_read`). Proves the
-    /// opaque handles reached a turn's control without exposing the handles.
+    /// handle supplies (`room_history`, `room_list`, `room_read`, and the
+    /// `room_mail_*` readers). Proves the opaque handles reached a turn's
+    /// control without exposing the handles.
     #[cfg(test)]
     pub(crate) fn room_reader_tool_names(&self) -> Vec<String> {
         let mut names = Vec::new();
@@ -3875,6 +3910,9 @@ impl PromptControl {
         }
         if let Some(resources) = &self.room_resources {
             names.extend(resources.tools().iter().map(|tool| tool.name().to_string()));
+        }
+        if let Some(mail) = &self.room_mail {
+            names.extend(mail.tools().iter().map(|tool| tool.name().to_string()));
         }
         names
     }
@@ -3894,6 +3932,7 @@ impl PromptControl {
             memory: PromptMemory::Operator,
             room_history: None,
             room_resources: None,
+            room_mail: None,
             room_turn_tools: None,
             tools_disabled: false,
             hashline_edits: false,
@@ -4020,6 +4059,17 @@ impl PromptControl {
             self.memory = PromptMemory::Disabled;
         }
         self.room_resources = Some(resources);
+        self
+    }
+
+    /// Attach one opaque admitted read-only mailbox reader to this turn
+    /// (issue #553). Same memory rule as history: a room turn never carries
+    /// operator memory.
+    pub fn with_room_mail(mut self, mail: AdmittedRoomMail) -> Self {
+        if matches!(self.memory, PromptMemory::Operator) {
+            self.memory = PromptMemory::Disabled;
+        }
+        self.room_mail = Some(mail);
         self
     }
 
@@ -4615,6 +4665,7 @@ fn validate_native_cli_control(
             && !matches!(control.memory, PromptMemory::Room(_))
             && control.room_history.is_none()
             && control.room_resources.is_none()
+            && control.room_mail.is_none()
             && control.room_turn_tools.is_none()
             && control.extra_tools.is_empty(),
         "native_cli_restricted_context_unsupported"
@@ -5694,6 +5745,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
         );
         assert_eq!(names(ordinary), vec!["read"]);
@@ -5702,6 +5754,7 @@ mod tests {
             vec![tool("read")],
             Some(&[]),
             &PromptMemory::Disabled,
+            None,
             None,
             None,
             None,
@@ -5714,6 +5767,7 @@ mod tests {
             Some(&[]),
             &PromptMemory::Disabled,
             Some(&history),
+            None,
             None,
             None,
             false,
@@ -5735,6 +5789,7 @@ mod tests {
             &control.memory,
             control.room_history.as_ref(),
             control.room_resources.as_ref(),
+            control.room_mail.as_ref(),
             control.room_turn_tools.as_ref(),
             control.tools_disabled,
         );
@@ -5764,6 +5819,7 @@ mod tests {
             &PromptMemory::Disabled,
             None,
             None,
+            None,
             Some(&voice),
             false,
         );
@@ -5777,10 +5833,134 @@ mod tests {
             &PromptMemory::Disabled,
             None,
             None,
+            None,
             Some(&voice),
             true
         )
         .is_empty());
+    }
+
+    /// Issue #553: the mailbox readers are an opaque post-intersection handle.
+    /// An ambient provider cannot contribute a reserved `room_mail_*` name, an
+    /// admitted handle appends exactly its three read tools even under an empty
+    /// capability ceiling, and `without_tools()` still wins.
+    #[test]
+    fn room_mail_tools_are_reserved_opaque_post_intersection_and_without_tools_wins() {
+        struct EmptyMailSource;
+        #[async_trait::async_trait]
+        impl RoomMailSource for EmptyMailSource {
+            async fn list_threads(
+                &self,
+                _scope: &RoomMailScope,
+                _request: MailListRequest,
+            ) -> Result<MailPage<MailThread>, RoomMailError> {
+                Ok(MailPage {
+                    items: Vec::new(),
+                    has_more: false,
+                })
+            }
+
+            async fn read_message(
+                &self,
+                _scope: &RoomMailScope,
+                _message_id: &str,
+            ) -> Result<MailMessage, RoomMailError> {
+                Err(RoomMailError::NotFound)
+            }
+
+            async fn search(
+                &self,
+                _scope: &RoomMailScope,
+                _request: MailSearchRequest,
+            ) -> Result<MailPage<MailMessage>, RoomMailError> {
+                Ok(MailPage {
+                    items: Vec::new(),
+                    has_more: false,
+                })
+            }
+        }
+        let names = |tools: Vec<SharedTool>| {
+            tools
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        let runtime = runtime(
+            temp_config_dir("room-mail-authority"),
+            provider_config(ProviderId::OpenAi, "test-model", true),
+        );
+        let mail = runtime
+            .admit_room_mail(&TestRoomHistoryAdmission, Arc::new(EmptyMailSource))
+            .unwrap();
+        assert!(AdmittedRoomMail::from_admission(
+            &TestRoomHistoryAdmission,
+            Arc::new(EmptyMailSource)
+        )
+        .is_ok());
+
+        // An ambient provider's reserved name is stripped, not admitted.
+        let ambient = apply_admitted_room_tools(
+            vec![tool("read"), tool("room_mail_read"), tool("room_mail_send")],
+            None,
+            &PromptMemory::Operator,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(names(ambient), vec!["read", "room_mail_send"]);
+
+        // The admitted handle appends exactly its three readers under an empty
+        // Phase 1 ceiling, alongside the history reader.
+        let history = admitted_room_history();
+        let admitted = apply_admitted_room_tools(
+            vec![tool("read"), tool("room_mail_list")],
+            Some(&[]),
+            &PromptMemory::Disabled,
+            Some(&history),
+            None,
+            Some(&mail),
+            None,
+            false,
+        );
+        assert_eq!(
+            names(admitted),
+            vec![
+                "room_history",
+                MAIL_LIST_TOOL,
+                MAIL_READ_TOOL,
+                MAIL_SEARCH_TOOL
+            ]
+        );
+        assert_eq!(
+            MAIL_TOOL_NAMES,
+            [MAIL_LIST_TOOL, MAIL_READ_TOOL, MAIL_SEARCH_TOOL]
+        );
+
+        // No handle, no tools — an ordinary room turn never sees a mail tool.
+        let control = PromptControl::yolo(false).with_room_history(history.clone());
+        let mut bare = control.clone();
+        bare.room_mail = None;
+        assert!(bare.room_reader_tool_names().is_empty() == false);
+        assert_eq!(bare.room_reader_tool_names(), vec!["room_history"]);
+
+        // Attaching the handle turns operator memory off like the other Room
+        // readers, and `without_tools()` is stronger than the handle.
+        let control = PromptControl::yolo(false).with_room_mail(mail.clone());
+        assert!(matches!(control.memory, PromptMemory::Disabled));
+        let control = control.without_tools();
+        let disabled = apply_admitted_room_tools(
+            vec![tool("read")],
+            control.authorized_capabilities.as_deref(),
+            &control.memory,
+            control.room_history.as_ref(),
+            control.room_resources.as_ref(),
+            control.room_mail.as_ref(),
+            control.room_turn_tools.as_ref(),
+            control.tools_disabled,
+        );
+        assert!(disabled.is_empty());
     }
 
     #[test]
@@ -5915,6 +6095,7 @@ mod tests {
                 &control.memory,
                 control.room_history.as_ref(),
                 control.room_resources.as_ref(),
+                control.room_mail.as_ref(),
                 control.room_turn_tools.as_ref(),
                 control.tools_disabled,
             );

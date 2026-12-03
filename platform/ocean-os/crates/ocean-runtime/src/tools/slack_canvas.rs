@@ -468,6 +468,7 @@ impl AgentTool for SlackCanvasTool {
             details,
             terminate: false,
             side_effects: vec![ToolSideEffect::SlackCanvas { op }],
+            ..Default::default()
         })
     }
 }

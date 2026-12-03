@@ -98,6 +98,7 @@ impl AgentTool for BrowserScreenshotTool {
                 details: Value::Null,
                 terminate: false,
                 side_effects: vec![ToolSideEffect::BrowserActivity { active: true }],
+                ..Default::default()
             })
         }
         #[cfg(not(feature = "legacy-chromium"))]

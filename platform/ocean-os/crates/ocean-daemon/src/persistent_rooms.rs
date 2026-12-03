@@ -865,6 +865,17 @@ pub(super) fn room_store_error_response(
         // The binding's daily cap of agent-authored top-level posts is a rate
         // limit on the agent, not a fault: nothing was written (#502).
         ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
+        // A mail draft field was empty, too long, or carried control
+        // characters. The store refused it having written nothing, and no
+        // version the caller could re-read would make it well formed (#554).
+        InvalidMailDraft { .. } => StatusCode::BAD_REQUEST,
+        // No mail draft with that id in the room: the caller is working from
+        // an out-of-date view of the room, same as a stale attachment link.
+        UnknownMailDraft { .. } => StatusCode::NOT_FOUND,
+        // The draft reached its version cap. Unlike the per-day post cap this
+        // does not reset on its own, so 409 with the cap in the body is the
+        // whole contract: the agent starts a fresh draft id, not a retry.
+        MailDraftVersionCapReached { .. } => StatusCode::CONFLICT,
     };
     (
         status,
@@ -10892,6 +10903,7 @@ env = { FIXTURE = "1" }
                 &RoomAgentSettings {
                     model: Some("new-model".into()),
                     instructions: Some("next turn".into()),
+                    schedule: None,
                 },
             )
         })
@@ -11025,6 +11037,7 @@ env = { FIXTURE = "1" }
             Ok(Json(RoomAgentSettings {
                 instructions: Some("  P4-OVERLAY-MARKER  ".into()),
                 model: Some("fake-ok".into()),
+                schedule: None,
             })),
         )
         .await;
@@ -11042,6 +11055,7 @@ env = { FIXTURE = "1" }
             Ok(Json(RoomAgentSettings {
                 instructions: None,
                 model: Some("bad model!".into()),
+                schedule: None,
             })),
         )
         .await;
