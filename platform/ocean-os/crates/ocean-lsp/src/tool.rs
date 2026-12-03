@@ -333,13 +333,19 @@ impl AgentTool for LspTool {
                 let prepared = prepare_workspace_edit(&per_file).await?;
                 write_prepared_edits(&prepared).await?;
                 let mut out = format!("renamed → {new_name}\n");
-                for (file, edits) in &per_file {
-                    // The server's view of the file is now stale; re-sync.
+                for (file, _) in &prepared {
+                    // The server's view of the file is now stale; re-sync once
+                    // per committed target, including all repeated entries.
                     let _ = client.ensure_open(file).await;
+                    let edit_count: usize = per_file
+                        .iter()
+                        .filter(|(path, _)| path == file)
+                        .map(|(_, edits)| edits.len())
+                        .sum();
                     out.push_str(&format!(
                         "{}: {} edit(s) applied\n",
                         file.display(),
-                        edits.len()
+                        edit_count
                     ));
                 }
                 Ok(AgentToolResult::text(out))
@@ -417,12 +423,20 @@ fn collect_workspace_edit(edit: &Value) -> Result<Vec<(PathBuf, Vec<Edit>)>, Str
 async fn prepare_workspace_edit(
     per_file: &[(PathBuf, Vec<Edit>)],
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    let mut prepared = Vec::with_capacity(per_file.len());
+    let mut prepared: Vec<(PathBuf, String)> = Vec::with_capacity(per_file.len());
+    let mut positions = HashMap::<PathBuf, usize>::new();
     for (path, edits) in per_file {
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        prepared.push((path.clone(), edited_text(path, &text, edits)?));
+        if let Some(&index) = positions.get(path) {
+            // Repeated entries use the preceding entry's resulting text and
+            // coordinates, just as sequential application did before staging.
+            prepared[index].1 = edited_text(path, &prepared[index].1, edits)?;
+        } else {
+            let text = tokio::fs::read_to_string(path)
+                .await
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            positions.insert(path.clone(), prepared.len());
+            prepared.push((path.clone(), edited_text(path, &text, edits)?));
+        }
     }
     Ok(prepared)
 }
@@ -673,6 +687,66 @@ mod tests {
             "fn bar() {}\nbar();\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repeated_targets_apply_to_staged_text() {
+        let dir = std::env::temp_dir().join(format!("ocean-lsp-repeated-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("repeated.rs");
+        let other = dir.join("other.rs");
+        for (replacement, end_col, expected) in [("A", 2, "AbC"), ("Alpha", 6, "AlphabC")] {
+            std::fs::write(&file, "abc").unwrap();
+            std::fs::write(&other, "old").unwrap();
+            let uri = uri_for(&file);
+            let edit = json!({ "documentChanges": [
+                { "textDocument": { "uri": uri, "version": null }, "edits": [
+                    { "range": { "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1} }, "newText": replacement }
+                ]},
+                { "textDocument": { "uri": uri_for(&other), "version": null }, "edits": [
+                    { "range": { "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3} }, "newText": "new" }
+                ]},
+                { "textDocument": { "uri": uri, "version": null }, "edits": [
+                    { "range": { "start": {"line": 0, "character": end_col}, "end": {"line": 0, "character": end_col + 1} }, "newText": "C" }
+                ]}
+            ]});
+            let per_file = collect_workspace_edit(&edit).unwrap();
+            let prepared = prepare_workspace_edit(&per_file).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc");
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
+            write_prepared_edits(&prepared).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+            assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
+            assert_eq!(prepared.len(), 2);
+            assert_eq!(prepared[0].0, file);
+            assert_eq!(prepared[1].0, other);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_target_invalid_after_staging_leaves_all_files_untouched() {
+        let dir =
+            std::env::temp_dir().join(format!("ocean-lsp-repeated-invalid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("repeated.rs");
+        let other = dir.join("other.rs");
+        std::fs::write(&file, "abc\nxyz").unwrap();
+        std::fs::write(&other, "old").unwrap();
+        // The first entry removes line 1. A later entry must validate against
+        // that staged text, rather than accepting line 1 from the original.
+        let err = prepare_workspace_edit(&[
+            (file.clone(), vec![(0, 0, 1, 3, "abc".into())]),
+            (other.clone(), vec![(0, 0, 0, 3, "new".into())]),
+            (file.clone(), vec![(1, 0, 1, 3, "XYZ".into())]),
+        ])
+        .await
+        .unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        assert!(err.contains(&file.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "abc\nxyz");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "old");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
