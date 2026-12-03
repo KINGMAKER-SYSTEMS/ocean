@@ -52,6 +52,13 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   requires bounded submitter-owned permission decisions, cancellation and outcome
   handling; never use the daemon's legacy unbound permission exception.
 - Never auto-join, post, retry or change credentials after an error.
+- An error returned by client transport send/recv is terminal, including a
+  returned send error that also completes a notification acknowledgement. Stop
+  outbound admission, fail all pending requests with a bounded diagnostic from
+  the original error chain, and discard queued messages without replay. JSON-RPC
+  response errors and background HTTP POST failures stay with their original
+  caller. Complete waiters before best-effort transport cleanup, which is
+  bounded to one second.
 
 ## Work Guidance
 

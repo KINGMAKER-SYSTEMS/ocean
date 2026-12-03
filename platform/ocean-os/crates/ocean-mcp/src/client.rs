@@ -94,7 +94,7 @@ impl McpCallResult {
 
 /// The outcome the I/O task routes back to a waiting request: either the
 /// JSON-RPC `result` (or `Null`) or an error string lifted from the response's
-/// `error` object.
+/// `error` object or a terminal transport failure.
 type ResponseSlot = oneshot::Sender<Result<Value, String>>;
 
 /// Pending-response registry: request id → its waiter. Locked only briefly to
@@ -341,51 +341,69 @@ fn spawn_io_task(
     tools_changed: Arc<Notify>,
 ) {
     tokio::spawn(async move {
-        loop {
+        let reason = loop {
             tokio::select! {
                 // Outbound: a caller queued a line to write.
                 maybe_out = outbound.recv() => {
                     let Some(out) = maybe_out else {
-                        // All client handles dropped: shut the connection down.
-                        let _ = transport.close().await;
-                        break;
+                        break "MCP client closed the connection".to_string();
                     };
-                    let res = match out.ack {
+                    let result = match out.ack {
                         Some(ack) => transport.send_with_ack(&out.line, out.timeout, ack).await,
                         None => transport.send_with_timeout(&out.line, out.timeout).await,
                     };
-                    if let Err(e) = res {
-                        // Returned send failures retain the existing logging path;
-                        // notification completion also carries
-                        // the error to its caller through the acknowledgement.
-                        tracing::warn!(error = %e, "MCP transport write failed");
+                    if let Err(error) = result {
+                        // A synchronous send failure is terminal. Background HTTP
+                        // POST failures are delivered through the ack or response.
+                        let reason = transport_error_message("send", &error);
+                        tracing::warn!(error = %reason, "closing MCP connection");
+                        break reason;
                     }
                 }
 
-                // Inbound: the server sent a line.
                 read = transport.recv() => {
                     match read {
                         Ok(Some(raw)) => {
                             route_inbound(&raw, &pending, &tools_changed).await;
                         }
-                        Ok(None) => {
-                            // EOF: server exited. Fail every pending waiter so
-                            // in-flight requests return promptly instead of
-                            // waiting out their timeout.
-                            fail_all_pending(&pending).await;
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "MCP transport read failed; closing connection");
-                            fail_all_pending(&pending).await;
-                            let _ = transport.close().await;
-                            break;
+                        Ok(None) => break "MCP server closed the connection".to_string(),
+                        Err(error) => {
+                            let reason = transport_error_message("read", &error);
+                            tracing::warn!(error = %reason, "closing MCP connection");
+                            break reason;
                         }
                     }
                 }
             }
-        }
+        };
+
+        // Stop admission before draining waiters: a concurrent caller either
+        // joins this drain or sees a closed send channel and removes its slot.
+        // Dropping queued lines also releases notification acknowledgments before
+        // best-effort shutdown, which may itself stall on a failed peer.
+        outbound.close();
+        drop(outbound);
+        fail_all_pending(&pending, &reason).await;
+        let _ = timeout(Duration::from_secs(1), transport.close()).await;
     });
+}
+
+/// A terminal transport error may contain a large diagnostic. Bound the
+/// diagnostic before copying it to every pending caller, retaining the outer
+/// operation and the start of the original error chain.
+fn transport_error_message(operation: &str, error: &anyhow::Error) -> String {
+    const MAX_ERROR_BYTES: usize = 4096;
+    const TRUNCATED: &str = " [error detail truncated]";
+    let mut message = format!("MCP transport {operation} failed: {error:#}");
+    if message.len() > MAX_ERROR_BYTES {
+        let mut end = MAX_ERROR_BYTES - TRUNCATED.len();
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str(TRUNCATED);
+    }
+    message
 }
 
 /// Parse one inbound line and route it: a response goes to its waiter by id; a
@@ -460,11 +478,12 @@ fn response_id(msg: &Incoming) -> Option<u64> {
     }
 }
 
-/// Fail every still-pending request so callers don't wait out their full timeout
-/// when the connection drops. Dropping each `oneshot` sender (via `clear`) makes
-/// the waiting `request()` see a recv error and return "connection closed".
-async fn fail_all_pending(pending: &Pending) {
-    pending.lock().await.clear();
+/// Complete each still-pending request exactly once with the terminal reason.
+/// A cancelled caller simply drops its result; its registry entry is still removed.
+async fn fail_all_pending(pending: &Pending, reason: &str) {
+    for (_, slot) in pending.lock().await.drain() {
+        let _ = slot.send(Err(reason.to_string()));
+    }
 }
 
 /// Total bytes of TEXT content retained per MCP tool call. Servers are
@@ -569,6 +588,309 @@ fn image_block(b: &Value) -> Option<Content> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A finite loopback HTTP peer. It reads the complete small request before
+    /// replying, and closes each connection so response truncation is observable.
+    async fn http_fixture(responses: Vec<String>) -> (McpClient, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for response in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert!(
+                    content_length <= 4096,
+                    "fixture accepts only small requests"
+                );
+                socket
+                    .read_exact(&mut vec![0; content_length])
+                    .await
+                    .unwrap();
+                socket
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+                socket.get_mut().shutdown().await.unwrap();
+            }
+        });
+        let transport = crate::transport::HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        (
+            McpClient::new(Box::new(transport)).with_timeout(Duration::from_secs(60)),
+            server,
+        )
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn http_post_failure_is_prompt_and_keeps_connection_usable() {
+        let (client, server) = http_fixture(vec![
+            http_response("200 OK", r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"healthy","inputSchema":{}}]}}"#),
+            http_response("200 OK", r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"fixture RPC error"}}"#),
+            http_response("502 Bad Gateway", "fixture upstream failure"),
+            http_response("200 OK", r#"{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"still-healthy","inputSchema":{}}]}}"#),
+        ])
+        .await;
+        let outcome = timeout(Duration::from_secs(3), async {
+            let tools = client.list_tools().await.unwrap();
+            assert_eq!(tools[0].name, "healthy");
+            assert!(client.pending.lock().await.is_empty());
+            let rpc_error = client.list_tools().await.unwrap_err();
+            assert!(rpc_error.to_string().contains("fixture RPC error"));
+            // JSON-RPC and background HTTP errors are both request-local.
+            let error = client.list_tools().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("502 Bad Gateway"),
+                "{error:#}"
+            );
+            assert!(client.pending.lock().await.is_empty());
+            assert!(!client.outbound.is_closed());
+            let later = client.list_tools().await.unwrap();
+            assert_eq!(later[0].name, "still-healthy");
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+        outcome.expect("HTTP failure and subsequent success must beat the 60s deadline");
+        assert!(client.pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_response_read_failure_reaches_caller_without_request_timeout() {
+        let (client, server) = http_fixture(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{}".to_string(),
+        ])
+        .await;
+        let outcome = timeout(Duration::from_secs(3), client.list_tools()).await;
+        server.abort();
+        let _ = server.await;
+        let error = outcome
+            .expect("truncated HTTP response must beat the 60s request deadline")
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("reading MCP HTTP response body"),
+            "{error:#}"
+        );
+        assert!(client.pending.lock().await.is_empty());
+    }
+
+    struct GatedFailure {
+        fail_on_send: bool,
+        started: Arc<Notify>,
+        fail: Arc<Notify>,
+        sends: Arc<AtomicU64>,
+        dropped: Arc<Notify>,
+    }
+
+    impl Drop for GatedFailure {
+        fn drop(&mut self) {
+            self.dropped.notify_one();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for GatedFailure {
+        async fn send(&mut self, _line: &str) -> Result<()> {
+            self.sends.fetch_add(1, Ordering::Relaxed);
+            self.started.notify_one();
+            if self.fail_on_send {
+                self.fail.notified().await;
+                Err(anyhow!("fixture send failure").context("fixture outer context"))
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn recv(&mut self) -> Result<Option<String>> {
+            if self.fail_on_send {
+                std::future::pending().await
+            } else {
+                self.fail.notified().await;
+                Err(anyhow!("fixture read failure").context("fixture outer context"))
+            }
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            // A failed peer must not hold queued notification acknowledgments or
+            // the I/O task forever while best-effort shutdown is attempted.
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn send_failure_drains_queued_and_cancelled_waiters_before_cleanup() {
+        let started = Arc::new(Notify::new());
+        let fail = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let sends = Arc::new(AtomicU64::new(0));
+        let client = Arc::new(
+            McpClient::new(Box::new(GatedFailure {
+                fail_on_send: true,
+                started: started.clone(),
+                fail: fail.clone(),
+                sends: sends.clone(),
+                dropped: dropped.clone(),
+            }))
+            .with_timeout(Duration::from_secs(60)),
+        );
+        let first_client = client.clone();
+        let first = tokio::spawn(async move { first_client.list_tools().await });
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        let second_client = client.clone();
+        let second = tokio::spawn(async move { second_client.list_tools().await });
+        let cancelled_client = client.clone();
+        let cancelled = tokio::spawn(async move { cancelled_client.list_tools().await });
+        timeout(Duration::from_secs(3), async {
+            while client.pending.lock().await.len() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cancelled.abort();
+        let _ = cancelled.await;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        assert!(client
+            .outbound
+            .send(Outgoing {
+                line: r#"{"jsonrpc":"2.0","method":"notifications/test"}"#.to_string(),
+                timeout: client.request_timeout,
+                ack: Some(ack_tx),
+            })
+            .is_ok());
+        fail.notify_one();
+        for request in [first, second] {
+            let error = timeout(Duration::from_secs(3), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("fixture outer context"), "{message}");
+            assert!(message.contains("fixture send failure"), "{message}");
+        }
+        assert!(timeout(Duration::from_secs(1), ack_rx)
+            .await
+            .unwrap()
+            .is_err());
+        assert!(client.pending.lock().await.is_empty());
+        assert!(client.outbound.is_closed());
+        assert_eq!(
+            sends.load(Ordering::Relaxed),
+            1,
+            "queued lines are never sent after failure"
+        );
+        timeout(Duration::from_secs(3), dropped.notified())
+            .await
+            .expect("transport cleanup is bounded");
+    }
+
+    #[tokio::test]
+    async fn notification_send_failure_reaches_notification_and_pending_request() {
+        let fail = Arc::new(Notify::new());
+        fail.notify_one();
+        let sends = Arc::new(AtomicU64::new(0));
+        let client = McpClient::new(Box::new(GatedFailure {
+            fail_on_send: true,
+            started: Arc::new(Notify::new()),
+            fail,
+            sends: sends.clone(),
+            dropped: Arc::new(Notify::new()),
+        }))
+        .with_timeout(Duration::from_secs(60));
+
+        // Queue the notification first and register the request before the
+        // single-threaded runtime can run the I/O task.
+        let (notification, request) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                biased;
+                client.notify("notifications/initialized", None),
+                client.list_tools(),
+            )
+        })
+        .await
+        .expect("both callers must receive the send failure promptly");
+
+        let notification_error = notification.unwrap_err().to_string();
+        let request_error = request.unwrap_err().to_string();
+        assert_eq!(
+            notification_error,
+            "fixture outer context: fixture send failure"
+        );
+        assert_eq!(
+            request_error,
+            "MCP transport send failed: fixture outer context: fixture send failure"
+        );
+        assert!(client.pending.lock().await.is_empty());
+        assert!(client.outbound.is_closed());
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn read_failure_reaches_pending_caller_with_original_context() {
+        let started = Arc::new(Notify::new());
+        let fail = Arc::new(Notify::new());
+        let client = Arc::new(
+            McpClient::new(Box::new(GatedFailure {
+                fail_on_send: false,
+                started: started.clone(),
+                fail: fail.clone(),
+                sends: Arc::new(AtomicU64::new(0)),
+                dropped: Arc::new(Notify::new()),
+            }))
+            .with_timeout(Duration::from_secs(60)),
+        );
+        let request_client = client.clone();
+        let request = tokio::spawn(async move { request_client.list_tools().await });
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        fail.notify_one();
+        let error = timeout(Duration::from_secs(3), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("MCP transport read failed"), "{message}");
+        assert!(
+            message.contains("fixture outer context: fixture read failure"),
+            "{message}"
+        );
+        assert!(client.pending.lock().await.is_empty());
+        assert!(client.outbound.is_closed());
+    }
+
+    #[test]
+    fn transport_failure_diagnostic_bounds_utf8_and_preserves_context() {
+        let error = anyhow!("é".repeat(4096)).context("fixture outer context");
+        let message = transport_error_message("send", &error);
+        assert!(message.starts_with("MCP transport send failed: fixture outer context: é"));
+        assert!(message.len() <= 4096);
+        assert!(message.ends_with(" [error detail truncated]"));
+    }
 
     #[test]
     fn oversized_text_result_is_capped_with_marker() {
