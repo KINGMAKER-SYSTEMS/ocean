@@ -1,0 +1,309 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+import uuid
+
+from control import Controller, Daemon, Refused, Store, custody, tools
+
+
+class FakeDaemon:
+    def __init__(self):
+        self.calls = []
+        self.requests = []
+        self.sessions = {}
+        self.fail_start = False
+        self.cancel_reply = None
+        self.permissions = []
+        self.malformed_registry = False
+
+    def request(self, method, path, body=None):
+        self.calls.append((method,path,body))
+        if path=='/v1/agent/sessions':
+            return {'sessions':[{'id':sid,'cwd':getattr(self,'cwd','/ungranted'),'title':'fixture'} for sid in self.sessions]}
+        if path=='/v1/models': return {'models':[{'id':'claude','ready':True},{'id':'glm','ready':True},{'id':'unready','ready':False}]}
+        if method=='GET' and path.startswith('/v1/agent/sessions/'):
+            sid=path.split('/')[4]
+            return {'ok':True,'session':{'id':sid,'cwd':self.sessions[sid].get('cwd',getattr(self,'cwd','/ungranted'))}}
+        if path.startswith('/v1/agents/'): return {'ok':True,'agent':{'config':{}}}
+        if path=='/v1/agent/turns':
+            if self.fail_start: raise Refused('simulated unknown ACK')
+            sid = body.get('session_id') or str(uuid.uuid4())
+            rid = str(uuid.uuid4())
+            self.requests.append({'request_id':rid,'session_id':sid,'state':'running'})
+            self.sessions[sid]={'cwd':body['cwd'],'transcript':[{'role':'user','text':body['prompt'],'timestamp_ms':int(time.time()*1000)}]}
+            return {'ok':True,'turn_id':rid,'session_id':sid}
+        if path=='/v1/requests': return {'requests':{} if self.malformed_registry else self.requests}
+        if path.startswith('/v1/sessions/'):
+            sid=path.split('/')[3].split('?')[0]
+            return {'session':self.sessions.get(sid,{})}
+        if path.endswith('/cancel'):
+            if self.cancel_reply is not None: return self.cancel_reply
+            rid=path.split('/')[3]
+            row=next(r for r in self.requests if r['request_id']==rid)
+            row['state']='cancelling'
+            return {'ok':True,'request_id':rid,'state':'cancelling'}
+        if path.endswith('/steer'): return {'ok':True,'steer_id':str(uuid.uuid4())}
+        if path=='/v1/permissions': return {'permissions':self.permissions}
+        raise AssertionError((method,path))
+
+
+class ControlTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.home=Path(self.temp.name)
+        self.store=Store(self.home/'db')
+        self.daemon=FakeDaemon()
+        self.c=Controller(self.daemon,self.store,{'posting':str(self.home),'review':str(self.home)})
+
+    def tearDown(self):
+        self.store.db.close()
+        self.temp.cleanup()
+
+    def start(self, **overrides):
+        args={'workspace':'posting','model':'claude','instruction':'Fix a fixture, not production','operation_key':'start-1'}
+        args.update(overrides)
+        return self.c.submit(args)
+
+    def test_start_uses_only_daemon_with_bound_private_token(self):
+        result=self.start()
+        call=next(c for c in self.daemon.calls if c[1]=='/v1/agent/turns')
+        body=call[2]
+        self.assertEqual(body['model_id'],'claude')
+        self.assertEqual(body['client_type'],'grokbot')
+        self.assertNotIn('yolo',body)
+        self.assertGreaterEqual(len(body['decision_token']),48)
+        self.assertNotIn('token',result)
+        self.assertNotIn(body['decision_token'],json.dumps(result))
+        self.assertEqual(result['status'],'running')
+
+    def test_identical_operation_never_replays_dispatch(self):
+        a=self.start(); b=self.start()
+        self.assertEqual(a,b)
+        self.assertEqual(len(self.daemon.requests),1)
+        with self.assertRaises(Refused): self.start(instruction='different instruction')
+        self.assertEqual(len(self.daemon.requests),1)
+
+    def test_dispatch_outcome_unknown_is_durable_hold(self):
+        self.daemon.fail_start=True
+        a=self.start(); b=self.start()
+        self.assertEqual(a['status'],'unresolved')
+        self.assertEqual(a['task_id'],b['task_id'])
+        self.assertEqual(sum(p=='/v1/agent/turns' for _,p,_ in self.daemon.calls),1)
+        with self.assertRaises(Refused): self.start(operation_key='new-key')
+        self.assertEqual(self.c.refresh(a['task_id'])['status'],'unresolved')
+
+    def test_restarted_dispatch_reservation_is_not_replayed(self):
+        self.daemon.fail_start=True
+        result=self.start()
+        self.store.db.close()
+        self.store=Store(self.home/'db')
+        c=Controller(self.daemon,self.store,{'posting':str(self.home)})
+        self.assertEqual(c.refresh(result['task_id'])['status'],'unresolved')
+
+    def test_models_filter_unready_and_explicit_grants(self):
+        c=Controller(self.daemon,self.store,{'posting':str(self.home)},models=['glm'])
+        self.assertEqual(c.models()['models'],[{'id':'glm','ready':True}])
+        for model in ['unknown','unready']:
+            with self.assertRaises(Refused): self.start(model=model)
+        self.assertEqual(self.daemon.requests,[])
+
+    def test_qualified_routes_are_authoritative_over_legacy_aliases(self):
+        from unittest.mock import patch
+        catalog={'models':[{'id':'ambiguous','ready':True}], 'routes':[{'id':'provider/model','model_id':'model','provider':'provider','ready':True}]}
+        with patch.object(self.daemon,'request',return_value=catalog):
+            self.assertEqual(self.c.models()['models'][0]['id'],'provider/model')
+            self.assertEqual(self.c._model('provider/model'),'provider/model')
+            with self.assertRaises(Refused): self.c._model('ambiguous')
+        catalog['routes']=[]
+        with patch.object(self.daemon,'request',return_value=catalog):
+            self.assertEqual(self.c.models()['models'],[])
+
+    def test_ungranted_workspace_rejected_before_dispatch(self):
+        with self.assertRaises(Refused): self.start(workspace='sheets')
+        self.assertEqual(self.daemon.requests,[])
+
+    def test_unknown_task_never_accesses_daemon(self):
+        for name in ['ocean_task_status','ocean_task_cancel','ocean_task_permissions']:
+            with self.assertRaises(Refused): self.c.invoke(name,{'task_id':str(uuid.uuid4())})
+        self.assertEqual(self.daemon.calls,[])
+
+    def test_one_active_writer_per_workspace(self):
+        self.start()
+        with self.assertRaises(Refused): self.start(operation_key='other')
+        self.assertEqual(len(self.daemon.requests),1)
+
+    def test_resume_changes_model_and_retains_session(self):
+        first=self.start()
+        self.daemon.requests[0]['state']='completed'
+        self.daemon.sessions[first['session_id']]['transcript'].append({'role':'assistant','text':'first result'})
+        status=self.c.refresh(first['task_id'])
+        self.assertEqual(status['output'],'first result')
+        args={'task_id':first['task_id'],'model':'glm','instruction':'review that commit','operation_key':'review-1'}
+        result=self.c.submit(args,True)
+        self.assertEqual(result['session_id'],first['session_id'])
+        self.assertEqual(result['model'],'glm')
+        self.assertIsNone(result['output'])
+        self.assertEqual(self.c.submit(args,True),result)
+        self.assertEqual(len(self.daemon.requests),2)
+        self.assertNotEqual(self.daemon.calls[-1][2]['decision_token'],self.daemon.calls[1][2]['decision_token'])
+
+    def test_no_earlier_turn_output_as_latest_result(self):
+        result=self.start()
+        self.daemon.sessions[result['session_id']]['transcript']=[{'role':'assistant','text':'old answer'},{'role':'user','text':'new question'}]
+        self.daemon.requests[0]['state']='completed'
+        self.assertIsNone(self.c.refresh(result['task_id'])['output'])
+
+    def test_malformed_registry_retains_slot(self):
+        result=self.start()
+        self.daemon.malformed_registry=True
+        with self.assertRaises(Refused): self.c.refresh(result['task_id'])
+        self.assertEqual(self.store.job(result['task_id'])['status'],'running')
+
+    def test_missing_request_settles_lost_after_grace(self):
+        result=self.start()
+        self.daemon.requests=[]
+        self.store.update(result['task_id'],started=time.time()-20)
+        self.assertEqual(self.c.refresh(result['task_id'])['status'],'lost')
+
+    def test_request_session_mismatch_refuses_observation(self):
+        result=self.start()
+        self.daemon.requests[0]['session_id']=str(uuid.uuid4())
+        with self.assertRaises(Refused): self.c.refresh(result['task_id'])
+        self.assertEqual(self.store.job(result['task_id'])['status'],'running')
+
+    def test_strict_cancel_ack_and_no_cancelling_retry(self):
+        result=self.start()
+        self.daemon.cancel_reply={'ok':True,'request_id':str(uuid.uuid4()),'state':'cancelling'}
+        with self.assertRaises(Refused): self.c.cancel(result['task_id'])
+        self.assertEqual(self.store.job(result['task_id'])['status'],'running')
+        self.daemon.cancel_reply=None
+        self.assertEqual(self.c.cancel(result['task_id'])['status'],'cancelling')
+        self.c.cancel(result['task_id'])
+        self.assertEqual(sum(p.endswith('/cancel') for _,p,_ in self.daemon.calls),2)
+
+    def test_cancel_false_never_asserts_cancelled(self):
+        result=self.start()
+        self.daemon.cancel_reply={'ok':False,'request_id':result['request_id'],'state':'errored'}
+        self.assertEqual(self.c.cancel(result['task_id'])['status'],'running')
+
+    def test_steer_acceptance_not_consumption_and_no_retry(self):
+        result=self.start()
+        args={'task_id':result['task_id'],'instruction':'focus the regression','operation_key':'steer-1'}
+        a=self.c.steer(args);b=self.c.steer(args)
+        self.assertFalse(a['consumed'])
+        self.assertEqual(a,b)
+        self.assertEqual(sum(p.endswith('/steer') for _,p,_ in self.daemon.calls),1)
+
+    def test_permissions_filtered_and_no_remote_decide_tool(self):
+        result=self.start()
+        self.daemon.permissions=[{'permission_id':'wanted','tool':'bash','request_id':result['request_id'],'session_id':result['session_id']},
+                                 {'permission_id':'other','tool':'bash','request_id':'other','session_id':'other'}]
+        self.assertEqual(self.c.permissions(result['task_id'])['permissions'],[{'permission_id':'wanted','tool':'bash'}])
+        self.assertFalse(any('decide' in t['name'] or 'approve' in t['name'] for t in tools()))
+
+    def test_input_limits_and_timeout(self):
+        for overrides in [{'timeout_seconds':True},{'timeout_seconds':29},{'instruction':'x'*12001},{'operation_key':'bad key'}]:
+            with self.assertRaises(Refused): self.start(**overrides)
+        self.assertEqual(self.daemon.requests,[])
+
+    def test_controller_agent_resolves_before_dispatch(self):
+        c=Controller(self.daemon,self.store,{'posting':str(self.home)},agent='controller')
+        c.submit({'workspace':'posting','model':'claude','instruction':'task','operation_key':'one'})
+        paths=[p for _,p,_ in self.daemon.calls]
+        self.assertLess(paths.index('/v1/agents/controller'),paths.index('/v1/agent/turns'))
+
+    def test_workspace_alias_does_not_bypass_single_writer(self):
+        self.start()
+        with self.assertRaises(Refused): self.start(workspace='review',operation_key='alias-attack')
+        self.assertEqual(len(self.daemon.requests),1)
+
+    def test_attach_existing_session_only_within_explicit_grants(self):
+        sid=str(uuid.uuid4());rid=str(uuid.uuid4())
+        self.daemon.sessions[sid]={'transcript':[]}
+        args={'workspace':'posting','session_id':sid}
+        with self.assertRaises(Refused): self.c.attach(args)
+        self.daemon.cwd=str(self.home.resolve())
+        self.daemon.requests=[{'request_id':rid,'session_id':sid,'state':'running'}]
+        result=self.c.attach(args)
+        self.assertEqual(result['request_id'],rid)
+        self.assertEqual(result['session_id'],sid)
+        self.assertEqual(self.store.job(result['task_id'])['token'],'')
+        self.assertEqual(self.c.attach(args)['task_id'],result['task_id'])
+        self.assertFalse(any(p=='/v1/agent/turns' for _,p,_ in self.daemon.calls))
+
+    def test_elapsed_ceiling_requests_cancellation_but_does_not_claim_terminal(self):
+        from unittest.mock import patch
+        result=self.start()
+        self.store.update(result['task_id'],deadline=time.time()-1)
+        with patch.object(self.c.stopped,'wait',side_effect=[False,True]):
+            self.c.watchdog()
+        self.assertEqual(self.store.job(result['task_id'])['status'],'cancelling')
+
+    def test_ack_persisted_before_receipt_failure_can_be_reobserved(self):
+        import sqlite3
+        from unittest.mock import patch
+        with patch.object(self.store,'finish_operation',side_effect=sqlite3.OperationalError('synthetic disk error')):
+            result=self.start()
+        self.assertEqual(result['status'],'unresolved')
+        self.assertTrue(self.store.job(result['task_id'])['request_id'])
+        self.assertEqual(self.c.refresh(result['task_id'])['status'],'running')
+        self.assertEqual(len(self.daemon.requests),1)
+
+    def test_identical_old_prompt_cannot_supply_failed_new_turn_output(self):
+        result=self.start()
+        self.daemon.sessions[result['session_id']]['transcript']=[{'role':'user','text':'Fix a fixture, not production','timestamp_ms':0},{'role':'assistant','text':'old result'}]
+        self.daemon.requests[0]['state']='errored'
+        self.assertIsNone(self.c.refresh(result['task_id'])['output'])
+
+    def test_foreign_followup_output_not_misattributed(self):
+        result=self.start()
+        self.daemon.sessions[result['session_id']]['transcript'] += [{'role':'assistant','text':'our answer'}, {'role':'user','text':'someone else'}, {'role':'assistant','text':'not our result'}]
+        self.daemon.requests[0]['state']='completed'
+        self.assertIsNone(self.c.refresh(result['task_id'])['output'])
+
+    def test_session_moved_outside_grant_cannot_be_steered_or_cancelled(self):
+        result=self.start()
+        self.daemon.sessions[result['session_id']]['cwd']='/not-granted'
+        with self.assertRaises(Refused): self.c.cancel(result['task_id'])
+        with self.assertRaises(Refused): self.c.steer({'task_id':result['task_id'],'instruction':'x','operation_key':'move'})
+        self.assertFalse(any(p.endswith('/cancel') or p.endswith('/steer') for _,p,_ in self.daemon.calls))
+
+    def test_unknown_arguments_refused_even_without_transport(self):
+        with self.assertRaises(Refused): self.c.invoke('ocean_models',{'anything':'unexpected'})
+        self.assertEqual(self.daemon.calls,[])
+
+    def test_daemon_origin_restrictions(self):
+        for url in ['https://127.0.0.1','http://localhost','http://example.com','http://u:p@127.0.0.1','http://127.0.0.1/path']:
+            with self.assertRaises(Refused): Daemon(url)
+        Daemon('http://127.0.0.1:4780')
+
+
+class CustodyTests(unittest.TestCase):
+    def test_second_writer_refuses_and_database_private(self):
+        with tempfile.TemporaryDirectory() as root:
+            with custody(root) as path:
+                self.assertEqual(path.stat().st_mode & 0o777,0o600)
+                with self.assertRaises(Refused):
+                    with custody(root): pass
+            with custody(root): pass
+
+    def test_database_symlink_hardlink_and_public_root_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            home=Path(root)
+            destination=home/'other';destination.write_text('untouched')
+            db=home/'control.sqlite3';db.symlink_to(destination)
+            with self.assertRaises(OSError):
+                with custody(home): pass
+            db.unlink();os.link(destination,db)
+            with self.assertRaises(Refused):
+                with custody(home): pass
+            self.assertEqual(destination.read_text(),'untouched')
+            db.unlink();home.chmod(0o755)
+            with self.assertRaises(Refused):
+                with custody(home): pass
+
+
+if __name__=='__main__': unittest.main()

@@ -4,7 +4,8 @@
 //! only keeps a truncated HEAD in context (see `capability::SpillingTool`) and
 //! the FULL output is *spilled* here as an artifact. The model reads it back on
 //! demand via `read artifact://<id>` (resolved in `tools::read`). Nothing is
-//! ever lost; context stays small.
+//! lost while retained; context stays small. Stores are ephemeral: references
+//! from a discarded store fail closed rather than resolving in a fresh store.
 //!
 //! The store lives on `BuiltinProvider`, keyed by session id, exactly like the
 //! hashline `SnapshotStore` — a `read` in one turn and a spill in another share
@@ -46,7 +47,7 @@ pub const MAX_PINNED_BYTES_PER_RUN: usize = 1024 * 1024;
 /// One spilled tool output.
 #[derive(Debug, Clone)]
 pub struct Artifact {
-    /// Short opaque id (e.g. `"a1"`), the token in `read artifact://<id>`.
+    /// Opaque id (`a<store nonce>-<sequence>`), the token in `read artifact://<id>`.
     pub id: String,
     /// Name of the tool whose output this is (`read`, `bash`, …). Diagnostic.
     pub tool: String,
@@ -63,8 +64,9 @@ pub struct ArtifactStore {
     entries: HashMap<String, Artifact>,
     /// Insertion order of live ids, oldest at the front — the eviction queue.
     order: VecDeque<String>,
-    /// Monotonic id/order counter. Never reused, so ids stay stable even as
-    /// older entries are evicted.
+    /// Random namespace prevents stale references from aliasing a fresh store.
+    nonce: uuid::Uuid,
+    /// Store-local creation/order counter; also supplies standalone ID suffixes.
     seq: u64,
     /// Provider-wide IDs survive session cache eviction without retaining bodies.
     id_counter: Option<Arc<AtomicU64>>,
@@ -89,6 +91,7 @@ impl ArtifactStore {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            nonce: uuid::Uuid::new_v4(),
             seq: 0,
             id_counter: None,
             total_bytes: 0,
@@ -118,7 +121,7 @@ impl ArtifactStore {
         let id_seq = self.id_counter.as_ref().map_or(self.seq, |counter| {
             counter.fetch_add(1, Ordering::Relaxed) + 1
         });
-        let id = format!("a{id_seq}");
+        let id = format!("a{}-{id_seq}", self.nonce.simple());
         let bytes = text.len();
         let artifact = Artifact {
             id: id.clone(),
@@ -357,7 +360,7 @@ mod tests {
     fn put_get_roundtrip() {
         let mut s = ArtifactStore::default();
         let id = s.put("bash", "hello world");
-        assert_eq!(id, "a1");
+        assert_eq!(id, format!("a{}-1", s.nonce.simple()));
         let a = s.get(&id).expect("present");
         assert_eq!(a.tool, "bash");
         assert_eq!(a.text, "hello world");
@@ -366,42 +369,82 @@ mod tests {
     }
 
     #[test]
+    fn fresh_store_does_not_resolve_stale_or_legacy_ids() {
+        let old_ids = {
+            let mut old = ArtifactStore::default();
+            ["old one", "old two", "old three"].map(|text| old.put("bash", text))
+        }; // Dropping the old store models the daemon restart boundary.
+        let mut fresh = ArtifactStore::default();
+        for (index, old_id) in old_ids.iter().enumerate() {
+            let new_id = fresh.put("bash", format!("new {index}"));
+            assert_ne!(&new_id, old_id);
+            assert_eq!(fresh.get(&new_id).unwrap().created_seq, index as u64 + 1);
+        }
+        for id in old_ids.iter().map(String::as_str).chain(["a1", "a2", "a3"]) {
+            assert!(fresh.get(id).is_none(), "stale id must not alias: {id}");
+        }
+    }
+
+    #[test]
+    fn provider_counter_and_restart_namespaces_preserve_local_order() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut first = ArtifactStore::with_id_counter(counter.clone());
+        let first_id = first.put("tool", "first");
+        let mut second = ArtifactStore::with_id_counter(counter.clone());
+        let second_id = second.put("tool", "second");
+        assert_eq!(first_id, format!("a{}-1", first.nonce.simple()));
+        assert_eq!(second_id, format!("a{}-2", second.nonce.simple()));
+        assert_eq!(second.get(&second_id).unwrap().created_seq, 1);
+
+        drop(first); // An idle session evicts; the provider counter survives.
+        let mut recreated = ArtifactStore::with_id_counter(counter);
+        let recreated_id = recreated.put("tool", "recreated");
+        assert_eq!(recreated_id, format!("a{}-3", recreated.nonce.simple()));
+        assert!(recreated.get(&first_id).is_none());
+        assert_eq!(recreated.get(&recreated_id).unwrap().created_seq, 1);
+
+        // A fresh provider resets its counter, but not the opaque namespace.
+        let mut restarted = ArtifactStore::with_id_counter(Arc::new(AtomicU64::new(0)));
+        let restarted_id = restarted.put("tool", "restarted");
+        assert_eq!(restarted_id, format!("a{}-1", restarted.nonce.simple()));
+        assert_ne!(restarted_id, first_id);
+        for stale in [&first_id, &second_id, &recreated_id] {
+            assert!(restarted.get(stale).is_none());
+        }
+    }
+
+    #[test]
     fn ids_are_monotonic_and_not_reused() {
         let mut s = ArtifactStore::new(usize::MAX, 2);
         let a = s.put("t", "1");
         let b = s.put("t", "2");
-        let c = s.put("t", "3"); // evicts a1 (count cap = 2)
-        assert_eq!((a, b.as_str(), c.as_str()), ("a1".into(), "a2", "a3"));
-        assert!(s.get("a1").is_none(), "oldest evicted by count cap");
-        assert!(s.get("a2").is_some());
-        assert!(s.get("a3").is_some());
+        let c = s.put("t", "3"); // evicts the first entry (count cap = 2)
+        assert_eq!(b, format!("a{}-2", s.nonce.simple()));
+        assert_eq!(c, format!("a{}-3", s.nonce.simple()));
+        assert!(s.get(&a).is_none(), "oldest evicted by count cap");
+        assert!(s.get(&b).is_some());
+        assert!(s.get(&c).is_some());
     }
 
     #[test]
     fn evicts_oldest_on_count_cap() {
         let mut s = ArtifactStore::new(usize::MAX, 3);
-        for i in 0..5 {
-            s.put("t", format!("v{i}"));
-        }
+        let inserted: Vec<_> = (0..5).map(|i| s.put("t", format!("v{i}"))).collect();
         assert_eq!(s.len(), 3, "count capped at 3");
         let ids: Vec<_> = s.list().iter().map(|a| a.id.clone()).collect();
-        assert_eq!(
-            ids,
-            vec!["a3", "a4", "a5"],
-            "oldest two evicted, order preserved"
-        );
+        assert_eq!(ids, inserted[2..], "oldest two evicted, order preserved");
     }
 
     #[test]
     fn evicts_oldest_on_byte_cap() {
         // Cap at 10 bytes; each entry is 4 bytes.
         let mut s = ArtifactStore::new(10, usize::MAX);
-        s.put("t", "aaaa"); // a1: 4
-        s.put("t", "bbbb"); // a2: 8
-        s.put("t", "cccc"); // a3: 12 > 10 → evict a1 → 8
-        assert!(s.get("a1").is_none(), "oldest evicted by byte cap");
-        assert!(s.get("a2").is_some());
-        assert!(s.get("a3").is_some());
+        let a = s.put("t", "aaaa"); // 4
+        let b = s.put("t", "bbbb"); // 8
+        let c = s.put("t", "cccc"); // 12 > 10 → evict oldest → 8
+        assert!(s.get(&a).is_none(), "oldest evicted by byte cap");
+        assert!(s.get(&b).is_some());
+        assert!(s.get(&c).is_some());
         assert_eq!(s.total_bytes(), 8);
     }
 
@@ -420,22 +463,19 @@ mod tests {
         let store: SharedArtifacts = Arc::new(Mutex::new(ArtifactStore::new(8, 2)));
         let budget = PinBudget::default();
         let lease = budget.pin(&store, "bash", "pinned".into()).expect("pin");
-        assert_eq!(lease.id(), "a1");
+        let id = lease.id().to_string();
         for text in ["aaaa", "bbbb", "cccc"] {
             store.lock().unwrap().put("t", text);
         }
         {
             let s = store.lock().unwrap();
-            assert!(s.get("a1").is_some(), "pinned entry skipped by eviction");
-            assert!(s.is_pinned("a1"));
+            assert!(s.get(&id).is_some(), "pinned entry skipped by eviction");
+            assert!(s.is_pinned(&id));
             assert_eq!(budget.usage(), (1, 6));
         }
         drop(lease);
         let s = store.lock().unwrap();
-        assert!(
-            s.get("a1").is_none(),
-            "unpin reapplies eviction immediately"
-        );
+        assert!(s.get(&id).is_none(), "unpin reapplies eviction immediately");
         assert_eq!(s.pinned_len(), 0);
         assert_eq!(budget.usage(), (0, 0));
     }
@@ -500,10 +540,8 @@ mod tests {
     #[test]
     fn list_is_oldest_first() {
         let mut s = ArtifactStore::default();
-        s.put("t", "1");
-        s.put("t", "2");
-        s.put("t", "3");
+        let inserted: Vec<_> = ["1", "2", "3"].map(|text| s.put("t", text)).into();
         let ids: Vec<_> = s.list().iter().map(|a| a.id.clone()).collect();
-        assert_eq!(ids, vec!["a1", "a2", "a3"]);
+        assert_eq!(ids, inserted);
     }
 }

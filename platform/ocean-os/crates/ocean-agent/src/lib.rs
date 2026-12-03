@@ -1624,6 +1624,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
     ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+        validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
         // Validate before any provider attempt, persistence, or subprocess launch.
         // A plain fixed error is deliberately ineligible for provider failover.
         if control.strict_tool_allowlist.is_some() && !control.tools_disabled {
@@ -2775,6 +2776,7 @@ impl AgentRuntime {
             reroute_reason: _,
             steering,
         } = control;
+        let native_cli = snapshot.model.api == "native-cli";
         // Resolve the toolset for this turn through the capability registry —
         // built-ins plus any connected MCP/skill providers, deduped first-wins.
         // This is the seam that replaced the old hardcoded `default_tools()`.
@@ -2913,6 +2915,10 @@ impl AgentRuntime {
         // back to the default unless it too overrides.
         if let Some(level) = thinking_level {
             cfg = cfg.with_thinking(level);
+        }
+        if native_cli {
+            cfg.stream_options.native_cli_cwd = Some(PathBuf::from(&req.cwd));
+            cfg.stream_options.native_cli_authorized = true;
         }
         cfg.stream_options.api_key = snapshot.api_key.clone();
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
@@ -4371,9 +4377,57 @@ fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result
     })
 }
 
+// Native delegation is unrestricted host execution, not Ocean tool mediation.
+// Reject before accepting/persisting a user turn or spawning any subprocess.
+fn validate_native_cli_control(
+    model: &Model,
+    control: &PromptControl,
+    cwd: &str,
+) -> anyhow::Result<()> {
+    if model.api != "native-cli" {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !control.tools_disabled
+            && control.tool_allowlist.is_none()
+            && control.strict_tool_allowlist.is_none()
+            && control.agent_capabilities.is_none()
+            && control.authorized_capabilities.is_none()
+            && !matches!(control.memory, PromptMemory::Room(_))
+            && control.room_history.is_none()
+            && control.room_resources.is_none()
+            && control.room_turn_tools.is_none()
+            && control.extra_tools.is_empty(),
+        "native_cli_restricted_context_unsupported"
+    );
+    anyhow::ensure!(
+        !control.permission.should_check(
+            "native_cli",
+            &serde_json::json!({
+                "provider": model.provider, "cwd": cwd,
+                "scope": "native tools including shell, writes and configured MCP servers"
+            }),
+            true
+        ),
+        "native_cli_requires_explicit_skip_all_permissions"
+    );
+    Ok(())
+}
+
 fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> {
     let selection = &config.selection;
     match selection.provider {
+        ProviderId::Grok | ProviderId::Cursor => {
+            let mut model = Model::openai_compat(
+                selection.provider.as_str(),
+                selection.model.clone(),
+                String::new(),
+                selection.context_window,
+                selection.max_output_tokens,
+            );
+            model.api = "native-cli".into();
+            Ok(model)
+        }
         ProviderId::Glm => {
             let mut model = Model::openai_compat(
                 selection.provider.as_str(),
@@ -5216,7 +5270,10 @@ mod tests {
             .contains("required_named_agent_subprocess_unsupported"));
         assert!(runtime.test_dispatch_attempts.lock().unwrap().is_empty());
         assert!(runtime.list_sessions(None).unwrap().is_empty());
-        assert!(!config_dir.exists(), "refusal must not create runtime storage");
+        assert!(
+            !config_dir.exists(),
+            "refusal must not create runtime storage"
+        );
     }
 
     #[test]
@@ -11841,3 +11898,73 @@ done
 }
 
 mod system_prompt;
+
+#[cfg(test)]
+mod native_cli_tests {
+    use super::*;
+    struct SkipAll;
+    #[async_trait::async_trait]
+    impl PermissionPolicy for SkipAll {
+        fn should_check(&self, _: &str, _: &serde_json::Value, _: bool) -> bool {
+            false
+        }
+        async fn check(&self, _: &str, _: &serde_json::Value) -> ocean_runtime::PermissionDecision {
+            panic!("native delegation must not request per-tool approval")
+        }
+    }
+    fn model() -> Model {
+        let mut model = Model::openai_compat("grok", "grok-4.6", "", 200_000, 16_384);
+        model.api = "native-cli".into();
+        model
+    }
+    #[test]
+    fn native_cli_requires_explicit_skip_all_and_rejects_narrowing() {
+        let mut c = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+        assert!(validate_native_cli_control(&model(), &c, "/tmp")
+            .unwrap_err()
+            .to_string()
+            .contains("skip_all"));
+        c.permission = Arc::new(SkipAll);
+        assert!(validate_native_cli_control(&model(), &c, "/tmp").is_ok());
+        c.tools_disabled = true;
+        assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
+        c.tools_disabled = false;
+        c.authorized_capabilities = Some(vec![]); // Room admission ceiling, even empty.
+        assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
+        c.authorized_capabilities = None;
+        c.strict_tool_allowlist = Some(vec!["read".into()]);
+        assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
+        c.strict_tool_allowlist = None;
+        c.tool_allowlist = Some(vec!["read".into()]);
+        assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
+    }
+    #[test]
+    fn native_cli_room_memory_is_rejected_even_with_skip_all() {
+        struct Admission;
+        impl RoomMemoryAdmission for Admission {
+            fn admitted_room_key(&self) -> &str {
+                "fixture-room"
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let factory =
+            memory_tools::MemoryToolsFactory::open(&dir.path().join("memory.sqlite")).unwrap();
+        let room = factory.admit_room(&Admission).unwrap();
+        let c = PromptControl::new(Arc::new(SkipAll)).with_room_memory(room);
+        assert!(validate_native_cli_control(&model(), &c, "/tmp")
+            .unwrap_err()
+            .to_string()
+            .contains("restricted_context"));
+    }
+    #[test]
+    fn native_cli_models_construct_the_native_transport() {
+        for spec in ["grok/grok-4.6", "cursor/auto"] {
+            let mut env = ocean_providers::ProviderEnv::default();
+            env.vars.insert("OCEAN_MODEL".into(), spec.into());
+            let config = ocean_providers::resolve_provider_config(&env).unwrap();
+            let m = model_from_provider_config(&config).unwrap();
+            assert_eq!(m.api, "native-cli");
+            assert!(matches!(m.provider.as_str(), "grok" | "cursor"));
+        }
+    }
+}
