@@ -62,6 +62,8 @@ target.
 
 ## Local Contracts
 
+- Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
+
 - `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
 - Structural edits are offered on token-bound Surface turns that advertise
@@ -267,7 +269,9 @@ target.
 - Product turns and legacy/call turns (legacy requests pin a session id before
   admission) take the shared non-blocking session operation lease before
   `TurnStarted`, invalidation, or request registration and retain it through
-  persistence plus terminal publication. The registry's exact terminal
+  persistence plus terminal publication. `AgentRuntime::prompt_with_lease`
+  saves the session's terminal outcome, including `max_turns`, before the
+  daemon publishes completion. The registry's exact terminal
   transition is authoritative for the agent-rail `TurnFinished`: a cancel race
   must publish `Cancelled` with no failure error even when the runtime result
   was res-derived as failed or completed, and an orphan guard that settles a

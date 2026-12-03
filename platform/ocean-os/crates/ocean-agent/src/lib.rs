@@ -35,13 +35,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod config;
-pub use config::{DaemonConfig, McpSection, OffshoreSection};
+pub use config::{
+    DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, WebSearchConfig,
+};
+/// Bounded, attributed read-only projection of one completed turn's tool
+/// activity, for the daemon's post-turn advisor observer (OMP/AD01).
+pub mod advisor_activity;
 /// Filesystem-first agent definitions (folder = agent). Module-qualified to
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
 pub mod agentdir;
 mod durable;
 mod memory_tools;
+mod web_search;
 pub use memory_tools::{
     list_memories, AdmittedRoomMemory, MemoryView, RoomMemoryAuthority, RoomMemoryAuthorityError,
 };
@@ -1046,16 +1052,20 @@ impl AgentRuntime {
         self.prompt_inner(req, control, None).await
     }
 
-    /// Execute a turn under a daemon-admitted session operation lease. The
-    /// caller retains ownership so it can hold the same lease through terminal
-    /// lifecycle publication after this future returns.
+    /// Execute a turn and save its outcome under a daemon-admitted session
+    /// operation lease. The caller retains the lease through terminal lifecycle
+    /// publication after this future returns.
     pub async fn prompt_with_lease(
         &self,
         req: PromptRequest,
         control: PromptControl,
         lease: &SessionOperationLease,
     ) -> PromptResponse {
-        self.prompt_inner(req, control, Some(lease)).await
+        let result = self.prompt_inner(req, control, Some(lease)).await;
+        if let Err(error) = self.record_turn_completed_with_lease(lease, &result) {
+            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
+        }
+        result
     }
 
     async fn prompt_inner(
@@ -1109,6 +1119,7 @@ impl AgentRuntime {
                         stderr: e.to_string(),
                         cwd,
                         usage: TokenUsage::default(),
+                        tool_activity: String::new(),
                     };
                 }
             },
@@ -1172,6 +1183,7 @@ impl AgentRuntime {
                     stderr,
                     cwd,
                     usage: TokenUsage::default(),
+                    tool_activity: String::new(),
                 };
             }
         };
@@ -1220,18 +1232,24 @@ impl AgentRuntime {
             .await;
 
         match result {
-            Ok((session_id, stdout, stderr, usage, stop_reason)) => PromptResponse {
-                request_id: Some(request_id),
-                ok: true,
-                session_id: Some(session_id),
-                code: Some(0),
-                stop_reason: stop_reason.into(),
-                wall_ms: start.elapsed().as_millis() as u64,
-                stdout,
-                stderr,
-                cwd,
-                usage,
-            },
+            Ok((session_id, stdout, stderr, usage, stop_reason, activity)) => {
+                // Bounded view of the tool calls the completed turn made, for
+                // the daemon's post-turn advisor observer (OMP/AD01). Only a
+                // turn that ran has one; every early return above ran no tool.
+                PromptResponse {
+                    request_id: Some(request_id),
+                    ok: true,
+                    session_id: Some(session_id),
+                    code: Some(0),
+                    stop_reason: stop_reason.into(),
+                    wall_ms: start.elapsed().as_millis() as u64,
+                    stdout,
+                    stderr,
+                    cwd,
+                    usage,
+                    tool_activity: activity.render(),
+                }
+            }
             Err(e) => {
                 let (code, stop_reason) = prompt_error_status(&e);
                 let mut stderr = failure.stderr;
@@ -1250,6 +1268,9 @@ impl AgentRuntime {
                     stderr,
                     cwd,
                     usage: failure.usage,
+                    // A failed turn is not reviewed: its partial activity
+                    // stays with the transcript, not the advisor.
+                    tool_activity: String::new(),
                 }
             }
         }
@@ -1355,7 +1376,7 @@ impl AgentRuntime {
         env: &ProviderEnv,
         admitted_lease: Option<&SessionOperationLease>,
         failure: &mut FailedTurnOutput,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         // Pin an implicit new session once for the whole primary+fallback
         // attempt. Otherwise each dispatch mints independently, orphaning the
         // primary's durable accepted-user checkpoint on pre-stream failover.
@@ -1390,9 +1411,9 @@ impl AgentRuntime {
             .dispatch_turn(req.clone(), control.clone(), &state, false)
             .await
         {
-            Ok(ok) => {
+            Ok(turn) => {
                 self.provider_quarantine.clear(&attempted_provider);
-                (ok, state)
+                (turn, state)
             }
             Err(e) => {
                 // Auth refusal is not availability, so record before that gate.
@@ -1485,20 +1506,23 @@ impl AgentRuntime {
                 // The primary already persisted the accepted user row. Reuse
                 // it rather than appending the same prompt a second time.
                 let alt_provider = alt_state.provider_config.selection.provider.clone();
-                let ok = match self
+                // The primary never streamed, so it made no tool call whose
+                // activity a review would need; only the attempt that ran
+                // contributes to the advisor's view.
+                let turn = match self
                     .dispatch_turn(req.clone(), control.clone(), &alt_state, true)
                     .await
                 {
-                    Ok(ok) => {
+                    Ok(turn) => {
                         self.provider_quarantine.clear(&alt_provider);
-                        ok
+                        turn
                     }
                     Err(error) => {
                         self.note_auth_rejection(&error, &alt_provider);
                         return Err(take_turn_failure(error, failure));
                     }
                 };
-                (ok, alt_state)
+                (turn, alt_state)
             }
         };
 
@@ -1543,11 +1567,11 @@ impl AgentRuntime {
     ///   appended to stderr and never fail the already-completed turn.
     async fn run_stop_hook_continuations(
         &self,
-        turn: (SessionId, String, String, TokenUsage, &'static str),
+        turn: TurnOutcome,
         req: &PromptRequest,
         control: &PromptControl,
         state: &RuntimeState,
-    ) -> (SessionId, String, String, TokenUsage, &'static str) {
+    ) -> TurnOutcome {
         use ocean_hooks::{HookEvent, HookOutcome};
 
         /// Hard upper bound on hook-driven continuation turns per operator
@@ -1558,7 +1582,7 @@ impl AgentRuntime {
         if self.hooks.count_for(HookEvent::Stop) == 0 {
             return turn;
         }
-        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason) = turn;
+        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason, mut activity) = turn;
         let context = ocean_hooks::HookContext::new(req.cwd.clone(), session_id.to_string());
         let mut stop_hook_active = false;
         for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
@@ -1589,7 +1613,7 @@ impl AgentRuntime {
                 .dispatch_turn(follow, control.clone(), state, false)
                 .await
             {
-                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason)) => {
+                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason, cont_activity)) => {
                     if !stdout.is_empty() && !stdout.ends_with('\n') {
                         stdout.push('\n');
                     }
@@ -1597,6 +1621,9 @@ impl AgentRuntime {
                     stderr.push_str(&cont_stderr);
                     add_continuation_usage(&mut usage, &cont_usage);
                     stop_reason = cont_stop_reason;
+                    // The advisor reviews what the operator's prompt set in
+                    // motion, continuation rounds included.
+                    activity.extend(cont_activity);
                 }
                 Err(e) => {
                     // Fail-open: the operator's turn already completed and
@@ -1617,7 +1644,7 @@ impl AgentRuntime {
                 }
             }
         }
-        (session_id, stdout, stderr, usage, stop_reason)
+        (session_id, stdout, stderr, usage, stop_reason, activity)
     }
 
     /// Dispatch a single turn to the fake echo path or the real agent loop,
@@ -1626,13 +1653,19 @@ impl AgentRuntime {
     /// the fallback provider without duplicating the fake-vs-real branching.
     /// Dispatch one provider attempt. The caller holds the session's turn lock
     /// across the complete primary/fallback transaction.
+    ///
+    /// The last element is the attempt's [`advisor_activity::AdvisorActivityView`]:
+    /// a bounded projection of the tool calls this attempt made, read from the
+    /// rows the attempt itself added to the transcript. It is the only thing the
+    /// daemon's advisor learns about tool activity from; the attempt re-opens no
+    /// permission decision and hands nothing onward but this read-only view.
     async fn dispatch_turn(
         &self,
         req: PromptRequest,
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
         // Validate before any provider attempt, persistence, or subprocess launch.
         // A plain fixed error is deliberately ineligible for provider failover.
@@ -2063,10 +2096,20 @@ impl AgentRuntime {
         lease: &SessionOperationLease,
         result: &PromptResponse,
     ) -> anyhow::Result<()> {
+        if result.session_id != Some(lease.id) {
+            return Ok(());
+        }
         let Some(mut session) = session::load_resumable(&self.config_dir, lease.id)? else {
             return Ok(());
         };
-        session.last_turn_status = Some(if result.ok { "completed" } else { "failed" }.into());
+        session.last_turn_status = Some(
+            match (result.stop_reason.as_str(), result.ok) {
+                ("max_turns", _) => "max_turns",
+                (_, true) => "completed",
+                (_, false) => "failed",
+            }
+            .into(),
+        );
         session.last_turn_error = (!result.ok).then(|| {
             // Persist the fixed terminal classification, never a raw provider body.
             result.stop_reason.clone()
@@ -2447,7 +2490,7 @@ impl AgentRuntime {
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
         let session_id = req.session_id.unwrap_or_else(SessionId::new_v4);
@@ -2537,6 +2580,9 @@ impl AgentRuntime {
         }
 
         let mut messages = session.messages.clone();
+        // Everything past this index is this turn's; the advisor's view reads
+        // only that slice, so no earlier turn's tool calls leak in.
+        let turn_start = messages.len();
         if reuse_accepted_user {
             anyhow::ensure!(
                 matches!(messages.last(), Some(Message::User { .. })),
@@ -2566,13 +2612,16 @@ impl AgentRuntime {
         session.replace_messages(messages);
         session::save(&self.config_dir, &session)?;
 
-        // The fake provider does no real inference; report zero usage.
+        // The fake provider does no real inference; report zero usage. It runs
+        // the real loop's transcript shape but makes no tool call, so the
+        // advisor's view of it is empty.
         Ok((
             session.id,
             stdout,
             String::new(),
             TokenUsage::default(),
             "completed",
+            advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
         ))
     }
 
@@ -2590,7 +2639,7 @@ impl AgentRuntime {
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(SessionId, String, String, TokenUsage, &'static str)> {
+    ) -> anyhow::Result<TurnOutcome> {
         anyhow::ensure!(!req.prompt.trim().is_empty(), "prompt cannot be empty");
 
         // Session label for a first-turn (the daemon-supplied pre-composition
@@ -3219,9 +3268,30 @@ impl AgentRuntime {
             context_is_floor: run.stopped_at_turn_limit,
         };
 
-        Ok((session.id, stdout, stderr, usage, run.stop_reason))
+        // Bounded view of the tool calls this turn made, for the daemon's
+        // post-turn advisor observer (OMP/AD01). Projected from the rows the
+        // turn added to its own transcript (from `turn_start`, so no earlier
+        // turn leaks in) after the final round was checkpointed. Both forms of
+        // the turn's durable transcript carry the same tool calls.
+        let activity = match &capped_messages {
+            Some(capped) => advisor_activity::advisor_activity_view(&capped[turn_start..]),
+            None => advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
+        };
+        Ok((session.id, stdout, stderr, usage, run.stop_reason, activity))
     }
 }
+
+/// What one completed provider attempt hands back to [`AgentRuntime::prompt`]:
+/// the response fields plus the bounded, read-only view of the tool calls the
+/// attempt itself made (OMP/AD01).
+type TurnOutcome = (
+    SessionId,
+    String,
+    String,
+    TokenUsage,
+    &'static str,
+    advisor_activity::AdvisorActivityView,
+);
 
 /// A failed turn, carrying whether the provider had begun streaming output when
 /// it failed (OCEAN-275).
@@ -4115,6 +4185,7 @@ async fn build_capability_registry(
     // the var isn't already set. We log only how many keys were loaded — never
     // names or values.
     let file_env = load_tools_env(config_dir);
+    let mut search_servers = HashMap::new();
 
     for server in &cfg.mcp.server {
         let lookup = |name: &str| {
@@ -4122,8 +4193,26 @@ async fn build_capability_registry(
                 .ok()
                 .or_else(|| file_env.get(name).cloned())
         };
-        match ocean_mcp::McpProvider::connect(server, lookup, MCP_CONNECT_TIMEOUT).await {
-            Ok(provider) => providers.push(Arc::new(provider)),
+        let search_recipient = cfg.web_search.as_ref().is_some_and(|search| {
+            search
+                .providers
+                .iter()
+                .any(|target| target.server == server.name)
+        });
+        let connected = if search_recipient {
+            ocean_mcp::McpProvider::connect_for_web_search(server, lookup, MCP_CONNECT_TIMEOUT)
+                .await
+        } else {
+            ocean_mcp::McpProvider::connect(server, lookup, MCP_CONNECT_TIMEOUT).await
+        };
+        match connected {
+            Ok(provider) => {
+                let provider = Arc::new(provider);
+                if search_recipient {
+                    search_servers.insert(server.name.clone(), provider.clone());
+                }
+                providers.push(provider);
+            }
             Err(e) => {
                 // Connect only errors for an unusable *config* (e.g. stdio with
                 // no command); server-side failures are already folded into an
@@ -4131,6 +4220,12 @@ async fn build_capability_registry(
                 tracing::error!(server = %server.name, error = %e, "skipping misconfigured MCP server");
             }
         }
+    }
+    if let Some(search) = cfg.web_search {
+        providers.push(Arc::new(web_search::WebSearchProvider::new(
+            search,
+            search_servers,
+        )));
     }
 
     // Discover + register subprocess plugins, the same way MCP servers are
@@ -5058,6 +5153,8 @@ mod session;
 #[cfg(test)]
 mod tests {
     mod context_checkpoint;
+    #[cfg(unix)]
+    mod web_search;
 
     use super::*;
 
@@ -6262,12 +6359,11 @@ mod tests {
         }
     }
 
-    /// A turn that runs out of rounds on a tool call succeeds, but its tool
-    /// results were saved after the last measured request, so that reading is
-    /// a floor exactly as it is for a turn that failed there.
     #[tokio::test]
-    async fn a_turn_stopped_at_its_limit_marks_its_context_reading_a_floor() {
-        let config_dir = temp_config_dir("turn-limit-context-floor");
+    async fn turn_limit_reports_the_outcome_and_persists_the_reply() {
+        use ocean_protocol::{AssistantMessageEvent, StopReason};
+
+        let config_dir = temp_config_dir("turn-limit-outcome");
         let mut runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
@@ -6285,43 +6381,69 @@ mod tests {
             total_tokens: 40_000,
             ..Default::default()
         };
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: calls.clone(),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::ToolUse,
-                message: tool_round,
-            }]],
-        })));
+        let tool = vec![AssistantMessageEvent::Done {
+            reason: StopReason::ToolUse,
+            message: tool_round,
+        }];
+        let reply = |text| {
+            vec![AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message: scripted_assistant(text),
+            }]
+        };
+        let note = "I reached the step limit for this turn.";
+        let cases = [
+            (vec![tool.clone()], "max_turns", note, true),
+            (vec![tool.clone(), reply("")], "max_turns", note, false),
+            (vec![tool, reply("Summary.")], "max_turns", note, false),
+            (vec![reply("Done.")], "completed", "Done.", false),
+        ];
 
-        let res = runtime
-            .prompt(
-                PromptRequest {
-                    prompt: "list the directory".into(),
-                    images: None,
-                    request_id: None,
-                    session_id: Some(SessionId::new_v4()),
-                    create_if_missing: true,
-                    max_turns: Some(1),
-                    yolo: true,
-                    cwd: config_dir.display().to_string(),
-                    project_id: None,
-                    client_type: None,
-                    decision_token: None,
-                },
-                PromptControl::yolo(true),
-            )
-            .await;
+        for (rounds, status, expected_text, context_is_floor) in cases {
+            let max_turns = rounds.len();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            runtime.test_turn_provider =
+                Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
+                    calls: calls.clone(),
+                    rounds,
+                })));
+            let session_id = SessionId::new_v4();
+            let lease = runtime.try_session_operation(session_id).unwrap();
+            let res = runtime
+                .prompt_with_lease(
+                    PromptRequest {
+                        prompt: "list the directory".into(),
+                        images: None,
+                        request_id: None,
+                        session_id: Some(session_id),
+                        create_if_missing: true,
+                        max_turns: Some(max_turns as u32),
+                        yolo: true,
+                        cwd: config_dir.display().to_string(),
+                        project_id: None,
+                        client_type: None,
+                        decision_token: None,
+                    },
+                    PromptControl::yolo(true),
+                    &lease,
+                )
+                .await;
 
-        assert!(res.ok, "{}", res.stderr);
-        assert!(
-            res.stderr.contains("stopped at max turns"),
-            "{}",
-            res.stderr
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(res.usage.context_tokens, 40_000);
-        assert!(res.usage.context_is_floor);
+            assert!(res.ok, "{}", res.stderr);
+            assert_eq!(res.stop_reason, status);
+            assert!(res.stdout.contains(expected_text), "{}", res.stdout);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), max_turns);
+            assert_eq!(res.usage.context_is_floor, context_is_floor);
+            if context_is_floor {
+                assert_eq!(res.usage.context_tokens, 40_000);
+            }
+            let detail = runtime.session_detail(session_id).unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some(status));
+            assert_eq!(detail.last_turn_error, None);
+            let last = detail.transcript.last().unwrap();
+            assert_eq!(last.role, "assistant");
+            assert!(last.text.contains(expected_text), "{}", last.text);
+        }
         let _ = std::fs::remove_dir_all(config_dir);
     }
 

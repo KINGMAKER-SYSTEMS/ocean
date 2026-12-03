@@ -34,14 +34,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use ocean_protocol::Content;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
-use tokio::time::{timeout, Duration};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::jsonrpc::{Incoming, Notification, Request};
 use crate::transport::Transport;
@@ -93,20 +93,44 @@ impl McpCallResult {
 }
 
 /// The outcome the I/O task routes back to a waiting request: either the
-/// JSON-RPC `result` (or `Null`) or an error string lifted from the response's
+/// JSON-RPC `result` (or `Null`) or a typed error from the response's
 /// `error` object or a terminal transport failure.
-type ResponseSlot = oneshot::Sender<Result<Value, String>>;
+type ResponseSlot = oneshot::Sender<Result<Value>>;
 
 /// Pending-response registry: request id → its waiter. Locked only briefly to
 /// insert/remove — never across the await of the response itself.
 type Pending = Arc<Mutex<HashMap<u64, ResponseSlot>>>;
+
+/// A transport shutdown or request deadline, distinct from a peer rejection.
+#[derive(Debug)]
+pub(crate) struct McpUnavailable(pub(crate) String);
+
+impl std::fmt::Display for McpUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for McpUnavailable {}
+
+struct PendingRequest<'a> {
+    pending: &'a Pending,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.id);
+    }
+}
 
 /// One line queued for the I/O task to write. An optional `ack` lets `notify()`
 /// surface a transport write error (a request, by contrast, waits on its
 /// response slot, so it leaves `ack` empty).
 struct Outgoing {
     line: String,
-    timeout: Duration,
+    deadline: Instant,
+    request_id: Option<u64>,
     ack: Option<oneshot::Sender<Result<()>>>,
 }
 
@@ -235,8 +259,9 @@ impl McpClient {
 
     /// Invoke a tool by its server-side name with JSON arguments.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallResult> {
-        let params = json!({ "name": name, "arguments": arguments });
-        let result = self.request("tools/call", Some(params)).await?;
+        let result = self
+            .call_raw_tool(name, arguments, Instant::now() + self.request_timeout)
+            .await?;
 
         let is_error = result
             .get("isError")
@@ -250,6 +275,19 @@ impl McpClient {
             .unwrap_or_default();
 
         Ok(McpCallResult { content, is_error })
+    }
+
+    /// Invoke a tool with a caller-supplied deadline and retain its MCP envelope
+    /// for adapters that need to distinguish absent and empty content.
+    pub(crate) async fn call_raw_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let params = json!({ "name": name, "arguments": arguments });
+        self.request_until("tools/call", Some(params), deadline)
+            .await
     }
 
     /// Best-effort shutdown signal. The real teardown happens when the last
@@ -267,14 +305,32 @@ impl McpClient {
     /// across the await** — concurrent requests from other sessions proceed in
     /// parallel rather than queuing behind this one (OCEAN-44).
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
+        self.request_until(method, params, Instant::now() + self.request_timeout)
+            .await
+    }
+
+    async fn request_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value> {
         let id = self.take_id();
         let req = Request::new(id, method, params);
         let line = serde_json::to_string(&req)?;
+        let timed_out = || McpUnavailable(format!("MCP request `{method}` timed out"));
+        if deadline <= Instant::now() {
+            return Err(timed_out().into());
+        }
 
         // Register the waiter BEFORE sending so a fast server can't answer before
         // we're listening for it.
-        let (tx, rx) = oneshot::channel::<Result<Value, String>>();
-        self.pending.lock().await.insert(id, tx);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let _slot = PendingRequest {
+            pending: &self.pending,
+            id,
+        };
 
         // Hand the line to the I/O task to write. If the channel is closed the
         // I/O task is gone (server exited / transport dropped).
@@ -282,30 +338,26 @@ impl McpClient {
             .outbound
             .send(Outgoing {
                 line,
-                timeout: self.request_timeout,
+                deadline,
+                request_id: Some(id),
                 ack: None,
             })
             .is_err()
         {
-            self.pending.lock().await.remove(&id);
-            return Err(anyhow!("MCP request `{method}` failed: connection closed"));
+            return Err(McpUnavailable(format!(
+                "MCP request `{method}` failed: connection closed"
+            ))
+            .into());
         }
 
-        // Await the response with no lock held. On timeout, clean up the slot so
-        // a late response doesn't leak an entry.
-        match timeout(self.request_timeout, rx).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(rpc_err))) => Err(anyhow!(rpc_err)),
-            Ok(Err(_recv)) => {
-                // I/O task dropped the sender → connection closed mid-flight.
-                Err(anyhow!(
-                    "MCP server closed the connection during `{method}`"
-                ))
-            }
-            Err(_elapsed) => {
-                self.pending.lock().await.remove(&id);
-                Err(anyhow!("MCP request `{method}` timed out"))
-            }
+        // The guard also removes the slot when the caller drops the future.
+        match timeout_at(deadline, rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(McpUnavailable(format!(
+                "MCP server closed the connection during `{method}`"
+            ))
+            .into()),
+            Err(_) => Err(timed_out().into()),
         }
     }
 
@@ -319,7 +371,8 @@ impl McpClient {
         self.outbound
             .send(Outgoing {
                 line,
-                timeout: self.request_timeout,
+                deadline: Instant::now() + self.request_timeout,
+                request_id: None,
                 ack: Some(ack_tx),
             })
             .map_err(|_| anyhow!("MCP notify `{method}` failed: connection closed"))?;
@@ -348,9 +401,19 @@ fn spawn_io_task(
                     let Some(out) = maybe_out else {
                         break "MCP client closed the connection".to_string();
                     };
+                    if out.request_id.is_some_and(|id| !pending.lock().unwrap().contains_key(&id)) {
+                        continue;
+                    }
+                    let remaining = out.deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        if let Some(ack) = out.ack {
+                            let _ = ack.send(Err(anyhow!("MCP notification timed out before send")));
+                        }
+                        continue;
+                    }
                     let result = match out.ack {
-                        Some(ack) => transport.send_with_ack(&out.line, out.timeout, ack).await,
-                        None => transport.send_with_timeout(&out.line, out.timeout).await,
+                        Some(ack) => transport.send_with_ack(&out.line, remaining, ack).await,
+                        None => transport.send_with_timeout(&out.line, remaining).await,
                     };
                     if let Err(error) = result {
                         // A synchronous send failure is terminal. Background HTTP
@@ -364,7 +427,7 @@ fn spawn_io_task(
                 read = transport.recv() => {
                     match read {
                         Ok(Some(raw)) => {
-                            route_inbound(&raw, &pending, &tools_changed).await;
+                            route_inbound(&raw, &pending, &tools_changed);
                         }
                         Ok(None) => break "MCP server closed the connection".to_string(),
                         Err(error) => {
@@ -383,7 +446,7 @@ fn spawn_io_task(
         // best-effort shutdown, which may itself stall on a failed peer.
         outbound.close();
         drop(outbound);
-        fail_all_pending(&pending, &reason).await;
+        fail_all_pending(&pending, &reason);
         let _ = timeout(Duration::from_secs(1), transport.close()).await;
     });
 }
@@ -408,7 +471,7 @@ fn transport_error_message(operation: &str, error: &anyhow::Error) -> String {
 
 /// Parse one inbound line and route it: a response goes to its waiter by id; a
 /// `tools/list_changed` notification fires the signal; anything else is logged.
-async fn route_inbound(raw: &str, pending: &Pending, tools_changed: &Arc<Notify>) {
+fn route_inbound(raw: &str, pending: &Pending, tools_changed: &Arc<Notify>) {
     let msg: Incoming = match serde_json::from_str(raw) {
         Ok(m) => m,
         Err(e) => {
@@ -451,11 +514,11 @@ async fn route_inbound(raw: &str, pending: &Pending, tools_changed: &Arc<Notify>
         tracing::warn!(got = ?msg.id, "MCP response with unusable id; skipping");
         return;
     };
-    let slot = pending.lock().await.remove(&id);
+    let slot = pending.lock().unwrap().remove(&id);
     match slot {
         Some(tx) => {
             let payload = if let Some(err) = msg.error {
-                Err(err.to_string())
+                Err(err.into())
             } else {
                 Ok(msg.result.unwrap_or(Value::Null))
             };
@@ -480,9 +543,10 @@ fn response_id(msg: &Incoming) -> Option<u64> {
 
 /// Complete each still-pending request exactly once with the terminal reason.
 /// A cancelled caller simply drops its result; its registry entry is still removed.
-async fn fail_all_pending(pending: &Pending, reason: &str) {
-    for (_, slot) in pending.lock().await.drain() {
-        let _ = slot.send(Err(reason.to_string()));
+fn fail_all_pending(pending: &Pending, reason: &str) {
+    let slots = std::mem::take(&mut *pending.lock().unwrap());
+    for (_, slot) in slots {
+        let _ = slot.send(Err(McpUnavailable(reason.to_string()).into()));
     }
 }
 
@@ -654,7 +718,7 @@ mod tests {
         let outcome = timeout(Duration::from_secs(3), async {
             let tools = client.list_tools().await.unwrap();
             assert_eq!(tools[0].name, "healthy");
-            assert!(client.pending.lock().await.is_empty());
+            assert!(client.pending.lock().unwrap().is_empty());
             let rpc_error = client.list_tools().await.unwrap_err();
             assert!(rpc_error.to_string().contains("fixture RPC error"));
             // JSON-RPC and background HTTP errors are both request-local.
@@ -663,7 +727,7 @@ mod tests {
                 format!("{error:#}").contains("502 Bad Gateway"),
                 "{error:#}"
             );
-            assert!(client.pending.lock().await.is_empty());
+            assert!(client.pending.lock().unwrap().is_empty());
             assert!(!client.outbound.is_closed());
             let later = client.list_tools().await.unwrap();
             assert_eq!(later[0].name, "still-healthy");
@@ -672,7 +736,7 @@ mod tests {
         server.abort();
         let _ = server.await;
         outcome.expect("HTTP failure and subsequent success must beat the 60s deadline");
-        assert!(client.pending.lock().await.is_empty());
+        assert!(client.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -691,7 +755,7 @@ mod tests {
             format!("{error:#}").contains("reading MCP HTTP response body"),
             "{error:#}"
         );
-        assert!(client.pending.lock().await.is_empty());
+        assert!(client.pending.lock().unwrap().is_empty());
     }
 
     struct GatedFailure {
@@ -763,7 +827,7 @@ mod tests {
         let cancelled_client = client.clone();
         let cancelled = tokio::spawn(async move { cancelled_client.list_tools().await });
         timeout(Duration::from_secs(3), async {
-            while client.pending.lock().await.len() != 3 {
+            while client.pending.lock().unwrap().len() != 3 {
                 tokio::task::yield_now().await;
             }
         })
@@ -771,12 +835,14 @@ mod tests {
         .unwrap();
         cancelled.abort();
         let _ = cancelled.await;
+        assert_eq!(client.pending.lock().unwrap().len(), 2);
         let (ack_tx, ack_rx) = oneshot::channel();
         assert!(client
             .outbound
             .send(Outgoing {
                 line: r#"{"jsonrpc":"2.0","method":"notifications/test"}"#.to_string(),
-                timeout: client.request_timeout,
+                deadline: Instant::now() + client.request_timeout,
+                request_id: None,
                 ack: Some(ack_tx),
             })
             .is_ok());
@@ -795,7 +861,7 @@ mod tests {
             .await
             .unwrap()
             .is_err());
-        assert!(client.pending.lock().await.is_empty());
+        assert!(client.pending.lock().unwrap().is_empty());
         assert!(client.outbound.is_closed());
         assert_eq!(
             sends.load(Ordering::Relaxed),
@@ -843,7 +909,7 @@ mod tests {
             request_error,
             "MCP transport send failed: fixture outer context: fixture send failure"
         );
-        assert!(client.pending.lock().await.is_empty());
+        assert!(client.pending.lock().unwrap().is_empty());
         assert!(client.outbound.is_closed());
         assert_eq!(sends.load(Ordering::Relaxed), 1);
     }
@@ -879,7 +945,7 @@ mod tests {
             message.contains("fixture outer context: fixture read failure"),
             "{message}"
         );
-        assert!(client.pending.lock().await.is_empty());
+        assert!(client.pending.lock().unwrap().is_empty());
         assert!(client.outbound.is_closed());
     }
 

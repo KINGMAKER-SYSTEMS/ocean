@@ -68,22 +68,27 @@ pub struct ConveneRequest {
 }
 
 impl ConveneRequest {
-    /// A council with the two cheap models the build targets, mixed.
-    pub fn new(question: impl Into<String>, federation: Federation) -> Self {
-        Self {
+    /// A council staffed with explicitly selected models; no provider defaults.
+    pub fn new(
+        question: impl Into<String>,
+        federation: Federation,
+        models: Vec<String>,
+    ) -> Result<Self, String> {
+        if models.is_empty() {
+            return Err(
+                "longhouse council requires explicit model ids; choose ready models from GET /v1/models"
+                    .into(),
+            );
+        }
+        Ok(Self {
             question: question.into(),
             federation,
             trigger: ConveneTrigger::UserRequest,
-            // Mix deepseek + kimi so it's genuinely multi-model (3 + 2).
-            models: vec![
-                "deepseek-v4-flash".into(),
-                "kimi-k2.6".into(),
-                "deepseek-v4-flash".into(),
-            ],
+            models,
             quorum: QuorumConfig::default(),
             deadline_ms_from_now: 120_000,
             max_rounds: 4,
-        }
+        })
     }
 }
 
@@ -1740,6 +1745,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::evidence::SequentialEvidenceConfig;
+
+    #[test]
+    fn request_requires_explicit_models_instead_of_deepseek_defaults() {
+        let error = ConveneRequest::new("question", Federation::Dev, vec![]).unwrap_err();
+        assert!(error.contains("requires explicit model ids"));
+        assert!(error.contains("GET /v1/models"));
+
+        let models = vec!["kimi-k2.6".to_string()];
+        let request = ConveneRequest::new("question", Federation::Dev, models.clone()).unwrap();
+        assert_eq!(request.models, models);
+    }
 
     #[derive(Debug, Clone)]
     enum ScriptedReply {

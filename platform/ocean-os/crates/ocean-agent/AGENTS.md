@@ -26,10 +26,17 @@ transcripts by session id.
   and strict named-agent filters. The runtime indexes the resulting tools and
   advertises `search_tools` only for eligible catalogs. Check the production
   assembly with `cargo test --locked -p ocean-agent --lib tool_discovery`.
+- `src/web_search.rs` registers one permission-gated search tool only when
+  `[[web_search.providers]]` names one to three distinct configured MCP servers
+  in operator order. It uses normal exact-name and Room admission. Admitting
+  the search tool grants its configured destinations; `mcp:<server>` continues
+  to admit that server's namespaced tools. Validate with
+  `cargo test --locked -p ocean-agent --lib tests::web_search::` and
+  `cargo test --locked -p ocean-agent --lib config::tests::`.
 
-- Persist the latest terminal turn outcome under the same session operation lease. Store the failure classification without retaining raw provider error text.
+- Persist the latest terminal turn outcome under the same session operation lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round budget. Store the failure classification without retaining raw provider error text. Verify with `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
-- OCEAN_AGENT_MAX_TURNS supplies the default round count. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
+- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
 - OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
 - Turn-time OAuth refresh performs network work without auth-file custody, then
   fresh-reads under `ocean-providers::lock_auth_file` and merges only the exact
