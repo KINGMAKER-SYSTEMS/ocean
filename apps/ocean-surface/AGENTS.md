@@ -614,7 +614,8 @@ ships today and are updated slice by slice.
   enables replica retry IDs. Before sending, persist the random event ID and
   a body digest per origin/room and tab; retain it through uncertainty and
   restored sessions, refuse a changed draft while it is unresolved, and retain
-  a terminal tombstone only after an exact accepted or rejected receipt. Web
+  a terminal tombstone only after an accepted or rejected receipt matching the
+  exact ID and body digest. Web
   Locks distinguish live tabs. A matching orphan or unacknowledged tombstone
   recovers its original ID; the composer keeps the draft and asks for a new
   send after the recovered receipt. An unrelated orphan holds the send rather

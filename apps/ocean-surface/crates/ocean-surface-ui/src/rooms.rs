@@ -660,6 +660,7 @@ pub enum ReplicaReceiptState {
 struct ReplicaReceipt {
     ok: bool,
     client_event_id: String,
+    body_sha256: String,
     state: ReplicaReceiptState,
     #[serde(default)]
     message_seq: Option<u64>,
@@ -707,8 +708,12 @@ fn replica_send_key(base: &str, room: &str) -> String {
 fn verified_replica_receipt(
     receipt: &ReplicaReceipt,
     expected: &str,
+    expected_body_sha256: &str,
 ) -> Option<ReplicaReceiptState> {
-    if !receipt.ok || receipt.client_event_id != expected {
+    if !receipt.ok
+        || receipt.client_event_id != expected
+        || receipt.body_sha256 != expected_body_sha256
+    {
         return None;
     }
     match receipt.state {
@@ -2768,8 +2773,9 @@ impl Rooms {
         let generation_id = self.generation.get_untracked();
         spawn_local(async move {
             let storage_key = replica_send_key(&base, &key);
+            let body_digest = sha256_hex(body.as_bytes());
             let sent_event = if replica {
-                let promise = reserve_replica_send(&storage_key, &sha256_hex(body.as_bytes()));
+                let promise = reserve_replica_send(&storage_key, &body_digest);
                 let reservation = match promise {
                     Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise)
                         .await
@@ -2865,7 +2871,9 @@ impl Rooms {
                                 if !me.room_is_current(generation_id, &key) {
                                     break;
                                 }
-                                if let Some(state) = verified_replica_receipt(&receipt, &event_id) {
+                                if let Some(state) =
+                                    verified_replica_receipt(&receipt, &event_id, &body_digest)
+                                {
                                     me.replica_receipts.update(|receipts| {
                                         receipts.insert(event_id.clone(), state);
                                     });
@@ -5588,7 +5596,8 @@ mod tests {
     #[test]
     fn replica_retry_reuses_persisted_id_and_confirms_only_the_exact_receipt() {
         let id = "a".repeat(64);
-        assert_ne!(sha256_hex(b"hello"), sha256_hex(b"different"));
+        let body_digest = sha256_hex(b"hello");
+        assert_ne!(body_digest, sha256_hex(b"different"));
         let wire = serde_json::to_value(PostMessageBody {
             author_kind: RoomParticipantKind::Human,
             body: "hello",
@@ -5598,19 +5607,26 @@ mod tests {
         .unwrap();
         assert_eq!(wire["client_event_id"], id);
         let mut receipt: ReplicaReceipt = serde_json::from_value(
-            serde_json::json!({"ok":true,"client_event_id":id,"state":"accepted","message_seq":7}),
+            serde_json::json!({"ok":true,"client_event_id":id,"body_sha256":body_digest,"state":"accepted","message_seq":7}),
         )
         .unwrap();
         assert_eq!(
-            verified_replica_receipt(&receipt, &id),
+            verified_replica_receipt(&receipt, &id, &body_digest),
             Some(ReplicaReceiptState::Accepted)
         );
-        assert_eq!(verified_replica_receipt(&receipt, &"b".repeat(64)), None);
+        assert_eq!(
+            verified_replica_receipt(&receipt, &"b".repeat(64), &body_digest),
+            None
+        );
+        assert_eq!(
+            verified_replica_receipt(&receipt, &id, &sha256_hex(b"different")),
+            None
+        );
         receipt.message_seq = None;
-        assert_eq!(verified_replica_receipt(&receipt, &id), None);
+        assert_eq!(verified_replica_receipt(&receipt, &id, &body_digest), None);
         receipt.state = ReplicaReceiptState::Rejected;
         assert_eq!(
-            verified_replica_receipt(&receipt, &id),
+            verified_replica_receipt(&receipt, &id, &body_digest),
             Some(ReplicaReceiptState::Rejected)
         );
     }

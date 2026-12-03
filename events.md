@@ -3223,3 +3223,13 @@ area: [frontend]: Durable message intent
 
 Added capability-gated client event IDs with durable per-tab intents, exact receipt matching, terminal tombstones and orphan recovery; legacy daemons keep their prior request shape. Full Surface UI tests passed (1,112 unit tests plus integration suites), the WASM compile and Node retry tests passed. Trunk asset generation remains under investigation because offline wasm-bindgen 0.2.122 was unavailable. The capability is not advertised until server authorization and receipt routing are safe. Updated the Surface devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [19:39] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Bind replica client receipts to content
+area: [frontend]: Durable message intent
+
+Required the authoritative receipt body digest as well as the event ID before consuming a replica message result. The digest mismatch test and full Surface suite passed (1,112 unit tests plus integrations), and Trunk built the updated UI offline with the checkout-local toolchain. Updated the Surface devlog; no child index changed.
+_________________________________________________________________________________
