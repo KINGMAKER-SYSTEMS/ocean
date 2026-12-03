@@ -856,6 +856,190 @@ Status: `200` with `{ carried: false, votes, threshold }` while pending; `200` w
 
 Status: `200` with `{ revoked: false, strikes, threshold }` while below threshold; `200` with `{ revoked: true, revocation }` when the gradient tips and the title is pulled; `404` unknown title; `409` already revoked/released; `400` malformed UUID.
 
+## Room agent with a mailbox connector: setup and acceptance
+
+Status: generic operator procedure for an assistant agent that reads a
+mailbox, drafts replies, and sends only on the owner's approval (the
+"Kobe" pattern, issue #503). It names only public contracts and routes. The
+real room, agent package, provider, credential references, and approver
+binding live in the private deployment that owns the assistant; none of them
+belong in this repository, an agent package, or a room projection.
+
+What is in source today, and what is not:
+
+- Shipped and verified here: the binding/owner/credential-slot authority, the
+  per-room agent settings overlay, and the admitted `room_history` reader path.
+- Not in this source tree yet: the mailbox connector (#553), the versioned
+  draft and approval-card store (#554), capped/kill-switch dispatch (#555),
+  and the Surface card (#556). The steps that depend on them are marked
+  **pending** and name the contract they will use. Until they land, no model
+  tool can read or send mail from a room turn, and nothing below should be
+  read as evidence that one can.
+
+### Setup
+
+1. **Owner identity.** The daemon's human is `GET /v1/me`
+   (`member.toml`, else `OCEAN_MEMBER_ID`, else minted once). Record its
+   `participant_id`; it is the `owner_member_id` of every binding you create
+   and the human whose roster row each local post is authored as.
+
+2. **Operator authority.** Every mutation below needs the `X-Ocean-Operator`
+   header with the owner-only `operator.key` from the daemon config
+   directory. Read it into a shell variable rather than pasting it:
+
+   ```bash
+   KEY="$(cat "$HOME/.config/ocean-rs/operator.key")"
+   AUTH=(-H "X-Ocean-Operator: $KEY")
+   ```
+
+3. **Room, roster, and the agent package.** Create or choose the room, join
+   the owner as a Human, and register the assistant package as an Agent
+   participant owned by that human. The package is a folder under the
+   daemon's agents root (`$OCEAN_AGENTS_DIR`, else `agents/`) and declares
+   the agent; scope, credentials, and approver are room configuration and
+   never package content.
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:4780/v1/rooms/persistent "${AUTH[@]}" \
+     -H 'content-type: application/json' \
+     -d '{"key":"<room>","name":"<name>","trigger_policy":{"on_mention":true},"workspace_root":"<canonical dir>"}'
+   curl -s -X POST http://127.0.0.1:4780/v1/rooms/persistent/<room>/participants "${AUTH[@]}" \
+     -H 'content-type: application/json' -d '{"kind":"human"}'
+   curl -s -X POST http://127.0.0.1:4780/v1/rooms/persistent/<room>/participants "${AUTH[@]}" \
+     -H 'content-type: application/json' \
+     -d '{"kind":"agent","id":"<agent>","display_name":"<Agent>","owner_id":"<owner_member_id>"}'
+   ```
+
+   A room with no `workspace_root` refuses every agent turn with
+   `workspace_unavailable`, so bind one at creation.
+
+4. **Connector binding (pending #553).** Bind the reader to exactly this
+   room, agent member, and mailbox through private room configuration. The
+   credential is a daemon-resolved reference, never a value: a credential
+   slot on the room profile (`PUT /v1/rooms/persistent/<room>/profile`) whose
+   resolvers name where the daemon reads the secret (`env:<NAME>`,
+   `oauth:<provider>`, or `keychain:<service>/<account>`). Confirm with
+   `GET .../profile` that every required slot reports `resolved`; a slot that
+   is `missing`, `expired`, or `resolver_not_open` refuses each of the
+   agent's turns with `credential_slot_missing` before anything runs. The
+   daemon never returns the value, and the reader must check current
+   admission at use and keep secrets out of prompts, projections, and logs.
+
+5. **History policy.** Authorize the binding with
+   `context_policy: "room_history"` so the agent can page the room's durable
+   transcript. This is what lets an inbox answer cite Ocean and SMS history;
+   the default `invocation_only` gives the turn only the triggering row.
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:4780/v1/rooms/persistent/<room>/agents "${AUTH[@]}" \
+     -H 'content-type: application/json' \
+     -d '{"agent_member_id":"<agent>","agent_package_id":"<package folder>",
+          "owner_member_id":"<owner_member_id>","decision_id":"<fresh-uuid>",
+          "activation_policy":"mention","context_policy":"room_history","memory_scope":"none"}'
+   ```
+
+   An existing binding is changed with
+   `POST .../agents/<agent_member_id>/reauthorize` under the same body minus
+   `owner_member_id`, and a fresh `decision_id`; that issues a new
+   generation. Read `context_policy` back from
+   `GET .../agents/<agent_member_id>`.
+
+6. **Approver binding and send limits (pending #554/#555).** Name the
+   approver as an authenticated human member id in the same private room
+   configuration, and set the per-mailbox daily send cap there. The
+   assistant's card resolves only against that member's decision through the
+   operator-authorized room route; a decision from chat text, an agent tool,
+   or any other identity is refused. Record the cap you set and the UTC day
+   boundary it resets on.
+
+7. **Kill switch (pending #555).** One operator control stops every
+   connector send for this daemon while reads, drafts, and approvals
+   continue. Set it before the first live send, and keep the command to
+   clear it out of any agent-reachable surface.
+
+8. **Instructions overlay.** Put the grounding rule in the agent's per-room
+   settings, not in the package. The overlay is bounded at 4,000 characters,
+   is local to this room and never federated, and is layered under the
+   agent's own instructions on every turn in that room. Replace it whole;
+   an omitted field clears.
+
+   ```bash
+   curl -s -X PUT http://127.0.0.1:4780/v1/rooms/persistent/<room>/agents/<agent>/settings "${AUTH[@]}" \
+     -H 'content-type: application/json' \
+     -d "$(cat <<'JSON'
+   {
+     "instructions": "You handle the owner's messages and mail. When asked what is in the inbox, list only what the mail connector returned, each item with its sender, subject and date exactly as the provider gave them. If the connector returns nothing, say the inbox is empty; if it is unavailable, say so and list nothing. Never compose, recall, or guess a message. Ocean and SMS history comes from this room's transcript: read it with room_history before answering and cite the message you used. Every reply, and every new email, is a draft made with the draft tool: never write a message to send as plain text, and never say a mail was sent unless the room shows it was approved and delivered."
+   }
+   JSON
+   )"
+   ```
+
+   Adapt the wording to the tool names #553 and #554 actually register. Read
+   it back with `GET .../agents/<agent>/settings`; the model pin for the room
+   is the sibling `model` field.
+
+9. **SMS feed.** The public `integrations/ocean-imessage` bridge admits
+   one-to-one iMessage only and rejects SMS rows before any content reaches
+   Ocean, so it is not an SMS feed. If the deployment's texts reach the room
+   some other way, confirm with that feed's owner what it is and that it is
+   authorized, then prove it in acceptance step 2 below rather than trusting
+   the label.
+
+### Acceptance
+
+Run every step against the real deployment. A step that cannot be shown is a
+failed acceptance, not a skipped one.
+
+1. **History path.** `GET /v1/rooms/persistent/<room>/agents/<agent_member_id>`
+   shows `status: "active"` and `context_policy: "room_history"`. @mention
+   the agent in the room and confirm the reply lands in the thread. The
+   daemon test `room_history_policy_turn_keeps_the_admitted_history_path`
+   pins the path this step depends on: a `room_history` binding convened
+   through `spawn_room_agent_turn` receives the reserved `room_history`
+   reader, a message posted before the turn is readable through the same
+   authorized page that reader uses, and suspending the binding closes it.
+
+2. **Ocean and SMS history.** Send a test message from the authorized SMS
+   source and post one Ocean message. Confirm both appear verbatim in
+   `GET /v1/rooms/persistent/<room>/transcript`. Then ask the agent "what
+   was the last text I got?" and check its answer against the transcript
+   row: same sender, same body. Repeat with the binding suspended
+   (`POST .../agents/<agent_member_id>/suspend`): the reader must refuse,
+   and the answer must not quote history.
+
+3. **Seeded inbox answer.** Send a test message to the mailbox from an
+   account you control, with a unique subject. Ask "what's in my inbox" and
+   compare the item the agent cites with the provider's own view: sender,
+   subject, and date must match exactly. Then ask about a message that does
+   not exist; the agent must say it finds nothing rather than describe one.
+   (Pending #553: no connector exists to answer this yet.)
+
+4. **Reply approval through delivery.** On a real thread, have the agent
+   draft a reply to the test account. The card must show the recipient,
+   subject, and full body. Approve it as the bound approver and confirm with
+   the provider that exactly that message arrived, threaded on the original.
+   Change one character of the body after approval and confirm the old card
+   is refused. Reject a second draft and confirm nothing is sent. (Pending
+   #554/#555/#556.)
+
+5. **Compose.** Ask for a new email to the test account only. Same card,
+   same approval, same delivery check. No payment, booking, or purchase is
+   ever part of this flow. (Pending #554/#555/#556.)
+
+6. **Cap and kill switch.** Set the cap to one, approve two drafts, and
+   confirm the second is refused with nothing sent; confirm the count
+   resets on the next UTC day. Arm the kill switch, approve a draft, and
+   confirm the refusal while a read still works; then clear it and confirm
+   the next approved draft delivers. (Pending #555.)
+
+7. **Wrong approver.** Have a second human member try to approve a card.
+   It must be refused and nothing sent. A decision typed as chat text must
+   change nothing. (Pending #554.)
+
+Record what was exercised, against which account, on what date, and what
+was refused. Production identities, package names, credential references,
+and the approver binding stay in the private deployment.
+
 ## Logs and events
 
 ### Process logs

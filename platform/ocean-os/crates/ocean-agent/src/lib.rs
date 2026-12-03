@@ -3880,6 +3880,21 @@ impl PromptControl {
             .unwrap_or_default()
     }
 
+    /// Test-only observation of the reserved reader names an admitted Room
+    /// handle supplies (`room_history`, `room_list`, `room_read`). Proves the
+    /// opaque handles reached a turn's control without exposing the handles.
+    #[cfg(test)]
+    pub(crate) fn room_reader_tool_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.room_history.is_some() {
+            names.push("room_history".to_string());
+        }
+        if let Some(resources) = &self.room_resources {
+            names.extend(resources.tools().iter().map(|tool| tool.name().to_string()));
+        }
+        names
+    }
+
     pub fn new(permission: Arc<dyn PermissionPolicy>) -> Self {
         Self {
             permission,
