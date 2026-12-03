@@ -718,7 +718,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn ledger_sync_fault(barrier: &'static str) {
+fn ledger_sync_fault(barrier: &'static str) -> std::io::Result<()> {
     let armed = LEDGER_SYNC_FAULT.with(|fault| fault.get().is_some_and(|armed| armed == barrier));
     if armed {
         LEDGER_SYNC_FAULT.with(|fault| fault.set(None));
@@ -1585,6 +1585,8 @@ fn describe(granted: &[(&Device, &DeviceActionSpec)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_core::{RoomKey, RoomParticipant};
+    use ocean_store::RoomStore as _;
 
     #[test]
     fn shell_word_round_trips_through_a_posix_shell() {
@@ -2167,7 +2169,7 @@ mod tests {
         let tool = device_tool(DeviceToolBinding {
             state,
             admission: Arc::new(admission),
-            registry: registry(),
+            registry: Arc::new(registry()),
             grants: grants.iter().map(|grant| grant.to_string()).collect(),
             ledger: Some(ledger.to_path_buf()),
             runner: runner.clone(),
