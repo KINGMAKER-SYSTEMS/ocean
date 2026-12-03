@@ -156,8 +156,8 @@ impl ArtifactStore {
     }
 
     /// Load the session's retained artifacts from durable state into this
-    /// (normally fresh) store. An unreadable or expired root leaves the store
-    /// empty: every prior reference then reports missing rather than resolving
+    /// (normally fresh) store. An unreadable root leaves the store
+    /// empty: every prior reference then reports unavailable rather than resolving
     /// to unrelated bytes. The random namespace is unchanged, so a loaded id
     /// is only ever its own exact bytes.
     fn recover(&mut self) {
@@ -185,6 +185,7 @@ impl ArtifactStore {
             self.seq += 1;
             artifact.created_seq = self.seq;
             let bytes = text.len();
+            artifact.text = text;
             self.total_bytes += bytes;
             self.order.push_back(artifact.id.clone());
             self.entries.insert(artifact.id.clone(), artifact);
@@ -266,7 +267,7 @@ impl ArtifactStore {
             self.evict();
             // The lease ended: publish the entry if it is still live, or drop
             // its durable copy if eviction just removed it.
-            self.persist(&id.to_string());
+            self.persist(id);
         }
     }
 
@@ -592,10 +593,11 @@ impl DurableArtifacts {
     /// Read every retained body for this session, oldest first by recorded
     /// creation order, applying retention and the entry size bound. Unreadable
     /// single entries are skipped with a warning rather than failing the whole
-    /// recovery. An entry past the retention horizon is removed and recovery
-    /// reports `Expired` so the caller surfaces it explicitly.
+    /// recovery. Expired bodies become empty, expired files (bounded to
+    /// MAX_ENTRIES markers) so direct reads still report `Expired` after restart.
     pub fn load(&self) -> std::io::Result<Vec<(Artifact, Vec<u8>)>> {
         let mut entries: Vec<(Artifact, Vec<u8>)> = Vec::new();
+        let mut expired = Vec::new();
         let read_dir = std::fs::read_dir(&self.session_dir)?;
         for entry in read_dir {
             let entry = match entry {
@@ -625,10 +627,23 @@ impl DurableArtifacts {
                 continue;
             }
             if !self.retained(meta.modified().ok()) {
-                // Retention: the body outlived its horizon; drop it so the
-                // reference reports expired rather than serving stale bytes.
-                let _ = self.remove(id);
-                return Err(std::io::Error::other(DurableReadError::Expired.to_string()));
+                // Retain only expiration metadata, not the expired payload.
+                // Preserve the old mtime: direct reads check it before decoding.
+                if meta.len() != 0 {
+                    if let Ok(modified) = meta.modified() {
+                        let result = (|| -> std::io::Result<()> {
+                            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                            file.set_len(0)?;
+                            file.set_modified(modified)?;
+                            file.sync_all()
+                        })();
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "artifact expiration cleanup failed");
+                        }
+                    }
+                }
+                expired.push((meta.modified().ok(), id.to_string()));
+                continue;
             }
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
@@ -650,6 +665,13 @@ impl DurableArtifacts {
                 continue;
             }
             entries.push((artifact, body));
+        }
+        expired.sort_by_key(|(modified, _)| *modified);
+        for (_, id) in expired
+            .iter()
+            .take(expired.len().saturating_sub(MAX_ENTRIES))
+        {
+            let _ = self.remove(id);
         }
         entries.sort_by_key(|(artifact, _)| artifact.created_seq);
         Ok(entries)
@@ -851,6 +873,66 @@ impl Drop for ArtifactLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_restores_text_and_bounds_expiration_markers() {
+        let state = tempfile::tempdir().unwrap();
+        let durable = DurableArtifacts::new(state.path(), "recovery-fixture").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(DEFAULT_DURABLE_RETENTION_SECS + 60);
+        for seq in 0..MAX_ENTRIES + 2 {
+            let artifact = Artifact {
+                id: format!("a{}-{seq}", uuid::Uuid::new_v4().simple()),
+                tool: "expired".into(),
+                created_seq: seq as u64,
+                text: "expired body".into(),
+            };
+            durable.write(&artifact).unwrap();
+            let path = durable.session_dir().join(artifact_id_file(&artifact.id));
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let retained = Artifact {
+            id: format!("a{}-999", uuid::Uuid::new_v4().simple()),
+            tool: "retained".into(),
+            created_seq: 999,
+            text: "body\r\nwith trailing lines\n\n".into(),
+        };
+        durable.write(&retained).unwrap();
+        for _ in 0..2 {
+            let recovered = ArtifactStore::default().with_durable(state.path(), "recovery-fixture");
+            assert_eq!(recovered.get(&retained.id).unwrap().text, retained.text);
+            assert_eq!(recovered.total_bytes(), retained.text.len());
+            let files: Vec<_> = std::fs::read_dir(durable.session_dir())
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(files.len(), MAX_ENTRIES + 1);
+            for entry in files {
+                let id = entry
+                    .file_name()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches(ARTIFACT_SUFFIX)
+                    .to_string();
+                if id != retained.id {
+                    assert_eq!(entry.metadata().unwrap().len(), 0);
+                    assert_eq!(
+                        read_durable_artifact(state.path(), "recovery-fixture", &id),
+                        Err(DurableReadError::Expired)
+                    );
+                    assert_eq!(
+                        read_durable_artifact(state.path(), "foreign-fixture", &id),
+                        Err(DurableReadError::NotFound)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn put_get_roundtrip() {

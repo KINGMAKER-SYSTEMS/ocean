@@ -352,8 +352,10 @@ impl BuiltinProvider {
     /// runtime restarts. Direct callers of [`new`](Self::new) keep ephemeral
     /// stores; an artifact-disabled profile never touches the root.
     pub fn with_artifact_state(artifact_state: impl Into<PathBuf>) -> Self {
-        let mut stores = SessionStores::default();
-        stores.artifact_state = Some(artifact_state.into());
+        let stores = SessionStores {
+            artifact_state: Some(artifact_state.into()),
+            ..SessionStores::default()
+        };
         Self {
             tools: default_tools(),
             session_stores: std::sync::Mutex::new(stores),

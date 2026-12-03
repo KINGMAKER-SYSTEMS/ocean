@@ -25,7 +25,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
   encoder has a distinct off shape. Never fold Off into "unset".
-- Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Fresh stores (including daemon restarts) must reject stale and legacy IDs rather than resolve them to new output; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
+- Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Ephemeral fresh stores must reject stale and legacy IDs rather than resolve them to new output; durable stores recover only the exact original session bytes; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
@@ -132,7 +132,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   least-recently-used idle bundles. Any outstanding store handle pins all three
   stores, preserving identity across concurrent turns and registry spill wiring;
   bounds are soft during active use and reclaimed on the next acquisition after
-  release. Evicted sessions start fresh; these stores are not durable history.
+  release. Evicted sessions start with fresh snapshots and no-op guards; artifact-enabled production sessions recover finalized artifacts from their owned config root.
   Snapshots additionally enforce a 64 MiB retained-text ceiling per store.
 - `TodoTool` state is session-scoped in memory for bound sessions so the
   Files-sidebar todo pin and executable tool remain consistent across turns.
@@ -154,6 +154,16 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - When command-output minimization is enabled, `BashTool` accepts `argv` only for the six bare names `cargo`, `git`, `gh`, `npm`, `npx`, and `pytest`. Resolve those names through login-shell `PATH` starting at the turn cwd; fail closed on lookup errors. Startup output is not lookup evidence: two complete, independently dispatched NUL-framed probes must return the same absolute executable path and post-profile `PATH` before direct spawn. Use that verified `PATH` for the direct child so executable shebang helpers resolve under the same environment. Relative PATH entries resolve against the shell's post-startup cwd for executable selection and are made absolute for direct-child shebang lookup, since the child runs from the turn cwd; an empty PATH resolves to that profile cwd. If relative PATH semantics cannot be encoded faithfully (such as a colon in the profile cwd), resolution fails closed. Both probes share the caller's `timeout_ms` budget by subtracting elapsed time rather than constructing a fallible absolute deadline, so the full accepted `u64` millisecond range cannot panic. Probes run in the tool's owned process group and must be killed with their ordinary descendants on timeout or future cancellation.
 
 ## Verification
+
+- Issue #517 / PR #560: recovery restores decoded text and byte accounting;
+  expired bodies are reduced to at most 64 empty expiration markers per session
+  (older markers become missing), without blocking retained entries. Encoded
+  artifact pages, including legacy oversized line windows, fit below the 32-KiB
+  transcript boundary with an exact byte continuation. Small line windows keep
+  their existing normalization. Validate with
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
+  `cargo test --locked -p ocean-runtime --lib artifacts::tests`, and
+  `cargo test --locked -p ocean-runtime --lib tools::read::tests`.
 
 - `cargo test --locked -p ocean-runtime --test agent_loop_e2e` and
   `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,

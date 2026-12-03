@@ -338,6 +338,12 @@ transcripts by session id.
 
 ## Verification
 
+- Production built-ins, both in `AgentRuntime::with_config_dir` and full
+  `build_capability_registry` assembly, bind finalized artifact persistence to
+  the owned config directory. Direct `BuiltinProvider::new()` remains ephemeral;
+  disabled/unbound sessions retain their gates. Offline regression:
+  `cargo test --locked -p ocean-agent production_registry_artifacts_survive_restart`.
+
 - `cargo test -p ocean-agent compact_session --locked` — bounded summary
   requests, pinned model limits/credentials, and failure/no-op persistence.
 - `cargo test -p ocean-agent strict_named_agent --locked` — synthetic real-loop

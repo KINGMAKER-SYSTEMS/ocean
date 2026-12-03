@@ -140,16 +140,21 @@ fn durable_registry(root: &std::path::Path, payload: &str) -> CapabilityRegistry
 }
 
 fn spill_path(shown: &str) -> String {
-    shown
-        .rsplit_once("read artifact://")
-        .and_then(|(_, rest)| rest.split(']').next())
-        .expect("artifact id in notice")
-        .to_string()
+    format!(
+        "artifact://{}",
+        shown
+            .rsplit_once("read artifact://")
+            .and_then(|(_, rest)| rest.split(']').next())
+            .expect("artifact id in notice")
+    )
 }
 
 /// Decode one `[bytes …]` range result back to its exact bytes.
 fn decode_range(shown: &str) -> (usize, Vec<u8>) {
     let (header, body) = shown.split_once('\n').expect("range header");
+    let body = body
+        .rsplit_once("[continue with byte_offset=")
+        .map_or(body, |(body, _)| body);
     let start = header
         .trim_start_matches("[bytes ")
         .split('-')
@@ -251,11 +256,10 @@ async fn oversized_output_spills_and_reads_back() {
 
     // read artifact://<id> resolves the FULL output back, byte-for-byte.
     let read = tool_named(&registry, &ctx, "read").await;
-    let back = read
-        .execute("2", json!({ "path": format!("artifact://{id}") }))
-        .await
-        .expect("artifact read ok");
-    assert_eq!(body(&back), payload, "full output round-trips exactly");
+    assert_eq!(
+        read_bytes(&read, &format!("artifact://{id}")).await,
+        payload.as_bytes()
+    );
 
     // Offset/limit window the artifact by lines.
     let windowed = read
@@ -313,11 +317,11 @@ async fn restarted_provider_rejects_old_spill_links_after_new_spills() {
     for _ in 0..3 {
         let shown = body(&echo.execute("new", json!({})).await.unwrap());
         let path = shown.rsplit_once("read ").unwrap().1.trim_end_matches(']');
-        let result = read
-            .execute("current", json!({ "path": path }))
-            .await
-            .unwrap();
-        assert_eq!(body(&result), payload, "current links still round-trip");
+        assert_eq!(
+            read_bytes(&read, path).await,
+            payload.as_bytes(),
+            "current links still round-trip"
+        );
     }
     for path in old_paths
         .iter()
@@ -443,23 +447,21 @@ async fn finalized_spills_recover_exact_bytes_after_restart() {
     assert_eq!(body(&back).as_bytes(), crlf.as_bytes());
 
     // New spills after the restart still round-trip and never alias old ids.
-    let registry = durable_registry(&root, "fresh after restart\n");
+    let fresh_payload = "fresh after restart\n".repeat(SPILL_THRESHOLD_BYTES);
+    let registry = durable_registry(&root, &fresh_payload);
     let echo = tool_named(&registry, &ctx, "echo").await;
     let shown = body(&echo.execute("4", json!({})).await.unwrap());
     let fresh = spill_path(&shown);
     assert!(!paths.contains(&fresh), "a new spill gets a new id");
     let read = tool_named(&registry, &ctx, "read").await;
-    assert_eq!(
-        body(&read.execute("5", json!({ "path": fresh })).await.unwrap()),
-        "fresh after restart\n"
-    );
+    assert_eq!(read_bytes(&read, &fresh).await, fresh_payload.as_bytes());
 }
 
 #[tokio::test]
 async fn same_uri_in_another_session_is_refused_without_existence_leak() {
     let state = tempfile::tempdir().unwrap();
     let root = state.path().join("state");
-    let payload = "private session body\n".repeat(SPILL_THRESHOLD_BYTES / 40);
+    let payload = "private session body\n".repeat(SPILL_THRESHOLD_BYTES / 10);
     let path = {
         let registry = durable_registry(&root, &payload);
         let ctx = durable_ctx("owner-session");
@@ -533,7 +535,7 @@ async fn legacy_ids_and_garbage_never_resolve_and_never_touch_disk() {
 async fn expired_and_missing_bodies_are_explicit() {
     let state = tempfile::tempdir().unwrap();
     let root = state.path().join("state");
-    let payload = "expiring body\n".repeat(SPILL_THRESHOLD_BYTES / 20);
+    let payload = "expiring body\n".repeat(SPILL_THRESHOLD_BYTES / 5);
     let path = {
         let registry = durable_registry(&root, &payload);
         let ctx = durable_ctx("s-expire");
@@ -545,7 +547,11 @@ async fn expired_and_missing_bodies_are_explicit() {
     let file = std::fs::read_dir(root.join("artifacts").join("s-expire"))
         .unwrap()
         .filter_map(Result::ok)
-        .find(|e| e.file_name().to_string_lossy().starts_with(&path))
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(path.strip_prefix("artifact://").unwrap())
+        })
         .expect("durable body on disk")
         .path();
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 24 * 3);
@@ -553,8 +559,20 @@ async fn expired_and_missing_bodies_are_explicit() {
     stamped.set_modified(old).unwrap();
     drop(stamped);
 
+    let retained = "retained body\n".repeat(SPILL_THRESHOLD_BYTES);
+    let retained_path = {
+        let registry = durable_registry(&root, &retained);
+        let echo = tool_named(&registry, &durable_ctx("s-expire"), "echo").await;
+        spill_path(&body(&echo.execute("retained", json!({})).await.unwrap()))
+    };
     let registry = durable_registry(&root, "x");
     let read = tool_named(&registry, &durable_ctx("s-expire"), "read").await;
+    assert_eq!(read_bytes(&read, &retained_path).await, retained.as_bytes());
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().len(),
+        0,
+        "expired payload removed"
+    );
     let error = read
         .execute("2", json!({ "path": &path }))
         .await
@@ -627,10 +645,7 @@ async fn binary_bytes_and_adjacent_ranges_reconstruct_exactly() {
     ));
     let mut joined = first.1.clone();
     joined.extend_from_slice(&second.1);
-    assert_eq!(
-        &spilled.as_bytes()[..4 + a as usize + b as usize],
-        &joined[..]
-    );
+    assert_eq!(&spilled.as_bytes()[4..4 + a + b], &joined[..]);
     assert_eq!(first.0, 4);
     assert_eq!(second.0, 4 + a);
 
