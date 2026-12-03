@@ -14,15 +14,17 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
 
-use futures_util::future::{abortable, AbortHandle, LocalBoxFuture};
+use futures_util::future::{abortable, select, AbortHandle, Either, LocalBoxFuture};
 use futures_util::{FutureExt, StreamExt};
 use gloo_net::eventsource::futures::EventSource;
 use gloo_net::eventsource::State as EventSourceState;
 use gloo_net::http::Request;
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
@@ -224,19 +226,39 @@ pub(crate) enum NativeBootstrap {
     Direct(String),
 }
 
+const NATIVE_BOOTSTRAP_TIMEOUT_MS: u32 = 1_000;
+
 impl NativeBootstrap {
     pub(crate) async fn resolve() -> Option<Self> {
-        Self::resolve_from(fetch_proxy_config(), crate::host::daemon_endpoint()).await
+        Self::resolve_from(fetch_proxy_config(), crate::host::daemon_endpoint(), || {
+            TimeoutFuture::new(NATIVE_BOOTSTRAP_TIMEOUT_MS)
+        })
+        .await
     }
 
-    async fn resolve_from(
-        proxy_config: impl std::future::Future<Output = Option<ProxyConfig>>,
-        shell_endpoint: impl std::future::Future<Output = Option<String>>,
+    async fn resolve_from<Timer: Future<Output = ()>>(
+        proxy_config: impl Future<Output = Option<ProxyConfig>>,
+        shell_endpoint: impl Future<Output = Option<String>>,
+        start_timeout: impl Fn() -> Timer,
     ) -> Option<Self> {
-        match proxy_config.await {
-            Some(config) => Some(Self::Proxy(config)),
-            None => shell_endpoint.await.map(Self::Direct),
+        // The proxy budget covers both receiving headers and reading the JSON body.
+        if let Some(config) = native_endpoint_before_timeout(proxy_config, start_timeout()).await {
+            return Some(Self::Proxy(config));
         }
+        // Start a fresh budget when we invoke the shell.
+        native_endpoint_before_timeout(shell_endpoint, start_timeout())
+            .await
+            .map(Self::Direct)
+    }
+}
+
+async fn native_endpoint_before_timeout<T>(
+    source: impl Future<Output = Option<T>>,
+    timeout: impl Future<Output = ()>,
+) -> Option<T> {
+    match select(std::pin::pin!(source), std::pin::pin!(timeout)).await {
+        Either::Left((value, _)) => value,
+        Either::Right(_) => None,
     }
 }
 
@@ -11945,13 +11967,39 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_bootstrap_waits_for_proxy_config_before_resolving_native() {
+    fn endpoint_bootstrap_falls_back_when_proxy_config_stalls() {
         use futures_util::{future, FutureExt};
+        use std::{cell::Cell, task::Poll};
 
-        let shell = future::ready(Some("http://127.0.0.1:24780".to_owned()));
-        assert!(NativeBootstrap::resolve_from(future::pending(), shell)
-            .now_or_never()
-            .is_none());
+        let url = "http://127.0.0.1:24780";
+        let shell_called = Cell::new(false);
+        let shell = async {
+            shell_called.set(true);
+            Some(url.to_owned())
+        };
+        let expired = Cell::new(false);
+        let mut bootstrap = std::pin::pin!(NativeBootstrap::resolve_from(
+            future::pending(),
+            shell,
+            || {
+                future::poll_fn(|_| {
+                    if expired.get() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+        ));
+        assert!(bootstrap.as_mut().now_or_never().is_none());
+        assert!(!shell_called.get());
+
+        expired.set(true);
+        assert!(matches!(
+            bootstrap.as_mut().now_or_never(),
+            Some(Some(NativeBootstrap::Direct(endpoint))) if endpoint == url
+        ));
+        assert!(shell_called.get());
     }
 
     #[test]
@@ -11960,15 +12008,65 @@ mod tests {
 
         let url = "http://127.0.0.1:24780";
         assert!(matches!(
-            NativeBootstrap::resolve_from(future::ready(None), future::ready(Some(url.to_owned())))
-                .now_or_never(),
+            NativeBootstrap::resolve_from(
+                future::ready(None),
+                future::ready(Some(url.to_owned())),
+                future::pending,
+            )
+            .now_or_never(),
             Some(Some(NativeBootstrap::Direct(endpoint))) if endpoint == url
         ));
 
         assert!(matches!(
-            NativeBootstrap::resolve_from(future::ready(None), future::ready(None)).now_or_never(),
+            NativeBootstrap::resolve_from(
+                future::ready(None),
+                future::ready(None),
+                future::pending
+            )
+            .now_or_never(),
             Some(None)
         ));
+    }
+
+    #[test]
+    fn endpoint_bootstrap_fails_closed_when_proxy_config_stalls_and_shell_fails() {
+        use futures_util::{future, FutureExt};
+
+        assert!(matches!(
+            NativeBootstrap::resolve_from(future::pending(), future::ready(None), || {
+                future::ready(())
+            })
+            .now_or_never(),
+            Some(None)
+        ));
+    }
+
+    #[test]
+    fn endpoint_bootstrap_gives_a_stalled_shell_its_own_deadline() {
+        use futures_util::{future, FutureExt};
+        use std::{cell::Cell, task::Poll};
+
+        let now_ms = Cell::new(0);
+        let mut bootstrap = std::pin::pin!(NativeBootstrap::resolve_from(
+            future::pending(),
+            future::pending(),
+            || {
+                let deadline_ms = now_ms.get() + NATIVE_BOOTSTRAP_TIMEOUT_MS;
+                let now_ms = &now_ms;
+                future::poll_fn(move |_| {
+                    if now_ms.get() >= deadline_ms {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            },
+        ));
+        assert!(bootstrap.as_mut().now_or_never().is_none());
+        now_ms.set(NATIVE_BOOTSTRAP_TIMEOUT_MS);
+        assert!(bootstrap.as_mut().now_or_never().is_none());
+        now_ms.set(2 * NATIVE_BOOTSTRAP_TIMEOUT_MS);
+        assert!(matches!(bootstrap.as_mut().now_or_never(), Some(None)));
     }
 
     #[test]
@@ -11977,8 +12075,12 @@ mod tests {
 
         let config = serde_json::from_str(r#"{"daemon_url":"", "has_auth":true}"#).unwrap();
         assert!(matches!(
-            NativeBootstrap::resolve_from(future::ready(Some(config)), future::pending())
-                .now_or_never(),
+            NativeBootstrap::resolve_from(
+                future::ready(Some(config)),
+                async { panic!("proxy success must skip shell IPC") },
+                future::pending,
+            )
+            .now_or_never(),
             Some(Some(NativeBootstrap::Proxy(config))) if config.daemon_url.is_empty() && config.has_auth
         ));
     }
