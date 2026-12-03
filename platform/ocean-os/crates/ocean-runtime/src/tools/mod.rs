@@ -1,7 +1,10 @@
-//! Builtin tools: read, write, edit, bash, ls, grep, glob, component render.
+//! Builtin tools: read, write, edit, bash, ls, grep, glob, component render,
+//! plus the typed resource-URI routing behind them (`resource_uri`,
+//! `artifact_resource`).
 //!
 //! Mirrors the core toolset shipped in `packages/coding-agent/src/core/...`.
 
+pub mod artifact_resource;
 pub mod bash;
 pub mod browser;
 pub mod component;
@@ -13,6 +16,7 @@ pub mod ls;
 pub mod offshore;
 pub mod path;
 pub mod read;
+pub mod resource_uri;
 pub mod slack_canvas;
 pub mod surface;
 pub mod todo;

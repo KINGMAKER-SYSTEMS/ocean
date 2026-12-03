@@ -7,7 +7,12 @@ use serde_json::{json, Value};
 use tokio::fs;
 
 use crate::artifacts::SharedArtifacts;
+use crate::tools::artifact_resource::registry_for;
 use crate::tools::path::resolve_against_cwd;
+use crate::tools::resource_uri::{
+    classify, Reference, ResolvedResource, ResourceFailure, ResourceKind, ResourceOp,
+    ResourceRegistry,
+};
 use crate::types::{AgentTool, AgentToolResult};
 
 /// Shared, session-scoped hashline snapshot store (W1). `read` records the
@@ -17,6 +22,14 @@ pub type SharedSnapshots = Arc<Mutex<SnapshotStore>>;
 
 /// URI scheme for reading a spilled artifact back (W3 output-meta + spill).
 const ARTIFACT_SCHEME: &str = "artifact://";
+
+/// Model-facing error when a reference carries a resource scheme but no
+/// resolver is registered for it this turn. Named per scheme so the model
+/// learns which capability is off rather than seeing a missing-file error.
+/// For `artifact` this is the exact pre-RS01 wording.
+fn scheme_not_enabled(scheme: &str) -> String {
+    format!("{scheme}:// reads are not enabled for this session")
+}
 
 /// Max bytes of a file loaded into memory per read. Pre-fix, `read_to_string`
 /// loaded the ENTIRE file — a multi-GB log or build artifact ballooned daemon
@@ -39,11 +52,13 @@ pub struct ReadTool {
     /// When set (hashline harness profile), `read` emits a `[path#HASH]` tag and
     /// records a snapshot. `None` → the classic plain read, unchanged.
     snapshots: Option<SharedSnapshots>,
-    /// When set (artifact-spill harness profile), a `path` of the form
-    /// `artifact://<id>` resolves from this session store instead of disk. `None`
-    /// → `artifact://` paths are treated as ordinary (and failing) file reads,
-    /// so the classic behavior is unchanged.
-    artifacts: Option<SharedArtifacts>,
+    /// Typed resource resolvers (RS01). When set, a `path` of the form
+    /// `scheme://…` is classified here before any I/O: a declared resource
+    /// type resolves through its registered resolver, an unknown scheme or a
+    /// malformed reference is an error, and nothing resource-shaped ever
+    /// falls through to the filesystem. `None` (no session store bound) keeps
+    /// the classic behavior: `artifact://` is an ordinary, failing file read.
+    resources: Option<ResourceRegistry>,
     /// Byte cap per read; [`MAX_READ_BYTES`] in production, shrinkable in tests.
     max_bytes: u64,
 }
@@ -59,7 +74,7 @@ impl ReadTool {
         Self {
             cwd: None,
             snapshots: None,
-            artifacts: None,
+            resources: None,
             max_bytes: MAX_READ_BYTES,
         }
     }
@@ -68,7 +83,7 @@ impl ReadTool {
         Self {
             cwd: Some(cwd),
             snapshots: None,
-            artifacts: None,
+            resources: None,
             max_bytes: MAX_READ_BYTES,
         }
     }
@@ -79,17 +94,73 @@ impl ReadTool {
         Self {
             cwd: Some(cwd),
             snapshots: Some(snapshots),
-            artifacts: None,
+            resources: None,
             max_bytes: MAX_READ_BYTES,
         }
     }
 
     /// Bind the session artifact store so `read artifact://<id>` resolves spilled
-    /// tool outputs (W3). Composable with the hashline constructors. `None`-op
-    /// when never called — the classic read is unchanged.
+    /// tool outputs (W3) through the typed resource registry (RS01). Composable
+    /// with the hashline constructors. A no-op when never called — the classic
+    /// read is unchanged.
     pub fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
-        self.artifacts = Some(artifacts);
+        self.resources = Some(registry_for(artifacts));
         self
+    }
+
+    /// Bind an explicit resource registry. Replaces any store bound by
+    /// [`with_artifacts`](Self::with_artifacts).
+    pub fn with_resources(mut self, resources: ResourceRegistry) -> Self {
+        self.resources = Some(resources);
+        self
+    }
+
+    /// Classify a model-supplied `path` for resource routing (RS01).
+    ///
+    /// Resolution of authority happens here, before any I/O:
+    /// - [`Reference::Path`] → the caller proceeds to its ordinary path read.
+    /// - [`Reference::Resource`] → resolved through the registered resolver for
+    ///   its type; an unregistered type is "not enabled for this session".
+    /// - [`Reference::Invalid`] → an error naming the scheme. An unknown or
+    ///   malformed scheme is never a file read, in any profile.
+    ///
+    /// With no registry bound (`None`) the classic contract holds *only* for the
+    /// artifact scheme, which is an ordinary failing file read; every other
+    /// resource-shaped reference is still refused, so an unknown scheme never
+    /// falls through to disk or a shell regardless of profile.
+    fn route(&self, raw: &str) -> Result<Option<ResolvedResource>, String> {
+        let reference = classify(raw);
+        let (uri, is_artifact) = match reference {
+            Reference::Path => return Ok(None),
+            Reference::Invalid { reason, .. } => return Err(reason.to_string()),
+            Reference::Resource(uri) => {
+                let artifact = uri.kind == ResourceKind::Artifact;
+                (uri, artifact)
+            }
+        };
+        let Some(registry) = &self.resources else {
+            if is_artifact {
+                // No store bound: the classic contract treats this as a plain
+                // (and failing) disk read, preserving pre-RS01 behavior.
+                return Ok(None);
+            }
+            return Err(scheme_not_enabled(uri.kind.scheme()));
+        };
+        match registry.resolve(&uri, ResourceOp::Read) {
+            Ok(resolved) => Ok(Some(resolved)),
+            // An artifact miss keeps its legacy, test-asserted wording; every
+            // other failure renders by kind.
+            Err(ResourceFailure::Unregistered(ResourceKind::Artifact)) => {
+                Err(scheme_not_enabled("artifact"))
+            }
+            Err(ResourceFailure::Resolver(
+                uri,
+                crate::tools::resource_uri::ResolveError::NotFound,
+            )) if uri.kind == ResourceKind::Artifact => {
+                Err(format!("artifact not found: {ARTIFACT_SCHEME}{}", uri.id))
+            }
+            Err(failure) => Err(failure.to_string()),
+        }
     }
 
     /// Resolve an `artifact://<id>` path against the session store, applying
@@ -98,26 +169,16 @@ impl ReadTool {
     /// returns the selected lines joined by `\n`, no line-number gutter — the
     /// spilled bytes are tool output, not a file, so they're handed back verbatim.
     fn read_artifact(
-        &self,
-        id: &str,
+        text: &str,
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<AgentToolResult, String> {
-        let store = self
-            .artifacts
-            .as_ref()
-            .ok_or("artifact:// reads are not enabled for this session")?;
-        let guard = store.lock().map_err(|_| "artifact store poisoned")?;
-        let artifact = guard
-            .get(id)
-            .ok_or_else(|| format!("artifact not found: {ARTIFACT_SCHEME}{id}"))?;
-
         // Full read (no window): return the exact spilled bytes.
         if offset.is_none() && limit.is_none() {
-            return Ok(AgentToolResult::text(artifact.text.clone()));
+            return Ok(AgentToolResult::text(text.to_string()));
         }
 
-        let lines: Vec<&str> = artifact.text.lines().collect();
+        let lines: Vec<&str> = text.lines().collect();
         let start = offset
             .map(|o| o.saturating_sub(1))
             .unwrap_or(0)
@@ -169,15 +230,11 @@ impl AgentTool for ReadTool {
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
 
-        // Internal URI: `artifact://<id>` reads a spilled tool output back from
-        // the session store instead of touching disk (W3). Only intercepted when
-        // the session has an artifact store bound; otherwise it falls through to
-        // the disk path (and fails as an ordinary missing file), preserving the
-        // classic contract.
-        if self.artifacts.is_some() {
-            if let Some(id) = path.strip_prefix(ARTIFACT_SCHEME) {
-                return self.read_artifact(id, offset, limit);
-            }
+        // Typed resource routing (RS01) precedes any I/O. A resource URI is
+        // resolved by its registered authority here; a resource-shaped path is
+        // never handed to the filesystem.
+        if let Some(resolved) = self.route(path)? {
+            return Self::read_artifact(&resolved.content, offset, limit);
         }
 
         let display_path = path.to_string();
@@ -426,5 +483,144 @@ mod tests {
             text.len()
         );
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    // ---- RS01: typed resource routing -------------------------------------
+
+    fn artifact_tool(body: &str) -> (ReadTool, String) {
+        let store = crate::artifacts::new_shared();
+        let id = store.lock().unwrap().put("bash", body);
+        (ReadTool::new().with_artifacts(store), id)
+    }
+
+    /// Existing `artifact://<id>` references keep working through the typed
+    /// resolver: full read, line window, and the exact legacy miss wording.
+    #[tokio::test]
+    async fn artifact_references_resolve_through_the_registry() {
+        let (tool, id) = artifact_tool("l1\nl2\nl3\n");
+        let r = tool
+            .execute("1", json!({ "path": format!("artifact://{id}") }))
+            .await
+            .unwrap();
+        assert_eq!(body(&r), "l1\nl2\nl3\n", "full read is byte-exact");
+
+        let r = tool
+            .execute(
+                "2",
+                json!({ "path": format!("artifact://{id}"), "offset": 2, "limit": 1 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body(&r), "l2", "line window preserved");
+
+        let err = tool
+            .execute("3", json!({ "path": "artifact://missing-1" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "artifact not found: artifact://missing-1");
+    }
+
+    /// Malformed, encoded, traversal and deep artifact references are refused
+    /// with an error instead of reaching the store or the filesystem.
+    #[tokio::test]
+    async fn malformed_artifact_references_are_refused_not_read_from_disk() {
+        let dir = tmp_dir("rs01-malformed");
+        let _ = fs::create_dir_all(&dir).await;
+        // A real file that a traversal-ish reference could otherwise reach.
+        fs::write(dir.join("a1"), "on disk").await.unwrap();
+        let store = crate::artifacts::new_shared();
+        store.lock().unwrap().put("bash", "in store");
+        let tool = ReadTool::for_cwd(dir.clone()).with_artifacts(store);
+        for bad in [
+            "artifact://../a1",
+            "artifact://a1/..",
+            "artifact://%2e%2e%2fa1",
+            "artifact://a1%2Fdiff",
+            "artifact://a1/diff",
+            "artifact://",
+            "artifact://a1/",
+        ] {
+            let err = tool.execute("x", json!({ "path": bad })).await.unwrap_err();
+            assert!(
+                !err.contains("on disk") && !err.contains("No such file"),
+                "{bad} must not become a disk read, got: {err}"
+            );
+            assert!(
+                err.starts_with("resource URI") || err.starts_with("unknown resource scheme"),
+                "{bad} should be a URI error, got: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    /// An unknown scheme never falls through to a path or shell: with a store
+    /// bound or without one, and even when a same-named file exists on disk.
+    #[tokio::test]
+    async fn unknown_schemes_never_fall_through_to_paths() {
+        let dir = tmp_dir("rs01-unknown");
+        let _ = fs::create_dir_all(&dir).await;
+        // Literal files whose names are URI-shaped relative paths. If an
+        // unknown scheme were treated as a path, these reads would succeed.
+        fs::write(dir.join("skill://x"), "leaked").await.unwrap();
+        fs::write(dir.join("https://x"), "leaked").await.unwrap();
+        fs::write(dir.join("rule://name"), "leaked").await.unwrap();
+
+        let store = crate::artifacts::new_shared();
+        let bound = ReadTool::for_cwd(dir.clone()).with_artifacts(store);
+        let unbound = ReadTool::for_cwd(dir.clone());
+
+        for scheme in [
+            "skill", "session", "worker", "pr", "https", "file", "rule", "local",
+        ] {
+            let raw = if scheme == "rule" {
+                "rule://name".to_string()
+            } else {
+                format!("{scheme}://x")
+            };
+            let err = bound
+                .execute("b", json!({ "path": raw }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.starts_with("unknown resource scheme")
+                    || err.ends_with("not enabled for this session"),
+                "bound {raw} → {err}"
+            );
+            assert!(!err.contains("leaked"));
+            let err = unbound
+                .execute("u", json!({ "path": raw }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.starts_with("unknown resource scheme")
+                    || err.ends_with("not enabled for this session"),
+                "unbound {raw} → {err}"
+            );
+            assert!(!err.contains("leaked"), "{raw} was read from disk");
+        }
+        // A plain relative path still reads normally.
+        fs::write(dir.join("plain.txt"), "fine").await.unwrap();
+        let r = bound
+            .execute("p", json!({ "path": "plain.txt" }))
+            .await
+            .unwrap();
+        assert!(body(&r).contains("fine"));
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    /// With no store bound, `artifact://` keeps the classic contract: an
+    /// ordinary (failing) file read — but only for that scheme.
+    #[tokio::test]
+    async fn unbound_artifact_scheme_keeps_the_classic_failing_read() {
+        let tool = ReadTool::for_cwd(tmp_dir("rs01-unbound-none"));
+        let err = tool
+            .execute("1", json!({ "path": "artifact://a1" }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("read artifact://a1:"),
+            "classic contract is a failing disk read naming the path, got: {err}"
+        );
+        assert!(!err.contains("artifact not found"));
     }
 }
