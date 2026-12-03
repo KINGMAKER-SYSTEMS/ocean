@@ -3433,3 +3433,13 @@ area: [backend]: Room execution intake
 
 Restricted pending-trigger inventory and atomic claims to eligible Local ordering rooms without federation quarantine or pending roster/close changes. A bounded test-only recovery pass claims only never-claimed entries; claimed and held work remains excluded. Store tests passed 5/5 and daemon recovery test 1/1. The consumer remains unstarted pending safe execution. Updated daemon/store devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:00] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Direct room inspection and cancellation
+area: [backend]: Room client transport
+
+Extended the direct mTLS client with room-open and exact-body explicit cancellation. Full ocean-cli suite passed 17/17, including real TLS route and cancellation-field checks. No automatic replay, installed binary or proxy was added. Updated the CLI devlog; no child index changed.
+_________________________________________________________________________________

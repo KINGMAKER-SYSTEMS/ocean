@@ -12,7 +12,7 @@ Command-line clients for the Ocean daemon and directly authenticated Room access
 ## Local Contracts
 
 - Direct Room requests use a literal Tailscale IP and port, the operator-supplied CA and exact ordering certificate DER SHA-256 pin, and this node's own client certificate and owner-only private key. Verify the CA, server name, and pin before sending any HTTP bytes; disable TLS resumption and never follow redirects or use a proxy.
-- Transcript, SSE, receipt, message and work calls go directly to ordering. Message/work bodies come from stdin and require explicit caller identity and event IDs. Do not automatically replay uncertain submissions. Remote server policy and job execution are separate from client transport.
+- Room open, transcript, SSE, receipt, message, explicit message cancellation and work calls go directly to ordering. Message/work bodies and the exact original cancellation body come from stdin and require explicit caller identity and event IDs. Do not automatically replay uncertain submissions. Remote server policy and job execution are separate from client transport.
 - This client does not solve ordering-host local access or Surface's scoped loopback 503. A loopback proxy is not a substitute for connection-bound peer identity.
 
 ## Work Guidance

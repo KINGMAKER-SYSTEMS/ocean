@@ -53,6 +53,10 @@ pub(crate) struct DirectRoom {
 
 #[derive(Debug, Subcommand)]
 enum Operation {
+    /// Open the ordering room projection.
+    Open {
+        room: String,
+    },
     Transcript {
         room: String,
         #[arg(long)]
@@ -69,6 +73,15 @@ enum Operation {
     },
     /// Read the message body from stdin; an exact event ID is required.
     Submit {
+        room: String,
+        event_id: String,
+        #[arg(long)]
+        member: String,
+        #[arg(long)]
+        user_id: u64,
+    },
+    /// Explicitly cancel an uncertain message using its exact original body.
+    Cancel {
         room: String,
         event_id: String,
         #[arg(long)]
@@ -186,11 +199,9 @@ fn valid_event_id(event: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn stdin_body() -> anyhow::Result<String> {
+fn stdin_body(input: &mut impl Read) -> anyhow::Result<String> {
     let mut body = Vec::new();
-    std::io::stdin()
-        .take(MAX_BODY as u64 + 1)
-        .read_to_end(&mut body)?;
+    input.take(MAX_BODY as u64 + 1).read_to_end(&mut body)?;
     ensure!(
         !body.is_empty() && body.len() <= MAX_BODY,
         "invalid or oversized stdin body"
@@ -199,12 +210,13 @@ fn stdin_body() -> anyhow::Result<String> {
 }
 
 pub(crate) async fn run(args: DirectRoom) -> anyhow::Result<()> {
-    execute(args, false, &mut std::io::stdout()).await
+    execute(args, false, &mut std::io::stdin(), &mut std::io::stdout()).await
 }
 
 async fn execute(
     args: DirectRoom,
     allow_test_loopback: bool,
+    input: &mut impl Read,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -219,6 +231,7 @@ async fn execute(
     let config = tls_config(&args.ca, &args.cert, &args.key)?;
     let mut url = reqwest::Url::parse(&format!("http://{}/", args.address))?;
     let (method, body, stream, after_seq, room, suffix) = match args.operation {
+        Operation::Open { room } => (Method::GET, Vec::new(), false, None, room, Vec::new()),
         Operation::Transcript { room, after_seq } => (
             Method::GET,
             Vec::new(),
@@ -257,7 +270,7 @@ async fn execute(
                 "invalid submission identity"
             );
             let body = serde_json::to_vec(
-                &serde_json::json!({"event_id":event_id,"body":stdin_body()?,"expected_member":member,"expected_user_id":user_id}),
+                &serde_json::json!({"event_id":event_id,"body":stdin_body(input)?,"expected_member":member,"expected_user_id":user_id}),
             )?;
             (
                 Method::POST,
@@ -266,6 +279,28 @@ async fn execute(
                 None,
                 room,
                 vec!["replication".into(), "submit".into()],
+            )
+        }
+        Operation::Cancel {
+            room,
+            event_id,
+            member,
+            user_id,
+        } => {
+            ensure!(
+                valid_event_id(&event_id) && !member.trim().is_empty() && user_id != 0,
+                "invalid cancellation identity"
+            );
+            let body = serde_json::to_vec(
+                &serde_json::json!({"event_id":event_id,"body":stdin_body(input)?,"expected_member":member,"expected_user_id":user_id}),
+            )?;
+            (
+                Method::POST,
+                body,
+                false,
+                None,
+                room,
+                vec!["replication".into(), "cancel".into()],
             )
         }
         Operation::Work {
@@ -285,7 +320,7 @@ async fn execute(
                 "invalid work identity"
             );
             let body = serde_json::to_vec(
-                &serde_json::json!({"event_id":event_id,"job_id":job_id,"body":stdin_body()?,"repo":repo,"harness":harness,"expected_member":member,"expected_user_id":user_id}),
+                &serde_json::json!({"event_id":event_id,"job_id":job_id,"body":stdin_body(input)?,"repo":repo,"harness":harness,"expected_member":member,"expected_user_id":user_id}),
             )?;
             (Method::POST, body, false, None, room, vec!["work".into()])
         }
@@ -570,23 +605,57 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = acceptor.accept(socket).await.unwrap();
-            let client = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .unwrap()
-                .first()
-                .unwrap();
-            assert_eq!(Sha256::digest(client.as_ref()).as_slice(), &alice_pin);
             let mut request = [0u8; 4096];
-            let count = stream.read(&mut request).await.unwrap();
-            assert!(std::str::from_utf8(&request[..count])
-                .unwrap()
-                .starts_with("GET /v1/rooms/persistent/shared/transcript"));
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
-            stream.shutdown().await.unwrap();
+            for expected in [
+                "GET /v1/rooms/persistent/shared/transcript",
+                "GET /v1/rooms/persistent/shared ",
+                "POST /v1/rooms/persistent/shared/replication/cancel",
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(socket).await.unwrap();
+                let client = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .unwrap()
+                    .first()
+                    .unwrap();
+                assert_eq!(Sha256::digest(client.as_ref()).as_slice(), &alice_pin);
+                let mut bytes = Vec::new();
+                loop {
+                    let count = stream.read(&mut request).await.unwrap();
+                    assert!(count > 0);
+                    bytes.extend_from_slice(&request[..count]);
+                    if let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                    {
+                        let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .and_then(|value| value.parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= header_end + 4 + length {
+                            assert!(headers.starts_with(expected));
+                            if expected.starts_with("POST") {
+                                let value: serde_json::Value = serde_json::from_slice(
+                                    &bytes[header_end + 4..header_end + 4 + length],
+                                )
+                                .unwrap();
+                                assert_eq!(value["event_id"], "42".repeat(32));
+                                assert_eq!(value["body"], "original exact body");
+                                assert_eq!(value["expected_member"], "alice");
+                                assert_eq!(value["expected_user_id"], 7);
+                            }
+                            break;
+                        }
+                    }
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = acceptor.accept(socket).await.unwrap();
             let count = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut request))
@@ -597,24 +666,73 @@ mod tests {
                 "HTTP bytes sent before pin validation"
             );
         });
-        let args = |pin: String| DirectRoom {
+        let args = |pin: String, operation| DirectRoom {
             address,
             server_name: "ocean-room.test".into(),
             ca: dir.path().join("ca.pem"),
             cert: dir.path().join("alice.pem"),
             key: dir.path().join("alice.key"),
             server_pin: pin,
-            operation: Operation::Transcript {
-                room: "shared".into(),
-                after_seq: None,
-            },
+            operation,
         };
         let mut output = Vec::new();
-        execute(args(server_pin), true, &mut output).await.unwrap();
+        execute(
+            args(
+                server_pin.clone(),
+                Operation::Transcript {
+                    room: "shared".into(),
+                    after_seq: None,
+                },
+            ),
+            true,
+            &mut std::io::empty(),
+            &mut output,
+        )
+        .await
+        .unwrap();
         assert_eq!(output, br#"{"ok":true}"#);
-        assert!(execute(args("00".repeat(32)), true, &mut Vec::new())
-            .await
-            .is_err());
+        execute(
+            args(
+                server_pin.clone(),
+                Operation::Open {
+                    room: "shared".into(),
+                },
+            ),
+            true,
+            &mut std::io::empty(),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        execute(
+            args(
+                server_pin,
+                Operation::Cancel {
+                    room: "shared".into(),
+                    event_id: "42".repeat(32),
+                    member: "alice".into(),
+                    user_id: 7,
+                },
+            ),
+            true,
+            &mut std::io::Cursor::new(b"original exact body"),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(execute(
+            args(
+                "00".repeat(32),
+                Operation::Open {
+                    room: "shared".into()
+                }
+            ),
+            true,
+            &mut std::io::empty(),
+            &mut Vec::new()
+        )
+        .await
+        .is_err());
         tokio::time::timeout(Duration::from_secs(3), server_task)
             .await
             .unwrap()
