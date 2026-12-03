@@ -2798,6 +2798,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs2",
+ "libc",
  "ocean-observatory",
  "serde",
  "serde_json",
