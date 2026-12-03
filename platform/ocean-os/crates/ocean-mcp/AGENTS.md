@@ -34,6 +34,9 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   reply cap, bounding unfinished events and per-response queued data. Deliver
   complete SSE events immediately, without waiting for EOF; later stream errors
   cannot retract events already delivered.
+  Reject invalid UTF-8 JSON/error bodies; retain the HTTP status in error-body
+  size, decoding and read failures, including those returned by the initialized
+  notification acknowledgement.
 - HTTP sends submit tracked background POSTs so a silent server or open SSE
   stream cannot block the client I/O loop. Bound connection establishment to
   10 seconds and each POST to the client's request timeout (30 seconds by
@@ -52,6 +55,13 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
   requires bounded submitter-owned permission decisions, cancellation and outcome
   handling; never use the daemon's legacy unbound permission exception.
 - Never auto-join, post, retry or change credentials after an error.
+- An error returned by client transport send/recv is terminal, including a
+  returned send error that also completes a notification acknowledgement. Stop
+  outbound admission, fail all pending requests with a bounded diagnostic from
+  the original error chain, and discard queued messages without replay. JSON-RPC
+  response errors and background HTTP POST failures stay with their original
+  caller. Complete waiters before best-effort transport cleanup, which is
+  bounded to one second.
 
 ## Work Guidance
 

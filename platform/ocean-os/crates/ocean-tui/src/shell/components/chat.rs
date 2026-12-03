@@ -4362,10 +4362,10 @@ impl Component for ChatComponent {
             }
         }
 
-        // Transcript lines (bottom-anchored via scroll offset). Split the
-        // borrow: the markdown cache (`md`) is a distinct field from `turns`, so
-        // the loop can read turns while `md.render` mutates its cache.
+        // Number only Markdown entries so tool and queue changes do not shift
+        // their cache slots. The cached lines are independent of viewport size.
         let md = &mut self.md;
+        let mut markdown_slot = 0;
         let tools_expanded = self.tools_expanded;
         let busy = self.busy;
         let n_turns = self.turns.len();
@@ -4498,9 +4498,8 @@ impl Component for ChatComponent {
                     ]));
                 }
                 Turn::Assistant(s) | Turn::Notice(s) => {
-                    // Streaming markdown with prefix-freeze: frozen head blocks
-                    // are served from cache, only the growing tail re-renders.
-                    let rendered = md.render(s);
+                    let rendered = md.render_at(markdown_slot, s);
+                    markdown_slot += 1;
                     let mut block_lines = rendered.lines;
                     let mut block_links = rendered.links;
                     let mut block_images = kitty::reserve_markdown_images(
@@ -4910,6 +4909,7 @@ impl Component for ChatComponent {
                 lines.push(Line::from(""));
             }
         }
+        md.retain_documents(markdown_slot);
         // Bottom-anchor on the WRAPPED row count, not the raw line count — long
         // streamed lines reflow into multiple rows, and Paragraph's scroll
         // offset is in wrapped rows. Counting unwrapped lines made the live
@@ -8550,6 +8550,65 @@ mod tests {
         assert_eq!(
             chat.transcript_top, top_before_resize,
             "viewport-height changes are absorbed below the anchored top row"
+        );
+    }
+
+    #[test]
+    fn streaming_markdown_reuses_history_through_scrollback_and_resize() {
+        let mut chat = ChatComponent::default();
+        chat.load_history(
+            (0..16)
+                .map(|i| crate::shell::sessions::HistoryMsg {
+                    role: "assistant".into(),
+                    text: format!("Historical reply {i}\n\n```rust\nlet previous = {i};\n```"),
+                })
+                .collect(),
+        );
+        chat.busy = true;
+        chat.turns.push(Turn::User("next".into()));
+        chat.update(&text_delta("Settled paragraph\n\nLive"));
+        render_chat_to_string(&mut chat, 50, 12);
+        let warm = chat.md.stats();
+
+        chat.scroll_back = 12;
+        let frame = render_chat_to_string(&mut chat, 50, 12);
+        let anchored = frame.lines().nth(usize::from(chat.transcript_rect.y));
+        let top = chat.transcript_top;
+        assert_eq!(
+            chat.md.stats(),
+            warm,
+            "scrollback only changes the viewport"
+        );
+
+        for _ in 0..8 {
+            chat.update(&text_delta(" 雪"));
+            let frame = render_chat_to_string(&mut chat, 50, 12);
+            assert_eq!(chat.transcript_top, top);
+            assert_eq!(
+                frame.lines().nth(usize::from(chat.transcript_rect.y)),
+                anchored
+            );
+        }
+        let streamed = chat.md.stats();
+        assert_eq!(streamed.scanned_bytes - warm.scanned_bytes, 176);
+        assert_eq!(streamed.rendered_blocks - warm.rendered_blocks, 8);
+
+        chat.scroll_back = 0;
+        let last_live = render_chat_to_string(&mut chat, 32, 14);
+        assert!(last_live.contains("Live 雪"));
+        chat.update(&turn_finished(AgentTurnStatus::Completed, None));
+        let finished = render_chat_to_string(&mut chat, 32, 14);
+        for y in chat.transcript_rect.y..chat.transcript_rect.bottom() {
+            assert_eq!(
+                last_live.lines().nth(usize::from(y)),
+                finished.lines().nth(usize::from(y))
+            );
+        }
+        render_chat_to_string(&mut chat, 68, 10);
+        assert_eq!(
+            chat.md.stats(),
+            streamed,
+            "finalization and resize reuse even EOF blocks"
         );
     }
 

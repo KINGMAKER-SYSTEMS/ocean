@@ -305,8 +305,22 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   prompt, response, tool output, credentials, or authorization material.
 - Build provenance must follow normal branch commits and linked worktrees: `build.rs` watches Git `HEAD`, its resolved symbolic branch ref, and `packed-refs`; `/health` and `/ready` must report the exact main-built revision after deployment.
 - `AgentEvent::TurnCheckpoint` is an internal persistence signal consumed by `ocean-agent`; daemon bridges must filter it rather than exposing transcript deltas on SSE.
-- Mid-turn steering: `agent_turn` opens the turn's steering registration before spawning and drops it right after `prompt_with_lease` returns (before `TurnFinished`), so every accepted steer is either delivered (bridged as `steering_delivered`, which the bridge drains before `TurnFinished`) or refused. `POST /v1/agent/sessions/{id}/steer {text}` answers `202 {steer_id}`, `409 no_active_turn` (nothing steerable running, including room and other non-operator operations), `429 steering_full`, `400` blank, `413` over 32 KiB. It passes the same cross-site write guard as turns; the Observatory and the legacy mirror never carry steering text.
-- Steer outcome ledger (#148): `AppState::steering_outcomes` records every accepted steer bound to the session's live request id; the turn bridge records each delivery before relaying it, and the turn task settles still-pending entries as dropped after the bridge drains but BEFORE the terminal registry transition, so a snapshot can never see the turn terminal with its steer outcomes undecided. `GET /v1/sessions/{id}` exposes the terminal records (`steering`, oldest first, bounded per session — pending entries are never exposed) plus `finished_requests` (terminal request ids, most-recent first, bounded) so a reconnecting client reconciles pending rows and a stale Stop target by steer_id/turn identity. The ledger is in-memory: a restart loses it and clients must treat a missing record as explicitly unresolved, never guess by text or resend blindly.
+- `POST /v1/agent/sessions/{id}/steer` accepts `text` and an optional UUID
+  `expected_turn_id` from the turn ACK or events (MP07). `agent_turn` registers
+  that ID with its inbox before spawn and closes the inbox before `TurnFinished`.
+  Calls with only `text` target the current inbox. The route returns `202
+  {steer_id}` on enqueue, `409 no_active_turn` for missing, mismatched, or
+  closed targets, `429 steering_full` at the queue limit, `400` for blank text,
+  and `413` over 32 KiB. The existing cross-site write guard applies. The
+  Observatory and legacy mirror carry no steering text.
+- Steer outcome ledger (#148): `AppState::steering_outcomes` holds its lock
+  through enqueue and records the exact accepting inbox's turn ID. The bridge
+  records deliveries before relaying `steering_delivered`. After the inbox closes
+  and the bridge drains, the turn task settles pending entries as dropped before
+  the terminal request transition. `GET /v1/sessions/{id}` exposes bounded
+  terminal `steering` records (oldest first) and `finished_requests` (newest
+  first) for reconciliation by steer ID and turn ID. A restart loses this
+  in-memory ledger. Clients treat a missing record as unresolved.
   (PR #129 reconciliation: the desktop candidate's #148 daemon variant — client-minted
   steer ids with `steer_for_turn` admission, per-turn receipt snapshots on the session
   detail, and the typed 503 `session_snapshot_changed` churn guard — was an
@@ -706,6 +720,9 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   use the full durable sequence. Deploy with Surface's matching attention filter.
 
 ## Verification
+
+- `cargo test --locked -p ocean-daemon --bin ocean-daemon steer -- --test-threads=1`
+  covers fenced admission, replacement, queue limits and outcome reconciliation.
 
 - `cargo test --locked -p ocean-daemon legacy_prompt_terminal -- --test-threads=1`
   — legacy guard panic, dropped-handler, pre-poll abort, cancellation, disarm,

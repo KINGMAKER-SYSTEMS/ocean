@@ -77,7 +77,7 @@ async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
         check_response_size(bytes.len() as u64 + chunk.len() as u64)?;
         bytes.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes).context("MCP HTTP response body was not valid UTF-8")
 }
 
 /// A bidirectional line-delimited JSON channel to an MCP server.
@@ -405,10 +405,18 @@ impl HttpPoster {
             bail!("MCP HTTP session was terminated by the server (404); request failed");
         }
         if let Some(length) = resp.content_length() {
-            check_response_size(length)?;
+            check_response_size(length).map_err(|error| {
+                if status.is_success() {
+                    error
+                } else {
+                    error.context(format!("MCP HTTP request failed with status {status}"))
+                }
+            })?;
         }
         if !status.is_success() {
-            let body = read_http_body(resp).await?;
+            let body = read_http_body(resp)
+                .await
+                .with_context(|| format!("MCP HTTP request failed with status {status}"))?;
             bail!("MCP HTTP request failed with status {status}: {body}");
         }
 
@@ -552,7 +560,11 @@ mod tests {
                 "notifications/initialized" => {
                     state.entered.notify_one();
                     state.release.notified().await;
-                    state.status.into_response()
+                    if state.status == axum::http::StatusCode::BAD_GATEWAY {
+                        (state.status, vec![0xff_u8]).into_response()
+                    } else {
+                        state.status.into_response()
+                    }
                 }
                 "tools/list" => {
                     state.listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -638,10 +650,9 @@ mod tests {
         server.abort();
         let _ = server.await;
         let error = result.expect_err("rejected initialized POST must fail initialize");
-        assert!(
-            format!("{error:#}").contains("502 Bad Gateway"),
-            "{error:#}"
-        );
+        let chain = format!("{error:#}");
+        assert!(chain.contains("502 Bad Gateway"), "{chain}");
+        assert!(chain.contains("not valid UTF-8"), "{chain}");
     }
 
     #[tokio::test]
@@ -826,6 +837,182 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("fixture send failure"));
+    }
+
+    enum ReplyFraming {
+        Length(u64),
+        Chunked,
+        UntilEof,
+    }
+
+    /// Serve one bounded synthetic reply. A held-open reply proves rejection
+    /// without EOF; the caller always aborts and joins this fixture afterward.
+    async fn send_fixture_reply(
+        status: &str,
+        content_type: &str,
+        framing: ReplyFraming,
+        body: Vec<u8>,
+        hold_open: bool,
+    ) -> (Result<()>, HttpTransport) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let framing_header = match framing {
+            ReplyFraming::Length(len) => format!("Content-Length: {len}\r\n"),
+            ReplyFraming::Chunked => "Transfer-Encoding: chunked\r\n".to_string(),
+            ReplyFraming::UntilEof => String::new(),
+        };
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{framing_header}Connection: close\r\n\r\n"
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            if socket.read(&mut request).await.is_err()
+                || socket.write_all(headers.as_bytes()).await.is_err()
+            {
+                return;
+            }
+            for chunk in body.chunks(16 * 1024) {
+                if matches!(framing, ReplyFraming::Chunked)
+                    && socket
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if socket.write_all(chunk).await.is_err() {
+                    return;
+                }
+                if matches!(framing, ReplyFraming::Chunked)
+                    && socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            if hold_open {
+                std::future::pending::<()>().await;
+            } else if matches!(framing, ReplyFraming::Chunked) {
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            }
+        });
+        let mut transport = HttpTransport::connect(&format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        transport.poster.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            transport
+                .poster
+                .post_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        (result.expect("bounded HTTP fixture must finish"), transport)
+    }
+
+    #[tokio::test]
+    async fn http_transport_rejects_chunked_reply_without_content_length() {
+        let (result, mut transport) = send_fixture_reply(
+            "200 OK",
+            "application/json",
+            ReplyFraming::Chunked,
+            vec![b'x'; MAX_MESSAGE_BYTES as usize + 1],
+            true,
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+        assert!(
+            transport.inbound_rx.try_recv().is_err(),
+            "no partial reply queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_rejects_close_delimited_reply_without_content_length() {
+        let (result, _) = send_fixture_reply(
+            "200 OK",
+            "application/json",
+            ReplyFraming::UntilEof,
+            vec![b'x'; MAX_MESSAGE_BYTES as usize + 1],
+            true,
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn http_transport_accepts_exact_limit_chunked_json_reply() {
+        let mut body = vec![b'x'; MAX_MESSAGE_BYTES as usize];
+        body[0] = b'"';
+        *body.last_mut().unwrap() = b'"';
+        let (result, mut transport) = send_fixture_reply(
+            "200 OK",
+            "application/json",
+            ReplyFraming::Chunked,
+            body.clone(),
+            false,
+        )
+        .await;
+        result.unwrap();
+        let received = transport
+            .inbound_rx
+            .try_recv()
+            .expect("complete reply queued");
+        assert_eq!(received.as_bytes(), body);
+        assert!(transport.inbound_rx.try_recv().is_err(), "one reply only");
+    }
+
+    #[tokio::test]
+    async fn http_transport_rejects_sse_overflow_before_event_terminator() {
+        // Complete data lines without a blank line never dispatch an event.
+        // Exercise the cumulative pre-parser cap independently of the parser's
+        // handling of a single very long, unterminated line.
+        let line = format!("data: {}\n", "x".repeat(1017));
+        let mut body = line
+            .repeat(MAX_MESSAGE_BYTES as usize / line.len() + 1)
+            .into_bytes();
+        body.truncate(MAX_MESSAGE_BYTES as usize + 1);
+        let (result, mut transport) = send_fixture_reply(
+            "200 OK",
+            "text/event-stream",
+            ReplyFraming::Chunked,
+            body,
+            true,
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+        assert!(
+            transport.inbound_rx.try_recv().is_err(),
+            "no partial event queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_error_body_failures_preserve_http_status() {
+        for (framing, body, expected) in [
+            (
+                ReplyFraming::Length(MAX_MESSAGE_BYTES + 1),
+                vec![],
+                "exceeds",
+            ),
+            (ReplyFraming::Length(1), vec![0xff], "not valid UTF-8"),
+            (
+                ReplyFraming::Length(2),
+                vec![b'x'],
+                "reading MCP HTTP response body",
+            ),
+        ] {
+            let (result, _) =
+                send_fixture_reply("502 Bad Gateway", "text/plain", framing, body, false).await;
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("502 Bad Gateway"), "{err:#}");
+            assert!(format!("{err:#}").contains(expected), "{err:#}");
+        }
     }
 
     /// Exercise the actual client I/O task: a silent POST must neither prevent
@@ -1088,7 +1275,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_rejects_oversized_content_length_without_reading_body() {
-        for status in ["200 OK", "500 Internal Server Error"] {
+        for status in ["200 OK", "202 Accepted", "500 Internal Server Error"] {
             for content_type in ["application/json", "text/event-stream"] {
                 let mut transport = response_transport(
                     format!(
@@ -1098,7 +1285,7 @@ mod tests {
                     Vec::new(),
                 ).await;
                 let err = transport.poster.post_line("{}").await.unwrap_err();
-                assert!(err.to_string().contains("exceeds"), "{err:#}");
+                assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
                 assert!(transport.inbound_rx.try_recv().is_err());
             }
         }
@@ -1113,7 +1300,7 @@ mod tests {
                     vec![b'x'; MAX_MESSAGE_BYTES as usize + 1],
                 ).await;
                 let err = transport.poster.post_line("{}").await.unwrap_err();
-                assert!(err.to_string().contains("exceeds"), "{err:#}");
+                assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
                 assert!(transport.inbound_rx.try_recv().is_err());
             }
         }
