@@ -1,9 +1,84 @@
 use std::any::Any;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ocean_protocol::{Content, Message, Model, Provider, StreamOptions, ThinkingLevel, Tool};
 use serde_json::Value;
+
+/// Process-wide monotonic id for committed file mutations. Every
+/// [`ToolSideEffect::FileMutation`] carries the value it minted, so a consumer
+/// can tell whether a result it computed for a path still describes the newest
+/// write to that path.
+static NEXT_MUTATION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Mint the next mutation id. Public so a test can build a fence explicitly.
+pub fn next_mutation_id() -> u64 {
+    NEXT_MUTATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The committed-write side effect of a built-in code tool (IDE01).
+///
+/// Tools call this only after `fs::write` succeeded; the returned effect goes
+/// into [`AgentToolResult::side_effects`] and the agent loop hands it to the
+/// turn's [`MutationSink`], if one was attached.
+pub fn file_mutated(path: &Path) -> ToolSideEffect {
+    ToolSideEffect::FileMutation {
+        path: path.to_path_buf(),
+        mutation_id: next_mutation_id(),
+    }
+}
+
+/// A per-turn consumer of committed code-tool mutations.
+///
+/// The agent loop calls `record` for every [`ToolSideEffect::FileMutation`] a
+/// tool produced, in tool completion order, and `drain` once after the batch's
+/// results are in the transcript — the "next yield" point where deferred work
+/// may run. Nothing in the runtime inspects the paths; the consumer (deferred
+/// LSP diagnostics) owns that. Implementations must not block: `drain` runs on
+/// the loop's critical path.
+pub trait MutationSink: Send + Sync {
+    /// One committed write. Called once per successful `write`/`edit`/
+    /// `hashline_edit` target.
+    fn record(&self, mutation: &ToolSideEffect);
+    /// The batch is complete; return any deferred note for the model. The text
+    /// becomes a user-role message placed after the batch's tool results, so it
+    /// is delivered to the provider on the next round. `None` adds nothing.
+    fn drain(&self) -> Option<String>;
+}
+
+/// An [`Arc<dyn MutationSink>`] shared between a turn's config and its tools.
+pub type SharedMutationSink = Arc<dyn MutationSink>;
+
+/// Attach the file text to a committed mutation's result when a sink is bound.
+/// Tools use this right after a successful write instead of building the side
+/// effect by hand, so the path and id always come from one place.
+pub fn mutation_effect(sink: Option<&SharedMutationSink>, path: &Path) -> Option<ToolSideEffect> {
+    sink.map(|_| file_mutated(path))
+}
+
+/// Pass each committed mutation in `effects` to `sink`. No-op without a sink.
+pub fn forward_mutations(sink: Option<&SharedMutationSink>, effects: &[ToolSideEffect]) {
+    let Some(sink) = sink else {
+        return;
+    };
+    for effect in effects {
+        if matches!(effect, ToolSideEffect::FileMutation { .. }) {
+            sink.record(effect);
+        }
+    }
+}
+
+/// A no-op sink for runs that have no deferred diagnostics consumer.
+pub struct NoopMutationSink;
+
+impl MutationSink for NoopMutationSink {
+    fn record(&self, _mutation: &ToolSideEffect) {}
+    fn drain(&self) -> Option<String> {
+        None
+    }
+}
 
 /// Side-effect events a tool may emit during execution. The agent loop forwards
 /// these onto the event bus after the tool returns. This avoids threading a
@@ -37,6 +112,17 @@ pub enum ToolSideEffect {
     SurfacePatch {
         canvas_id: String,
         patches: Vec<ocean_agent_sdk::surface::SurfacePatch>,
+    },
+    /// A built-in code tool committed a file write (IDE01). Emitted only after
+    /// the bytes reached the filesystem — a failed, refused or permission-denied
+    /// edit never produces one. The loop hands each to the run's
+    /// [`MutationSink`](crate::types::MutationSink) when the turn attached one;
+    /// it is never placed on the live event bus. `mutation_id` is unique for
+    /// the process, so a consumer can fence stale work by comparing it with
+    /// the latest id it has seen for the path.
+    FileMutation {
+        path: PathBuf,
+        mutation_id: u64,
     },
     /// A validated `slack_canvas` operation the agent emitted (OCEAN-214 ph2).
     /// The agent loop forwards this onto the event bus; the Slack canvas bridge
@@ -422,6 +508,13 @@ pub struct AgentConfig {
     /// round instead of ending while anything is waiting. `None` (the default,
     /// and every non-interactive run) means the run cannot be steered.
     pub steering: Option<Arc<SteeringInbox>>,
+    /// Per-turn consumer of committed code-tool writes (IDE01). When attached,
+    /// every [`ToolSideEffect::FileMutation`] a tool produced is handed to it
+    /// and, once the batch's results are in the transcript, its deferred note
+    /// (if any) is appended as a user message after them, so the model reads it
+    /// on the next round. `None` (the default) changes nothing: the tools emit
+    /// no mutation effect and the loop adds no message.
+    pub mutation_sink: Option<SharedMutationSink>,
 }
 
 impl AgentConfig {
@@ -445,6 +538,7 @@ impl AgentConfig {
             session_id: None,
             provider: None,
             steering: None,
+            mutation_sink: None,
         }
     }
 
@@ -452,6 +546,13 @@ impl AgentConfig {
     /// [`AgentConfig::steering`]).
     pub fn with_steering(mut self, inbox: Arc<SteeringInbox>) -> Self {
         self.steering = Some(inbox);
+        self
+    }
+
+    /// Attach the deferred consumer of committed code-tool writes (IDE01). See
+    /// [`AgentConfig::mutation_sink`].
+    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
+        self.mutation_sink = Some(sink);
         self
     }
 
