@@ -12,6 +12,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Local Contracts
 
+- Native CLI activity events forward to tool lifecycle events without dispatching native calls again. Launch marks the attempt observable (no failover/retry after possible native effects); cancellation/error/timeout closes outstanding native activities. Native execution authority remains Agent-owned explicit skip-all delegation, not a per-tool permission bridge.
+
 - Report max-round synthesis as max_turns while retaining a successful reply. Preserve the recent user instruction in tight GLM tool loops when it fits the trimming margin.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - A turn that is waiting must say why. Both retry layers — the provider layer's
@@ -23,6 +25,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
   encoder has a distinct off shape. Never fold Off into "unset".
+- Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Fresh stores (including daemon restarts) must reject stale and legacy IDs rather than resolve them to new output; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative

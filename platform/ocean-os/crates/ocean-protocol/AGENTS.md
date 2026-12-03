@@ -12,6 +12,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 ## Local Contracts
 
+- `providers/native_cli.rs` implements Unix-only Grok Build/Cursor headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02). The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor fixtures are still built from its documented stream-json, and its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary differs from the streamed chunks, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+
 - Positive OCEAN_PROVIDER_CONNECT_SECS and OCEAN_PROVIDER_STALL_SECS override the streaming transport deadlines. Keep the historical defaults when unset or invalid.
 - GLM Chat Completions replay uses nonempty string content for text messages,
   omits private reasoning and visible assistant text alongside tool calls, and
