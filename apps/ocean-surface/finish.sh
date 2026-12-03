@@ -45,7 +45,11 @@ if [[ "$AUTH" == "off" ]] && [[ "$BIND_HOST" != "127.0.0.1" && "$BIND_HOST" != "
   echo "    Use OCEAN_SURFACE_BIND=127.0.0.1:18790, or enable operator login."
   exit 1
 fi
-if [[ "$AUTH" != "off" ]] && { [[ -z "${OCEAN_SURFACE_USER// /}" ]] || [[ -z "${OCEAN_SURFACE_PASS// /}" ]]; }; then
+USER_COMPACT="${OCEAN_SURFACE_USER:-}"
+USER_COMPACT="${USER_COMPACT//[[:space:]]/}"
+PASS_COMPACT="${OCEAN_SURFACE_PASS:-}"
+PASS_COMPACT="${PASS_COMPACT//[[:space:]]/}"
+if [[ "$AUTH" != "off" ]] && { [[ -z "$USER_COMPACT" ]] || [[ -z "$PASS_COMPACT" ]]; }; then
   echo
   bold "⚠ operator login is on, but OCEAN_SURFACE_USER / OCEAN_SURFACE_PASS are not both set."
   echo "    Export both (run-surface.sh exits FATAL without them), or for trusted localhost:"

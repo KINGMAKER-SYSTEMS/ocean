@@ -83,7 +83,12 @@ that component-relative path for daemon startup.
 ```
 
 `run-surface.sh` requires `OCEAN_SURFACE_USER` and `OCEAN_SURFACE_PASS` for its
-default LAN/tailnet bind. For trusted localhost diagnostics only, bind
+default LAN/tailnet bind. `finish.sh` validates the same defaulted,
+whitespace-stripped credential copies before building; unset, empty, partial or
+whitespace-only credentials fail with the existing preflight message. Original
+credential values remain unchanged for launch. Its executable fixtures preserve
+`HOME` and use disposable command/launcher shims; verify with
+`node scripts/surface-scripts.test.mjs`. For trusted localhost diagnostics only, bind
 `127.0.0.1` and set `OCEAN_SURFACE_AUTH=off`. Direct `cargo tauri dev` does not
 rebuild `dist/`; use `run-tauri.sh` whenever freshness matters.
 
@@ -1447,6 +1452,18 @@ commit an organization-owned browser key or restore a compiled-in default.
   unauthenticated refusal before forwarding. Root owns locked full proxy tests,
   check, Clippy and independent exact-head review; no live service or owner auth
   is a fixture input.
+
+### Browser pane keyboard input
+
+- The overlay inserts resolved Unicode scalars, including reported AltGraph and
+  macOS Option text. Consume the browser's AltGraph state; never infer it from
+  Ctrl+Alt flags alone. On macOS, Control always retains host behavior even when
+  Option also reports AltGraph. Browsers that identify Ctrl+Alt as AltGraph
+  share that browser-defined text behavior; physical-layout acceptance is separate.
+  Cmd/Ctrl shortcuts and modified named keys retain host behavior. Escape releases
+  overlay focus. Dead keys are not resolved text and remain unforwarded.
+- Verify with `cargo test -p ocean-surface-ui workspace_browser` and the real
+  WASM build. Synthetic key routing does not establish physical-layout acceptance.
 
 ### Browser pane forwarding (ocean-private #100)
 

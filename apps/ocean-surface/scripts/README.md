@@ -47,6 +47,10 @@ and [`run-tauri.sh`](../run-tauri.sh).
 - [`surface-scripts.test.mjs`](surface-scripts.test.mjs) —
   `node scripts/surface-scripts.test.mjs` checks smoke/gauntlet contracts and
   rustup-proxy PATH precedence in build/deploy scripts and the launchd template.
+  It also executes `finish.sh` with isolated command/launcher shims to check
+  credential preflight and loopback auth-off behavior without network or builds.
+  `OCEAN_TEST_BASH=/absolute/path/to/bash` selects another installed Bash for
+  those executable fixtures; the default is `/bin/bash`.
 - [`surface-auto-deploy.test.mjs`](surface-auto-deploy.test.mjs) —
   `node scripts/surface-auto-deploy.test.mjs` tests deployment and installer
   contracts with temporary Git fixtures and fixture build tools.
