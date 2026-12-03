@@ -31,7 +31,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use ocean_core::RoomParticipantKind;
+use ocean_core::{RoomKey, RoomParticipantKind};
 use ocean_runtime::{AgentTool, AgentToolResult, SharedTool};
 use serde_json::{json, Value};
 
@@ -89,9 +89,75 @@ pub(crate) const COMFYUI_QUEUE_COMMAND: &str = "curl -fsS --max-time 5 http://12
 /// must clear it.
 pub(crate) const HQ_PAUSE_PREFIX: &str = "hq: ";
 
-/// `(room, agent, capability, utc_day) -> actions taken`. Process-local: a
-/// daemon restart resets the cap, which only ever loosens it for the rest of
-/// that UTC day. The durable record is the device action log.
+/// How the rail's stop is read: one shell function every remote read and the
+/// flip program start with, over `$P` (the production path, overridable only
+/// for a fixture tree). Its words are `absent`, `empty`, `present:<first line>`
+/// and `present:(unreadable)`. A present but unreadable, dangling or empty
+/// stop reads as a stop someone else must name and clear (fail-safe), exactly
+/// as the rail's own `check_pause` treats it. Because the probe and the flip
+/// are built from this one text, what HQ read is exactly what the flip
+/// compares.
+macro_rules! rail_state_head {
+    () => {
+        r#"state() {
+  if content=$(cat "$P" 2>/dev/null); then
+    if [ -z "$(printf '%s' "$content" | tr -d '\n\r\t ')" ]; then echo empty; return; fi
+    printf 'present:%s\n' "$(printf '%s\n' "$content" | head -1)"
+    return
+  fi
+  if [ -e "$P" ] || [ -L "$P" ]; then echo "present:(unreadable)"; return; fi
+  echo absent
+}
+P=${RAIL_PAUSE_FILE:-/Users/Shared/adb-rail-supervisor/PAUSE}
+"#
+    };
+}
+
+/// The one fixed read of the rail's stop, as the remote command of one `ssh`.
+/// It prints the state word and nothing else.
+pub(crate) const RAIL_STATE_PROBE: &str = concat!(rail_state_head!(), "state");
+
+/// The one remote program that changes the rail's stop. The ownership check and
+/// the mutation run together on the rail under one custody hold, so a stop a
+/// human wrote or replaced between HQ's read and HQ's write is refused instead
+/// of overwritten or removed. HQ passes the exact state word it read; the
+/// program re-reads under the hold and changes nothing unless it still matches.
+///
+/// Invoked as `sh -c '<program>' hq-flip <on|off> <expected-state-word>`, so
+/// `$0` is a fixed label and `$1`/`$2` are the request and the expected word;
+/// the new stop body rides on stdin (ignored for `off`). It prints the state
+/// after the change, or `CHANGED <state>` (exit 3) when the stop no longer
+/// matched, `BUSY` (exit 4) when another HQ flip holds custody past a bounded
+/// wait, or `NODIR` (exit 5) when the supervisor directory cannot be made. The
+/// custody hold is a lock directory beside the stop (`<dir>/.PAUSE.hq.lock`);
+/// the rail's loop never looks at it. Nothing in this program is
+/// agent-supplied.
+pub(crate) const RAIL_FLIP_PROGRAM: &str = concat!(rail_state_head!(), r#"D=$(dirname "$P")
+L="$D/.PAUSE.hq.lock"
+mkdir -p "$D" || { echo NODIR; exit 5; }
+REQ=$2
+EXP=$3
+i=0
+while ! mkdir "$L" 2>/dev/null; do
+  i=$((i+1))
+  if [ "$i" -ge 24 ]; then echo BUSY; exit 4; fi
+  sleep 0.25
+done
+trap 'rmdir "$L" 2>/dev/null; exit "${rc:-0}"' EXIT
+cur=$(state)
+if [ "$cur" != "$EXP" ]; then echo "CHANGED $cur"; rc=3; exit 3; fi
+case "$REQ" in
+  on)
+    mkdir -p "$D" && cat > "$P"; rc=$?; [ "$rc" -eq 0 ] || exit "$rc"
+    ;;
+  off)
+    if [ -d "$D" ]; then cd "$D" && rm -f -- "$(basename "$P")"; rc=$?; [ "$rc" -eq 0 ] || exit "$rc"; fi
+    ;;
+  *) echo BADREQ; rc=2; exit 2;;
+esac
+state
+"#);
+
 static DEVICE_DAILY_COUNTS: LazyLock<
     Mutex<std::collections::HashMap<(String, String, String, u32), u32>>,
 > = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -339,18 +405,6 @@ fn append_jsonl(path: &std::path::Path, line: &Value) -> Result<(), std::io::Err
     file.write_all(format!("{line}\n").as_bytes())
 }
 
-/// The text of a stop file, or `None` when it is absent. Mirrors the rail's
-/// own fail-safe: anything present but unreadable counts as a stop, named so.
-fn read_pause_text(raw: &str) -> Option<RailPauseState> {
-    let trimmed = raw.trim_end();
-    if trimmed.is_empty() || trimmed == "__ABSENT__" {
-        return None;
-    }
-    Some(RailPauseState::Present {
-        first_line: trimmed.lines().next().unwrap_or_default().to_string(),
-    })
-}
-
 /// What the rail's stop file holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RailPauseState {
@@ -394,13 +448,27 @@ async fn ssh_to(
     command: &str,
     stdin_body: Option<&str>,
 ) -> Result<String, DeviceRunError> {
+    ssh_with_env(host, command, stdin_body, &[])
+}
+
+/// [`ssh_to`] with extra `VAR=value` assignments placed after the host, before
+/// the remote command. Values are fixed constants.
+async fn ssh_with_env(
+    host: &str,
+    command: &str,
+    stdin_body: Option<&str>,
+    env: &[&str],
+) -> Result<String, DeviceRunError> {
     let mut cmd = tokio::process::Command::new("ssh");
     cmd.arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
         .arg("ConnectTimeout=10")
-        .arg(host)
-        .arg(command);
+        .arg(host);
+    for assignment in env {
+        cmd.arg(assignment);
+    }
+    cmd.arg(command);
     cmd.stdin(if stdin_body.is_some() {
         std::process::Stdio::piped()
     } else {
@@ -501,24 +569,57 @@ async fn wait_for_comfyui() -> Result<bool, DeviceRunError> {
     }
 }
 
-/// The stop file's state on the rail machine.
-async fn rail_pause_state() -> Result<RailPauseState, DeviceRunError> {
-    // The fixed probe. `cat` prints the file when present; when absent the
-    // `||` prints the sentinel and the command still succeeds. A present but
-    // unreadable file fails the command, which reads as a stop (fail-safe).
-    let probe = format!(
-        "if [ -e {p} ] || [ -L {p} ]; then cat {p} || echo __UNREADABLE__; else echo __ABSENT__; fi",
-        p = RAIL_PAUSE_PATH
-    );
-    let raw = ssh_to(RAIL_HOST, &probe, None).await?;
-    // The sentinel is the one successful answer that means "no stop file";
-    // anything else present but unreadable still reads as a stop (fail-safe).
-    if raw.trim() == "__ABSENT__" {
-        return Ok(RailPauseState::Absent);
+/// Where a device action reads its remote files: the fixed production path,
+/// or a fixture tree. The value rides as a `VAR=value` argument after the
+/// host, never through a shell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DevicePaths {
+    Live,
+    Fixture(&'static str),
+}
+
+impl DevicePaths {
+    /// The `RAIL_PAUSE_FILE=<path>` argument a fixture places after the host;
+    /// `None` on the live path, where the program's own default applies.
+    fn pause_env(self) -> Option<&'static str> {
+        match self {
+            Self::Live => None,
+            Self::Fixture(env) => Some(env),
+        }
     }
-    Ok(read_pause_text(&raw).unwrap_or(RailPauseState::Present {
-        first_line: "(unreadable)".to_string(),
-    }))
+}
+
+/// The stop's state word exactly as the probe printed it, with its reading.
+async fn rail_pause_state_at(
+    paths: DevicePaths,
+) -> Result<(String, RailPauseState), DeviceRunError> {
+    match paths.pause_env() {
+        Some(env) => ssh_with_env(RAIL_HOST, RAIL_STATE_PROBE, None, &[env]).await,
+        None => ssh_to(RAIL_HOST, RAIL_STATE_PROBE, None).await,
+    }
+    .map(|raw| {
+        let word = raw.trim().to_string();
+        (word.clone(), read_pause_text(&word))
+    })
+}
+
+/// Read the fixed probe's answer. The state words are the flip program's own,
+/// so what HQ read is exactly what the flip later compares.
+fn read_pause_text(raw: &str) -> RailPauseState {
+    let raw = raw.trim();
+    if raw == "absent" {
+        return RailPauseState::Absent;
+    }
+    match raw.strip_prefix("present:") {
+        Some(first_line) if !first_line.is_empty() => RailPauseState::Present {
+            first_line: first_line.trim().to_string(),
+        },
+        // `empty`, `present:(unreadable)` and anything unrecognized: a stop
+        // someone else must name and clear (fail-safe).
+        _ => RailPauseState::Present {
+            first_line: "(unreadable)".to_string(),
+        },
+    }
 }
 
 /// Re-check this turn's authority right before the first remote command: the
@@ -671,6 +772,164 @@ fn log_device_action(binding: &RoomTurnBinding, record: &DeviceActionRecord<'_>)
     }
 }
 
+/// An allowed device action, written down as begun before the first mutating
+/// remote command leaves and settled exactly once afterwards.
+///
+/// The append-only log gets an `outcome: "attempted"` row first, so a turn
+/// cancelled (or a binding revoked) mid-action — which drops this future before
+/// it can log — still leaves a durable trace that something may have been done
+/// to the device. The settle happens in [`Drop`], so it cannot be skipped:
+/// a known outcome when `settle` ran, otherwise `outcome: "unknown"`, with the
+/// room-history line written for both. Refused attempts never come here; they
+/// are logged where they are refused.
+struct AttemptJournal {
+    /// The room-history row and the log row share this id, and the settle row
+    /// names the attempt row it settles.
+    attempt_id: String,
+    room: String,
+    agent: String,
+    admission_id: String,
+    generation: u64,
+    capability: String,
+    reason: String,
+    before: String,
+    /// What the device did, once known.
+    after: Option<String>,
+    code: Option<&'static str>,
+    detail: String,
+    state: AppState,
+    room_key: RoomKey,
+    thread_root: u64,
+    requested_by: String,
+    /// Set once the outcome row has been written, so drop writes nothing more.
+    finished: bool,
+}
+
+impl AttemptJournal {
+    /// Write the `attempted` row: full record in the append-only log, fixed
+    /// codes and correlation ids in room history.
+    fn begin(binding: &RoomTurnBinding, record: &DeviceActionRecord<'_>) -> Self {
+        let journal = Self {
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            room: record.room.to_string(),
+            agent: record.agent.to_string(),
+            admission_id: record.admission_id.to_string(),
+            generation: record.generation,
+            capability: record.capability.to_string(),
+            reason: record.reason.to_string(),
+            before: record.before.to_string(),
+            after: None,
+            code: None,
+            detail: record.detail.to_string(),
+            state: binding.state.clone(),
+            room_key: binding.admission.room.clone(),
+            thread_root: binding.thread_root,
+            requested_by: binding.admission.operator_principal_id.clone(),
+            finished: false,
+        };
+        journal.write("attempted", "attempted", &journal.detail.clone());
+        journal
+    }
+
+    /// Record the outcome and write its rows now: the log row first, then the
+    /// room line.
+    fn settle(
+        mut self,
+        after: &str,
+        code: &'static str,
+        detail: &str,
+    ) {
+        self.after = Some(after.to_string());
+        self.code = Some(code);
+        self.detail = detail.to_string();
+        self.finished = true;
+        self.write("allowed", Some(code), &self.detail.clone());
+    }
+
+    /// The room-history row: fixed identifiers and codes only. No reason text,
+    /// no detail, no before/after free text beyond the state word.
+    fn room_body(&self, outcome: &str, code: &str) -> Value {
+        json!({
+            "type": "room.device.action",
+            "room_id": self.room,
+            "agent_member_id": self.agent,
+            "admission_id": self.admission_id,
+            "generation": self.generation.to_string(),
+            "capability": self.capability,
+            "outcome": outcome,
+            "reason_code": code,
+            "attempt_id": self.attempt_id,
+        })
+    }
+
+    /// One write of both rows.
+    fn write(&self, outcome: &str, code: &str, detail: &str) {
+        let mut line = self.room_body(outcome, code);
+        line["at"] = json!(chrono::Utc::now().to_rfc3339());
+        line["requested_by"] = json!(self.requested_by);
+        line["reason"] = json!(self.reason);
+        line["before"] = json!(self.before);
+        line["after"] = json!(self.after.as_deref().unwrap_or(&self.before));
+        line["detail"] = json!(detail);
+        if outcome != "attempted" {
+            line["settles"] = json!(self.attempt_id);
+        }
+        if let Err(error) = append_jsonl(&device_action_log_path(), &line) {
+            tracing::warn!(
+                room = %self.room,
+                capability = %self.capability,
+                %error,
+                "device action log append failed"
+            );
+        }
+        let room_body = self.room_body(outcome, code).to_string();
+        let message = with_rooms(&self.state, |store| {
+            store
+                .append_message_threaded(
+                    &self.room_key,
+                    "system",
+                    RoomParticipantKind::System,
+                    ocean_core::RoomMessageKind::System,
+                    &room_body,
+                    chrono::Utc::now(),
+                    (self.thread_root > 0).then_some(self.thread_root),
+                    None,
+                )
+                .or_else(|_| {
+                    // A stale thread root must not lose the line: post it top-level.
+                    store.append_message(
+                        &self.room_key,
+                        "system",
+                        RoomParticipantKind::System,
+                        ocean_core::RoomMessageKind::System,
+                        &room_body,
+                        chrono::Utc::now(),
+                    )
+                })
+        });
+        match message {
+            Ok(message) => publish_room_wake(&self.state, &self.room_key, &message),
+            Err(_) => tracing::warn!(
+                room = %self.room_key.as_str(),
+                capability = %self.capability,
+                "device action room line could not be written"
+            ),
+        }
+    }
+
+}
+
+impl Drop for AttemptJournal {
+    fn drop(&mut self) {
+        // Dropped before `settle`: the turn was cancelled or the binding revoked
+        // while a remote command may already have run. Say so, durably.
+        if std::mem::replace(&mut self.finished, true) {
+            return;
+        }
+        self.write("unknown", "outcome_unknown", "turn ended before the result was known");
+    }
+}
+
 // ---- studio_comfyui_restart -----------------------------------------------
 
 struct StudioComfyuiRestartTool {
@@ -797,8 +1056,31 @@ impl StudioComfyuiRestartTool {
                 return Err(refusal);
             }
         }
-        // Allowed. Charge the budget, then run the fixed commands.
+        // Allowed. Charge the budget, write the attempt down before anything
+        // reaches the Studio, then run the fixed commands. If this future is
+        // dropped while polling, the journal settles as `unknown`.
         record_device_action(&self.binding, capability);
+        let queue_before = match check {
+            QueueCheck::Running => "rendering",
+            QueueCheck::Idle => "idle",
+            QueueCheck::ApiDown => "unavailable",
+        };
+        let journal = AttemptJournal::begin(
+            &self.binding,
+            &DeviceActionRecord {
+                room: self.binding.admission.room.as_str(),
+                agent: &self.binding.admission.agent_member_id,
+                admission_id: &self.binding.admission.admission_id,
+                generation: self.binding.admission.generation,
+                capability,
+                reason,
+                before,
+                after: before,
+                outcome: "attempted",
+                code: "attempted",
+                detail: &format!("queue_before={queue_before} forced={force}"),
+            },
+        );
         let outcome = match ssh_to(STUDIO_HOST, COMFYUI_RESTART_COMMAND, None).await {
             Ok(_) => match wait_for_comfyui().await {
                 Ok(true) => RestartOutcome::Ready,
@@ -806,11 +1088,6 @@ impl StudioComfyuiRestartTool {
                 Err(error) => RestartOutcome::Failed(error.to_string()),
             },
             Err(error) => RestartOutcome::Failed(error.to_string()),
-        };
-        let queue_before = match check {
-            QueueCheck::Running => "rendering",
-            QueueCheck::Idle => "idle",
-            QueueCheck::ApiDown => "unavailable",
         };
         let (after, result) = match &outcome {
             RestartOutcome::Ready => ("answering".to_string(), format!("ComfyUI restarted and answering on the Studio ({reason}).")),
@@ -822,10 +1099,7 @@ impl StudioComfyuiRestartTool {
             RestartOutcome::NotReady => "restarted_not_ready",
             RestartOutcome::Failed(_) => "restart_failed",
         };
-        self.binding.log_allowed(
-            capability,
-            reason,
-            &before,
+        journal.settle(
             &after,
             code,
             &format!(
@@ -965,6 +1239,15 @@ impl AgentTool for RailKillSwitchTool {
 
 impl RailKillSwitchTool {
     async fn run(&self, reason: &str, state: RailSwitch) -> Result<String, DeviceRefusal> {
+        self.run_at(reason, state, DevicePaths::Live).await
+    }
+
+    async fn run_at(
+        &self,
+        reason: &str,
+        state: RailSwitch,
+        paths: DevicePaths,
+    ) -> Result<String, DeviceRefusal> {
         let capability = RAIL_KILL_SWITCH_CAPABILITY;
         if let Err(refusal) = authorize_device_action(&self.binding, capability) {
             self.binding
@@ -998,16 +1281,21 @@ impl RailKillSwitchTool {
             }
         }
         // The before state decides whether the flip is even allowed.
-        let before = rail_pause_state().await.map_err(|error| {
-            let refusal = DeviceRefusal::new(
-                "device_unreachable",
-                format!("could not read the rail's stop file: {error}; nothing was changed"),
-            );
-            self.binding
-                .log_refusal(capability, refusal.code, "", &refusal.message);
-            refusal
-        })?;
+        let (before_word, before) = rail_pause_state_at(paths)
+            .await
+            .map_err(|error| {
+                let refusal = DeviceRefusal::new(
+                    "device_unreachable",
+                    format!("could not read the rail's stop file: {error}; nothing was changed"),
+                );
+                self.binding
+                    .log_refusal(capability, refusal.code, "", &refusal.message);
+                refusal
+            })?;
         let before_text = pause_text(&before);
+        // The flip program compares the exact state word just read, under its
+        // custody hold, before it changes anything: a stop a human wrote or
+        // replaced in between is refused, never overwritten or removed.
         match (state, &before) {
             // Off is refused unless HQ wrote the stop.
             (RailSwitch::Off, pause @ RailPauseState::Present { first_line })
@@ -1037,98 +1325,119 @@ impl RailKillSwitchTool {
             (RailSwitch::On, RailPauseState::Present { first_line }) => {
                 let refusal = DeviceRefusal::new(
                     "already_on",
-                    format!("the rail's stop is already on (it reads: {first_line}); nothing was changed"),
+                    format!(
+                        "the rail's stop is already on (it reads: {first_line}); nothing was changed"
+                    ),
                 );
                 self.binding
                     .log_refusal(capability, refusal.code, &before_text, &refusal.message);
                 return Err(refusal);
             }
+            // Allowed: on over no stop, off over HQ's own stop.
             _ => {}
         }
-        // Allowed. Charge the budget, then run the one fixed write.
+        // Allowed. Charge the budget, write the attempt down before anything
+        // reaches the rail, then run the one fixed compare-and-mutate program.
+        // If this future is dropped before the readback, the journal settles
+        // as `unknown`.
         record_device_action(&self.binding, capability);
         let seq = self.binding.thread_root;
-        let outcome = match state {
-            RailSwitch::On => {
-                let body = hq_pause_body(reason, self.binding.admission.room.as_str(), seq);
-                // `tee` reads the body from stdin; no byte of it is parsed.
-                match ssh_to(
-                    RAIL_HOST,
-                    &format!(
-                        "mkdir -p {d} && cat > {p}",
-                        d = parent_of(RAIL_PAUSE_PATH),
-                        p = RAIL_PAUSE_PATH
-                    ),
-                    Some(&body),
-                )
-                .await
-                {
-                    Ok(_) => SwitchOutcome::Flipped,
-                    Err(error) => SwitchOutcome::Failed(error.to_string()),
-                }
-            }
-            RailSwitch::Off => match ssh_to(
-                RAIL_HOST,
-                &format!(
-                    "cd {d} && rm -f -- {f}",
-                    d = parent_of(RAIL_PAUSE_PATH),
-                    f = file_name_of(RAIL_PAUSE_PATH),
+        let journal = AttemptJournal::begin(
+            &self.binding,
+            &DeviceActionRecord {
+                room: self.binding.admission.room.as_str(),
+                agent: &self.binding.admission.agent_member_id,
+                admission_id: &self.binding.admission.admission_id,
+                generation: self.binding.admission.generation,
+                capability,
+                reason,
+                before: &before_text,
+                after: &before_text,
+                outcome: "attempted",
+                code: "attempted",
+                detail: &format!(
+                    "requested={}",
+                    if state == RailSwitch::On { "on" } else { "off" }
                 ),
-                None,
-            )
-            .await
-            {
-                Ok(_) => SwitchOutcome::Flipped,
-                Err(error) => SwitchOutcome::Failed(error.to_string()),
             },
+        );
+        let new_body = if state == RailSwitch::On {
+            hq_pause_body(reason, self.binding.admission.room.as_str(), seq)
+        } else {
+            String::new()
+        };
+        let outcome = rail_flip(paths, state, &before_word, &new_body).await;
+            Ok(raw) => match raw.trim() {
+                "BUSY" => SwitchOutcome::Busy,
+                "NODIR" => SwitchOutcome::Failed("the supervisor directory could not be made".into()),
+                raw if raw.starts_with("CHANGED ") => {
+                    SwitchOutcome::Changed(raw["CHANGED ".len()..].to_string())
+                }
+                _ => SwitchOutcome::Flipped,
+            },
+            Err(error) => SwitchOutcome::Failed(error.to_string()),
         };
         // Read the state back, the way the issue asks.
-        let after = rail_pause_state().await.unwrap_or(RailPauseState::Present {
-            first_line: "(unreadable)".to_string(),
-        });
+        let (_, after) = rail_pause_state_at(paths).await.unwrap_or((
+            String::new(),
+            RailPauseState::Present {
+                first_line: "(unreadable)".to_string(),
+            },
+        ));
         let after_text = pause_text(&after);
-        let matches = matches!(outcome, SwitchOutcome::Flipped)
-            && matches!(
-                (state, &after),
-                (RailSwitch::On, RailPauseState::Present { .. })
-                    | (RailSwitch::Off, RailPauseState::Absent)
-            );
-        let (code, result) = if matches {
+        let word = if state == RailSwitch::On { "on" } else { "off" };
+        let (code, result) = match &outcome {
+            // The readback must agree with what the program said it did.
+            SwitchOutcome::Flipped
+                if matches!(
+                    (state, &after),
+                    (RailSwitch::On, RailPauseState::Present { .. })
+                        | (RailSwitch::Off, RailPauseState::Absent)
+                ) =>
             (
-                if state == RailSwitch::On {
-                    "paused"
-                } else {
-                    "resumed"
-                },
+                if state == RailSwitch::On { "paused" } else { "resumed" },
                 if state == RailSwitch::On {
                     format!("Rail stop ON — posting paused ({reason}). It will stay paused until HQ or a human turns it off.")
                 } else {
                     format!("Rail stop OFF — posting resumes ({reason}).")
                 },
-            )
-        } else if let SwitchOutcome::Failed(error) = &outcome {
-            (
+            ),
+            SwitchOutcome::Changed(saw) => (
+                "stop_changed",
+                format!(
+                    "the rail's stop changed under the flip (it now reads: {saw}); nothing was changed ({reason})."
+                ),
+            ),
+            SwitchOutcome::Busy => (
+                "flip_busy",
+                format!(
+                    "another flip of the rail's stop is in progress; nothing was changed ({reason}). Try again in a minute."
+                ),
+            ),
+            SwitchOutcome::Failed(error) => (
                 "flip_failed",
-                format!("Rail stop could not be turned {}: {error} ({reason}). The stop reads: {after_text}", if state == RailSwitch::On { "on" } else { "off" }),
-            )
-        } else {
-            (
+                format!(
+                    "Rail stop could not be turned {word}: {error} ({reason}). The stop reads: {after_text}"
+                ),
+            ),
+            SwitchOutcome::Flipped => (
                 "readback_mismatch",
                 format!("Rail stop was written but reads back as {after_text}; check the rail ({reason})."),
-            )
+            ),
         };
-        self.binding.log_allowed(
-            capability,
-            reason,
-            &before_text,
+        let flipped = matches!(outcome, SwitchOutcome::Flipped) && matches!(code, "paused" | "resumed");
+        journal.settle(
             &after_text,
             code,
             &format!(
-                "requested={}",
-                if state == RailSwitch::On { "on" } else { "off" }
+                "requested={word}{}",
+                match &outcome {
+                    SwitchOutcome::Failed(error) => format!(" error={error}"),
+                    _ => String::new(),
+                }
             ),
         );
-        if matches {
+        if flipped {
             // The rail's ledger side-log, so rail reporting shows HQ's flip.
             let line = json!({
                 "at": chrono::Utc::now().to_rfc3339(),
@@ -1146,9 +1455,43 @@ impl RailKillSwitchTool {
     }
 }
 
-enum SwitchOutcome {
-    Flipped,
-    Failed(String),
+/// Run the one fixed compare-and-mutate program on the rail. `ssh` joins its
+/// arguments with spaces and the rail's login shell parses that one line, so
+/// the program and the expected state word (which may hold spaces or quotes)
+/// are each single-quoted, and the stop path rides as an environment
+/// assignment before the command. Only the new stop body rides over stdin, so
+/// no model-supplied byte is ever parsed by a shell.
+async fn rail_flip(
+    paths: DevicePaths,
+    state: RailSwitch,
+    expected: &str,
+    new_body: &str,
+) -> Result<String, DeviceRunError> {
+    let word = if state == RailSwitch::On { "on" } else { "off" };
+    let command = format!(
+        "sh -c {program} hq-flip {word} {expected}",
+        program = shell_single_quote(RAIL_FLIP_PROGRAM),
+        expected = shell_single_quote(expected),
+    );
+    match paths.pause_env() {
+        Some(env) => ssh_with_env(RAIL_HOST, &command, Some(new_body), &[env]).await,
+        None => ssh_to(RAIL_HOST, &command, Some(new_body)).await,
+    }
+}
+
+/// Quote one string as a single-quoted POSIX shell word.
+fn shell_single_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn pause_text(state: &RailPauseState) -> String {
