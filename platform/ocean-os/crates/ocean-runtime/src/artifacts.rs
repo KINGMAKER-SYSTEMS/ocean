@@ -679,6 +679,65 @@ impl DurableArtifacts {
     }
 }
 
+/// Collect expired finalized files across all sessions, including sessions that
+/// are never reopened. This metadata-only sweep uses the production retention
+/// horizon and never follows session-directory or artifact-file symlinks.
+/// Collected references become `NotFound`, including old expiration markers;
+/// unlike session recovery, GC need not retain tombstones for abandoned sessions.
+/// Empty directories are removed non-recursively, so concurrent publications or
+/// unrecognized files prevent directory removal rather than being deleted.
+pub(crate) fn sweep_expired_artifacts(root: &Path, opening_session: &str) -> std::io::Result<()> {
+    let sessions = match std::fs::read_dir(root.join(DURABLE_ARTIFACTS_DIR)) {
+        Ok(sessions) => sessions,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for session in sessions {
+        // One disappearing or unreadable session must not prevent collection
+        // from the remaining sessions in this sweep.
+        let result = (|| -> std::io::Result<()> {
+            let session = session?;
+            let Some(name) = session.file_name().to_str().map(str::to_owned) else {
+                return Ok(());
+            };
+            // The session being opened performs its own bounded recovery cleanup,
+            // retaining expiration markers for explicit `Expired` diagnostics.
+            if name == opening_session || !session.file_type()?.is_dir() {
+                return Ok(());
+            }
+            let Some(durable) = DurableArtifacts::new(root, &name) else {
+                return Ok(());
+            };
+            for entry in std::fs::read_dir(durable.session_dir())? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(ARTIFACT_SUFFIX))
+                else {
+                    continue;
+                };
+                if DurableArtifacts::accepts(id)
+                    && !durable.retained(entry.metadata()?.modified().ok())
+                {
+                    durable.remove(id)?;
+                }
+            }
+            // Never recursively remove a directory: a writer may have just
+            // created a finalized file or a temporary sibling in this session.
+            let _ = std::fs::remove_dir(durable.session_dir());
+            Ok(())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(%error, "artifact retention sweep skipped a session");
+        }
+    }
+    Ok(())
+}
+
 /// Suffix of a finalized durable artifact file. Anything else in the session
 /// directory (temp siblings of an interrupted write) carries no body.
 const ARTIFACT_SUFFIX: &str = ".artifact";
@@ -874,6 +933,46 @@ impl Drop for ArtifactLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_sweep_ignores_links_and_unrecognized_files() {
+        let state = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let durable = DurableArtifacts::new(state.path(), "session").unwrap();
+        std::fs::create_dir_all(durable.session_dir()).unwrap();
+        let body = outside.path().join("opaque.artifact");
+        std::fs::write(&body, b"must survive").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(DEFAULT_DURABLE_RETENTION_SECS + 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&body)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            state
+                .path()
+                .join(DURABLE_ARTIFACTS_DIR)
+                .join("linked-session"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&body, durable.session_dir().join("linked.artifact")).unwrap();
+        let unknown = durable.session_dir().join("unrecognized");
+        std::fs::write(&unknown, b"must also survive").unwrap();
+        sweep_expired_artifacts(state.path(), "new-session").unwrap();
+        assert_eq!(std::fs::read(&body).unwrap(), b"must survive");
+        assert!(unknown.exists());
+        assert!(durable
+            .session_dir()
+            .join("linked.artifact")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
 
     #[test]
     fn recovery_restores_text_and_bounds_expiration_markers() {

@@ -185,6 +185,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `cargo run --release -p ocean-runtime --example history_cost_bench -- --warmup 5 --samples 30 --output <path>`
 - `cargo check --workspace`
 
+- Durable artifact acquisition opportunistically sweeps other sessions' expired
+  finalized files (including sessions never reopened), at most hourly per provider.
+  The metadata-only sweep removes empty directories non-recursively, skips links
+  and unknown files, and isolates per-session I/O failures. Collected URIs report
+  missing; the opening session's recovery retains its bounded expiration markers.
+  Regression: `cargo test --locked -p ocean-runtime --lib artifact_acquisition_collects_abandoned_sessions_and_throttles_sweeps`
+  and `cargo test --locked -p ocean-runtime --lib artifacts::tests`.
+
 ## Child devlog Index
 
 No child boundaries defined within `ocean-runtime/` at this time.

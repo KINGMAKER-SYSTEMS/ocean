@@ -147,6 +147,7 @@ struct SessionStores {
     /// Private runtime-owned root for durable session artifacts. `None` keeps
     /// every store ephemeral (direct callers, artifact-disabled profiles).
     artifact_state: Option<PathBuf>,
+    last_artifact_sweep: Option<std::time::Instant>,
 }
 
 impl Default for SessionStores {
@@ -158,6 +159,7 @@ impl Default for SessionStores {
             max_bytes: MAX_SESSION_STORE_BYTES,
             artifact_ids: Arc::default(),
             artifact_state: None,
+            last_artifact_sweep: None,
         }
     }
 }
@@ -370,7 +372,19 @@ impl BuiltinProvider {
 
     /// Get-or-create the artifact spill store for a session (W3).
     fn artifacts_for(&self, session_id: &str) -> SharedArtifacts {
-        self.stores_for(session_id).artifacts
+        let mut stores = self.session_stores.lock().expect("session stores poisoned");
+        if let Some(root) = &stores.artifact_state {
+            if stores
+                .last_artifact_sweep
+                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60 * 60))
+            {
+                if let Err(error) = crate::artifacts::sweep_expired_artifacts(root, session_id) {
+                    tracing::warn!(%error, "artifact retention sweep failed");
+                }
+                stores.last_artifact_sweep = Some(std::time::Instant::now());
+            }
+        }
+        stores.get_or_insert(session_id).artifacts
     }
 
     /// The private durable artifact root, when this provider has one.
@@ -838,6 +852,65 @@ impl AgentTool for SpillingTool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artifact_acquisition_collects_abandoned_sessions_and_throttles_sweeps() {
+        use crate::artifacts::{DurableArtifacts, DEFAULT_DURABLE_RETENTION_SECS};
+        let state = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(DEFAULT_DURABLE_RETENTION_SECS + 60);
+        let abandoned = DurableArtifacts::new(state.path(), "abandoned").unwrap();
+        let expired = {
+            let mut store = ArtifactStore::default().with_durable(state.path(), "abandoned");
+            store.put("fixture", "abandoned body")
+        };
+        let expired_path = abandoned.session_dir().join(format!("{expired}.artifact"));
+        std::fs::File::options()
+            .write(true)
+            .open(&expired_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut live = ArtifactStore::default().with_durable(state.path(), "live");
+        let retained = live.put("fixture", "retained body");
+        drop(live);
+        let provider = BuiltinProvider::with_artifact_state(state.path());
+        drop(provider.artifacts_for("new-session"));
+        assert!(!abandoned.session_dir().exists());
+        assert_eq!(
+            crate::artifacts::read_durable_artifact(state.path(), "abandoned", &expired),
+            Err(crate::artifacts::DurableReadError::NotFound)
+        );
+        assert_eq!(
+            crate::artifacts::read_durable_artifact(state.path(), "foreign", &retained),
+            Err(crate::artifacts::DurableReadError::NotFound)
+        );
+        assert_eq!(
+            crate::artifacts::read_durable_artifact(state.path(), "live", &retained)
+                .unwrap()
+                .1,
+            b"retained body"
+        );
+        let retained_path = DurableArtifacts::new(state.path(), "live")
+            .unwrap()
+            .session_dir()
+            .join(format!("{retained}.artifact"));
+        std::fs::File::options()
+            .write(true)
+            .open(&retained_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        drop(provider.artifacts_for("another-session"));
+        assert!(retained_path.exists(), "sweeps must be throttled");
+        provider.session_stores.lock().unwrap().last_artifact_sweep =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60 * 60 + 1));
+        drop(provider.artifacts_for("another-session"));
+        assert!(
+            !retained_path.exists(),
+            "sweep must run again in a long-lived provider"
+        );
+    }
+
     use super::*;
     use crate::types::AgentToolResult;
     use serde_json::{json, Value};
