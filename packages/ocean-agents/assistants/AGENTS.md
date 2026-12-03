@@ -20,7 +20,8 @@ Own provider-agnostic surface specialists and the composed house profiles loaded
 ## Work Guidance
 
 - Keep specialists narrow and surface-aware.
-- Validate composed profiles with the repository's existing composition checks.
+- Validate composed profiles manually with `make -C packages/ocean-agents assistants-check`
+  from the monorepo root; routine CI and the historical nested configs do not run it.
 
 ## Verification
 

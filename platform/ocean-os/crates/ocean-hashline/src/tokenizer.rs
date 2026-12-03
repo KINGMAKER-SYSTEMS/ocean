@@ -254,11 +254,27 @@ fn starts_boundary(rest: &str) -> bool {
     }
 }
 
+/// Maximum number of lines a single `SWAP`/`DEL` range may span. A range is a
+/// span of real file lines; anything larger is never a legitimate edit (the
+/// `read` tool itself caps at 2000 lines) and, unbounded, lets one
+/// model-emitted `DEL 1.=9999999999` drive multi-gigabyte per-line expansion
+/// in the patcher and mismatch context before any file-bounds check runs.
+pub const MAX_RANGE_SPAN: usize = 10_000;
+
 fn validate_range(start: usize, end: usize, line_num: usize) -> Result<(), ParseError> {
     if end < start {
         return Err(err(
             line_num,
             format!("range {start}.={end} ends before it starts."),
+        ));
+    }
+    let span = end.saturating_sub(start) + 1;
+    if span > MAX_RANGE_SPAN {
+        return Err(err(
+            line_num,
+            format!(
+                "range {start}.={end} spans {span} lines; hashline ranges are capped at {MAX_RANGE_SPAN} lines per op."
+            ),
         ));
     }
     Ok(())

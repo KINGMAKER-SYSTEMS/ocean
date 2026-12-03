@@ -16,6 +16,8 @@ pub(super) type RequestRegistry = Arc<RwLock<HashMap<RequestId, RequestControl>>
 pub(super) type PermissionRegistry = Arc<RwLock<HashMap<PermissionId, PermissionWaiter>>>;
 
 pub(super) struct RequestControl {
+    /// Boot-local registration identity, independent of caller-reusable request IDs.
+    pub(super) registration: uuid::Uuid,
     pub(super) status: RequestStatus,
     pub(super) cancel: CancellationToken,
     pub(super) handle: Option<JoinHandle<()>>,
@@ -222,6 +224,18 @@ pub(super) async fn register_running_request(
     message: impl Into<String>,
     state_value: RequestState,
 ) -> (RequestId, CancellationToken) {
+    let (id, cancel, _) =
+        register_running_request_with_registration(requests, req, message, state_value).await;
+    (id, cancel)
+}
+
+/// Legacy handlers retain this identity for attachment and every terminal path.
+pub(super) async fn register_running_request_with_registration(
+    requests: &RequestRegistry,
+    req: &mut PromptRequest,
+    message: impl Into<String>,
+    state_value: RequestState,
+) -> (RequestId, CancellationToken, uuid::Uuid) {
     register_request(requests, req, message, state_value, None).await
 }
 
@@ -240,6 +254,7 @@ pub(super) async fn register_room_agent_request_checked<E>(
     registry.insert(
         request_id,
         RequestControl {
+            registration: uuid::Uuid::new_v4(),
             status: RequestStatus {
                 request_id,
                 session_id: req.session_id,
@@ -274,15 +289,17 @@ async fn register_request(
     message: impl Into<String>,
     state_value: RequestState,
     room_agent_authority: Option<RoomAgentRequestAuthority>,
-) -> (RequestId, CancellationToken) {
+) -> (RequestId, CancellationToken, uuid::Uuid) {
     let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
     req.request_id = Some(request_id);
     let cancel = CancellationToken::new();
+    let registration = uuid::Uuid::new_v4();
     let now = Utc::now();
 
     requests.write().await.insert(
         request_id,
         RequestControl {
+            registration,
             status: RequestStatus {
                 request_id,
                 session_id: req.session_id,
@@ -304,7 +321,7 @@ async fn register_request(
         },
     );
 
-    (request_id, cancel)
+    (request_id, cancel, registration)
 }
 
 pub(super) async fn attach_request_handle(
@@ -312,8 +329,20 @@ pub(super) async fn attach_request_handle(
     request_id: RequestId,
     handle: JoinHandle<()>,
 ) {
+    attach_request_handle_if_current(requests, request_id, None, handle).await;
+}
+
+pub(super) async fn attach_request_handle_if_current(
+    requests: &RequestRegistry,
+    request_id: RequestId,
+    registration: Option<uuid::Uuid>,
+    handle: JoinHandle<()>,
+) {
     let mut requests = requests.write().await;
     if let Some(control) = requests.get_mut(&request_id) {
+        if registration.is_some_and(|expected| control.registration != expected) {
+            return;
+        }
         // A fast Room turn may finish before its spawn handle is attached.
         // Ordinary request attachment retains the existing behavior.
         if control.room_agent_authority.is_some() && control.is_terminal() {
@@ -408,8 +437,34 @@ pub(super) async fn update_request_finished(
     message: String,
     on_finalize: impl FnOnce(RequestState),
 ) -> Option<RequestState> {
+    update_request_finished_if_current(
+        requests,
+        request_id,
+        None,
+        session_id,
+        desired_state,
+        message,
+        on_finalize,
+    )
+    .await
+}
+
+/// Compare registration and finalize under the SAME write lock. A superseded
+/// handler may neither change the replacement nor emit its terminal events.
+pub(super) async fn update_request_finished_if_current(
+    requests: &RequestRegistry,
+    request_id: RequestId,
+    registration: Option<uuid::Uuid>,
+    session_id: Option<SessionId>,
+    desired_state: RequestState,
+    message: String,
+    on_finalize: impl FnOnce(RequestState),
+) -> Option<RequestState> {
     let mut requests = requests.write().await;
     let control = requests.get_mut(&request_id)?;
+    if registration.is_some_and(|expected| control.registration != expected) {
+        return None;
+    }
     let status = &mut control.status;
 
     if matches!(status.state, RequestState::Cancelling) {

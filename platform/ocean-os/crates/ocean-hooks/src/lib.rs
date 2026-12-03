@@ -11,7 +11,11 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::{io::AsyncWriteExt, process::Command, time};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time,
+};
 
 /// Default timeout for one hook command, matching the common local-agent hook
 /// default used by adjacent runtimes.
@@ -209,20 +213,44 @@ async fn run_one_hook(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawn hook `{}`", hook.command))?;
 
-    if let Some(mut child_stdin) = child.stdin.take() {
-        child_stdin
-            .write_all(&stdin)
-            .await
-            .context("write hook stdin")?;
-    }
-
     let timeout = Duration::from_secs(hook.timeout_secs.max(1));
-    let output = match time::timeout(timeout, child.wait_with_output()).await {
-        Ok(out) => out.context("wait for hook")?,
-        Err(_) => return Err(anyhow::anyhow!("timed out after {}s", timeout.as_secs())),
+    let mut child_stdin = child.stdin.take();
+    let mut child_stdout = child.stdout.take().expect("hook stdout is piped");
+    let mut child_stderr = child.stderr.take().expect("hook stderr is piped");
+    // Borrow the child so timeout cancellation leaves it available for explicit
+    // kill and reap. Drain output while writing stdin to avoid pipe deadlocks.
+    let run = async {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let write_stdin = async move {
+            if let Some(mut child_stdin) = child_stdin.take() {
+                child_stdin.write_all(&stdin).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let ((), status, _, _) = tokio::try_join!(
+            write_stdin,
+            child.wait(),
+            child_stdout.read_to_end(&mut stdout),
+            child_stderr.read_to_end(&mut stderr),
+        )?;
+        Ok::<_, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let output = match time::timeout(timeout, run).await {
+        Ok(out) => out.context("communicate with hook")?,
+        Err(_) => {
+            child.start_kill().context("kill timed-out hook")?;
+            child.wait().await.context("reap timed-out hook")?;
+            anyhow::bail!("timed out after {}s", timeout.as_secs());
+        }
     };
 
     if !output.status.success() {
@@ -431,6 +459,71 @@ esac
                 stop_hook_active: true,
                 metadata: BTreeMap::from([("source".to_string(), serde_json::json!("fixture"))]),
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_kills_and_reaps_sleeping_child() {
+        assert_timed_out_hook_is_gone(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_covers_blocked_stdin_write() {
+        assert_timed_out_hook_is_gone(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_timed_out_hook_is_gone(block_stdin: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("sleeping-hook.sh");
+        let pid_file = dir.path().join("pid");
+        // Record the direct child's PID, then replace the shell with sleep so
+        // cleanup does not depend on descendant/process-group semantics.
+        let script = if block_stdin {
+            "#!/bin/sh\necho $$ > \"$1\"\nexec sleep 30\n"
+        } else {
+            "#!/bin/sh\necho $$ > \"$1\"\ncat >/dev/null\nexec sleep 30\n"
+        };
+        std::fs::write(&fixture, script).unwrap();
+        make_executable(&fixture);
+        let config = HooksConfig {
+            stop: vec![HookCommand {
+                command: fixture.to_string_lossy().into_owned(),
+                args: vec![pid_file.to_string_lossy().into_owned()],
+                timeout_secs: 1,
+                enabled: true,
+            }],
+        };
+        let mut context = HookContext::new(dir.path().to_string_lossy(), "ses_timeout");
+        if block_stdin {
+            context.metadata.insert(
+                "large".to_string(),
+                serde_json::json!("x".repeat(2 * 1024 * 1024)),
+            );
+        }
+
+        let result = time::timeout(
+            Duration::from_secs(4),
+            run_hooks(&config, HookEvent::Stop, &context, false),
+        )
+        .await
+        .expect("hook deadline must bound stdin writes and output collection");
+
+        assert_eq!(result.outcome, HookOutcome::Continue);
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("timed out after 1s"));
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let probe = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !probe.status.success(),
+            "timed-out hook PID {} must be killed and reaped before returning",
+            pid.trim()
         );
     }
 

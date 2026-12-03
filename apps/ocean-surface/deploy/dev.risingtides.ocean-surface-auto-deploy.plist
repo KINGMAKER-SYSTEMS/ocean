@@ -40,7 +40,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>__OCEAN_HOME__/.rustup/toolchains/stable-aarch64-apple-darwin/bin:__OCEAN_HOME__/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>__OCEAN_HOME__/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>OCEAN_SURFACE_REPO</key>
     <string>__OCEAN_SURFACE_REPO__</string>
     <key>OCEAN_SURFACE_STATE_DIR</key>

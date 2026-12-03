@@ -84,7 +84,13 @@ def cmd_send(args):
     c = client_or_die()
 
     ledger = d / "courier.ledger"
-    sent_already = set(ledger.read_text().splitlines()) if ledger.exists() else set()
+    entries = ledger.read_text().splitlines() if ledger.exists() else []
+    sent_already = {line for line in entries if not line.startswith("pending:")}
+    pending = {}
+    for line in entries:
+        if line.startswith("pending:"):
+            record = json.loads(line.removeprefix("pending:"))
+            pending[record["path"]] = record
 
     total = len(files)
     ok_count, fail = 0, []
@@ -93,6 +99,13 @@ def cmd_send(args):
 
     for i, f in enumerate(files, 1):
         key = str(f)
+        if key in pending:
+            record = pending[key]
+            print(f"[{i}/{total}] CHECK BEFORE RESENDING: {f.name} :: "
+                  f"completion unknown for Slack file {record['file_id']}; "
+                  f"verify delivery before resolving its pending entry in {ledger}", flush=True)
+            fail.append(f.name)
+            continue
         if key in sent_already:
             print(f"[{i}/{total}] SKIP (ledger): {f.name}", flush=True)
             continue
@@ -109,6 +122,13 @@ def cmd_send(args):
                 except OSError as e:
                     print(f"   warn: could not delete {f.name}: {e}", flush=True)
         else:
+            if resp.get("error") == "completion_unknown":
+                record = {"path": key, "file_id": resp["file_id"],
+                          "channel": args.channel, "thread_ts": args.thread_ts}
+                with ledger.open("a") as lg:
+                    lg.write("pending:" + json.dumps(record) + "\n")
+                print(f"   CHECK BEFORE RESENDING: Slack file {resp['file_id']}; "
+                      f"pending check recorded in {ledger}", flush=True)
             print(f"[{i}/{total}] FAIL: {f.name} :: {resp.get('error')}", flush=True)
             fail.append(f.name)
         time.sleep(args.pace)

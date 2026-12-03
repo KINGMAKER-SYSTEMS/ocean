@@ -26,8 +26,7 @@ prevents it.
 ## Prime directive — never lose real work
 
 Three tiers, decided by the harness against each repo's default base:
-- **shipped** — 0 unique commits; every change already on main. **Always safe to
-  delete.**
+- **shipped** — 0 unique commits; every change already on main. **Delete only if its worktree is clean and removable.**
 - **noise** — unique commits but no real content: empty GitButler commits,
   duplicate one-file PRD copies, standup logs, gitignore chores. Safe to delete
   once the operator okays the category.
@@ -53,12 +52,16 @@ and confirm; the harness owns the irreversible git operations.
    "restore all real work". Open it for the operator. This is the artifact that
    makes branch sprawl legible to a human who can't read diffs.
 3. **Auto-prune the obvious.** `bin/bonzai prune <repo>... --apply` deletes
-   `shipped` branches (zero risk). Add `--noise` to also clear the junk
-   categories. Clears worktree blockers (`.claude/worktrees/...`) automatically.
+   `shipped` branches whose worktrees are clean and removable. Add `--noise` to also clear the junk
+   categories. Removes clean worktree blockers (`.claude/worktrees/...`) without force;
+   reports branches it cannot safely delete under `kept`.
 4. **Execute the operator's decisions.** When they export from the board,
    `bin/bonzai apply --decisions decisions.json` deletes only what they marked —
    and **re-confirms each is shipped/noise before deleting**, refusing any branch
-   that turns out to hold unique work. `restore` and `cherry` are handed back to
+   that turns out to hold unique work or cannot be inspected. Exported JSON entries
+   contain `repo`, absolute scanned `path`, and `branch`; name-only legacy files
+   are refused rather than guessing a repository under `~/dev`. Regenerate those
+   files from a fresh board. `restore` and `cherry` are handed back to
    you for the interactive walk-through (you check out / cherry-pick with the
    operator, one branch at a time).
 

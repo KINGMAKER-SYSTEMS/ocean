@@ -1,70 +1,55 @@
-# scripts/
+# Surface scripts
 
-Utility scripts for the ocean-surface repo.
+Run commands from `apps/ocean-surface/` in the monorepo unless noted otherwise.
+These utilities support the shared Leptos bundle and its client shells; the
+normal development entry points remain [`run-surface.sh`](../run-surface.sh)
+and [`run-tauri.sh`](../run-tauri.sh).
 
-## prune-cargo-caches.sh — cargo cache pruning rail
+## Build and maintenance
 
-Reclaims disk from cargo `target/` caches, which pile up fast across the two
-canonical checkouts and the constantly-churning worktree lanes under
-`~/.worktrees/`. This machine has hit ENOSPC from ~170GB of accumulated
-caches; this script keeps that from happening again.
+- [`build-extension.sh`](build-extension.sh) — run `bash scripts/build-extension.sh`
+  to build the release WASM bundle with Trunk and assemble the Chrome extension
+  under `extension/dist/`. Requires Trunk and the Rust/WASM toolchain; replaces
+  the existing generated `extension/dist/` directory.
+- [`rebuild-tauri-app.sh`](rebuild-tauri-app.sh) — macOS operator-invoked native
+  rebuild and install: `bash scripts/rebuild-tauri-app.sh`. Requires an existing
+  `dist/index.html` (`trunk build --release`), Cargo and the Tauri CLI. Quit Ocean
+  first: the script refuses to replace a running shell. It verifies compiled
+  security guards, replaces `/Applications/Ocean.app` by default, checks the
+  microphone usage description and clears the rebuild marker on success.
+  `OCEAN_SURFACE_REPO`, `OCEAN_SURFACE_STATE_DIR` and `OCEAN_TAURI_APP_DEST`
+  override the component, state and install paths.
+- [`build-brand-assets.mjs`](build-brand-assets.mjs) — run
+  `node scripts/build-brand-assets.mjs` on macOS with Playwright, system Chrome,
+  `sips` and the Tauri CLI available to regenerate brand PNG/SVG assets and native icons.
+- [`capture-gauntlet-cli.sh`](capture-gauntlet-cli.sh) — manual live diagnostic:
+  `bash scripts/capture-gauntlet-cli.sh [session_id]` submits the Leptos Gauntlet
+  prompt and writes `docs/screenshots/gauntlet-cli-output.txt`. Requires a running
+  daemon and curl; uses the Ocean CLI when available (`OCEAN_CLI_PATH`), otherwise
+  falls back to HTTP. `OCEAN_DAEMON_URL` overrides the daemon URL. This starts a
+  real agent turn, not an offline test.
+- [`bundle-ocean-gui-macos-app.sh`](bundle-ocean-gui-macos-app.sh) — retained
+  historical GPUI bundler. GPUI is abandoned; do not use it for current builds.
 
-**It is dry-run by default. Nothing is deleted unless you pass `--apply`.**
+## Verification
 
-```bash
-scripts/prune-cargo-caches.sh              # report what WOULD be freed
-scripts/prune-cargo-caches.sh --apply      # actually delete
-scripts/prune-cargo-caches.sh --days 3     # keep lane caches warm for 3 days (default 2)
-scripts/prune-cargo-caches.sh --force      # run even while a build is in flight
-```
-
-Requires **bash >= 4** (associative arrays). macOS `/bin/bash` is 3.2 — the
-shebang picks up Homebrew bash via `PATH`; the script also aborts with a clear
-message if it somehow runs under 3.2.
-
-### What it does (and its safety tiers)
-
-1. **Worktree lanes under `~/.worktrees/`.** Ownership is decided by each
-   dir's `.git` gitdir pointer, *not* by name:
-   - A lane owned by an ocean canonical repo but no longer in `git worktree
-     list` (an **orphan**) is deleted whole.
-   - A **live** ocean lane keeps its `target*/` dirs unless they are older than
-     `--days` (default 2) — active lanes stay warm.
-   - A lane owned by **any other repo** (syzygy, Horus, Thoth, …), a standalone
-     repo, or a plain dir (`backups/`) is reported and **skipped** — never
-     touched.
-2. **The two canonical checkouts** (`~/dev/ocean-surface`, `~/dev/ocean-os`):
-   - `target/debug` is deleted only when older than 7 days.
-   - Stray `target-*/` dirs (from `CARGO_TARGET_DIR`) are deleted only when
-     older than 7 days.
-   - **`target/release` is never touched** — the live daemon and proxy binaries
-     run from there. `target/` as a whole is never removed either.
-3. **`~/.cargo/registry` is never touched.**
-
-Every deletion goes through a single primitive that hard-refuses any protected
-path (the release dirs, canonical `target/` roots, `~`, `~/.cargo`, `/`), so a
-logic bug cannot reach them.
-
-### Safety guards
-
-- **Dry-run by default** — `--apply` required to delete.
-- **Build guard** — refuses to run while `cargo`, `rustc`, `rustdoc`, or
-  `trunk` is running, unless `--force`.
-- **Idempotent** — safe to run repeatedly; it only removes what currently
-  qualifies.
-
-### Scheduling (weekly LaunchAgent)
-
-`prune-cargo-caches.plist` is a `launchd` template
-(label `dev.risingtides.cargo-cache-prune`) that runs the script with `--apply`
-every Sunday at 05:00, logging to `/tmp/cargo-cache-prune.log`. It invokes
-`/opt/homebrew/bin/bash` explicitly. Install:
-
-```bash
-cp scripts/prune-cargo-caches.plist \
-   ~/Library/LaunchAgents/dev.risingtides.cargo-cache-prune.plist
-launchctl bootstrap gui/$(id -u) \
-   ~/Library/LaunchAgents/dev.risingtides.cargo-cache-prune.plist
-# uninstall:
-launchctl bootout gui/$(id -u)/dev.risingtides.cargo-cache-prune
-```
+- [`test-tauri-rooms.sh`](test-tauri-rooms.sh) — isolated native Rooms acceptance.
+  `bash scripts/test-tauri-rooms.sh --validate` checks configuration and sources
+  without starting a daemon or GUI; it requires Python 3, jq, curl, Trunk, Cargo,
+  Git, tar and cmp. The default Stage0 mode builds and launches an isolated macOS
+  app and steals focus: use only a dedicated login/CI environment with the
+  explicit opt-in and daemon fixture described in the script.
+- [`native-events.test.mjs`](native-events.test.mjs) —
+  `node --test scripts/native-events.test.mjs` tests native event registration
+  and cleanup using mocked Tauri APIs.
+- [`sw-wasm-magic.test.mjs`](sw-wasm-magic.test.mjs) —
+  `node scripts/sw-wasm-magic.test.mjs` tests service-worker WASM integrity checks.
+- [`surface-scripts.test.mjs`](surface-scripts.test.mjs) —
+  `node scripts/surface-scripts.test.mjs` checks smoke/gauntlet contracts and
+  rustup-proxy PATH precedence in build/deploy scripts and the launchd template.
+- [`surface-auto-deploy.test.mjs`](surface-auto-deploy.test.mjs) —
+  `node scripts/surface-auto-deploy.test.mjs` tests deployment and installer
+  contracts with temporary Git fixtures and fixture build tools.
+- [`extension-inventory.test.mjs`](extension-inventory.test.mjs) —
+  `node scripts/extension-inventory.test.mjs` checks stylesheet order and copied
+  CSS inventory; requires the generated `extension/dist/` bundle.
