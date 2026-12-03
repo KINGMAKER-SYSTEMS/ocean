@@ -21,6 +21,11 @@
 //! - [`OutputMeta::footer`] is the concise model-visible continuation or
 //!   recovery line. It always fits the agent loop's transcript cap, so the cap
 //!   can never eat the recovery handle.
+//!
+//! Line ranges are half-open over 1-based lines ([`str::lines`] semantics): a
+//! window keeping lines `a..=b` is `Range { start: a, end: b + 1 }`, so one
+//! displayed line is `1..2` (one line, shown as `1`) and only a window that
+//! keeps nothing has `start == end` (shown as `none`).
 
 use serde::Serialize;
 
@@ -60,8 +65,8 @@ impl Range {
     }
 }
 
-/// A closed line range as a model reads it: `start-end`, or `start` when it is
-/// one line, or `none` when empty.
+/// A half-open range as a model reads it: a closed `start-end` pair, or
+/// `start` when it covers one line, or `none` when it is empty.
 impl std::fmt::Display for Range {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_empty() {
@@ -69,7 +74,7 @@ impl std::fmt::Display for Range {
         } else if self.len() == 1 {
             write!(f, "{}", self.start)
         } else {
-            write!(f, "{}-{}", self.start, self.end.saturating_sub(1))
+            write!(f, "{}-{}", self.start, self.end - 1)
         }
     }
 }
@@ -152,12 +157,15 @@ pub enum Unit {
     Lines,
 }
 
-/// The exact ranges shown, indexed in [`Truncation::unit`].
+/// The exact ranges shown, indexed in [`Truncation::unit`]. Every range is
+/// half-open over 1-based lines, so a window keeping lines `a..=b` is
+/// `Range { start: a, end: b + 1 }` and a one-line preview is never "empty".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShownRanges {
     /// One contiguous range (`Head`, `Tail`).
     Single {
-        /// 1-based inclusive line range.
+        /// 1-based half-open line range.
         range: Range,
     },
     /// Two ranges with an elided gap (`Middle`).
@@ -179,9 +187,11 @@ pub struct OutputMeta {
     pub complete: bool,
     /// Preview truncation applied by the runtime. `None` for a small result
     /// and for a result that is bounded only because capture failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation: Option<Truncation>,
     /// Bytes the producer could not capture. Reported separately from
     /// [`OutputMeta::truncation`]: nothing can recover these.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_failure: Option<CaptureFailure>,
 }
 
@@ -194,7 +204,8 @@ pub struct CaptureFailure {
 
 impl OutputMeta {
     /// Metadata for an untouched, fully captured result. It serializes to
-    /// `{"complete": true}` so clients can rely on the key always being set.
+    /// `{"complete": true}` so clients can rely on the key always being set
+    /// and on an absent optional key rather than an explicit null.
     pub fn complete() -> Self {
         Self {
             complete: true,
@@ -257,27 +268,32 @@ impl OutputMeta {
 }
 
 impl Truncation {
-    /// Build the head-window truncation record for `text` split into lines.
-    /// `next_offset` is `Some` only while lines remain after the window.
+    /// Build the truncation record for a head window that keeps lines
+    /// `1..=shown_lines` of a `total_lines`-line source. `next_offset` is
+    /// `Some` only while lines remain after the window.
     pub fn head(
-        shown_end_line: usize,
+        shown_lines: usize,
         total_lines: usize,
         total_bytes: usize,
         recovery: Recovery,
     ) -> Self {
+        // `Range::end` is exclusive and lines are 1-based, so the window ends
+        // one past the last displayed line: `shown_lines` displayed lines are
+        // `1..=shown_lines`, never `1..=shown_lines - 1`.
+        let shown_end = shown_lines.saturating_add(1);
         Self {
             direction: Direction::Head,
             unit: Unit::Lines,
             shown: ShownRanges::Single {
                 range: Range {
                     start: 1,
-                    end: shown_end_line,
+                    end: shown_end,
                 },
             },
             total_lines: Some(total_lines),
             total_bytes: Some(total_bytes),
-            shown_lines: shown_end_line,
-            next_offset: (shown_end_line < total_lines).then_some(shown_end_line + 1),
+            shown_lines,
+            next_offset: (shown_end <= total_lines).then_some(shown_end),
             recovery,
         }
     }
@@ -296,7 +312,7 @@ impl Truncation {
             shown: ShownRanges::Single {
                 range: Range {
                     start: total_lines.saturating_sub(shown_lines) + 1,
-                    end: total_lines + 1,
+                    end: total_lines,
                 },
             },
             total_lines: Some(total_lines),
@@ -316,24 +332,24 @@ impl Truncation {
         total_bytes: usize,
         recovery: Recovery,
     ) -> Self {
-        let elided = total_lines.saturating_sub(head_lines + tail_lines);
+        let elided = total_lines.saturating_sub(head_lines.saturating_add(tail_lines));
         Self {
             direction: Direction::Middle,
             unit: Unit::Lines,
             shown: ShownRanges::Split {
                 head: Range {
                     start: 1,
-                    end: head_lines + 1,
+                    end: head_lines,
                 },
                 tail: Range {
                     start: total_lines.saturating_sub(tail_lines) + 1,
-                    end: total_lines + 1,
+                    end: total_lines,
                 },
                 elided_lines: elided,
             },
             total_lines: Some(total_lines),
             total_bytes: Some(total_bytes),
-            shown_lines: head_lines + tail_lines,
+            shown_lines: head_lines.saturating_add(tail_lines),
             next_offset: None,
             recovery,
         }
@@ -342,10 +358,8 @@ impl Truncation {
     /// The exact shown ranges as a model reads them, with unit and indexing.
     pub fn shown_summary(&self) -> String {
         match &self.shown {
-            ShownRanges::Single { range } => range.to_string(),
-            ShownRanges::Split { head, tail, .. } => {
-                format!("{head} and {tail}")
-            }
+            ShownRanges::Single { range } => format!("lines {range}"),
+            ShownRanges::Split { head, tail, .. } => format!("lines {head} and {tail}"),
         }
     }
 
@@ -357,15 +371,10 @@ impl Truncation {
             (None, Some(bytes)) => format!("{bytes} bytes"),
             (None, None) => "unknown size".to_string(),
         };
-        let mut text = match &self.shown {
-            ShownRanges::Single { .. } => {
-                format!("showing {} (1-based) of {totals}", self.shown_summary())
-            }
-            ShownRanges::Split { elided_lines, .. } => format!(
-                "showing lines {} (1-based) of {totals}; {elided_lines} middle lines elided",
-                self.shown_summary()
-            ),
-        };
+        let mut text = format!("showing {} (1-based) of {totals}", self.shown_summary());
+        if let ShownRanges::Split { elided_lines, .. } = &self.shown {
+            text.push_str(&format!("; {elided_lines} middle lines elided"));
+        }
         if let Some(next) = self.next_offset {
             text.push_str(&format!("; continue with offset={next}"));
         }
@@ -420,16 +429,33 @@ mod tests {
         assert_eq!(
             t.shown,
             ShownRanges::Single {
-                range: Range { start: 1, end: 4 }
+                range: Range { start: 1, end: 5 }
             }
         );
-        assert_eq!(t.shown_summary(), "1-3");
+        assert_eq!(t.shown_summary(), "lines 1-4");
+        assert_eq!(t.shown_lines, 4);
         assert_eq!(t.next_offset, Some(5));
         assert_eq!(
             t.footer(),
-            "showing lines 1-3 (1-based) of 10 lines, 100 bytes; \
+            "showing lines 1-4 (1-based) of 10 lines, 100 bytes; \
              continue with offset=5; full output: artifact://a1-7"
         );
+    }
+
+    /// A one-line preview is a real one-line window, never "none": the
+    /// half-open window of one displayed line is `1..2`, not `1..1`.
+    #[test]
+    fn one_line_head_is_not_empty() {
+        let t = Truncation::head(1, 10, 100, artifact("a1-7"));
+        assert_eq!(
+            t.shown,
+            ShownRanges::Single {
+                range: Range { start: 1, end: 2 }
+            }
+        );
+        assert_eq!(t.shown_summary(), "lines 1");
+        assert_eq!(t.shown_lines, 1);
+        assert_eq!(t.next_offset, Some(2));
     }
 
     #[test]
@@ -438,10 +464,10 @@ mod tests {
         assert_eq!(
             t.shown,
             ShownRanges::Single {
-                range: Range { start: 8, end: 11 }
+                range: Range { start: 8, end: 10 }
             }
         );
-        assert_eq!(t.shown_summary(), "8-10");
+        assert_eq!(t.shown_summary(), "lines 8-10");
         assert_eq!(t.next_offset, None, "a tail cannot advance");
         assert_eq!(
             t.footer(),
@@ -456,8 +482,8 @@ mod tests {
         assert_eq!(
             t.shown,
             ShownRanges::Split {
-                head: Range { start: 1, end: 4 },
-                tail: Range { start: 9, end: 11 },
+                head: Range { start: 1, end: 3 },
+                tail: Range { start: 9, end: 10 },
                 elided_lines: 5,
             }
         );
@@ -474,7 +500,7 @@ mod tests {
     fn exact_fit_and_empty_ranges_are_explicit() {
         let fits = Truncation::head(10, 10, 100, artifact("a1-7"));
         assert_eq!(fits.next_offset, None, "no lines remain to advance to");
-        assert_eq!(fits.shown_summary(), "1-9");
+        assert_eq!(fits.shown_summary(), "lines 1-10");
         assert!(fits.footer().contains("full output: artifact://a1-7"));
 
         let empty = Truncation::head(0, 10, 100, artifact("a1-7"));
@@ -482,11 +508,69 @@ mod tests {
             empty.shown,
             ShownRanges::Single { ref range } if range.is_empty()
         ));
-        assert_eq!(empty.shown_summary(), "none");
+        assert_eq!(empty.shown_summary(), "lines none");
         assert_eq!(empty.next_offset, Some(1), "an empty head restarts at 1");
         assert!(empty
             .footer()
-            .starts_with("showing none (1-based) of 10 lines"));
+            .starts_with("showing lines none (1-based) of 10 lines"));
+    }
+
+    /// The constructors take counts, not indexes, so they must stay total on
+    /// the largest representable values in debug builds too.
+    #[test]
+    fn constructors_stay_total_at_the_integer_boundary() {
+        let max = Truncation::head(usize::MAX, usize::MAX, usize::MAX, artifact("a1-7"));
+        assert_eq!(
+            max.shown,
+            ShownRanges::Single {
+                range: Range {
+                    start: 1,
+                    end: usize::MAX
+                }
+            }
+        );
+        assert_eq!(max.next_offset, None);
+
+        let tail = Truncation::tail(1, usize::MAX, usize::MAX, artifact("a1-7"));
+        assert_eq!(
+            tail.shown,
+            ShownRanges::Single {
+                range: Range {
+                    start: usize::MAX,
+                    end: usize::MAX
+                }
+            }
+        );
+        assert!(tail.next_offset.is_none());
+
+        let middle = Truncation::middle(
+            usize::MAX / 2,
+            usize::MAX / 2,
+            usize::MAX,
+            usize::MAX,
+            artifact("a1-7"),
+        );
+        assert_eq!(middle.shown_lines, usize::MAX - 1);
+    }
+
+    /// `Range` is half-open: every constructor's window must cover exactly the
+    /// number of lines it kept.
+    #[test]
+    fn half_open_range_agrees_with_shown_lines() {
+        for (t, kept) in [
+            (Truncation::head(4, 10, 1, artifact("a")), 4),
+            (Truncation::head(1, 10, 1, artifact("a")), 1),
+            (Truncation::head(0, 10, 1, artifact("a")), 0),
+            (Truncation::tail(3, 10, 1, artifact("a")), 3),
+            (Truncation::middle(3, 2, 10, 1, artifact("a")), 5),
+        ] {
+            let covered = match &t.shown {
+                ShownRanges::Single { range } => range.len(),
+                ShownRanges::Split { head, tail, .. } => head.len() + tail.len(),
+            };
+            assert_eq!(covered, kept, "{t:?}");
+            assert_eq!(covered, t.shown_lines, "{t:?}");
+        }
     }
 
     #[test]
@@ -538,6 +622,21 @@ mod tests {
         );
     }
 
+    /// An absent optional key is omitted, never serialized as an explicit
+    /// null: the wire carries only what is known.
+    #[test]
+    fn absent_optional_keys_are_omitted_not_nulled() {
+        let truncated = OutputMeta::truncated(Truncation::head(4, 10, 100, artifact("a1-7")))
+            .into_details(serde_json::Value::Null);
+        assert!(truncated["meta"].get("truncation").is_some());
+        assert!(truncated["meta"].get("capture_failure").is_none());
+
+        let captured =
+            OutputMeta::capture_failed("stdout_capped").into_details(serde_json::Value::Null);
+        assert!(captured["meta"].get("truncation").is_none());
+        assert!(captured["meta"].get("capture_failure").is_some());
+    }
+
     #[test]
     fn into_details_preserves_non_object_details() {
         let meta = OutputMeta::capture_failed("x");
@@ -559,8 +658,8 @@ mod tests {
                         "unit": "lines",
                         "shown": {
                             "split": {
-                                "head": {"start": 1, "end": 3},
-                                "tail": {"start": 6, "end": 7},
+                                "head": {"start": 1, "end": 2},
+                                "tail": {"start": 6, "end": 6},
                                 "elided_lines": 3
                             }
                         },
@@ -569,8 +668,7 @@ mod tests {
                         "shown_lines": 3,
                         "next_offset": null,
                         "recovery": {"status": "artifact", "id": "a1-9"}
-                    },
-                    "capture_failure": null
+                    }
                 }
             })
         );
