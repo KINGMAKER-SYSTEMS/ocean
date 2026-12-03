@@ -1469,14 +1469,25 @@ pub async fn run_agent_with_history(
         // IDE01: the batch's ordered results are all in the transcript — the
         // "next yield" point. Let the mutation sink settle its deferred work
         // and append any note for the model, before this round is checkpointed.
-        drain_mutations(
+        // The batch itself is already persisted; cancellation during the drain
+        // unwinds here rather than waiting on the sink.
+        if drain_mutations(
             config,
             &events,
             &sid,
             &mut messages,
             &mut checkpointed_messages,
         )
-        .await;
+        .await
+        {
+            emit(
+                &events,
+                AgentEvent::TurnEnd {
+                    session_id: sid.clone(),
+                },
+            );
+            return Err(AgentError::Cancelled);
+        }
         emit(
             &events,
             AgentEvent::TurnEnd {
@@ -1827,21 +1838,38 @@ fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
 /// them — the "next yield" point — so the model reads it on the next round.
 /// The note is checkpointed right away, like a delivered steering message.
 /// No-op without a sink or when the sink has nothing to say.
+///
+/// Returns `true` when cancellation interrupted the drain: the caller must
+/// unwind the turn as cancelled. The batch is checkpointed BEFORE the deferred
+/// work runs, so an outer timeout that drops the turn mid-drain cannot lose
+/// the transcript rows of writes that already completed, and cancellation
+/// never waits on the sink's own timeout.
 async fn drain_mutations(
     config: &AgentConfig,
     events: &Option<mpsc::UnboundedSender<AgentEvent>>,
     sid: &Option<String>,
     messages: &mut Vec<Message>,
     checkpointed_messages: &mut usize,
-) {
+) -> bool {
     let Some(sink) = config.mutation_sink.as_ref() else {
-        return;
+        return false;
     };
-    let Some(note) = sink.drain().await else {
-        return;
+    // The ordered batch is complete: persist it before any deferred work.
+    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, None);
+    // Deferred work runs on the loop's critical path, so it races the cancel
+    // token pre-yield like every other blocking await boundary (biased:
+    // cancellation wins). A sink must still bound its own waits.
+    let note = tokio::select! {
+        biased;
+        () = cancelled(config) => return true,
+        note = sink.drain() => note,
+    };
+    let Some(note) = note else {
+        return false;
     };
     messages.push(Message::user_text(note));
     emit_turn_checkpoint(events, sid, messages, checkpointed_messages, None);
+    false
 }
 
 /// Transcript half of outcome handling, run in ORIGINAL call order after the

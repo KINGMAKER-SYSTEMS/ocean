@@ -47,8 +47,11 @@ impl HashlineEditTool {
     }
 
     /// Report each committed write to `sink` (IDE01), one effect per file the
-    /// patch actually changed. A stale tag, a rejected patch, a no-op section
-    /// and a failed write never produce one.
+    /// patch actually changed. A stale tag, a rejected patch and a no-op
+    /// section never produce one. A write that fails produces none for its own
+    /// file, but the files the same patch committed before it are still
+    /// reported: their bytes are on disk, so the sink must not lose their
+    /// generation fences.
     pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
         self.mutation_sink = Some(sink);
         self
@@ -191,12 +194,19 @@ impl AgentTool for HashlineEditTool {
         for (resolved, path, new_text) in pending {
             // Preflight is not a filesystem transaction: a write can still fail.
             // Report committed paths so callers do not blindly replay them.
-            fs::write(&resolved, &new_text).await.map_err(|e| {
-                format!(
+            if let Err(e) = fs::write(&resolved, &new_text).await {
+                // The files written before the failure stay changed on disk, and
+                // this `Err` cannot carry their effects: `execute` fails with a
+                // plain `String`, which the agent loop turns into an outcome
+                // with no side effects. Hand them to the mutation sink here so
+                // their deferred diagnostics and generation fences do not go
+                // stale; a result's effects are otherwise forwarded by the loop.
+                crate::types::forward_mutations(self.mutation_sink.as_ref(), &mutations);
+                return Err(format!(
                     "write {path}: {e}; already written: {written:?}; \
                      the failing file may be partially written — re-read before retrying"
-                )
-            })?;
+                ));
+            }
             written.push(path.clone());
             mutations.extend(mutation_effect(self.mutation_sink.as_ref(), &resolved));
             if let Ok(mut guard) = self.guard.lock() {

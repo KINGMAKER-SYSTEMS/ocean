@@ -37,7 +37,13 @@ pub fn file_mutated(path: &Path) -> ToolSideEffect {
 /// results are in the transcript — the "next yield" point where deferred work
 /// may run. Nothing in the runtime inspects the paths; the consumer (deferred
 /// LSP diagnostics) owns that. `drain` runs on the loop's critical path, so an
-/// implementation must bound its own waits.
+/// implementation must bound its own waits; the loop races it against
+/// cancellation and checkpoints the finished batch before it starts.
+///
+/// One exception to "only the loop forwards": a tool whose failure path can
+/// only return a plain error string (`hashline_edit`, when a later write of a
+/// multi-file patch fails) records the writes it already committed itself
+/// before returning the error, so they are never dropped with the error.
 #[async_trait]
 pub trait MutationSink: Send + Sync {
     /// One committed write. Called once per successful `write`/`edit`/

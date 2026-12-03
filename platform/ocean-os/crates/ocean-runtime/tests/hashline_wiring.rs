@@ -666,3 +666,85 @@ async fn staged_unrecoverable_tag_reports_drift_without_publishing_snapshots() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A mutation sink sees exactly the files a `hashline_edit` committed — also
+/// when a later write of the same patch fails. `execute` can then only return
+/// a plain error string, which the agent loop turns into an outcome with no
+/// side effects, so the tool itself must report the writes that did land or
+/// their deferred diagnostics and generation fences would go stale. The failing
+/// file itself is never reported.
+#[tokio::test]
+async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
+    use async_trait::async_trait;
+    use ocean_hashline::{compute_file_hash, NoopLoopGuard, SnapshotStore};
+    use ocean_runtime::tools::hashline_edit::HashlineEditTool;
+    use ocean_runtime::types::{AgentTool, MutationSink, ToolSideEffect};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recording {
+        seen: Mutex<Vec<PathBuf>>,
+    }
+
+    #[async_trait]
+    impl MutationSink for Recording {
+        fn record(&self, mutation: &ToolSideEffect) {
+            let ToolSideEffect::FileMutation { path, .. } = mutation else {
+                panic!("only file mutations are recorded");
+            };
+            self.seen.lock().unwrap().push(path.clone());
+        }
+        async fn drain(&self) -> Option<String> {
+            None
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ocean-hl-commit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = "alpha\nbeta\n";
+    for path in ["first.txt", "second.txt", "third.txt"] {
+        std::fs::write(dir.join(path), original).unwrap();
+    }
+    let sink = Arc::new(Recording::default());
+    let edit = HashlineEditTool::new(
+        Some(dir.clone()),
+        Arc::new(Mutex::new(SnapshotStore::default())),
+        Arc::new(Mutex::new(NoopLoopGuard::default())),
+    )
+    .with_mutation_sink(sink.clone());
+    let hash = compute_file_hash(original);
+    let patch = format!(
+        "[first.txt#{hash}]\nSWAP 1:\n+FIRST\n\
+         [second.txt#{hash}]\nSWAP 1:\n+SECOND\n\
+         [third.txt#{hash}]\nSWAP 1:\n+THIRD\n"
+    );
+    // Force the second commit to fail, root or not: a directory in its place.
+    std::fs::remove_file(dir.join("second.txt")).unwrap();
+    std::fs::create_dir(dir.join("second.txt")).unwrap();
+
+    let error = edit
+        .execute("fail", json!({"patch": patch}))
+        .await
+        .expect_err("a failed commit is an error");
+    assert!(
+        error.contains("write second.txt:") && error.contains("already written: [\"first.txt\"]"),
+        "the error still reports the committed path: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("first.txt")).unwrap(),
+        "FIRST\nbeta\n",
+        "the first file was written before the failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("third.txt")).unwrap(),
+        original,
+        "nothing after the failing file was written"
+    );
+    assert_eq!(
+        sink.seen.lock().unwrap().as_slice(),
+        [dir.join("first.txt")],
+        "the file committed before the failure reaches the mutation sink; the \
+         failing file and the never-attempted one do not"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

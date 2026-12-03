@@ -145,7 +145,7 @@ impl AgentTool for EditTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{MutationSink, ToolSideEffect};
+    use crate::types::{forward_mutations, MutationSink, ToolSideEffect};
     use std::sync::{Arc, Mutex};
 
     /// Every mutation a recording sink observed.
@@ -209,6 +209,14 @@ fn b() {}
             1,
             "a committed edit carries one effect"
         );
+        // Only the agent loop hands a result's effects to the sink (in
+        // `record_mutations`); a direct `execute` must not. Forward them the
+        // way the loop does before asserting what the sink observed.
+        assert!(
+            sink.seen.lock().unwrap().is_empty(),
+            "a direct execute never reports to the sink itself"
+        );
+        forward_mutations(Some(&sink), &ok.side_effects);
         assert_eq!(
             sink.seen.lock().unwrap().as_slice(),
             [(path.clone(), next_mutation_id_of(&ok.side_effects[0]))]
