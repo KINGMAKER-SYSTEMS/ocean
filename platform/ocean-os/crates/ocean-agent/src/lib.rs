@@ -36,6 +36,7 @@ use tracing::Instrument;
 
 mod config;
 pub use config::{DaemonConfig, McpSection, OffshoreSection};
+pub mod advisor_activity;
 /// Filesystem-first agent definitions (folder = agent). Module-qualified to
 /// avoid colliding with `ocean_runtime::AgentConfig`; refer to the folder-agent
 /// config as `agentdir::AgentConfig`.
