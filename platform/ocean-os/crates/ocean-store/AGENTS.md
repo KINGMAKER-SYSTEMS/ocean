@@ -202,6 +202,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 
 ### Production Rooms persistence invariants
 
+- **Legacy migration order.** Add nullable `messages.federated` by schema introspection before replication indexes, triggers and quarantine are installed. Preserve existing rows; replication DDL failure refuses store open and its transaction rolls back. Existing conflicting ordering history stays quarantined after cleanup and restart.
 - **Migration boundary.** These APIs and original fixtures are the first
   persistence stage toward running source
   `0abb558179af3ff848d3bd19ac67aff246299ce1`. The daemon's admission, profile,

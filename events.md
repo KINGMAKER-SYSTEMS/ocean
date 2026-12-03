@@ -3583,3 +3583,13 @@ area: [testing]: Room validation
 
 Recorded the isolated two-daemon run, including the real seeded ordering room, same-node denials and durable certificate retirement, with explicit limits on shared-room and revocation claims. Fixed the daemon audit test's stale source inventory to cover all 16 store modules; the focused test passed 1/1 and no new audit literal required a runtime projection change. The daemon and docs devlogs remain accurate and their indexes are unchanged.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:22] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Legacy Room database migration
+area: [backend]: Store schema
+
+Fixed a legacy upgrade failure by adding nullable federation metadata through schema introspection before replication indexes, guards and quarantine run. Existing database rows remain intact, incompatible history is durably quarantined, and a failed replication migration rolls back. The original failing database test passed 1/1 and the legacy-focused filter passed 11/11; full store and daemon runs remain in progress. Updated the store devlog; no child index changed.
+_________________________________________________________________________________

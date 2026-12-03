@@ -1453,6 +1453,9 @@ pub trait RoomStore {
     fn trigger_policy(&self, key: &RoomKey) -> Result<Option<RoomTriggerPolicy>>;
 }
 
+/// Nullable federation metadata must precede replication indexes and guards.
+const FEDERATED_MESSAGE_COLUMNS: [(&str, &str); 1] = [("federated", "TEXT")];
+
 /// Additive `messages` columns introduced by G1, as `(name, declaration)`.
 /// Fresh databases get them from `CREATE TABLE`; pre-G1 databases get them
 /// through introspection-driven `ALTER TABLE ADD COLUMN` in
@@ -2127,9 +2130,10 @@ impl SqliteRoomStore {
             );
             "#,
         )?;
-        // G1 additive columns on `messages`. Fresh databases already have both
-        // from the CREATE TABLE above; databases created before G1 get them
-        // here. The decision is made by schema INTROSPECTION
+        // Additive columns on `messages`, including federation metadata required
+        // by the replication indexes, guards and legacy quarantine below.
+        // Fresh databases already have them from CREATE TABLE; older stores
+        // get the missing columns here. The decision uses schema INTROSPECTION
         // (`PRAGMA table_info`), not by matching SQLite's "duplicate column
         // name" error text — error strings are not a stable contract, and a
         // substring test would also silently swallow an unrelated failure that
@@ -2137,8 +2141,9 @@ impl SqliteRoomStore {
         // propagates.
         {
             let existing = self.message_column_names()?;
-            for (name, decl) in G1_MESSAGE_COLUMNS
+            for (name, decl) in FEDERATED_MESSAGE_COLUMNS
                 .into_iter()
+                .chain(G1_MESSAGE_COLUMNS)
                 .chain(ATTACHMENT_MESSAGE_COLUMNS)
             {
                 if !existing.contains(name) {
@@ -2505,16 +2510,6 @@ impl SqliteRoomStore {
         match self
             .conn
             .execute("ALTER TABLE rooms ADD COLUMN workspace_root TEXT", [])
-        {
-            Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
-                if msg.contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        // federated (S2-P1) — on the `messages` table.
-        match self
-            .conn
-            .execute("ALTER TABLE messages ADD COLUMN federated TEXT", [])
         {
             Ok(_) => {}
             Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
@@ -14390,6 +14385,22 @@ mod tests {
         assert_eq!(tx_page.messages[0].body, "hello legacy");
         assert!(tx_page.messages[0].federated.is_none());
 
+        // The migrated legacy schema also receives the ordering safeguards.
+        s.configure_room_replication(&key, "nodekey:legacy-ordering", true)
+            .unwrap();
+        let index_exists: bool = s.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='room_ordering_federated_history')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(index_exists);
+        assert!(s
+            .conn
+            .execute(
+                "UPDATE messages SET federated='{}' WHERE room_id=?1",
+                [key.as_str()],
+            )
+            .is_err());
+
         // Close and reopen — everything must still be intact.
         drop(s);
         let mut s2 = SqliteRoomStore::open(&path).unwrap();
@@ -14402,6 +14413,88 @@ mod tests {
         assert_eq!(tx_page2.messages.len(), 1);
         assert_eq!(tx_page2.messages[0].body, "hello legacy");
         assert!(tx_page2.messages[0].federated.is_none());
+        assert_eq!(
+            s2.room_replication_config(&key).unwrap(),
+            Some(("nodekey:legacy-ordering".into(), true))
+        );
+        assert!(s2
+            .conn
+            .execute(
+                "UPDATE messages SET federated='{}' WHERE room_id=?1",
+                [key.as_str()],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn legacy_ordering_with_federated_history_remains_quarantined_after_cleanup_and_reopen() {
+        let (path, key) = bab60e98_tempfile_db();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN federated TEXT;
+            UPDATE messages SET federated='{}';
+            CREATE TABLE room_replication (room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE, ordering_node TEXT NOT NULL, local_role TEXT NOT NULL);
+            INSERT INTO room_replication(room_id,ordering_node,local_role) VALUES('legacy-room','nodekey:legacy-ordering','ordering');").unwrap();
+        drop(conn);
+        let s = SqliteRoomStore::open(&path).unwrap();
+        let quarantined: bool = s
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_ordering_legacy_quarantine WHERE room_id=?1)",
+                [key.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(quarantined);
+        s.conn
+            .execute(
+                "UPDATE messages SET federated=NULL WHERE room_id=?1",
+                [key.as_str()],
+            )
+            .unwrap();
+        drop(s);
+        let mut s = SqliteRoomStore::open(&path).unwrap();
+        let quarantined: bool = s
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_ordering_legacy_quarantine WHERE room_id=?1)",
+                [key.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(quarantined);
+        let enrollment = s
+            .authority_enroll([91; 32], "nodekey:alice", 1, "alice")
+            .unwrap();
+        assert!(!s.ordering_live_authority(&key, &enrollment).unwrap());
+        assert_eq!(
+            s.transcript_page(&key, None, Some(10)).unwrap().messages[0].body,
+            "hello legacy"
+        );
+    }
+
+    #[test]
+    fn legacy_replication_migration_error_refuses_open_without_losing_rows() {
+        let (path, key) = bab60e98_tempfile_db();
+        let conn = Connection::open(&path).unwrap();
+        // A conflicting SQLite object forces replication DDL to fail.
+        conn.execute("CREATE INDEX room_replication ON messages(seq)", [])
+            .unwrap();
+        drop(conn);
+        assert!(SqliteRoomStore::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM messages WHERE room_id=?1",
+                [key.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(body, "hello legacy");
+        let installed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='room_ordering_legacy_quarantine')", [], |row| row.get(0)).unwrap();
+        assert!(
+            !installed,
+            "failed replication migration must roll back its guards and quarantine together"
+        );
     }
 
     // ── no-position outbox: intermediate pre-S2-P1 schema ──────────────────
