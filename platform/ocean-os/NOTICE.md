@@ -61,6 +61,10 @@ under the MIT notice above. Ocean-authored Rust stores verified transcript
 ranges and a provider projection over ordered session rows. No donor source
 was copied.
 
+EX01 draws on the persistent kernels and tool bridge in
+[`packages/coding-agent/src/tools/eval.ts` at the principal audited revision](https://github.com/can1357/oh-my-pi/blob/03c48d073bd4849726cc14750b5aecfa310bdf26/packages/coding-agent/src/tools/eval.ts).
+Ocean's private execution-kernel protocol, gate and fixtures are Ocean-authored.
+
 Narrow donor paths and exclusions are recorded in source headers and
 crate-local notices where available, especially under `ocean-minimizer`,
 `ocean-walker`, and `ocean-search`.
