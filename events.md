@@ -3293,3 +3293,13 @@ area: [backend]: Room authorization
 
 Enabled only six exact direct-mTLS ordering-room method/path pairs using the shared outer and inner route filter, current enrolled certificate and exclusive supported-writer store. The actual production router over real TLS passed its focused listener test, including allowed routes, source/self/role/store/certificate denials and revoke; tailnet 9/9, router contracts 8/8 and bind-source 1/1 passed. Test-only peer and local identity substitutions were used; no second-machine acceptance was claimed. Replica and legacy remote routes remain denied. Updated the daemon devlog and multiplayer design; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:06] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Hold raw replica transcript
+area: [backend]: Room privacy
+
+Independent review found the remotely admitted replication transcript exposed raw structured system-audit details. Removed it from both shared route filters until a sequence-preserving safe projection is implemented. The actual production-router real TLS denial regression and bind/source route-filter test passed 1/1 each. Other ordering operations remain narrowly admitted; replica reads and sync remain blocked. Updated the daemon devlog and design; no child index changed.
+_________________________________________________________________________________

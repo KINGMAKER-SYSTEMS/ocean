@@ -1348,16 +1348,19 @@ mod direct_tls_admission_tests {
             .await
             .unwrap();
         });
-        let transcript = "/v1/rooms/persistent/shared/replication/transcript";
+        let probe = format!(
+            "/v1/rooms/persistent/shared/replication/receipts/{}",
+            "99".repeat(32)
+        );
         for mode in [None, Some("local")] {
             assert!(
-                controlled_request(&alice, &server_pin, address, "GET", transcript, "", mode)
+                controlled_request(&alice, &server_pin, address, "GET", &probe, "", mode)
                     .await
                     .starts_with("HTTP/1.1 401"),
                 "source fixture {mode:?}"
             );
         }
-        assert!(request(&alice, &server_pin, address, "GET", transcript, "")
+        assert!(request(&alice, &server_pin, address, "GET", &probe, "")
             .await
             .starts_with("HTTP/1.1 403"));
         let mut exclusive = ocean_store::SqliteRoomStore::open_multiplayer_exclusive(
@@ -1371,18 +1374,19 @@ mod direct_tls_admission_tests {
             &server_pin,
             address,
             "GET",
-            transcript,
+            &probe,
             "",
             Some("self")
         )
         .await
         .starts_with("HTTP/1.1 401"));
-        assert!(request(&alice, &server_pin, address, "GET", transcript, "")
+        assert!(request(&alice, &server_pin, address, "GET", &probe, "")
             .await
-            .starts_with("HTTP/1.1 200"));
+            .starts_with("HTTP/1.1 404"));
         for (method, path) in [
             ("GET", "/v1/me"),
             ("GET", "/v1/rooms/persistent/shared"),
+            ("GET", "/v1/rooms/persistent/shared/replication/transcript"),
             ("POST", "/v1/rooms/persistent/shared/messages"),
             ("GET", "/v1/rooms/persistent/replica/replication/transcript"),
             ("GET", "/v1/rooms/persistent/shared/replication/submit"),
@@ -1394,7 +1398,7 @@ mod direct_tls_admission_tests {
             );
         }
         assert!(
-            request(&server_tls, &server_pin, address, "GET", transcript, "")
+            request(&server_tls, &server_pin, address, "GET", &probe, "")
                 .await
                 .starts_with("HTTP/1.1 401")
         );
@@ -1500,7 +1504,7 @@ mod direct_tls_admission_tests {
             .unwrap()
             .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
             .is_err());
-        assert!(request(&alice, &server_pin, address, "GET", transcript, "")
+        assert!(request(&alice, &server_pin, address, "GET", &probe, "")
             .await
             .starts_with("HTTP/1.1 401"));
         server.abort();
