@@ -1451,6 +1451,18 @@ commit an organization-owned browser key or restore a compiled-in default.
   check, Clippy and independent exact-head review; no live service or owner auth
   is a fixture input.
 
+### Browser pane keyboard input
+
+- The overlay inserts resolved Unicode scalars, including reported AltGraph and
+  macOS Option text. Consume the browser's AltGraph state; never infer it from
+  Ctrl+Alt flags alone. On macOS, Control always retains host behavior even when
+  Option also reports AltGraph. Browsers that identify Ctrl+Alt as AltGraph
+  share that browser-defined text behavior; physical-layout acceptance is separate.
+  Cmd/Ctrl shortcuts and modified named keys retain host behavior. Escape releases
+  overlay focus. Dead keys are not resolved text and remain unforwarded.
+- Verify with `cargo test -p ocean-surface-ui workspace_browser` and the real
+  WASM build. Synthetic key routing does not establish physical-layout acceptance.
+
 ### Browser pane forwarding (ocean-private #100)
 
 - Expose only the exact daemon `GET /v1/browser/screencast` SSE and
