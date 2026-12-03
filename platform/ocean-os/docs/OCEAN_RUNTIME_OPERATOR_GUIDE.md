@@ -939,10 +939,22 @@ What is in source today, and what is not:
    ```
 
    An existing binding is changed with
-   `POST .../agents/<agent_member_id>/reauthorize` under the same body minus
-   `owner_member_id`, and a fresh `decision_id`; that issues a new
-   generation. Read `context_policy` back from
-   `GET .../agents/<agent_member_id>`.
+   `POST .../agents/<agent_member_id>/reauthorize` and a fresh
+   `decision_id`; that issues a new generation. The body takes only
+   `decision_id`, the three policies, and the optional
+   `expected_definition_digest` and `room_capability_grants`: it names the
+   agent in the path and keeps the binding's owner and package, so omit
+   `agent_member_id`, `agent_package_id`, and `owner_member_id`. The route
+   rejects unknown fields with HTTP 400 `invalid_request`, so do not forward
+   the authorize body unchanged.
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:4780/v1/rooms/persistent/<room>/agents/<agent>/reauthorize "${AUTH[@]}" \
+     -H 'content-type: application/json' \
+     -d '{"decision_id":"<fresh-uuid>","activation_policy":"mention","context_policy":"room_history","memory_scope":"none"}'
+   ```
+
+   Read `context_policy` back from `GET .../agents/<agent_member_id>`.
 
 6. **Approver binding and send limits (pending #554/#555).** Name the
    approver as an authenticated human member id in the same private room
