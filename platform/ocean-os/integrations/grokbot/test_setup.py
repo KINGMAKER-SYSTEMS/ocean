@@ -57,5 +57,34 @@ class SetupTests(unittest.TestCase):
         with patch.object(run.Daemon,'request',side_effect=AssertionError('network forbidden')):
             self.initialize()
 
+    def test_known_extension_keys_are_accepted_and_defaults_applied(self):
+        self.initialize()
+        settings,_=run.config(self.root)
+        self.assertEqual(settings['max_active_tasks'],16)
+        self.assertTrue(settings['allow_shared_workspace'])
+        self.assertEqual(settings['max_retained_tasks'],2000)
+        self.assertEqual(settings['max_retained_operations'],20000)
+        p=self.root/'config.json'
+        body=json.loads(p.read_text())
+        body.update({'workspace_roots':{'dev':str(self.root)},'max_active_tasks':16,
+                     'allow_shared_workspace':True,'max_retained_tasks':2000,'max_retained_operations':20000})
+        p.write_text(json.dumps(body)+'\n')
+        p.chmod(0o600)
+        settings,_=run.config(self.root)
+        self.assertEqual(settings['workspace_roots'],{'dev':str(self.root)})
+        self.assertEqual(settings['max_active_tasks'],16)
+
+    def test_invalid_extension_values_refused(self):
+        self.initialize()
+        p=self.root/'config.json'
+        base=json.loads(p.read_text())
+        for extra in [{'max_active_tasks':0},{'max_active_tasks':'16'},{'allow_shared_workspace':'yes'},
+                      {'workspace_roots':{'Bad':str(self.root)}},{'workspace_roots':{'dev':'relative'}}]:
+            payload=dict(base)
+            payload.update(extra)
+            p.write_text(json.dumps(payload))
+            p.chmod(0o600)
+            with self.assertRaises(Refused): run.config(self.root)
+
 
 if __name__=='__main__': unittest.main()
