@@ -12,9 +12,11 @@
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -78,6 +80,83 @@ async fn read_http_body(mut response: reqwest::Response) -> Result<String> {
         bytes.extend_from_slice(&chunk);
     }
     String::from_utf8(bytes).context("MCP HTTP response body was not valid UTF-8")
+}
+
+/// End of the first line in `bytes` (the position just past its LF, CR or
+/// CRLF). None when `bytes` holds no complete line. A CR in the last position
+/// is not a line end: the LF that would turn it into a CRLF may be the first
+/// byte of the next chunk.
+fn first_line_end(bytes: &[u8]) -> Option<usize> {
+    match bytes.iter().position(|&b| b == b'\n' || b == b'\r')? {
+        at if bytes[at] == b'\n' => Some(at + 1),
+        at if at + 1 == bytes.len() => None,
+        at => Some(at + 2),
+    }
+}
+
+/// Forwards only complete SSE lines, holding an unfinished line until its end
+/// of line arrives. `eventsource-stream` reparses its whole retained buffer on
+/// every chunk and keeps an unterminated line forever, so a long `data:` line
+/// arriving in many chunks is rescanned from its start each time (quadratic in
+/// the line length, on the runtime's worker thread). Each line reaches that
+/// parser once, complete, so its buffer never holds a partial line.
+struct CompleteLines<S> {
+    stream: S,
+    /// Start of the unfinished line still in progress, none of it parsed yet.
+    partial: Vec<u8>,
+}
+
+impl<S> CompleteLines<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            partial: Vec::new(),
+        }
+    }
+
+    /// Split `bytes` at its last line end. The complete prefix goes to
+    /// `ready`; the unfinished tail is kept as the line in progress. Nothing
+    /// is ready when no line ends.
+    fn split_complete(&mut self, bytes: &[u8], ready: &mut Vec<u8>) -> bool {
+        let mut finished = 0;
+        while let Some(end) = first_line_end(&bytes[finished..]) {
+            finished += end;
+        }
+        if finished == 0 {
+            self.partial.extend_from_slice(bytes);
+            return false;
+        }
+        ready.extend_from_slice(&self.partial);
+        self.partial.clear();
+        ready.extend_from_slice(&bytes[..finished]);
+        self.partial.extend_from_slice(&bytes[finished..]);
+        true
+    }
+}
+
+impl<S, B, E> Stream for CompleteLines<S>
+where
+    S: Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    type Item = Result<Vec<u8>, E>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let mut ready = Vec::new();
+        loop {
+            match Pin::new(&mut this.stream).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if this.split_complete(chunk.as_ref(), &mut ready) {
+                        return Poll::Ready(Some(Ok(ready)));
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
 }
 
 /// A bidirectional line-delimited JSON channel to an MCP server.
@@ -503,7 +582,7 @@ impl HttpPoster {
                 check_response_size(received)?;
                 Ok::<_, anyhow::Error>(chunk)
             });
-            let mut events = bounded.eventsource();
+            let mut events = CompleteLines::new(bounded).eventsource();
             while let Some(event) = events.next().await {
                 let event = event.context("reading MCP SSE event")?;
                 let data = event.data;
@@ -1056,6 +1135,61 @@ mod tests {
         );
     }
 
+    /// One unfinished `data:` line whose payload is `payload_len` bytes. The
+    /// line has no end, so the event never terminates.
+    fn unfinished_sse_line(payload_len: usize) -> Vec<u8> {
+        let mut body = Vec::with_capacity(payload_len + 6);
+        body.extend_from_slice(b"data: ");
+        body.resize(payload_len + 6, b'x');
+        body
+    }
+
+    #[tokio::test]
+    async fn http_transport_rejects_one_unfinished_long_sse_line() {
+        // The cap must reject a single over-long line while the server is still
+        // sending it. The reply is 16 MiB + 6 bytes: the chunk that crosses the
+        // cap arrives long before EOF, which the server withholds.
+        let (result, mut transport) = send_fixture_reply(
+            "200 OK",
+            "text/event-stream",
+            ReplyFraming::Chunked,
+            unfinished_sse_line(MAX_MESSAGE_BYTES as usize),
+            true,
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+        assert!(
+            transport.inbound_rx.try_recv().is_err(),
+            "no partial event queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_accepts_long_sse_line_at_cap_limit() {
+        // Boundary of the same path: a finished line exactly at the cap is not
+        // rejected, and still parses into its event.
+        let payload_len = MAX_MESSAGE_BYTES as usize - "data: \n".len();
+        let mut body = unfinished_sse_line(payload_len);
+        body.push(b'\n');
+        let (result, mut transport) = send_fixture_reply(
+            "200 OK",
+            "text/event-stream",
+            ReplyFraming::Chunked,
+            body,
+            false,
+        )
+        .await;
+        result.unwrap();
+        let queued = transport
+            .inbound_rx
+            .try_recv()
+            .expect("complete long line dispatched as one event");
+        assert_eq!(queued.len(), payload_len);
+        assert!(queued.bytes().all(|b| b == b'x'));
+        assert!(transport.inbound_rx.try_recv().is_err(), "one event only");
+    }
+
     #[tokio::test]
     async fn http_transport_error_body_failures_preserve_http_status() {
         for (framing, body, expected) in [
@@ -1276,6 +1410,93 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
             "frame reassembled intact across the split"
         );
+    }
+
+    #[tokio::test]
+    async fn complete_lines_forwards_each_line_once_its_end_arrives() {
+        use futures_util::stream;
+        for (chunks, expected) in [
+            // One line split across every chunk boundary.
+            (
+                vec!["data: {\"a\"", ":1}\n", "\ndata: 2\n\n"],
+                vec!["data: {\"a\":1}\n", "\ndata: 2\n\n"],
+            ),
+            // CRLF split across chunks: the lone trailing CR is held back
+            // until the LF arrives, so it never becomes a line end of its own.
+            (
+                vec!["data: 1\r", "\n\r", "\ndata: 2\r\n"],
+                vec!["data: 1\r\n", "\r\n", "data: 2\r\n"],
+            ),
+            // A lone CR ends a line; CR LF is one CRLF, never an empty line.
+            (
+                vec!["data: 1\rdata: 2\r", "\ndata: 3\r\r"],
+                vec!["data: 1\rdata: 2\r\ndata: 3\r\r"],
+            ),
+            // EOF with an unfinished line: the stream simply ends.
+            (vec!["data: 1\ndata"], vec!["data: 1\n"]),
+        ] {
+            let lines: Vec<String> = CompleteLines::new(stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|chunk| Ok::<&[u8], ()>(chunk.as_bytes())),
+            ))
+            .map(|line| String::from_utf8(line.unwrap()).unwrap())
+            .collect()
+            .await;
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_lines_holds_an_unfinished_line_across_many_chunks() {
+        use futures_util::stream;
+        // ~16 MiB in 16 KiB chunks with no line end: linear work, so this
+        // must finish well inside the deadline. Before the framing adapter the
+        // same bytes were rescanned from the start of the line on every chunk.
+        let chunk = [b'x'; 16 * 1024];
+        let chunks = std::iter::repeat_n(Ok::<&[u8], ()>(&chunk[..]), 1024);
+        let lines = tokio::time::timeout(
+            Duration::from_secs(5),
+            CompleteLines::new(stream::iter(chunks)).collect::<Vec<_>>(),
+        )
+        .await
+        .expect("an unfinished line must not be rescanned per chunk");
+        assert!(lines.is_empty(), "no complete line before EOF");
+    }
+
+    #[tokio::test]
+    async fn complete_lines_delivers_events_as_their_lines_complete() {
+        use futures_util::stream;
+        // An event is dispatched as soon as its blank line arrives; the
+        // following unfinished event is not awaited.
+        let chunks = ["data: 1\n", "\ndata: 2\n\ndata: 3", "\n\n"];
+        let events = CompleteLines::new(stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<&[u8], ()>(chunk.as_bytes())),
+        ))
+        .eventsource();
+        tokio::pin!(events);
+        async fn next<S>(events: &mut S) -> String
+        where
+            S: Stream<
+                    Item = Result<
+                        eventsource_stream::Event,
+                        eventsource_stream::EventStreamError<()>,
+                    >,
+                > + Unpin,
+        {
+            tokio::time::timeout(Duration::from_secs(1), events.next())
+                .await
+                .expect("a complete event must not wait for later chunks")
+                .expect("the stream stays open")
+                .unwrap()
+                .data
+        }
+        assert_eq!(next(&mut events).await, "1");
+        assert_eq!(next(&mut events).await, "2");
+        assert_eq!(next(&mut events).await, "3");
+        assert!(events.next().await.is_none());
     }
 
     #[tokio::test]
