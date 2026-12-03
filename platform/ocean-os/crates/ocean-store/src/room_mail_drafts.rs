@@ -26,13 +26,23 @@
 //! - **Approver identity is checked here too.** The store refuses a decision
 //!   by anyone but `approver_member_id`, so the daemon route's authenticated
 //!   check is backed by a second, storage-level gate.
+//! - **The version number is a `u64` kept as canonical decimal TEXT**, like
+//!   every other counter in this crate. It is written with `write_u64_text`
+//!   and read only through `parse_canonical_u64_text`, so a negative or
+//!   otherwise noncanonical stored value fails closed instead of silently
+//!   becoming version zero. Ordering and incrementing are done in Rust on the
+//!   parsed numbers: SQL never `MAX()`s, sorts, or compares this column,
+//!   because text order is not numeric order (`"10" < "9"`).
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMailDraftCard, RoomMailDraftDecision, RoomMailDraftKind};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::{fmt_ts, new_uuid_v4, parse_ts, Result, RoomStoreError, SqliteRoomStore};
+use super::{
+    fmt_ts, new_uuid_v4, parse_canonical_u64_text, parse_ts, write_u64_text, Result,
+    RoomStoreError, SqliteRoomStore,
+};
 
 /// Longest recipient (characters). One address, not a list.
 pub const MAIL_RECIPIENT_MAX_CHARS: usize = 320;
@@ -50,11 +60,12 @@ pub const MAIL_DRAFT_MAX_VERSIONS: u64 = 64;
 pub(super) const ROOM_MAIL_DRAFT_DDL: &str = r#"
     -- One immutable version of a room mail draft (issue #554). Every save
     -- appends a row; recipient/subject/body are never rewritten. The daemon
-    -- projects a card from exactly one row.
+    -- projects a card from exactly one row. `version` is a u64 in canonical
+    -- decimal TEXT, never compared or ordered in SQL (see the module docs).
     CREATE TABLE IF NOT EXISTS room_mail_draft_versions (
         room_id      TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
         draft_id     TEXT NOT NULL,
-        version      INTEGER NOT NULL,
+        version      TEXT NOT NULL,
         version_id   TEXT NOT NULL,
         agent_member_id TEXT NOT NULL,
         run_id       TEXT NOT NULL,
@@ -87,7 +98,8 @@ pub(super) const ROOM_MAIL_DRAFT_DDL: &str = r#"
 pub struct RoomMailDraftVersion {
     pub room_id: RoomKey,
     pub draft_id: String,
-    /// 1-based position in the draft's history.
+    /// 1-based position in the draft's history. Stored as canonical decimal
+    /// TEXT and read back only through `parse_canonical_u64_text`.
     pub version: u64,
     pub version_id: String,
     pub agent_member_id: String,
@@ -189,7 +201,9 @@ fn version_from_row(
     Ok(RoomMailDraftVersion {
         room_id: room.clone(),
         draft_id: row.get(0)?,
-        version: row.get::<_, i64>(1)?.max(0) as u64,
+        version: parse_canonical_u64_text(&row.get::<_, String>(1)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         version_id: row.get(2)?,
         agent_member_id: row.get(3)?,
         run_id: row.get(4)?,
@@ -260,14 +274,18 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
-        let latest: Option<i64> = tx.query_row(
-            "SELECT MAX(version) FROM room_mail_draft_versions
-              WHERE room_id = ?1 AND draft_id = ?2",
-            params![room.as_str(), input.draft_id],
-            |row| row.get(0),
-        )?;
-        let next = latest.unwrap_or(0) + 1;
-        if next as u64 > MAIL_DRAFT_MAX_VERSIONS {
+        // The next number is one past the numeric maximum. Version text is
+        // never `MAX()`ed or sorted in SQL: every stored value is parsed here,
+        // so a noncanonical row fails this write closed instead of hiding under
+        // a text-order comparison.
+        let latest = latest_version_number_on(&tx, room, &input.draft_id)?;
+        let next = latest.unwrap_or(0).checked_add(1).ok_or_else(|| {
+            RoomStoreError::Encode(format!(
+                "mail draft '{}' in room '{room}' exhausted its version counter",
+                input.draft_id
+            ))
+        })?;
+        if next > MAIL_DRAFT_MAX_VERSIONS {
             return Err(RoomStoreError::MailDraftVersionCapReached {
                 room: room.clone(),
                 draft: input.draft_id.clone(),
@@ -283,7 +301,7 @@ impl SqliteRoomStore {
             params![
                 room.as_str(),
                 input.draft_id,
-                next,
+                write_u64_text(next),
                 version_id,
                 input.agent_member_id,
                 input.run_id,
@@ -325,7 +343,9 @@ impl SqliteRoomStore {
             .map_err(RoomStoreError::from)
     }
 
-    /// The current (highest-numbered) version of a draft.
+    /// The current (highest-numbered) version of a draft. The highest number
+    /// is found in Rust over every parsed row, never with SQL `ORDER BY` on
+    /// the version text.
     pub fn current_room_mail_draft_version(
         &self,
         room: &RoomKey,
@@ -334,21 +354,13 @@ impl SqliteRoomStore {
         if !self.room_exists(room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT {VERSION_COLUMNS} FROM room_mail_draft_versions
-                      WHERE room_id = ?1 AND draft_id = ?2
-                      ORDER BY version DESC LIMIT 1"
-                ),
-                params![room.as_str(), draft_id],
-                |row| version_from_row(room, row),
-            )
-            .optional()
-            .map_err(RoomStoreError::from)
+        let mut versions = self.room_mail_draft_versions(room, draft_id)?;
+        Ok(versions.pop())
     }
 
-    /// Every version of a draft, oldest first.
+    /// Every version of a draft, oldest first. Rows are read in storage order
+    /// and then sorted here on their parsed numbers, so the result is numeric
+    /// however SQLite happens to order the version text.
     pub fn room_mail_draft_versions(
         &self,
         room: &RoomKey,
@@ -359,13 +371,15 @@ impl SqliteRoomStore {
         }
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {VERSION_COLUMNS} FROM room_mail_draft_versions
-              WHERE room_id = ?1 AND draft_id = ?2 ORDER BY version"
+              WHERE room_id = ?1 AND draft_id = ?2"
         ))?;
         let rows = stmt.query_map(params![room.as_str(), draft_id], |row| {
             version_from_row(room, row)
         })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(RoomStoreError::from)
+        let mut versions = rows.collect::<std::result::Result<Vec<_>, _>>>()
+            .map_err(RoomStoreError::from)?;
+        versions.sort_unstable_by_key(|version| version.version);
+        Ok(versions)
     }
 
     /// The approval card for one exact version, as the daemon projects it.
@@ -459,34 +473,20 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
-        let current: Option<RoomMailDraftVersion> = tx
-            .query_row(
-                &format!(
-                    "SELECT {VERSION_COLUMNS} FROM room_mail_draft_versions
-                      WHERE room_id = ?1 AND draft_id = ?2
-                      ORDER BY version DESC LIMIT 1"
-                ),
-                params![room.as_str(), card.draft_id],
-                |row| version_from_row(room, row),
-            )
-            .optional()?;
-        let Some(current) = current else {
+        // Every version is parsed, so the "current" one is the numeric
+        // maximum in Rust and a noncanonical stored number fails closed here.
+        let mut history = versions_on(&tx, room, &card.draft_id)?;
+        let Some(current) = history.pop() else {
             return Err(RoomStoreError::UnknownMailDraft {
                 room: room.clone(),
                 draft: card.draft_id.clone(),
             });
         };
         if current.version_id != card.version_id {
-            let presented = tx
-                .query_row(
-                    &format!(
-                        "SELECT {VERSION_COLUMNS} FROM room_mail_draft_versions
-                          WHERE room_id = ?1 AND draft_id = ?2 AND version_id = ?3"
-                    ),
-                    params![room.as_str(), card.draft_id, card.version_id],
-                    |row| version_from_row(room, row),
-                )
-                .optional()?;
+            let presented = history
+                .iter()
+                .find(|version| version.version_id == card.version_id)
+                .cloned();
             return Ok(MailDraftDecisionOutcome::StaleVersion { presented, current });
         }
         let mismatch = [
@@ -506,16 +506,14 @@ impl SqliteRoomStore {
         }
         // Any decision at or past this version ends the draft's approval chain:
         // a double click replays nothing, and a reject cannot be flipped.
+        // `current` is the draft's highest number, so "at or past it" is
+        // exactly "names the current version"; the comparison is on the
+        // version id in Rust, never on version text in SQL.
         let already: Option<String> = tx
             .query_row(
-                "SELECT d.version_id
-                   FROM room_mail_draft_decisions d
-                   JOIN room_mail_draft_versions v
-                     ON v.room_id = d.room_id AND v.draft_id = d.draft_id
-                    AND v.version_id = d.version_id
-                  WHERE d.room_id = ?1 AND d.draft_id = ?2 AND v.version >= ?3
-                  ORDER BY v.version LIMIT 1",
-                params![room.as_str(), card.draft_id, current.version as i64],
+                "SELECT version_id FROM room_mail_draft_decisions
+                  WHERE room_id = ?1 AND draft_id = ?2 AND version_id = ?3",
+                params![room.as_str(), card.draft_id, current.version_id],
                 |row| row.get(0),
             )
             .optional()?;
@@ -555,7 +553,8 @@ impl SqliteRoomStore {
 
     /// The latest decided version of `draft_id` with its decision — what a
     /// later dispatch step reads back to confirm an approval is still the
-    /// draft's most recent decision.
+    /// draft's most recent decision. The highest decided number is picked in
+    /// Rust over the parsed versions, never with SQL `ORDER BY` on the text.
     pub fn latest_room_mail_draft_decision(
         &self,
         room: &RoomKey,
@@ -564,39 +563,15 @@ impl SqliteRoomStore {
         if !self.room_exists(room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
-        self.conn
-            .query_row(
-                "SELECT d.version_id, d.decision, d.approver_member_id,
-                        d.operator_principal_id, d.decided_at
-                   FROM room_mail_draft_decisions d
-                   JOIN room_mail_draft_versions v
-                     ON v.room_id = d.room_id AND v.draft_id = d.draft_id
-                    AND v.version_id = d.version_id
-                  WHERE d.room_id = ?1 AND d.draft_id = ?2
-                  ORDER BY v.version DESC LIMIT 1",
-                params![room.as_str(), draft_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()?
-            .map(|(version_id, raw, approver, principal, at)| {
-                Ok(RoomMailDraftDecisionRecord {
-                    draft_id: draft_id.to_string(),
-                    version_id,
-                    decision: decode_decision(&raw)?,
-                    approver_member_id: approver,
-                    operator_principal_id: principal,
-                    decided_at: parse_ts(&at)?,
-                })
-            })
-            .transpose()
+        let mut latest: Option<(u64, RoomMailDraftDecisionRecord)> = None;
+        for version in self.room_mail_draft_versions(room, draft_id)? {
+            if let Some(record) = decision_on(&self.conn, room, draft_id, &version.version_id)? {
+                if latest.as_ref().is_none_or(|(n, _)| version.version > *n) {
+                    latest = Some((version.version, record));
+                }
+            }
+        }
+        Ok(latest.map(|(_, record)| record))
     }
 }
 
@@ -611,6 +586,41 @@ pub fn card_of(version: &RoomMailDraftVersion) -> RoomMailDraftCard {
         subject: version.subject.clone(),
         body: version.body.clone(),
     }
+}
+
+/// Every version of one draft, oldest first, read on `conn` with every
+/// `version` value parsed through `parse_canonical_u64_text`. Ordering is the
+/// numeric order of the parsed numbers, done here rather than in SQL.
+fn versions_on(
+    conn: &Connection,
+    room: &RoomKey,
+    draft_id: &str,
+) -> Result<Vec<RoomMailDraftVersion>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {VERSION_COLUMNS} FROM room_mail_draft_versions
+          WHERE room_id = ?1 AND draft_id = ?2"
+    ))?;
+    let rows = stmt.query_map(params![room.as_str(), draft_id], |row| {
+        version_from_row(room, row)
+    })?;
+    let mut versions = rows
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(RoomStoreError::from)?;
+    versions.sort_unstable_by_key(|version| version.version);
+    Ok(versions)
+}
+
+/// The highest version number of one draft, or `None` for a draft with no
+/// versions yet. Every stored number is parsed on the way, so a noncanonical
+/// row makes the caller's write fail closed rather than being outranked.
+fn latest_version_number_on(
+    conn: &Connection,
+    room: &RoomKey,
+    draft_id: &str,
+) -> Result<Option<u64>> {
+    Ok(versions_on(conn, room, draft_id)?
+        .last()
+        .map(|version| version.version))
 }
 
 /// Follow a decision's version id back to a stored row. Read-side helper
