@@ -983,15 +983,8 @@ fn open_file(root: String, path: String) -> Result<(), String> {
 
 /// Mark the webview's `menu-command` listener as attached and replay any
 /// native app-menu selections that fired before it registered. Called once
-/// from the wasm bundle (host::notify_ui_ready) right after `on_menu_command`
-/// registers its subscriber — by then the burst of boot-time menu clicks that
-/// would otherwise have been dropped is sitting in `pending`. Drains in
-/// arrival order so replayed commands run in the order the user clicked them.
-///
-/// Race safety: both the `event.listen` IPC (registering the subscriber) and
-/// this command travel the webview's single FIFO IPC channel, and `listen` is
-/// dispatched first (see app.rs), so the subscriber is registered before the
-/// drain emits — no replayed event is lost.
+/// by the WASM host bridge after Tauri confirms `plugin:event|listen` for
+/// `menu-command`. Drains queued selections in arrival order.
 #[tauri::command]
 fn ui_ready(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let pending = {

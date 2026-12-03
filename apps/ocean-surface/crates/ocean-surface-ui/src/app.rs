@@ -2112,11 +2112,6 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         crate::host::on_menu_command(move |id| {
             reg.run(&id);
         });
-        // The subscriber is now registered — dispatched before the await
-        // below on the same FIFO IPC channel, so it lands before the shell
-        // drains `pending`. Tell the host it may replay any boot-time menu
-        // clicks that fired pre-attach. No-op off the Tauri shell.
-        wasm_bindgen_futures::spawn_local(crate::host::notify_ui_ready());
     });
 
     // TTS: speak the assistant's final text each time a turn finishes
