@@ -109,7 +109,10 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   `room_federation` (bearer credential — PRIVATE), `room_member_bindings`
   (member→agent binding, `registration_key` PRIVATE, agent name unique per
   room), `producer_counters` (next source_sequence per room+member),
-  `federated_events` (dedup + monotonic order index),
+  `federated_events` (dedup + monotonic order index; `local_seq` is a real
+  INTEGER column, and `idx_federated_events_room_local_seq` makes confirmed
+  ingest's `ORDER BY local_seq DESC LIMIT 1` ordering baseline one index seek
+  instead of a scan of the room's whole history),
   `processed_room_triggers` (at-most-once trigger-claim journal), and
   `pending_redemptions` (v1.2 amendment table 7: pre-room `{redemption_id,
   bearer, invite_code}` custody, `invite_code` UNIQUE — bearer AND invite
