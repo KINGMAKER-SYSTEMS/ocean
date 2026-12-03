@@ -198,7 +198,7 @@ const DEFAULT_LIVEKIT_ROOM_ID: &str = "project:surface-main";
 
 /// Shape of the proxy's GET /api/config — the zero-config bootstrap payload.
 #[derive(Debug, Clone, Deserialize)]
-struct ProxyConfig {
+pub(crate) struct ProxyConfig {
     #[serde(default)]
     daemon_url: String,
     #[serde(default)]
@@ -216,6 +216,36 @@ struct ProxyConfig {
     livekit_token_path: String,
     #[serde(default)]
     tldraw_sync_uri: String,
+}
+
+/// Resolved before mounting either native view.
+pub(crate) enum NativeBootstrap {
+    Proxy(ProxyConfig),
+    Direct(String),
+}
+
+impl NativeBootstrap {
+    pub(crate) async fn resolve() -> Option<Self> {
+        Self::resolve_from(fetch_proxy_config(), crate::host::daemon_endpoint()).await
+    }
+
+    async fn resolve_from(
+        proxy_config: impl std::future::Future<Output = Option<ProxyConfig>>,
+        shell_endpoint: impl std::future::Future<Output = Option<String>>,
+    ) -> Option<Self> {
+        match proxy_config.await {
+            Some(config) => Some(Self::Proxy(config)),
+            None => shell_endpoint.await.map(Self::Direct),
+        }
+    }
+}
+
+async fn fetch_proxy_config() -> Option<ProxyConfig> {
+    let response = Request::get("/api/config").send().await.ok()?;
+    if !response.ok() {
+        return None;
+    }
+    response.json().await.ok()
 }
 
 /// A component interaction event sent from the client to the daemon.
@@ -2679,9 +2709,9 @@ fn should_preserve_local_live_state(
 }
 
 impl Daemon {
-    pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: RwSignal::new(url.into()),
+    pub fn new(native: Option<NativeBootstrap>) -> Self {
+        let daemon = Self {
+            url: RwSignal::new(String::new()),
             endpoint_ready: RwSignal::new(false),
             turns: RwSignal::new(Vec::new()),
             streaming: RwSignal::new(false),
@@ -2765,7 +2795,16 @@ impl Daemon {
             sync_deadline: RwSignal::new(None),
             activity_revision: RwSignal::new(0),
             sync_poll_kick: RwSignal::new(0),
+        };
+        match native {
+            Some(NativeBootstrap::Proxy(config)) => daemon.finish_endpoint_bootstrap(Some(config)),
+            Some(NativeBootstrap::Direct(url)) => {
+                daemon.url.set(url);
+                daemon.finish_endpoint_bootstrap(None);
+            }
+            None => daemon.url.set(daemon_url_from_env()),
         }
+        daemon
     }
 
     /// A dummy daemon that does nothing. Useful for component previews and
@@ -2854,11 +2893,29 @@ impl Daemon {
         }
     }
 
-    /// Zero-config boot. Fetch the same-origin proxy's /api/config to learn
-    /// the daemon URL (and confirm auth is preconfigured server-side), set
-    /// `url` from it, then open the SSE stream. If the proxy isn't reachable
-    /// or doesn't answer, fall back to whatever `url` was constructed with.
-    /// The user never types a URL or credential.
+    fn finish_endpoint_bootstrap(&self, config: Option<ProxyConfig>) {
+        let proxy_has_auth = config.as_ref().map(|cfg| cfg.has_auth);
+        if let Some(cfg) = config {
+            // An empty URL routes daemon requests through the page's proxy.
+            self.url.set(cfg.daemon_url.trim().to_owned());
+            self.maps_key.set(cfg.maps_key.trim().to_owned());
+            self.maps_map_id.set(cfg.maps_map_id.trim().to_owned());
+            self.livekit_room_id
+                .set(cfg.livekit_room_id.trim().to_owned());
+            self.livekit_token_path
+                .set(cfg.livekit_token_path.trim().to_owned());
+            self.tldraw_sync_uri
+                .set(cfg.tldraw_sync_uri.trim().to_owned());
+        }
+        self.voice_ready
+            .set(crate::voice::transport::voice_ready_decision(
+                proxy_has_auth,
+            ));
+        self.endpoint_ready.set(true);
+    }
+
+    /// Resolve web proxy config, then restore the session and start daemon traffic.
+    /// Native views arrive with their endpoint already resolved.
     pub fn bootstrap_then_connect(&self) {
         let daemon = self.clone();
         spawn_local(async move {
@@ -2869,15 +2926,11 @@ impl Daemon {
             // skipping the proxy bootstrap entirely.
             let is_extension = running_as_extension();
             if is_extension {
-                daemon.url.set(DEFAULT_DAEMON_URL.to_string());
-                daemon.endpoint_ready.set(true);
                 // No proxy fronts the side panel: voice goes daemon-direct to
                 // `/v1/voice/*`, so readiness is host-neutral (offered) and any
                 // missing-credential state surfaces per request. There is no
                 // `/api/config` here to seed it from.
-                daemon
-                    .voice_ready
-                    .set(crate::voice::transport::voice_ready_decision(None));
+                daemon.finish_endpoint_bootstrap(None);
                 // Restore persisted session before connecting fresh. A restore
                 // the user overtook must not connect over their session either.
                 let boot_intent = daemon.session_intent_generation.get_untracked();
@@ -2900,61 +2953,15 @@ impl Daemon {
                 daemon.fetch_projects();
                 return;
             }
-            // Voice readiness is host-neutral: `Some(has_auth)` when the proxy
-            // answers `/api/config` (web/PWA), `None` when there's no proxy to
-            // ask (Tauri, or proxy-less web) — in which case voice goes
-            // daemon-direct and is offered, with credential state surfacing per
-            // request. Seeded once after the config attempt so it never depends
-            // on a proxy-only route.
-            let mut proxy_has_auth: Option<bool> = None;
-            match Request::get("/api/config").send().await {
-                Ok(resp) => match resp.json::<ProxyConfig>().await {
-                    Ok(cfg) => {
-                        // Always honor the config's daemon_url, INCLUDING empty.
-                        // Empty = "talk to the daemon through this same origin"
-                        // (the proxy reverse-proxies /v1/agent/*). That's what
-                        // makes the phone-via-tunnel case work: relative URLs,
-                        // no localhost, no mixed content.
-                        daemon.url.set(cfg.daemon_url.trim().to_string());
-                        // Record voice readiness in its own signal so the SSE
-                        // status transitions in connect() don't clobber it.
-                        proxy_has_auth = Some(cfg.has_auth);
-                        daemon.maps_key.set(cfg.maps_key.trim().to_string());
-                        daemon.maps_map_id.set(cfg.maps_map_id.trim().to_string());
-                        daemon
-                            .livekit_room_id
-                            .set(cfg.livekit_room_id.trim().to_string());
-                        daemon
-                            .livekit_token_path
-                            .set(cfg.livekit_token_path.trim().to_string());
-                        daemon
-                            .tldraw_sync_uri
-                            .set(cfg.tldraw_sync_uri.trim().to_string());
-                    }
-                    Err(_) => {
-                        // Non-JSON / unexpected shape — keep the fallback url.
-                    }
-                },
-                Err(_) => {
-                    // No proxy in front (e.g. trunk serve direct). Keep fallback.
-                }
+            if !daemon.endpoint_ready.get_untracked() {
+                daemon.finish_endpoint_bootstrap(fetch_proxy_config().await);
             }
-            daemon.endpoint_ready.set(true);
-            // Seed voice readiness from the host-neutral decision. Web with a
-            // proxy honors its `has_auth`; Tauri and proxy-less web fall through
-            // to `None` → offered (daemon-direct), credential state per request.
-            daemon
-                .voice_ready
-                .set(crate::voice::transport::voice_ready_decision(
-                    proxy_has_auth,
-                ));
-            // Native shell: no proxy fronts tauri://localhost, so the
-            // `/api/config` fetch above lands on the SPA fallback and the
-            // LiveKit signals stay empty, hiding the header "Join room call"
-            // entry (QA-003). Seed the same default room the proxy would have
-            // served; per-room joins still overwrite these via
-            // `route_livekit_room_call`.
-            if running_as_tauri() && daemon.livekit_token_path.get_untracked().trim().is_empty() {
+            // The packaged native shell has no proxy to seed LiveKit settings.
+            // Seed its default room so the header can offer "Join room call".
+            // Per-room joins can still override it via `route_livekit_room_call`.
+            if crate::host::running_in_tauri()
+                && daemon.livekit_token_path.get_untracked().trim().is_empty()
+            {
                 daemon
                     .livekit_room_id
                     .set(DEFAULT_LIVEKIT_ROOM_ID.to_string());
@@ -8668,23 +8675,6 @@ pub fn running_as_extension() -> bool {
         .unwrap_or(false)
 }
 
-/// True when this Leptos bundle is running inside the Tauri native shell
-/// (WKWebView on macOS, WebView2 elsewhere), detected by the presence of
-/// the `__TAURI_INTERNALS__` global Tauri injects. The browser PWA and the
-/// Chrome extension both lack it. Drives `surface_client_type()` so the
-/// daemon's agent sees `surface-tauri` and the surface knows it may invoke
-/// Tauri commands (`pick_folder`, `watch_paths`, ...) that browsers can't.
-pub fn running_as_tauri() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    js_sys::Reflect::has(
-        &window,
-        &wasm_bindgen::JsValue::from_str("__TAURI_INTERNALS__"),
-    )
-    .unwrap_or(false)
-}
-
 /// Parse a `data:<mime>;base64,<body>` URL into a [`TurnImage`] (OCEAN-138).
 /// `chrome.tabs.captureVisibleTab` hands us exactly this shape. We keep the full
 /// `data:` URL in `data` — the daemon strips the `data:<mime>;base64,` prefix
@@ -8715,13 +8705,11 @@ pub(crate) const VOICE_CLIENT_TYPE: &str = "leo-voice";
 /// the ambient identity for typed turns; voice turns override it with
 /// [`VOICE_CLIENT_TYPE`] via [`Daemon::send_voice_prompt`]. Returns
 /// `"surface-extension"` in the Chrome side panel, `"surface-tauri"` inside the
-/// Tauri native shell (detected via [`running_as_tauri`] / the
-/// `__TAURI_INTERNALS__` global), or `"surface-web"` as the browser PWA
-/// fallback.
+/// Tauri native shell, or `"surface-web"` as the browser PWA fallback.
 fn surface_client_type() -> &'static str {
     if running_as_extension() {
         "surface-extension"
-    } else if running_as_tauri() {
+    } else if crate::host::running_in_tauri() {
         "surface-tauri"
     } else {
         "surface-web"
@@ -9190,35 +9178,34 @@ fn clear_requested_session() {
     }
 }
 
-/// Resolve the daemon URL at startup from compile-time env → page origin → loopback.
-///
-/// The only case that legitimately needs `http://127.0.0.1:4780` is the
-/// Chrome-extension side panel (served from `chrome-extension://`), which talks
-/// to the daemon's loopback directly — that path is handled in
-/// `bootstrap_then_connect` via `running_as_extension()`, and the http-localhost
-/// dev page keeps the loopback fallback below.
-pub(crate) fn daemon_url_from_env() -> String {
-    // Compile-time override (Tauri builds can set OCEAN_DAEMON_URL).
-    if let Some(url) = option_env!("OCEAN_DAEMON_URL") {
-        return url.to_string();
-    }
-    if let Some(window) = web_sys::window() {
-        let location = window.location();
-        let protocol = location.protocol().unwrap_or_default();
-        let host = location.host().unwrap_or_default();
-        return daemon_url_fallback(&protocol, &host);
-    }
-    DEFAULT_DAEMON_URL.into()
+/// Initial browser endpoint while the proxy config is pending.
+fn daemon_url_from_env() -> String {
+    let (protocol, host) = web_sys::window()
+        .map(|window| {
+            let location = window.location();
+            (
+                location.protocol().unwrap_or_default(),
+                location.host().unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    daemon_url_fallback(&protocol, &host, option_env!("OCEAN_DAEMON_URL"))
 }
 
-/// Pure fallback resolver (testable off-target). Given the page's `protocol`
-/// (e.g. `"https:"`) and `host` (e.g. `"ocean.agentsworld.org"`), return the
-/// daemon URL to use until `/api/config` answers:
+/// Browser fallback until `/api/config` answers:
+///   - Chrome extension → direct loopback, with no proxy bootstrap.
+///   - explicit build URL → developer override for ordinary browser hosts.
 ///   - https → `""` (same-origin, relative `/v1/...` via the proxy; an
 ///     `http://host:4780` URL would be mixed-content and blocked).
 ///   - http with a host → `http://{host_only}:4780` (LAN/localhost dev).
 ///   - otherwise → the loopback default.
-pub(crate) fn daemon_url_fallback(protocol: &str, host: &str) -> String {
+fn daemon_url_fallback(protocol: &str, host: &str, build_url: Option<&str>) -> String {
+    if protocol == "chrome-extension:" {
+        return DEFAULT_DAEMON_URL.into();
+    }
+    if let Some(url) = build_url {
+        return url.to_owned();
+    }
     if protocol == "https:" {
         return String::new();
     }
@@ -9227,7 +9214,6 @@ pub(crate) fn daemon_url_fallback(protocol: &str, host: &str) -> String {
         // `localhost` resolves ::1-first on macOS while the daemon listens on
         // the IPv4 loopback only; WKWebView's v6->v4 fallback is inconsistent
         // (EventSource especially), so pin the IP and skip resolution games.
-        // Hits the Tauri shell (tauri://localhost) and http://localhost dev.
         if host_only == "localhost" {
             return DEFAULT_DAEMON_URL.into();
         }
@@ -11655,7 +11641,7 @@ mod tests {
     #[test]
     fn surface_tauri_is_distinct_from_voice_and_other_surfaces() {
         // Guard that the Tauri surface identity does NOT collide with the voice
-        // routing tag or the other surface identities. `running_as_tauri()` and
+        // routing tag or the other surface identities. `running_in_tauri()` and
         // `surface_client_type()` can't run off-wasm (they touch `web_sys`), so
         // we assert against the literal "surface-tauri" directly.
         assert_ne!("surface-tauri", "leo-voice");
@@ -11959,52 +11945,83 @@ mod tests {
     }
 
     #[test]
-    fn https_origin_falls_back_to_same_origin_not_mixed_content() {
-        // The deployed page is https — the fallback MUST be same-origin (empty
-        // → relative /v1/... via the proxy), never http://host:4780 which the
-        // browser blocks as mixed content (empty model/project pickers).
-        assert_eq!(daemon_url_fallback("https:", "ocean.agentsworld.org"), "");
+    fn endpoint_bootstrap_waits_for_proxy_config_before_resolving_native() {
+        use futures_util::{future, FutureExt};
+
+        let shell = future::ready(Some("http://127.0.0.1:24780".to_owned()));
+        assert!(NativeBootstrap::resolve_from(future::pending(), shell)
+            .now_or_never()
+            .is_none());
+    }
+
+    #[test]
+    fn endpoint_bootstrap_uses_only_the_shell_endpoint_without_proxy_config() {
+        use futures_util::{future, FutureExt};
+
+        let url = "http://127.0.0.1:24780";
+        assert!(matches!(
+            NativeBootstrap::resolve_from(future::ready(None), future::ready(Some(url.to_owned())))
+                .now_or_never(),
+            Some(Some(NativeBootstrap::Direct(endpoint))) if endpoint == url
+        ));
+
+        assert!(matches!(
+            NativeBootstrap::resolve_from(future::ready(None), future::ready(None)).now_or_never(),
+            Some(None)
+        ));
+    }
+
+    #[test]
+    fn endpoint_bootstrap_keeps_native_proxy_same_origin() {
+        use futures_util::{future, FutureExt};
+
+        let config = serde_json::from_str(r#"{"daemon_url":"", "has_auth":true}"#).unwrap();
+        assert!(matches!(
+            NativeBootstrap::resolve_from(future::ready(Some(config)), future::pending())
+                .now_or_never(),
+            Some(Some(NativeBootstrap::Proxy(config))) if config.daemon_url.is_empty() && config.has_auth
+        ));
+    }
+
+    #[test]
+    fn endpoint_bootstrap_https_browser_falls_back_to_same_origin() {
         assert_eq!(
-            daemon_url_fallback("https:", "ocean.agentsworld.org:8790"),
+            daemon_url_fallback("https:", "ocean.agentsworld.org", None),
+            ""
+        );
+        assert_eq!(
+            daemon_url_fallback("https:", "ocean.agentsworld.org:8790", None),
             ""
         );
     }
 
     #[test]
-    fn http_lan_dev_uses_host_on_4780() {
+    fn endpoint_bootstrap_extension_starts_on_direct_loopback() {
         assert_eq!(
-            daemon_url_fallback("http:", "192.168.1.50:8790"),
-            "http://192.168.1.50:4780"
-        );
-        // `localhost` is pinned to the IPv4 loopback: macOS resolves it
-        // ::1-first while the daemon listens on 127.0.0.1 only, and
-        // WKWebView's v6->v4 fallback is unreliable (EventSource especially).
-        assert_eq!(
-            daemon_url_fallback("http:", "localhost:8790"),
-            DEFAULT_DAEMON_URL
-        );
-        // The Tauri shell (tauri://localhost) takes the same pin.
-        assert_eq!(
-            daemon_url_fallback("tauri:", "localhost"),
-            DEFAULT_DAEMON_URL
-        );
-        // `localhost` is pinned to the IPv4 loopback: macOS resolves it
-        // ::1-first while the daemon listens on 127.0.0.1 only, and
-        // WKWebView's v6->v4 fallback is unreliable (EventSource especially).
-        assert_eq!(
-            daemon_url_fallback("http:", "localhost:8790"),
-            DEFAULT_DAEMON_URL
-        );
-        // The Tauri shell (tauri://localhost) takes the same pin.
-        assert_eq!(
-            daemon_url_fallback("tauri:", "localhost"),
+            daemon_url_fallback(
+                "chrome-extension:",
+                "extension-id",
+                Some("http://127.0.0.1:24780")
+            ),
             DEFAULT_DAEMON_URL
         );
     }
 
     #[test]
-    fn no_host_falls_back_to_loopback_default() {
-        assert_eq!(daemon_url_fallback("http:", ""), DEFAULT_DAEMON_URL);
+    fn endpoint_bootstrap_preserves_direct_web_development() {
+        assert_eq!(
+            daemon_url_fallback("http:", "192.168.1.50:8790", None),
+            "http://192.168.1.50:4780"
+        );
+        assert_eq!(
+            daemon_url_fallback("http:", "localhost:8790", None),
+            DEFAULT_DAEMON_URL
+        );
+        assert_eq!(daemon_url_fallback("http:", "", None), DEFAULT_DAEMON_URL);
+        assert_eq!(
+            daemon_url_fallback("http:", "localhost:8080", Some("http://127.0.0.1:24780")),
+            "http://127.0.0.1:24780"
+        );
     }
 
     #[test]

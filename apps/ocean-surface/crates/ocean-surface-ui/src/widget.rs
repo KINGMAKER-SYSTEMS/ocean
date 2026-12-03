@@ -13,7 +13,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::PermissionPrompts;
-use crate::daemon::{daemon_url_from_env, Daemon};
+use crate::daemon::Daemon;
 use crate::model::{Block, Role, ToolStatus, Turn};
 
 fn can_submit(text: &str, streaming: bool, endpoint_ready: bool) -> bool {
@@ -21,8 +21,7 @@ fn can_submit(text: &str, streaming: bool, endpoint_ready: bool) -> bool {
 }
 
 #[component]
-pub fn FloatingApp() -> impl IntoView {
-    let daemon = Daemon::new(daemon_url_from_env());
+pub fn FloatingApp(daemon: Daemon) -> impl IntoView {
     daemon.bootstrap_then_connect();
 
     let input = RwSignal::new(String::new());
