@@ -5,9 +5,8 @@
 If you discover a security vulnerability in this repository, please report it
 through **GitHub Private Vulnerability Reporting**:
 
-1. Go to the repository's **Security** tab.
-2. Click **Report a vulnerability**.
-3. Provide a clear description, reproduction steps, and impact assessment.
+1. Go to <https://github.com/KINGMAKER-SYSTEMS/ocean/security/advisories/new>.
+2. Provide a clear description, reproduction steps, and impact assessment.
 
 Do not open a public issue for security vulnerabilities.
 

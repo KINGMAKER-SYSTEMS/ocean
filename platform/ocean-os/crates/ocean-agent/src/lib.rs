@@ -2992,42 +2992,24 @@ impl AgentRuntime {
         tools =
             apply_strict_tool_allowlist(tools, strict_tool_allowlist.as_deref(), tools_disabled)?;
 
-        let mut system_prompt = match &memory {
-            PromptMemory::Operator
-                if matches!(
-                    local_memory,
-                    Some(ocean_memory::SessionMemoryScope::Operator)
-                ) =>
-            {
-                system_prompt::build_system_prompt(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                    &self.config_dir.join("memory.sqlite"),
-                )
-            }
-            PromptMemory::Operator if local_memory.is_some() => {
-                system_prompt::build_system_prompt_with_project_memory(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                )
-            }
-            PromptMemory::Operator | PromptMemory::Disabled => {
-                system_prompt::build_system_prompt_without_memory(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                )
-            }
-            PromptMemory::Room(_) if tools_disabled => {
-                system_prompt::build_system_prompt_without_memory(
-                    Some(&req.cwd),
-                    req.client_type.as_deref(),
-                )
-            }
-            PromptMemory::Room(_) => system_prompt::build_system_prompt_with_room_memory(
-                Some(&req.cwd),
-                req.client_type.as_deref(),
-            ),
+        use system_prompt::PromptMemoryContext;
+        let prompt_memory = match &memory {
+            PromptMemory::Operator => match local_memory {
+                Some(ocean_memory::SessionMemoryScope::Operator) => {
+                    PromptMemoryContext::Operator(self.config_dir.join("memory.sqlite"))
+                }
+                Some(_) => PromptMemoryContext::Project,
+                None => PromptMemoryContext::None,
+            },
+            PromptMemory::Room(_) if !tools_disabled => PromptMemoryContext::Room,
+            PromptMemory::Room(_) | PromptMemory::Disabled => PromptMemoryContext::None,
         };
+        let mut system_prompt = system_prompt::build_turn_system_prompt(
+            &req.cwd,
+            req.client_type.as_deref(),
+            &self.config_dir,
+            prompt_memory,
+        );
         // A retained handle is not an advertised capability when the caller
         // selected the stronger fail-closed `without_tools()` boundary.
         if room_history.is_some() && !tools_disabled {
@@ -3880,6 +3862,21 @@ impl PromptControl {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Test-only observation of the reserved reader names an admitted Room
+    /// handle supplies (`room_history`, `room_list`, `room_read`). Proves the
+    /// opaque handles reached a turn's control without exposing the handles.
+    #[cfg(test)]
+    pub(crate) fn room_reader_tool_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.room_history.is_some() {
+            names.push("room_history".to_string());
+        }
+        if let Some(resources) = &self.room_resources {
+            names.extend(resources.tools().iter().map(|tool| tool.name().to_string()));
+        }
+        names
     }
 
     pub fn new(permission: Arc<dyn PermissionPolicy>) -> Self {
@@ -12515,6 +12512,7 @@ done
     }
 }
 
+mod project_instruction;
 mod system_prompt;
 
 #[cfg(test)]

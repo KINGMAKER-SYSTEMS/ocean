@@ -124,7 +124,26 @@ transcripts by session id.
   file and reports write failures. Load old booleans as automatic/skip-all; the
   legacy `yolo_pref` is a best-effort downgrade mirror, while current boolean
   reads derive from the authoritative mode so the two cannot disagree live.
-- Project instruction discovery must respect the repo devlog chain: repo-root `AGENTS.md` is the root contract; `.ocean/AGENTS.md` is only a child doc for `.ocean/` runtime artifacts.
+- `src/project_instruction.rs` resolves project imports from the actual turn
+  cwd. The nearest `.git` marker is the workspace boundary, including for
+  linked worktrees and nested repositories. Outside Git, the turn cwd is the
+  workspace root. Only the exact canonical root in the daemon's
+  `[[project_compatibility]]` allowlist enables named sources. Project records
+  and session metadata confer no import authority. See the
+  [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
+- `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
+  within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
+  When native guidance is absent, one opted-in fallback can supply the
+  directory's instructions. A conflict skips that directory and logs both
+  sources. Read regular files through link-safe paths, retaining at most 64 KiB
+  of content per file and 192 KiB of instruction text per prompt.
+  Diagnostics name the source and path without including file contents.
+- OMP context comes from the context assembler and rules/config discovery
+  mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
+  at audited revision `03c48d073bd4849726cc14750b5aecfa310bdf26`.
+  This slice uses per-directory discovery for plain prompt guidance with
+  explicit Ocean trust. OMP's `@` imports, layered rule delivery, and
+  conditional streaming rules remain outside this contract.
 - `agentdir::resolve_snapshot` parses runtime fields only from the caller's
   immutable relative-path byte map and never reopens the live tree. The caller
   owns confined capture and hashes the same bytes it passes to the parser.
@@ -369,7 +388,7 @@ transcripts by session id.
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
-- `cargo test -p ocean-agent project_prompt_loads_ocean_agents_md_from_ancestor`
+- `cargo test --locked -p ocean-agent --lib project_instruction`
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes
   raw-name validator proof on every Unix and explicit `EILSEQ` accounting where
