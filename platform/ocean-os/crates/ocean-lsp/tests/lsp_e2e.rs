@@ -371,4 +371,94 @@ mod lifecycle {
             .unwrap();
         assert_stopped(&receipt).await;
     }
+    async fn wait_for_shutdown(receipt: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(receipt)
+                .unwrap()
+                .contains("shutdown")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn terminal_reader_stops_retained_client(mode: &str) {
+        let (client, receipt) = start(mode, mode).await;
+        let client = client.unwrap();
+        let result = client.request("fixture/terminal", json!({})).await;
+        assert!(result.is_err());
+        let rejected = tokio::time::timeout(
+            Duration::from_millis(100),
+            client.request("textDocument/hover", json!({})),
+        )
+        .await
+        .expect("terminal clients reject without waiting for a reader");
+        assert!(rejected.unwrap_err().contains("stopped"));
+        assert!(client.notify("initialized", json!({})).is_err());
+        let stopped = tokio::time::timeout(Duration::from_secs(1), assert_stopped(&receipt)).await;
+        // Release the retained handle before asserting so a red test cleans up.
+        drop(client);
+        assert!(
+            stopped.is_ok(),
+            "terminal reader must stop the retained server"
+        );
+        assert_stopped(&receipt).await;
+    }
+
+    #[tokio::test]
+    async fn eof_stops_retained_client() {
+        terminal_reader_stops_retained_client("eof").await;
+    }
+
+    #[tokio::test]
+    async fn malformed_frame_stops_retained_client() {
+        terminal_reader_stops_retained_client("malformed").await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_shutdown_stops_retained_client() {
+        let (client, receipt) = start("stubborn", "cancel-shutdown").await;
+        let retained = std::sync::Arc::new(client.unwrap());
+        let task_client = retained.clone();
+        let task = tokio::spawn(async move { task_client.shutdown().await });
+        wait_for_shutdown(&receipt).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let stopped = tokio::time::timeout(Duration::from_secs(1), assert_stopped(&receipt)).await;
+        drop(retained);
+        assert!(
+            stopped.is_ok(),
+            "cancelled shutdown must stop a retained client"
+        );
+        assert_stopped(&receipt).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_reload_batch_stops_all_retained_clients() {
+        let (first, first_receipt) = start("stubborn", "cancel-reload-first").await;
+        let (second, second_receipt) = start("normal", "cancel-reload-second").await;
+        let first = std::sync::Arc::new(first.unwrap());
+        let second = std::sync::Arc::new(second.unwrap());
+        let removed = vec![first.clone(), second.clone()];
+        // Exercise the same removed-client cleanup helper used by reload.
+        let task = tokio::spawn(LspClient::shutdown_all(removed));
+        wait_for_shutdown(&first_receipt).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let first_stopped =
+            tokio::time::timeout(Duration::from_secs(1), assert_stopped(&first_receipt)).await;
+        let second_stopped =
+            tokio::time::timeout(Duration::from_secs(1), assert_stopped(&second_receipt)).await;
+        drop(first);
+        drop(second);
+        assert!(first_stopped.is_ok(), "current reload client must stop");
+        assert!(
+            second_stopped.is_ok(),
+            "not-yet-visited reload client must stop"
+        );
+        assert_stopped(&first_receipt).await;
+        assert_stopped(&second_receipt).await;
+    }
 }

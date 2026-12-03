@@ -133,15 +133,31 @@ fn main() {
                     ]}}),
                 );
             }
-            "shutdown" => {
-                if mode == "stubborn" {
+            "fixture/terminal" => {
+                #[cfg(unix)]
+                {
+                    if mode == "eof" {
+                        use std::os::fd::FromRawFd;
+                        // Fixture only: close stdout while deliberately remaining alive.
+                        drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(1) });
+                    } else {
+                        out.write_all(b"Content-Length: invalid\r\n\r\n").unwrap();
+                        out.flush().unwrap();
+                    }
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(60));
                     }
                 }
+            }
+            "shutdown" => {
                 if let Some(path) = receipt {
                     let mut log = std::fs::OpenOptions::new().append(true).open(path).unwrap();
                     writeln!(log, "shutdown").unwrap();
+                }
+                if mode == "stubborn" {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
                 }
                 respond(&mut out, id, Value::Null);
             }

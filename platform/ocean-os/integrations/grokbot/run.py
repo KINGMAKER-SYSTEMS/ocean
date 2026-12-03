@@ -13,8 +13,9 @@ import threading
 import urllib.parse
 
 from control import (
-    DEFAULT_MAX_ACTIVE, DEFAULT_MAX_OPERATIONS, DEFAULT_MAX_TASKS, ROOT_NAME_RE,
-    Controller, Daemon, Refused, Store, canonical, custody, identifier, text,
+    DEFAULT_GITHUB_REFRESH, DEFAULT_MAX_ACTIVE, DEFAULT_MAX_OPERATIONS, DEFAULT_MAX_TASKS,
+    GITHUB_CACHE_NAME, ROOT_NAME_RE, Controller, Daemon, Refused, Store, canonical,
+    custody, identifier, text,
 )
 from transport import make_server
 
@@ -39,7 +40,8 @@ def write_new(path, body):
 
 CONFIG_KEYS={'schema_version','daemon','workspaces','agent','models','port','native_helper',
              'workspace_roots','max_active_tasks','allow_shared_workspace',
-             'max_retained_tasks','max_retained_operations'}
+             'max_retained_tasks','max_retained_operations',
+             'github_discovery','github_refresh_seconds','github_command'}
 
 
 def _optional_int(value, default, lo, hi):
@@ -78,6 +80,12 @@ def config(root):
     result['allow_shared_workspace']=_optional_bool(result.get('allow_shared_workspace'),True)
     result['max_retained_tasks']=_optional_int(result.get('max_retained_tasks'),DEFAULT_MAX_TASKS,1,100000)
     result['max_retained_operations']=_optional_int(result.get('max_retained_operations'),DEFAULT_MAX_OPERATIONS,1,1000000)
+    result['github_discovery']=_optional_bool(result.get('github_discovery'),False)
+    default_refresh=DEFAULT_GITHUB_REFRESH if result['github_discovery'] else 0
+    result['github_refresh_seconds']=_optional_int(result.get('github_refresh_seconds'),default_refresh,0,86400)
+    command=result.get('github_command')
+    if command is not None and (not isinstance(command,str) or not Path(command).is_absolute()):
+        raise Refused('invalid gateway configuration')
     token=private_read(root/'connector.token',1024).decode().strip()
     if len(token)<32 or not token.isascii() or any(c.isspace() for c in token):
         raise Refused('invalid connector credential')
@@ -126,30 +134,109 @@ def approve(root, args):
     print('Operator permission decision acknowledged.')
 
 
+def _controller_kwargs(settings, root=None):
+    kwargs={
+        'workspace_roots':settings.get('workspace_roots'),
+        'max_active_tasks':settings['max_active_tasks'],
+        'allow_shared_workspace':settings['allow_shared_workspace'],
+        'github_discovery':settings['github_discovery'],
+        'github_refresh_seconds':settings['github_refresh_seconds'],
+    }
+    if settings.get('github_command') is not None:
+        kwargs['github_command']=settings['github_command']
+    if root is not None and settings['github_discovery']:
+        kwargs['github_cache']=root/GITHUB_CACHE_NAME
+    return kwargs
+
+
+def _pid_running(pid):
+    if type(pid) is not int or pid<=0:
+        return False
+    try:
+        os.kill(pid,0)
+        return True
+    except OSError:
+        return False
+
+
+def _claim_pid(path):
+    if path.exists():
+        try:
+            old=int(private_read(path,64).decode().strip())
+        except (Refused,ValueError,OSError):
+            old=None
+        if _pid_running(old):
+            raise Refused('gateway already running')
+        try: path.unlink()
+        except OSError: pass
+    write_new(path,(str(os.getpid())+chr(10)).encode())
+
+
+def _release_pid(path):
+    try:
+        current=int(path.read_text().strip())
+    except (OSError,ValueError):
+        return
+    if current==os.getpid():
+        try: path.unlink()
+        except OSError: pass
+
+
+def request_refresh(root):
+    path=root/'gateway.pid'
+    try:
+        pid=int(private_read(path,64).decode().strip())
+    except (Refused,ValueError,OSError):
+        raise Refused('gateway is not running')
+    if not _pid_running(pid):
+        raise Refused('gateway is not running')
+    os.kill(pid,signal.SIGHUP)
+    print('Refresh requested.')
+
+
 def serve(root):
     settings,token=config(root)
     with custody(root) as path:
         store=Store(path,settings['max_retained_tasks'],settings['max_retained_operations'])
         controller=Controller(Daemon(settings['daemon']),store,settings.get('workspaces') or {},settings.get('agent'),settings.get('models'),settings.get('native_helper'),
-                              workspace_roots=settings.get('workspace_roots'),max_active_tasks=settings['max_active_tasks'],
-                              allow_shared_workspace=settings['allow_shared_workspace'])
+                              **_controller_kwargs(settings,root))
         from control import tools
         server=make_server('127.0.0.1',settings['port'],token,tools(native_enabled=controller.native_helper is not None),controller.invoke)
         worker=threading.Thread(target=controller.watchdog,daemon=False)
         worker.start()
+        def refresher():
+            interval=controller.github_refresh_seconds
+            while not controller.stopped.is_set():
+                triggered=controller.refresh_event.wait(timeout=interval if interval else 1.0)
+                if controller.stopped.is_set():
+                    break
+                if triggered:
+                    controller.refresh_event.clear()
+                if triggered or interval:
+                    try: controller.refresh_workspaces()
+                    except Refused: pass
+        refresh_worker=threading.Thread(target=refresher,daemon=True)
+        refresh_worker.start()
         def stop(*_):
             controller.stopped.set()
+            controller.refresh_event.set()
             threading.Thread(target=server.shutdown,daemon=True).start()
+        def on_hup(*_):
+            controller.refresh_event.set()
         signal.signal(signal.SIGTERM,stop)
         signal.signal(signal.SIGINT,stop)
+        signal.signal(signal.SIGHUP,on_hup)
+        _claim_pid(root/'gateway.pid')
         print('Ocean control listening on numeric loopback only; inherits daemon permission policy.',flush=True)
         try: server.serve_forever(poll_interval=0.25)
         finally:
             controller.stopped.set()
+            controller.refresh_event.set()
             server.server_close()
             # The current bounded daemon read may finish before custody releases.
             worker.join()
             store.db.close()
+            _release_pid(root/'gateway.pid')
 
 
 def main(argv=None):
@@ -161,7 +248,7 @@ def main(argv=None):
     init.add_argument('--native-helper',help='Explicit installed native CLI adapter; opt-in')
     init.add_argument('--port',type=int,default=4792)
     init.add_argument('--daemon',default='http://127.0.0.1:4780')
-    sub.add_parser('serve');sub.add_parser('check')
+    sub.add_parser('serve');sub.add_parser('check');sub.add_parser('refresh')
     approval=sub.add_parser('approve')
     approval.add_argument('--task-id',required=True)
     approval.add_argument('--permission-id',required=True)
@@ -174,11 +261,11 @@ def main(argv=None):
         initialize(root,args.workspace,args.port,args.daemon,args.native_helper)
     elif args.action=='serve': serve(root)
     elif args.action=='approve': approve(root,args)
+    elif args.action=='refresh': request_refresh(root)
     else:
         settings,_=config(root)
         controller=Controller(Daemon(settings['daemon']),None,settings.get('workspaces') or {},settings.get('agent'),settings.get('models'),settings.get('native_helper'),
-                              workspace_roots=settings.get('workspace_roots'),max_active_tasks=settings['max_active_tasks'],
-                              allow_shared_workspace=settings['allow_shared_workspace'])
+                              **_controller_kwargs(settings,root))
         health=controller.daemon.request('GET','/health')
         if health.get('ok') is not True: raise Refused('daemon unhealthy')
         print(json.dumps({'ok':True,'ready_models':len(controller.models()['models']),'granted_workspaces':list(controller.workspaces),'permission_policy':'inherited','transport':'loopback; HTTPS proxy and Grok Bot pairing are separate'}))

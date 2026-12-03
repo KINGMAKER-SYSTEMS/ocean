@@ -319,11 +319,24 @@ class CustodyTests(unittest.TestCase):
 
 
 
-def _git_repo(path):
+def _git_repo(path, remote=None):
     path=Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    (path/'.git').mkdir()
+    git=path/'.git'
+    git.mkdir(exist_ok=True)
+    if remote is not None:
+        (git/'config').write_text('[remote "origin"]\n\turl = %s\n' % remote)
     return path
+
+
+def _linked_worktree(main, dest, name='feature'):
+    gitdir=main/'.git'/'worktrees'/name
+    gitdir.mkdir(parents=True)
+    (gitdir/'commondir').write_text('../..\n')
+    dest=Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest/'.git').write_text('gitdir: %s\n' % gitdir)
+    return dest
 
 
 class WorkspaceRootTests(unittest.TestCase):
@@ -465,6 +478,106 @@ class ConcurrencyLimitTests(unittest.TestCase):
         c.refresh(c.store.jobs()[0]['id'])
         with self.assertRaises(Refused):
             c.submit({'workspace':'posting','model':'claude','instruction':'two','operation_key':'b'})
+
+
+
+class GitHubDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.home=Path(self.temp.name)
+        self.store=Store(self.home/'db')
+        self.daemon=FakeDaemon()
+
+    def tearDown(self):
+        self.store.db.close()
+        self.temp.cleanup()
+
+    def _controller(self, roots, catalog, grants=None):
+        return Controller(self.daemon,self.store,grants or {},workspace_roots=roots,
+                          github_discovery=True,github_catalog=catalog)
+
+    def test_parse_github_remote_shapes_and_strips_userinfo(self):
+        from control import parse_github_remote
+        self.assertEqual(parse_github_remote('git@github.com:KINGMAKER-SYSTEMS/ocean.git'),'kingmaker-systems/ocean')
+        self.assertEqual(parse_github_remote('https://github.com/Risingtides-dev/harbor'),'risingtides-dev/harbor')
+        self.assertEqual(parse_github_remote('https://x-access-token:ghs_secret@github.com/acme/app.git'),'acme/app')
+        self.assertEqual(parse_github_remote('ssh://git@github.com/acme/app.git'),'acme/app')
+        self.assertEqual(parse_github_remote('git://github.com/acme/app.git'),'acme/app')
+        self.assertIsNone(parse_github_remote('https://gitlab.com/acme/app.git'))
+        self.assertIsNone(parse_github_remote('not a url'))
+
+    def test_only_matching_github_checkouts_are_granted(self):
+        harbor=_git_repo(self.home/'dev'/'harbor', 'git@github.com:KINGMAKER-SYSTEMS/harbor.git')
+        _git_repo(self.home/'dev'/'scratch', 'git@github.com:someone/scratch.git')
+        _git_repo(self.home/'dev'/'local-only')
+        c=self._controller({'dev':str(self.home/'dev')}, {'kingmaker-systems/harbor'})
+        self.assertEqual(set(c.workspaces), {'harbor'})
+        self.assertEqual(c.workspaces['harbor'], str(harbor.resolve()))
+
+    def test_owner_prefix_when_repo_names_collide(self):
+        a=_git_repo(self.home/'dev'/'one', 'https://github.com/risingtides-dev/harbor.git')
+        b=_git_repo(self.home/'dev'/'two', 'https://github.com/kingmaker-systems/harbor.git')
+        c=self._controller({'dev':str(self.home/'dev')},
+                           {'risingtides-dev/harbor','kingmaker-systems/harbor'})
+        self.assertEqual(c.workspaces['risingtides-dev/harbor'], str(a.resolve()))
+        self.assertEqual(c.workspaces['kingmaker-systems/harbor'], str(b.resolve()))
+        self.assertNotIn('harbor', c.workspaces)
+
+    def test_worktrees_get_a_suffix_and_main_keeps_the_bare_name(self):
+        main=_git_repo(self.home/'dev'/'ocean', 'git@github.com:KINGMAKER-SYSTEMS/ocean.git')
+        extra=_linked_worktree(main, self.home/'worktrees'/'grokbot-github')
+        roots={'dev':str(self.home/'dev'),'worktrees':str(self.home/'worktrees')}
+        c=self._controller(roots, {'kingmaker-systems/ocean'})
+        self.assertEqual(c.workspaces['ocean'], str(main.resolve()))
+        self.assertEqual(c.workspaces['ocean/grokbot-github'], str(extra.resolve()))
+
+    def test_explicit_grant_without_a_matching_remote_is_dropped(self):
+        stray=_git_repo(self.home/'stray', 'git@github.com:other/stray.git')
+        with self.assertRaises(Refused):
+            self._controller({}, {'kingmaker-systems/ocean'}, grants={'stray':str(stray)})
+
+    def test_desktop_documents_and_icloud_paths_are_not_scanned(self):
+        visible=_git_repo(self.home/'dev'/'harbor', 'git@github.com:KINGMAKER-SYSTEMS/harbor.git')
+        _git_repo(self.home/'Desktop'/'secret', 'git@github.com:KINGMAKER-SYSTEMS/secret.git')
+        _git_repo(self.home/'Documents'/'notes', 'git@github.com:KINGMAKER-SYSTEMS/notes.git')
+        icloud=self.home/'Library'/'Mobile Documents'/'com~apple~CloudDocs'/'cloud-repo'
+        _git_repo(icloud, 'git@github.com:KINGMAKER-SYSTEMS/cloud-repo.git')
+        # A configured Desktop root is itself skipped.
+        catalog={'kingmaker-systems/harbor','kingmaker-systems/secret','kingmaker-systems/notes','kingmaker-systems/cloud-repo'}
+        c=self._controller({
+            'dev':str(self.home/'dev'),
+            'home':str(self.home),
+            'desktop':str(self.home/'Desktop'),
+        }, catalog)
+        self.assertEqual(set(c.workspaces), {'harbor'})
+        self.assertEqual(c.workspaces['harbor'], str(visible.resolve()))
+
+    def test_refresh_keeps_a_workspace_with_an_active_task(self):
+        keep=_git_repo(self.home/'dev'/'harbor', 'git@github.com:KINGMAKER-SYSTEMS/harbor.git')
+        drop=_git_repo(self.home/'dev'/'campaign', 'git@github.com:KINGMAKER-SYSTEMS/campaign.git')
+        c=self._controller({'dev':str(self.home/'dev')},
+                           {'kingmaker-systems/harbor','kingmaker-systems/campaign'})
+        c.submit({'workspace':'campaign','model':'claude','instruction':'stay','operation_key':'k'})
+        c._github_catalog={'kingmaker-systems/harbor'}
+        refreshed=c.refresh_workspaces()
+        self.assertEqual(c.workspaces['harbor'], str(keep.resolve()))
+        self.assertEqual(c.workspaces['campaign'], str(drop.resolve()))
+        self.assertIn('campaign', refreshed['workspaces'])
+
+    def test_fetch_github_catalog_uses_gh_and_falls_back_to_cache(self):
+        from control import fetch_github_catalog, load_github_cache
+        bin_dir=self.home/'bin';bin_dir.mkdir()
+        gh=bin_dir/'gh'
+        gh.write_text('#!/bin/sh\nprintf \'[{"full_name":"KINGMAKER-SYSTEMS/ocean"}]\\n\'\n')
+        gh.chmod(0o755)
+        cache=self.home/'github-repos.json'
+        catalog=fetch_github_catalog(cache, str(gh))
+        self.assertEqual(catalog, {'kingmaker-systems/ocean'})
+        self.assertEqual(load_github_cache(cache), {'kingmaker-systems/ocean'})
+        gh.write_text('#!/bin/sh\necho fail >&2\nexit 1\n')
+        catalog=fetch_github_catalog(cache, str(gh))
+        self.assertEqual(catalog, {'kingmaker-systems/ocean'})
+
 
 
 if __name__=='__main__': unittest.main()

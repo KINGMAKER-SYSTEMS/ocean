@@ -20,9 +20,13 @@ agent runtime, core scheduler, or replacement for the subagent plugin.
   permission ceiling, or claim the gateway makes native tools safer than Ocean.
 - One operator per private gateway state root/token; explicit workspace grants
   and optional `workspace_roots` that discover git repositories under those
-  directories (symlink-safe, bounded). Listing/attachment is confined to
-  granted cwd values. Existing sessions retain their original permission owner;
-  continuation gets a new bound token.
+  directories (symlink-safe, bounded; never Desktop/Documents/iCloud). When
+  `github_discovery` is enabled, only checkouts whose remotes match GitHub
+  repositories the operator can access (`gh`) are granted, named by repo
+  (owner or worktree suffix on collision), and refreshable at start, on
+  SIGHUP/`run.py refresh`, or on a configured interval. Listing/attachment is
+  confined to granted cwd values. Existing sessions retain their original
+  permission owner; continuation gets a new bound token.
 - Default 16 active managed tasks, configurable via `max_active_tasks`.
   Multiple tasks may share a workspace unless `allow_shared_workspace` is false.
   These are client limits, not global runtime or subagent-fleet quotas.
