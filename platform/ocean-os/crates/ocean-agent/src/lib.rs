@@ -1112,6 +1112,7 @@ impl AgentRuntime {
                         stderr: e.to_string(),
                         cwd,
                         usage: TokenUsage::default(),
+                        tool_activity: String::new(),
                     };
                 }
             },
@@ -1175,6 +1176,7 @@ impl AgentRuntime {
                     stderr,
                     cwd,
                     usage: TokenUsage::default(),
+                    tool_activity: String::new(),
                 };
             }
         };
@@ -1223,18 +1225,24 @@ impl AgentRuntime {
             .await;
 
         match result {
-            Ok((session_id, stdout, stderr, usage, stop_reason)) => PromptResponse {
-                request_id: Some(request_id),
-                ok: true,
-                session_id: Some(session_id),
-                code: Some(0),
-                stop_reason: stop_reason.into(),
-                wall_ms: start.elapsed().as_millis() as u64,
-                stdout,
-                stderr,
-                cwd,
-                usage,
-            },
+            Ok((session_id, stdout, stderr, usage, stop_reason, activity)) => {
+                // Bounded view of the tool calls the completed turn made, for
+                // the daemon's post-turn advisor observer (OMP/AD01). Only a
+                // turn that ran has one; every early return above ran no tool.
+                PromptResponse {
+                    request_id: Some(request_id),
+                    ok: true,
+                    session_id: Some(session_id),
+                    code: Some(0),
+                    stop_reason: stop_reason.into(),
+                    wall_ms: start.elapsed().as_millis() as u64,
+                    stdout,
+                    stderr,
+                    cwd,
+                    usage,
+                    tool_activity: activity.render(),
+                }
+            }
             Err(e) => {
                 let (code, stop_reason) = prompt_error_status(&e);
                 let mut stderr = failure.stderr;
@@ -1253,6 +1261,9 @@ impl AgentRuntime {
                     stderr,
                     cwd,
                     usage: failure.usage,
+                    // A failed turn is not reviewed: its partial activity
+                    // stays with the transcript, not the advisor.
+                    tool_activity: String::new(),
                 }
             }
         }
@@ -1392,11 +1403,10 @@ impl AgentRuntime {
         let (turn, effective_state) = match self
             .dispatch_turn(req.clone(), control.clone(), &state, false)
             .await
-            .map(strip_activity)
         {
-            Ok(ok) => {
+            Ok((ok, activity)) => {
                 self.provider_quarantine.clear(&attempted_provider);
-                (ok, state)
+                (with_activity(ok, activity), state)
             }
             Err(e) => {
                 // Auth refusal is not availability, so record before that gate.
@@ -1505,7 +1515,7 @@ impl AgentRuntime {
                         return Err(take_turn_failure(error, failure));
                     }
                 };
-                (ok, alt_state)
+                (with_activity(ok, activity), alt_state)
             }
         };
 
@@ -1550,11 +1560,11 @@ impl AgentRuntime {
     ///   appended to stderr and never fail the already-completed turn.
     async fn run_stop_hook_continuations(
         &self,
-        turn: (SessionId, String, String, TokenUsage, &'static str),
+        turn: TurnOutcome,
         req: &PromptRequest,
         control: &PromptControl,
         state: &RuntimeState,
-    ) -> (SessionId, String, String, TokenUsage, &'static str) {
+    ) -> TurnOutcome {
         use ocean_hooks::{HookEvent, HookOutcome};
 
         /// Hard upper bound on hook-driven continuation turns per operator
@@ -1565,7 +1575,7 @@ impl AgentRuntime {
         if self.hooks.count_for(HookEvent::Stop) == 0 {
             return turn;
         }
-        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason) = turn;
+        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason, mut activity) = turn;
         let context = ocean_hooks::HookContext::new(req.cwd.clone(), session_id.to_string());
         let mut stop_hook_active = false;
         for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
@@ -1596,7 +1606,7 @@ impl AgentRuntime {
                 .dispatch_turn(follow, control.clone(), state, false)
                 .await
             {
-                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason)) => {
+                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason, cont_activity)) => {
                     if !stdout.is_empty() && !stdout.ends_with('\n') {
                         stdout.push('\n');
                     }
@@ -1604,6 +1614,9 @@ impl AgentRuntime {
                     stderr.push_str(&cont_stderr);
                     add_continuation_usage(&mut usage, &cont_usage);
                     stop_reason = cont_stop_reason;
+                    // The advisor reviews what the operator's prompt set in
+                    // motion, continuation rounds included.
+                    activity.extend(cont_activity);
                 }
                 Err(e) => {
                     // Fail-open: the operator's turn already completed and
@@ -1624,7 +1637,7 @@ impl AgentRuntime {
                 }
             }
         }
-        (session_id, stdout, stderr, usage, stop_reason)
+        (session_id, stdout, stderr, usage, stop_reason, activity)
     }
 
     /// Dispatch a single turn to the fake echo path or the real agent loop,
@@ -1645,14 +1658,7 @@ impl AgentRuntime {
         control: PromptControl,
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
-    ) -> anyhow::Result<(
-        SessionId,
-        String,
-        String,
-        TokenUsage,
-        &'static str,
-        advisor_activity::AdvisorActivityView,
-    )> {
+    ) -> anyhow::Result<TurnOutcome> {
         validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
         // Validate before any provider attempt, persistence, or subprocess launch.
         // A plain fixed error is deliberately ineligible for provider failover.
