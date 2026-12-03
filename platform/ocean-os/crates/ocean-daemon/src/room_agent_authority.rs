@@ -56,7 +56,35 @@ const DECISION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-decision-v1\0";
 // Ambient filesystem/process/browser/MCP tools can escape the Room boundary.
 // Their local ceiling stays empty; reserved scoped history/memory/folder tools
 // are separately admitted and never widen this ambient intersection.
+//
+// The one exception is a declared device action: `device:<device>:<action>`
+// names a fixed argv the operator registered in `devices.toml`, run over ssh
+// by `device_actions.rs`. It is grantable only while the registry declares
+// it, and nothing with that prefix is ambient. Payments, publishing outside
+// these actions, and account creation name no registry action and so stay
+// non-grantable.
 const PHASE1_SAFE_CAPABILITIES: &[&str] = &[];
+
+/// Whether a capability is grantable: an ambient safe capability, or a device
+/// action the registry declares right now. The registry is read on every
+/// call so an operator edit takes effect without a restart.
+fn capability_is_grantable(
+    capability: &str,
+    registry: &crate::device_actions::DeviceRegistry,
+) -> bool {
+    PHASE1_SAFE_CAPABILITIES.contains(&capability)
+        || crate::device_actions::is_registry_grant(registry, capability)
+}
+
+/// Grants a package preview offers for `room_capability_grants`.
+fn grantable_capabilities(registry: &crate::device_actions::DeviceRegistry) -> Vec<String> {
+    let mut grants: Vec<String> = PHASE1_SAFE_CAPABILITIES
+        .iter()
+        .map(|capability| (*capability).to_string())
+        .collect();
+    grants.extend(crate::device_actions::registry_grants(registry));
+    grants
+}
 
 // Derived structs accept positional arrays as well as maps. Keep the route
 // object-only while letting the strict DTO see every original map entry,
@@ -729,11 +757,24 @@ fn validate_capability_grants(
     package: &ResolvedPackage,
     grants: &[String],
 ) -> Result<(), ApiError> {
+    let registry = crate::device_actions::DeviceRegistry::load(&current_config_dir());
+    validate_capability_grants_against(package, grants, &registry)
+}
+
+fn current_config_dir() -> std::path::PathBuf {
+    ocean_agent::config_dir_from_env()
+}
+
+fn validate_capability_grants_against(
+    package: &ResolvedPackage,
+    grants: &[String],
+    registry: &crate::device_actions::DeviceRegistry,
+) -> Result<(), ApiError> {
     for grant in grants {
         if !package.requested_capabilities.contains(grant) {
             return Err(ApiError::bad_request("capability_not_requested"));
         }
-        if !PHASE1_SAFE_CAPABILITIES.contains(&grant.as_str()) {
+        if !capability_is_grantable(grant, registry) {
             return Err(ApiError::conflict("capability_not_grantable"));
         }
     }
@@ -1177,6 +1218,10 @@ pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
         "memory_scope": binding.memory_scope.as_str(),
         "requested_capabilities": binding.requested_capabilities,
         "room_capability_grants": binding.room_capability_grants,
+        "device_action_grants": binding.room_capability_grants.iter()
+            .filter(|grant| grant.starts_with(crate::device_actions::DEVICE_GRANT_PREFIX))
+            .cloned()
+            .collect::<Vec<_>>(),
         "operator_intersection_capabilities": operator_intersection,
         "effective_capabilities": effective_capabilities,
         "status": binding.status.as_str(),
@@ -1190,19 +1235,23 @@ fn package_preview_projection(
     proof: Option<&TargetProof>,
     binding: Option<&RoomAgentBinding>,
 ) -> Value {
+    let registry = crate::device_actions::DeviceRegistry::load(&current_config_dir());
     json!({
         "package_id": package.package_id,
         "display_name": package.display_name,
         "definition_digest": package.definition_digest,
         "definition_revision": package.definition_revision,
         "requested_capabilities": package.requested_capabilities,
-        "grantable_capabilities": PHASE1_SAFE_CAPABILITIES,
-        "unavailable_capabilities": package.requested_capabilities.iter().map(|capability| {
-            json!({
-                "capability": capability,
-                "reason": "phase1_resource_confinement_unavailable",
+        "grantable_capabilities": grantable_capabilities(&registry),
+        "unavailable_capabilities": package.requested_capabilities.iter()
+            .filter(|capability| !capability_is_grantable(capability, &registry))
+            .map(|capability| {
+                json!({
+                    "capability": capability,
+                    "reason": "phase1_resource_confinement_unavailable",
+                })
             })
-        }).collect::<Vec<_>>(),
+            .collect::<Vec<_>>(),
         "agent_member_id": proof.map(|value| value.agent_member_id.clone()),
         "owner_member_id": proof.map(|value| value.owner_member_id.clone()),
         "owner_eligible": proof.is_some_and(|value| value.owner_eligible),
@@ -2575,6 +2624,121 @@ mod tests {
                 validate_capability_grants(&package, std::slice::from_ref(capability)).unwrap_err();
             assert_eq!(error.code(), "capability_not_grantable");
         }
+    }
+
+    #[test]
+    fn device_action_grants_are_grantable_only_while_declared() {
+        let registry = crate::device_actions::DeviceRegistry::parse(
+            r#"
+[[device]]
+name = "adb-rail"
+ssh_alias = "adb-rail"
+identity_file = "key"
+[[device.action]]
+name = "status"
+argv = ["rail", "operator", "status", "--json"]
+"#,
+        )
+        .unwrap();
+        let package = ResolvedPackage {
+            package_id: "rt-ops".into(),
+            display_name: "HQ".into(),
+            definition_digest: "sha256:test".into(),
+            definition_revision: None,
+            requested_capabilities: vec![
+                "device:adb-rail:status".into(),
+                "device:adb-rail:kill_switch".into(),
+                "payments".into(),
+                "shell.exec".into(),
+            ],
+            instructions_layer: None,
+            tool_allowlist: vec!["device:adb-rail:status".into()],
+            model: None,
+            root: std::path::PathBuf::from("rt-ops"),
+            subprocess_capabilities: Vec::new(),
+        };
+        // A declared action the package requested is grantable, and is no
+        // longer reported unavailable.
+        validate_capability_grants_against(&package, &["device:adb-rail:status".into()], &registry)
+            .unwrap();
+        assert!(!package_preview_projection(&package, None, None)
+            .get("unavailable_capabilities")
+            .unwrap()
+            .to_string()
+            .contains("device:adb-rail:status"));
+        // A grant the package did not request is refused before the ceiling.
+        let error = validate_capability_grants_against(
+            &package,
+            &["device:rt-studio:render_submit".into()],
+            &registry,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "capability_not_requested");
+        // Payments, publishing, account creation, and shell are never grantable,
+        // whatever a package requests.
+        for payment_or_more in ["payments", "shell.exec"] {
+            let error = validate_capability_grants_against(
+                &package,
+                &[payment_or_more.to_string()],
+                &registry,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "capability_not_grantable");
+        }
+        // A `device:` grant the registry does not declare is not grantable:
+        // removed from the registry, the grant closes with it.
+        let error = validate_capability_grants_against(
+            &package,
+            &["device:adb-rail:kill_switch".into()],
+            &registry,
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "capability_not_grantable");
+        assert!(validate_capability_grants_against(
+            &package,
+            &["device:adb-rail:status".into()],
+            &crate::device_actions::DeviceRegistry::default()
+        )
+        .is_err());
+        // Off by default: an empty grant list is always valid.
+        validate_capability_grants_against(&package, &[], &registry).unwrap();
+        // The preview offers exactly the declared actions.
+        assert_eq!(
+            package_preview_projection(&package, None, None)["grantable_capabilities"],
+            json!(["device:adb-rail:status"])
+        );
+        // The binding projection lists device grants beside the grants.
+        let mut binding = RoomAgentBinding {
+            room_id: RoomKey::new("room-a"),
+            agent_member_id: "agent-a".into(),
+            agent_package_id: "rt-ops".into(),
+            agent_definition_digest: "sha256:test".into(),
+            agent_definition_revision: None,
+            display_name: "HQ".into(),
+            owner_member_id: "human-a".into(),
+            authorized_by: "operator-secret-fingerprint".into(),
+            authorized_at: Utc::now(),
+            activation_policy: ActivationPolicy::ExplicitOnly,
+            context_policy: ContextPolicy::InvocationOnly,
+            memory_scope: MemoryScope::None,
+            requested_capabilities: Vec::new(),
+            room_capability_grants: Vec::new(),
+            status: AgentBindingStatus::Active,
+            generation: 1,
+            decision_id: "replay-secret".into(),
+            request_digest: "request-secret".into(),
+            revoked_at: None,
+            revoked_by: None,
+        };
+        binding.room_capability_grants = vec![
+            "device:adb-rail:status".into(),
+            "device:adb-rail:kill_switch".into(),
+        ];
+        let projected = binding_projection(&binding);
+        assert_eq!(
+            projected["device_action_grants"],
+            json!(["device:adb-rail:status", "device:adb-rail:kill_switch"])
+        );
     }
 
     #[test]
