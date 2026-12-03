@@ -1,6 +1,6 @@
 # Ocean VS Code / Cursor Extension
 
-First-party [Ocean](https://github.com/KINGMAKER-SYSTEMS/ocean) surface for VS Code and **Cursor**. Uses the same ACP client
+First-party Ocean surface for VS Code and **Cursor**. Uses the same ACP client
 architecture as production ACP extensions (filesystem, terminal, permissions
 via VS Code APIs) and connects to your existing **`ocean-acp`** bridge.
 
@@ -20,27 +20,27 @@ selection, open tabs, diagnostics, and git branch on every turn.
 
 ## Prerequisites
 
-1. **ocean-daemon** running (`cargo run -p ocean-daemon --release` in `platform/ocean-os` from the monorepo root)
-2. **ocean-acp** built (`cargo build -p ocean-acp --release` in `platform/ocean-os` from the monorepo root)
+1. **ocean-daemon** running (`cargo run -p ocean-daemon --release` in `ocean-os`)
+2. **ocean-acp** built (`cargo build -p ocean-acp --release` in `ocean-os`)
 
 ## Install (development)
 
 ```bash
-cd apps/ocean-surface/vscode-extension
+cd vscode-extension
 npm install
 npm run compile
 ```
 
 Then in Cursor/VS Code:
 
-1. **Run Extension Development Host** — open `apps/ocean-surface/vscode-extension/` folder, press F5
+1. **Run Extension Development Host** — open `vscode-extension/` folder, press F5
 2. Or package: `npx vsce package` and **Install from VSIX**
 
 ## Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| `ocean.acp.path` | auto-detect | Path to `ocean-acp` binary. Auto-detect checks this monorepo’s `platform/ocean-os/target/release` then `target/debug`, then `PATH`, then `~/.cargo/bin`. Retired standalone checkouts are not searched. |
+| `ocean.acp.path` | auto-detect | Path to `ocean-acp` binary. Auto-detect checks `~/.cargo/bin`, `~/dev/ocean-os`, `~/ocean-os`, `~/ocean-os-repo`, and sibling repo paths. |
 | `ocean.daemon.url` | `http://127.0.0.1:4780` | Daemon URL passed to the bridge |
 | `ocean.injectEditorContext` | `true` | Prepend IDE context to prompts |
 | `ocean.autoApprovePermissions` | `ask` | `ask` or `allowAll` |
@@ -106,6 +106,6 @@ is excellent for multi-agent setups. This extension is Ocean-specific:
 
 ## Related
 
-- [`../../../platform/ocean-os/crates/ocean-acp/`](../../../platform/ocean-os/crates/ocean-acp/) — ACP agent bridge
+- `../ocean-os/crates/ocean-acp/` — ACP agent bridge (already built)
 - `../extension/` — Chrome side panel surface (`surface-extension`)
 - `../crates/ocean-surface-ui/` — Leptos web/PWA surface

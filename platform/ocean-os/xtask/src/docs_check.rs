@@ -319,7 +319,10 @@ fn collect_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, errors: &mu
 
 fn excluded_dir(relative: &Path) -> bool {
     let text = relative.to_string_lossy();
-    text == ".git"
+    relative
+        .components()
+        .any(|component| matches!(component, Component::Normal(name) if name == "node_modules"))
+        || text == ".git"
         || text == "target"
         || text.starts_with("target/")
         || text == ".pi-subagents"
@@ -503,6 +506,28 @@ rust-version = "1.88"
         assert_eq!(stats.packages, 1);
         assert_eq!(stats.markdown_files, 3);
         assert_eq!(stats.local_links, 2);
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn repository_check_skips_node_modules_but_checks_project_markdown() {
+        let root = sample_repo("node-modules");
+        let dependencies = root.join("crates/alpha/sidecar/node_modules/@example/package");
+        fs::create_dir_all(&dependencies).expect("create dependency tree");
+        fs::write(
+            dependencies.join("README.md"),
+            "[missing](not-shipped.md)\n",
+        )
+        .expect("write dependency readme");
+        let nearby = root.join("crates/alpha/sidecar/README.md");
+        fs::write(&nearby, "[missing](project-file.md)\n").expect("write project readme");
+
+        let errors = check_repo(&root).expect_err("project link must still be checked");
+        assert!(errors.iter().any(|error| error.contains("project-file.md")));
+        assert!(!errors.iter().any(|error| error.contains("not-shipped.md")));
+        fs::write(&nearby, "[index](../../AGENTS.md)\n").expect("repair project link");
+        let stats = check_repo(&root).expect("dependency readme must be ignored");
+        assert_eq!(stats.markdown_files, 4);
         fs::remove_dir_all(root).expect("remove fixture");
     }
 

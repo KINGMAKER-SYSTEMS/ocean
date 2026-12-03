@@ -20,8 +20,7 @@ use crate::rooms::Rooms;
 use crate::rooms_workspace::RoomsWorkspace;
 use crate::sessions::SessionsPanel;
 use crate::slash_menu::{
-    clamp_selection, next_selection, prev_selection, project_rows, slash_active_descendant,
-    SlashMenu, SlashRow, SLASH_LISTBOX_ID,
+    clamp_selection, next_selection, prev_selection, project_rows, SlashMenu, SlashRow,
 };
 use crate::transcript::Transcript;
 use crate::voice::planner::{
@@ -2976,14 +2975,6 @@ pub fn App() -> impl IntoView {
                             }}
                             <textarea
                                 class="ocean-composer__input"
-                                role=move || if slash_open.get() { "combobox" } else { "textbox" }
-                                aria-label="Message Ocean"
-                                aria-autocomplete="list"
-                                aria-expanded=move || slash_open.get().to_string()
-                                aria-controls=move || slash_open.get().then_some(SLASH_LISTBOX_ID)
-                                aria-activedescendant=move || {
-                                    slash_items.with(|items| slash_active_descendant(items, slash_selected.get()))
-                                }
                                 rows="1"
                                 placeholder="message Ocean…"
                                 node_ref=textarea_ref

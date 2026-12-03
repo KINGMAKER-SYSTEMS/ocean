@@ -349,6 +349,32 @@ mod tests {
             key
         }
 
+        // Exercise the unchanged cross-site layer against the original room
+        // handlers independently of the new tailnet authorization layer.
+        // Production-router denial and authentication are tested separately.
+        fn guarded_room_handlers(state: crate::AppState) -> axum::Router {
+            let origins = BrowserOrigins::default();
+            axum::Router::new()
+                .route(
+                    "/v1/rooms/persistent",
+                    axum::routing::post(crate::persistent_rooms::room_create),
+                )
+                .route(
+                    "/v1/rooms/persistent/{key}/participants/{participant_id}",
+                    axum::routing::delete(crate::persistent_rooms::room_leave),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    origins.clone(),
+                    super::super::refuse_cross_site_writes,
+                ))
+                .layer(crate::cors_layer(origins))
+                .layer(axum::middleware::from_fn_with_state(
+                    crate::AllowedHosts::default(),
+                    crate::host_guard::refuse_foreign_hosts,
+                ))
+                .with_state(state)
+        }
+
         async fn send(
             app: &axum::Router,
             method: Method,
@@ -561,11 +587,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
             let key = room_with_alice(&state);
-            let app = crate::app_router(
-                BrowserOrigins::default(),
-                crate::host_guard::AllowedHosts::default(),
-            )
-            .with_state(state.clone());
+            let app = guarded_room_handlers(state.clone());
             let (status, body) = send(&app, Method::DELETE, LEAVE, &[], Body::empty()).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_alice_left(&state, &key);
@@ -580,11 +602,7 @@ mod tests {
                 let tmp = tempfile::tempdir().unwrap();
                 let state = fake_convene_state(&tmp);
                 let key = room_with_alice(&state);
-                let app = crate::app_router(
-                    BrowserOrigins::default(),
-                    crate::host_guard::AllowedHosts::default(),
-                )
-                .with_state(state.clone());
+                let app = guarded_room_handlers(state.clone());
                 let (status, body) = send(
                     &app,
                     Method::DELETE,
@@ -608,11 +626,7 @@ mod tests {
                 TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
             let tmp = tempfile::tempdir().unwrap();
             let state = fake_convene_state(&tmp);
-            let app = crate::app_router(
-                BrowserOrigins::default(),
-                crate::host_guard::AllowedHosts::default(),
-            )
-            .with_state(state.clone());
+            let app = guarded_room_handlers(state.clone());
             // Exactly what reqwest sends for `.json(&body)`: a content type,
             // no Origin, no Referer, no Cookie.
             let (status, body) = send(
