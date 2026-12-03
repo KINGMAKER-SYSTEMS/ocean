@@ -1366,7 +1366,7 @@ impl RailKillSwitchTool {
         } else {
             String::new()
         };
-        let outcome = rail_flip(paths, state, &before_word, &new_body).await;
+        let outcome = match rail_flip(paths, state, &before_word, &new_body).await {
             Ok(raw) => match raw.trim() {
                 "BUSY" => SwitchOutcome::Busy,
                 "NODIR" => SwitchOutcome::Failed("the supervisor directory could not be made".into()),
