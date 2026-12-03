@@ -129,6 +129,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Work Guidance
 
+- Branch status in the footer is polled off-thread at startup and on the
+  file-tree refresh cadence. Keep one poll in flight across project switches,
+  discard results from prior workspace generations, and run Git with
+  `--no-optional-locks` to avoid contending with agent index writes.
 - Sessions, Files, the session-component tray, and Terminal use the shared
   untitled panel frame: keep the slate bed, hairline, inset, footer, focus,
   selection, and content geometry, but do not render redundant pane-name labels.
@@ -463,6 +467,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
+- Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`
 - `cargo check --workspace` (`--tests` too when shared enums changed)
