@@ -18,6 +18,7 @@ ocean-ast = { path = "../ocean-ast" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures = "0.3"
 glob = "0.3"

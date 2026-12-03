@@ -13,6 +13,7 @@ use crate::artifacts::SharedArtifacts;
 use super::resource_uri::{
     ResolveError, ResolvedResource, ResourceAccess, ResourceKind, ResourceResolver, ResourceUri,
 };
+use crate::artifacts::DurableReadError;
 
 /// Resolves `artifact://<id>` against the session artifact store. Read-only:
 /// artifacts are spilled tool outputs, never a write target.
@@ -52,16 +53,110 @@ impl ResourceResolver for ArtifactResolver {
             .lock()
             .map_err(|_| ResolveError::Unavailable("artifact store poisoned".into()))?;
         let artifact = guard.get(&uri.id).ok_or(ResolveError::NotFound)?;
-        Ok(ResolvedResource {
-            uri: uri.clone(),
-            content: artifact.text.clone(),
-        })
+        Ok(ResolvedResource::text(uri.clone(), artifact.text.clone()))
+    }
+}
+
+/// Resolve an `artifact://<id>` against a session's durable artifact root
+/// when no in-memory store holds it (a restarted runtime). Outcomes map to the
+/// typed resolver errors so the tool reports them explicitly; a foreign,
+/// legacy or unknown id is `NotFound`, exactly like a missing one, so nothing
+/// about another session's artifacts is ever revealed.
+#[derive(Clone)]
+pub struct DurableArtifactResolver {
+    root: std::path::PathBuf,
+    session_id: String,
+}
+
+impl DurableArtifactResolver {
+    pub fn new(root: impl Into<std::path::PathBuf>, session_id: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            session_id: session_id.into(),
+        }
+    }
+}
+
+impl ResourceResolver for DurableArtifactResolver {
+    fn kind(&self) -> ResourceKind {
+        ResourceKind::Artifact
+    }
+
+    fn access(&self) -> ResourceAccess {
+        ResourceAccess::READ_ONLY
+    }
+
+    fn resolve(&self, uri: &ResourceUri) -> Result<ResolvedResource, ResolveError> {
+        debug_assert_eq!(uri.kind, ResourceKind::Artifact);
+        if !uri.path.is_empty() {
+            return Err(ResolveError::NotFound);
+        }
+        match crate::artifacts::read_durable_artifact(&self.root, &self.session_id, &uri.id) {
+            Ok((_tool, bytes)) => {
+                let content = String::from_utf8(bytes.to_vec()).unwrap_or_default();
+                Ok(ResolvedResource {
+                    uri: uri.clone(),
+                    content,
+                    bytes: Some(bytes),
+                })
+            }
+            Err(DurableReadError::NotFound) => Err(ResolveError::NotFound),
+            Err(DurableReadError::Expired) => Err(ResolveError::Expired),
+            Err(DurableReadError::Unavailable(reason)) => Err(ResolveError::Unavailable(reason)),
+        }
     }
 }
 
 /// Build a resource registry holding the artifact resolver for `store`.
 pub fn registry_for(store: SharedArtifacts) -> super::resource_uri::ResourceRegistry {
     super::resource_uri::ResourceRegistry::new().with(Arc::new(ArtifactResolver::new(store)))
+}
+
+/// Build a resource registry that resolves `artifact://` against the session
+/// store first and falls back to the session's durable root, so a reference
+/// survives a runtime restart and still fails closed for any other id.
+pub fn registry_with_recovery(
+    store: SharedArtifacts,
+    artifact_state: &std::path::Path,
+    session_id: &str,
+) -> super::resource_uri::ResourceRegistry {
+    super::resource_uri::ResourceRegistry::new().with(Arc::new(RecoveringArtifactResolver {
+        store,
+        durable: DurableArtifactResolver::new(artifact_state.to_path_buf(), session_id),
+    }))
+}
+
+/// Session store first, durable root second. The store is authoritative for
+/// this run (including pins); only a miss consults durable state, so an
+/// evicted or expired artifact never resurfaces behind the store's back.
+struct RecoveringArtifactResolver {
+    store: SharedArtifacts,
+    durable: DurableArtifactResolver,
+}
+
+impl ResourceResolver for RecoveringArtifactResolver {
+    fn kind(&self) -> ResourceKind {
+        ResourceKind::Artifact
+    }
+
+    fn access(&self) -> ResourceAccess {
+        ResourceAccess::READ_ONLY
+    }
+
+    fn resolve(&self, uri: &ResourceUri) -> Result<ResolvedResource, ResolveError> {
+        debug_assert_eq!(uri.kind, ResourceKind::Artifact);
+        if !uri.path.is_empty() {
+            return Err(ResolveError::NotFound);
+        }
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| ResolveError::Unavailable("artifact store poisoned".into()))?;
+        match store.get(&uri.id) {
+            Some(artifact) => Ok(ResolvedResource::text(uri.clone(), artifact.text.clone())),
+            None => self.durable.resolve(uri),
+        }
+    }
 }
 
 #[cfg(test)]

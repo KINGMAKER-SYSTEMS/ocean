@@ -14472,6 +14472,34 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "encode error: boom".to_string(),
             ),
+            // #554: the three mail-draft refusals. A malformed field is a 400
+            // naming the field, an unknown draft id is a 404, and a draft at
+            // its version cap is a 409 that carries the cap in its message.
+            (
+                RoomStoreError::InvalidMailDraft {
+                    field: "subject",
+                    reason: "too_long_or_control",
+                },
+                StatusCode::BAD_REQUEST,
+                "mail draft field 'subject' is too_long_or_control".to_string(),
+            ),
+            (
+                RoomStoreError::UnknownMailDraft {
+                    room: RoomKey::new("x"),
+                    draft: "d-1".into(),
+                },
+                StatusCode::NOT_FOUND,
+                "room 'x' has no mail draft 'd-1'".to_string(),
+            ),
+            (
+                RoomStoreError::MailDraftVersionCapReached {
+                    room: RoomKey::new("x"),
+                    draft: "d-1".into(),
+                    cap: 64,
+                },
+                StatusCode::CONFLICT,
+                "mail draft 'd-1' in room 'x' reached its version cap (64)".to_string(),
+            ),
         ];
 
         for (err, expected_status, expected_error) in cases {

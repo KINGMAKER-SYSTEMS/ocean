@@ -396,6 +396,8 @@ pub enum Action {
     },
     /// A global `/v1/events` envelope (permission requests/decisions ride here).
     OceanEvent(Box<ocean_core::EventEnvelope>),
+    /// Successful `GET /v1/permissions` snapshot, scoped by App before rendering.
+    PendingPermissions(Vec<ocean_core::PermissionStatus>),
     /// Operator decided a pending permission (⌃Y allow / ⌃N deny). The app
     /// replays the turn's decision token on the POST (OCEAN-185).
     PermissionDecided {

@@ -13,9 +13,9 @@ transcripts by session id.
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
 - `src/memory_tools.rs` owns the local operator/project/Room memory factory;
-  `src/room_history.rs` and `src/room_resources.rs` own opaque admitted tools and
-  interfaces for daemon-owned authority. They do not own daemon admission,
-  durable Room stores, HTTP routes or credentials.
+  `src/room_history.rs`, `src/room_resources.rs` and `src/room_mail.rs` own
+  opaque admitted tools and interfaces for daemon-owned authority. They do not
+  own daemon admission, durable Room stores, HTTP routes or credentials.
 
 ## Local Contracts
 
@@ -274,10 +274,29 @@ transcripts by session id.
   with `entry_name_too_long`; never return replacement/truncated names or a
   partial listing on those failures.
 - Apply the immutable capability intersection after all ambient tool providers
-  are assembled. Reserve `room_history`, `room_list` and `room_read` against
-  ambient providers, then append only admitted tools. `without_tools()` wins
-  over every handle. Ordinary controls retain operator memory and existing
-  prompt bytes unless an explicit Room context is attached.
+  are assembled. Reserve `room_history`, `room_list`, `room_read` and the three
+  `room_mail_*` names against ambient providers, then append only admitted
+  tools. `without_tools()` wins over every handle. Ordinary controls retain
+  operator memory and existing prompt bytes unless an explicit Room context is
+  attached.
+- `src/room_mail.rs` owns the opaque read-only mailbox reader (issue #553):
+  three reserved tools — `room_mail_list`, `room_mail_read`, `room_mail_search`
+  — over a daemon-owned `RoomMailSource`. Only `AgentRuntime::admit_room_mail`
+  issues the handle from the same admission evidence as history. The backend
+  receives the fixed Room/agent/generation scope on every call and re-checks
+  current admission itself; no model argument selects a Room, agent, mailbox
+  or credential, and no write, send, reply, forward, delete, mark or move
+  operation exists on the handle or the source. Every listed field is the
+  provider's own value, length-bounded but never rewritten; an empty page is
+  `{"status":"ok","items":[]}`, a refusal is a typed content-free error, and
+  page overflow is computed on the returned slice before truncation. A thread
+  listing carries the provider's newest readable message id as
+  `latest_message_id` (null when the provider's listing has none) so the
+  list-then-read flow works for providers whose thread ids are not message
+  ids. No provider adapter is chosen until the mailbox operator confirms the
+  target and its authentication contract; the daemon owns credential
+  resolution and never puts a secret in package content, prompts, projections
+  or logs.
 - These library interfaces do not activate daemon routes or complete the
   production Rooms migration; dependent admission/client parity remains held.
 - `PromptControl` receives exactly two effective harness-profile booleans from the daemon: `hashline_edits` and `artifact_spill`. Direct/legacy callers default both off; do not add declarative profile fields here until production runtime composition actually consumes them.
@@ -357,6 +376,12 @@ transcripts by session id.
 
 ## Verification
 
+- Production built-ins, both in `AgentRuntime::with_config_dir` and full
+  `build_capability_registry` assembly, bind finalized artifact persistence to
+  the owned config directory. Direct `BuiltinProvider::new()` remains ephemeral;
+  disabled/unbound sessions retain their gates. Offline regression:
+  `cargo test --locked -p ocean-agent production_registry_artifacts_survive_restart`.
+
 - `cargo test -p ocean-agent compact_session --locked` — bounded summary
   requests, pinned model limits/credentials, and failure/no-op persistence.
 - `cargo test -p ocean-agent strict_named_agent --locked` — synthetic real-loop
@@ -384,6 +409,9 @@ transcripts by session id.
   mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test --locked -p ocean-agent --lib project_instruction`
 - `cargo test -p ocean-agent room_history --locked`
+- `cargo test -p ocean-agent room_mail --locked` — sourced list/read/search
+  data, the readable `latest_message_id` in thread listings, page overflow,
+  empty versus unavailable, scope selection refusal and no write operation.
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes
   raw-name validator proof on every Unix and explicit `EILSEQ` accounting where
   the filesystem refuses synthetic invalid filename creation.

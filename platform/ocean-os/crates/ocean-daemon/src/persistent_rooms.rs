@@ -865,6 +865,17 @@ pub(super) fn room_store_error_response(
         // The binding's daily cap of agent-authored top-level posts is a rate
         // limit on the agent, not a fault: nothing was written (#502).
         ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
+        // A mail draft field was empty, too long, or carried control
+        // characters. The store refused it having written nothing, and no
+        // version the caller could re-read would make it well formed (#554).
+        InvalidMailDraft { .. } => StatusCode::BAD_REQUEST,
+        // No mail draft with that id in the room: the caller is working from
+        // an out-of-date view of the room, same as a stale attachment link.
+        UnknownMailDraft { .. } => StatusCode::NOT_FOUND,
+        // The draft reached its version cap. Unlike the per-day post cap this
+        // does not reset on its own, so 409 with the cap in the body is the
+        // whole contract: the agent starts a fresh draft id, not a retry.
+        MailDraftVersionCapReached { .. } => StatusCode::CONFLICT,
     };
     (
         status,
@@ -5558,7 +5569,7 @@ pub(super) async fn room_agent_settings_put(
 
 // ── S2-P1 access projection SSE tail ─────────────────────────────────────────
 
-/// Run an access-projection tail: on every wake hint (or lag), re-read the
+/// Run an access-projection tail: on a same-room wake hint (or lag), re-read the
 /// durable access projection and send it downstream if changed. Selects
 /// `tx.closed()` while idle so client disconnect cleans up.
 async fn run_room_access_tail(
@@ -5577,11 +5588,11 @@ async fn run_room_access_tail(
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
-        if !with_rooms(&state, |store| store.get(&room).ok().flatten().is_some()) {
-            return;
-        }
         if !should_read {
             continue;
+        }
+        if !with_rooms(&state, |store| store.is_open(&room).unwrap_or(false)) {
+            return;
         }
         let proj = match with_rooms(&state, |store| store.room_access(&room)) {
             Ok(p) => p,
@@ -5599,7 +5610,7 @@ async fn run_room_access_tail(
     }
 }
 
-/// Read-cursor tail: on every wake hint (or lag), re-derive the wire-safe
+/// Read-cursor tail: on a same-room wake hint (or lag), re-derive the wire-safe
 /// `RoomReadCursorBody` and send it downstream if changed. `read_seq` is
 /// stringified here (not left as a raw `u64` on the wire) so this event uses
 /// the exact same JS-number-precision-safe schema as the REST
@@ -5649,11 +5660,11 @@ async fn run_room_read_cursor_tail(
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
-        if !with_rooms(&state, |store| store.get(&room).ok().flatten().is_some()) {
-            return;
-        }
         if !should_read {
             continue;
+        }
+        if !with_rooms(&state, |store| store.is_open(&room).unwrap_or(false)) {
+            return;
         }
         let read_seq = match with_rooms(&state, |store| -> Result<_, ocean_store::RoomStoreError> {
             let access = store.room_access(&room)?;
@@ -7226,6 +7237,48 @@ mod tests {
 
         server.abort();
         state.room_federation.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_projection_tails_check_openness_only_on_relevant_wakes() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let key = RoomKey::new("projection-tail-room");
+        let other = RoomKey::new("other-room");
+        create_plain_room(&state, &key);
+
+        let (access_tx, _access_rx) = mpsc::channel(1);
+        let (cursor_tx, _cursor_rx) = mpsc::channel(1);
+        let mut access_tail = std::pin::pin!(run_room_access_tail(
+            state.clone(),
+            key.clone(),
+            None,
+            state.room_access_wakes.subscribe(),
+            access_tx,
+        ));
+        let mut cursor_tail = std::pin::pin!(run_room_read_cursor_tail(
+            state.clone(),
+            key.clone(),
+            None,
+            state.room_read_cursor_wakes.subscribe(),
+            state.room_access_wakes.subscribe(),
+            cursor_tx,
+        ));
+
+        // Stage the close before its own wake so any premature openness check
+        // would finish the tail while processing an unrelated wake.
+        with_rooms(&state, |store| store.close(&key)).unwrap();
+        publish_room_access_wake(&state, &other);
+        assert!(futures::poll!(&mut access_tail).is_pending());
+        assert!(futures::poll!(&mut cursor_tail).is_pending());
+        publish_room_read_cursor_wake(&state, &other);
+        assert!(futures::poll!(&mut cursor_tail).is_pending());
+
+        publish_room_access_wake(&state, &key);
+        assert!(futures::poll!(&mut access_tail).is_ready());
+        assert!(futures::poll!(&mut cursor_tail).is_ready());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10892,6 +10945,7 @@ env = { FIXTURE = "1" }
                 &RoomAgentSettings {
                     model: Some("new-model".into()),
                     instructions: Some("next turn".into()),
+                    schedule: None,
                 },
             )
         })
@@ -11025,6 +11079,7 @@ env = { FIXTURE = "1" }
             Ok(Json(RoomAgentSettings {
                 instructions: Some("  P4-OVERLAY-MARKER  ".into()),
                 model: Some("fake-ok".into()),
+                schedule: None,
             })),
         )
         .await;
@@ -11042,6 +11097,7 @@ env = { FIXTURE = "1" }
             Ok(Json(RoomAgentSettings {
                 instructions: None,
                 model: Some("bad model!".into()),
+                schedule: None,
             })),
         )
         .await;
@@ -13086,9 +13142,10 @@ env = { FIXTURE = "1" }
                 .expect("replace");
         });
 
-        // Overflow capacity-1 bus BEFORE spawning tail.
+        // Overflow the bus with unrelated hints so only Lagged can trigger a read.
+        let other = RoomKey::new("other-room");
         for _ in 0..10 {
-            state.room_access_wakes.publish(&key);
+            state.room_access_wakes.publish(&other);
         }
 
         // Spawn tail with last_access=0 + pre-filled receiver.
