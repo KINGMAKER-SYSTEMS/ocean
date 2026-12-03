@@ -226,6 +226,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   drawer's parent, and `Ctrl+O` remains the global open-all override. Mouse
   routing uses the exact wrapped + scrolled geometry and preserves
   drag-to-select precedence.
+- Transcript Markdown in `shell/markdown.rs` caches styled lines and metadata
+  per assistant or notice entry. A complete blank line outside a backtick
+  fence settles the prefix. Unchanged entries reuse the render through EOF.
+  Chat still wraps to the viewport width and projects link and image positions
+  during drawing. History replacement and transcript clearing reset the cache.
 - Assistant Markdown links to existing workspace-local `.md`, `.markdown`, and
   `.mdx` files open in the native editor on a clean mouse click. Resolve and
   canonicalize against the active workspace, reject symlink/`..` escapes and

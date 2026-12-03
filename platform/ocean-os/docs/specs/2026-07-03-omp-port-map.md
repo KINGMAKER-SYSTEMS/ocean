@@ -397,6 +397,12 @@ summary exists to keep the backlog honest.
 
 ### Corrections to the 2026-07-05 snapshot
 
+UI01 (2026-12-03) extends the Ocean TUI's existing W2 renderer. The chat
+caches the settled prefix of a growing Markdown entry and the complete
+styled output of unchanged entries. The Ratatui workbench still handles
+wrapping, scrollback and selection, with native terminal scrollback listed
+as a separate W2 architecture gap.
+
 - W0 now names only its effective per-turn gates: hashline edits and artifact spill. LSP/memory
   remain globally registered, and stream rules, rich context, and minimization are not advertised
   until wired. The in-repo `acp-zed` emitter now resolves explicitly without changing its gates.
