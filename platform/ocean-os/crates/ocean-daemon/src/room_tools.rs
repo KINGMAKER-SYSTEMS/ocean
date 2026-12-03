@@ -73,7 +73,6 @@ pub(crate) const MAX_DEVICE_OUTPUT_BYTES: usize = 4_096;
 pub(crate) const STUDIO_HOST: &str = "rt-studio";
 /// The rail machine's `ssh` host alias and the supervisor stop file.
 pub(crate) const RAIL_HOST: &str = "adb-rail";
-pub(crate) const RAIL_PAUSE_PATH: &str = "/Users/Shared/adb-rail-supervisor/PAUSE";
 
 /// The fixed restart command, run on the Studio. Nothing in it is agent-supplied.
 pub(crate) const COMFYUI_RESTART_COMMAND: &str =
@@ -132,7 +131,9 @@ pub(crate) const RAIL_STATE_PROBE: &str = concat!(rail_state_head!(), "state");
 /// custody hold is a lock directory beside the stop (`<dir>/.PAUSE.hq.lock`);
 /// the rail's loop never looks at it. Nothing in this program is
 /// agent-supplied.
-pub(crate) const RAIL_FLIP_PROGRAM: &str = concat!(rail_state_head!(), r#"D=$(dirname "$P")
+pub(crate) const RAIL_FLIP_PROGRAM: &str = concat!(
+    rail_state_head!(),
+    r#"D=$(dirname "$P")
 L="$D/.PAUSE.hq.lock"
 mkdir -p "$D" || { echo NODIR; exit 5; }
 REQ=$2
@@ -156,7 +157,8 @@ case "$REQ" in
   *) echo BADREQ; rc=2; exit 2;;
 esac
 state
-"#);
+"#
+);
 
 static DEVICE_DAILY_COUNTS: LazyLock<
     Mutex<std::collections::HashMap<(String, String, String, u32), u32>>,
@@ -833,17 +835,12 @@ impl AttemptJournal {
 
     /// Record the outcome and write its rows now: the log row first, then the
     /// room line.
-    fn settle(
-        mut self,
-        after: &str,
-        code: &'static str,
-        detail: &str,
-    ) {
+    fn settle(mut self, after: &str, code: &'static str, detail: &str) {
         self.after = Some(after.to_string());
         self.code = Some(code);
         self.detail = detail.to_string();
         self.finished = true;
-        self.write("allowed", Some(code), &self.detail.clone());
+        self.write("allowed", code, &self.detail);
     }
 
     /// The room-history row: fixed identifiers and codes only. No reason text,
@@ -869,7 +866,12 @@ impl AttemptJournal {
         line["requested_by"] = json!(self.requested_by);
         line["reason"] = json!(self.reason);
         line["before"] = json!(self.before);
-        line["after"] = json!(self.after.as_deref().unwrap_or(&self.before));
+        // Before the settle the after state is not known: say so, rather than
+        // repeating the before word as if the device had answered.
+        line["after"] = match &self.after {
+            Some(after) => json!(after),
+            None => Value::Null,
+        };
         line["detail"] = json!(detail);
         if outcome != "attempted" {
             line["settles"] = json!(self.attempt_id);
@@ -916,7 +918,6 @@ impl AttemptJournal {
             ),
         }
     }
-
 }
 
 impl Drop for AttemptJournal {
@@ -926,7 +927,11 @@ impl Drop for AttemptJournal {
         if std::mem::replace(&mut self.finished, true) {
             return;
         }
-        self.write("unknown", "outcome_unknown", "turn ended before the result was known");
+        self.write(
+            "unknown",
+            "outcome_unknown",
+            "turn ended before the result was known",
+        );
     }
 }
 
@@ -1146,6 +1151,19 @@ enum RestartOutcome {
     Failed(String),
 }
 
+/// What the rail's flip program did with the request.
+#[derive(Debug)]
+enum SwitchOutcome {
+    /// It changed the stop and printed the state after the change.
+    Flipped,
+    /// The stop no longer matched the word HQ read, so nothing was changed.
+    Changed(String),
+    /// Another flip held custody past the program's bounded wait.
+    Busy,
+    /// The program failed, or the rail could not be reached.
+    Failed(String),
+}
+
 // ---- rail_kill_switch ------------------------------------------------------
 
 struct RailKillSwitchTool {
@@ -1281,17 +1299,15 @@ impl RailKillSwitchTool {
             }
         }
         // The before state decides whether the flip is even allowed.
-        let (before_word, before) = rail_pause_state_at(paths)
-            .await
-            .map_err(|error| {
-                let refusal = DeviceRefusal::new(
-                    "device_unreachable",
-                    format!("could not read the rail's stop file: {error}; nothing was changed"),
-                );
-                self.binding
-                    .log_refusal(capability, refusal.code, "", &refusal.message);
-                refusal
-            })?;
+        let (before_word, before) = rail_pause_state_at(paths).await.map_err(|error| {
+            let refusal = DeviceRefusal::new(
+                "device_unreachable",
+                format!("could not read the rail's stop file: {error}; nothing was changed"),
+            );
+            self.binding
+                .log_refusal(capability, refusal.code, "", &refusal.message);
+            refusal
+        })?;
         let before_text = pause_text(&before);
         // The flip program compares the exact state word just read, under its
         // custody hold, before it changes anything: a stop a human wrote or
@@ -1369,7 +1385,9 @@ impl RailKillSwitchTool {
         let outcome = match rail_flip(paths, state, &before_word, &new_body).await {
             Ok(raw) => match raw.trim() {
                 "BUSY" => SwitchOutcome::Busy,
-                "NODIR" => SwitchOutcome::Failed("the supervisor directory could not be made".into()),
+                "NODIR" => {
+                    SwitchOutcome::Failed("the supervisor directory could not be made".into())
+                }
                 raw if raw.starts_with("CHANGED ") => {
                     SwitchOutcome::Changed(raw["CHANGED ".len()..].to_string())
                 }
@@ -1425,7 +1443,8 @@ impl RailKillSwitchTool {
                 format!("Rail stop was written but reads back as {after_text}; check the rail ({reason})."),
             ),
         };
-        let flipped = matches!(outcome, SwitchOutcome::Flipped) && matches!(code, "paused" | "resumed");
+        let flipped =
+            matches!(outcome, SwitchOutcome::Flipped) && matches!(code, "paused" | "resumed");
         journal.settle(
             &after_text,
             code,
@@ -1501,17 +1520,7 @@ fn pause_text(state: &RailPauseState) -> String {
     }
 }
 
-fn parent_of(path: &str) -> &str {
-    path.rsplit_once('/')
-        .map(|(parent, _)| parent)
-        .unwrap_or(path)
-}
-
-fn file_name_of(path: &str) -> &str {
-    path.rsplit_once('/').map(|(_, name)| name).unwrap_or(path)
-}
-
-/// The room-turn methods shared by the two device tools.
+/// Every refused device attempt, logged where it is refused.
 impl RoomTurnBinding {
     fn log_refusal(&self, capability: &str, code: &'static str, before: &str, message: &str) {
         log_device_action(
@@ -1528,33 +1537,6 @@ impl RoomTurnBinding {
                 outcome: "refused",
                 code,
                 detail: message,
-            },
-        );
-    }
-
-    fn log_allowed(
-        &self,
-        capability: &str,
-        reason: &str,
-        before: &str,
-        after: &str,
-        code: &'static str,
-        detail: &str,
-    ) {
-        log_device_action(
-            self,
-            &DeviceActionRecord {
-                room: self.admission.room.as_str(),
-                agent: &self.admission.agent_member_id,
-                admission_id: &self.admission.admission_id,
-                generation: self.admission.generation,
-                capability,
-                reason,
-                before,
-                after,
-                outcome: "allowed",
-                code,
-                detail,
             },
         );
     }
