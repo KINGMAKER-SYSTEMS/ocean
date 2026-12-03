@@ -3593,3 +3593,13 @@ area: [backend]: Store schema
 
 Fixed a legacy upgrade failure by adding nullable federation metadata through schema introspection before replication indexes, guards and quarantine run. Existing database rows remain intact, incompatible history is durably quarantined, and a failed replication migration rolls back. The original failing database test passed 1/1 and the legacy-focused filter passed 11/11; full store and daemon runs remain in progress. Updated the store devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:28] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [handoff]: Phase 1 validation and remaining blockers
+area: [testing]: Multiplayer acceptance
+
+Recorded the current implementation and honest incomplete status in PHASE1_REPORT.md. The final workspace build passed; daemon tests passed 1,153 with one unrelated home-directory filesystem test filtered after its read stalled, store passed 386/386, factory passed 38/38, and docs-check passed. Surface, Tauri, CLI and sidecar checks passed as recorded in the report. Same-host acceptance proved denial and durable certificate retirement, not a shared room or fresh authorized-flow revocation. Replica delivery fencing, production isolated workers, a non-bypass hosted canary and independent-node acceptance remain open. Root and component devlog contracts and indexes remain current.
+_________________________________________________________________________________
