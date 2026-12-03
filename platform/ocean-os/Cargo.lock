@@ -3477,6 +3477,7 @@ dependencies = [
  "libc",
  "ocean-agent",
  "ocean-core",
+ "ocean-room-client",
  "reqwest 0.12.28",
  "rustls",
  "serde_json",
@@ -3800,6 +3801,25 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-room-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

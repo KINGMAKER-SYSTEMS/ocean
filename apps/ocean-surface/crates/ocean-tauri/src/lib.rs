@@ -32,6 +32,7 @@ mod daemon_transport;
 mod owner_mutation;
 mod provider_accounts;
 mod room_consent;
+mod room_direct;
 mod startup_model;
 mod team_connection;
 
@@ -2811,6 +2812,7 @@ pub fn run() {
             operator_transport.clone(),
         ))
         .manage(coding_plans::CodingPlansState(operator_transport.clone()))
+        .manage(room_direct::DirectState::default())
         .manage(room_consent::ConsentState(Arc::new(
             room_consent::ConsentBroker::new(operator_transport),
         )))
@@ -3104,6 +3106,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             // Reload does not destroy the native window or run WASM destructors.
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                room_direct::retire_page(&webview.state::<room_direct::DirectState>(), webview.label());
                 webview
                     .state::<AppState>()
                     .scoped_watchers
@@ -3113,6 +3116,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
+                room_direct::retire_page(&window.state::<room_direct::DirectState>(), window.label());
                 window
                     .state::<AppState>()
                     .scoped_watchers
@@ -3174,6 +3178,10 @@ pub fn run() {
             coding_plans::coding_plan_request,
             provider_accounts::provider_accounts,
             team_connection::team_connection,
+            room_direct::room_direct_info,
+            room_direct::room_direct_request,
+            room_direct::room_direct_events_start,
+            room_direct::room_direct_events_cancel,
             room_consent::room_consent_preview,
             room_consent::room_consent_authorize,
             room_consent::room_consent_cancel,

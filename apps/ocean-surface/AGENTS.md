@@ -80,6 +80,7 @@ Secure attribute.
 
 Native surface direction:
 
+- The native direct multiplayer Room bridge accepts typed operations only from the main window. It reads peer, mTLS files, room and principal solely from the owner-controlled `~/.config/ocean/multiplayer-client.json`, opening the directory chain without following links and requiring an owner-only regular configuration file. The opaque retry namespace binds the configured ordering peer and exact client certificate; each TLS connection checks that certificate pin before sending. SSE uses bounded, non-reused stream IDs and explicit cancellation; reload or window destruction aborts and drains existing streams and invalidates the prior page generation. Already emitted native events cannot be recalled. The browser never supplies a peer, credential path, arbitrary request path or headers. The shared UI integration is not yet committed or validated; direct message submission remains disabled until trigger consumption is production-ready. This native path does not authorize the Surface proxy or start factory workers.
 - Tauri 2.x shell (`crates/ocean-tauri`) loads `dist/` as `frontendDist` — the
   same Trunk-built Leptos WASM bundle the browser PWA ships.
   Windows release builds use the GUI subsystem so app launch opens no console;

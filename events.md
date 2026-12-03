@@ -3533,3 +3533,13 @@ area: [backend]: Factory dispatch prerequisite
 
 Added an unhosted worker journal with file-backed durable single-use reservation, exact attempt/request digest and principal binding, bounded result and restart-safe receipt lookup. Focused store tests passed 3/3, including no replay, conflicts, revocation and redacted debug output. No worker endpoint, live assignment proof, isolated launcher or hosted dispatch is claimed. Updated the store devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:57] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Shared native direct Room client
+area: [backend]: Client transport
+
+Factored the direct pinned mTLS Room transport into a shared non-published crate and added a typed main-window-only Tauri bridge with owner-controlled target/principal, certificate pin and bounded cancelable SSE lifecycle. Shared client tests passed 3/3, CLI 16/16 and native Tauri library 124/124. UI integration is not in this checkpoint and no real webview or two-node acceptance is claimed; browser proxy and local Unix listener remain unavailable. Updated workspace index and Surface/native devlogs.
+_________________________________________________________________________________
