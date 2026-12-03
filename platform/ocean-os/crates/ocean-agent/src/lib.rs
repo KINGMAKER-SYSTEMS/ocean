@@ -1049,16 +1049,20 @@ impl AgentRuntime {
         self.prompt_inner(req, control, None).await
     }
 
-    /// Execute a turn under a daemon-admitted session operation lease. The
-    /// caller retains ownership so it can hold the same lease through terminal
-    /// lifecycle publication after this future returns.
+    /// Execute a turn and save its outcome under a daemon-admitted session
+    /// operation lease. The caller retains the lease through terminal lifecycle
+    /// publication after this future returns.
     pub async fn prompt_with_lease(
         &self,
         req: PromptRequest,
         control: PromptControl,
         lease: &SessionOperationLease,
     ) -> PromptResponse {
-        self.prompt_inner(req, control, Some(lease)).await
+        let result = self.prompt_inner(req, control, Some(lease)).await;
+        if let Err(error) = self.record_turn_completed_with_lease(lease, &result) {
+            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
+        }
+        result
     }
 
     async fn prompt_inner(
@@ -2089,10 +2093,20 @@ impl AgentRuntime {
         lease: &SessionOperationLease,
         result: &PromptResponse,
     ) -> anyhow::Result<()> {
+        if result.session_id != Some(lease.id) {
+            return Ok(());
+        }
         let Some(mut session) = session::load_resumable(&self.config_dir, lease.id)? else {
             return Ok(());
         };
-        session.last_turn_status = Some(if result.ok { "completed" } else { "failed" }.into());
+        session.last_turn_status = Some(
+            match (result.stop_reason.as_str(), result.ok) {
+                ("max_turns", _) => "max_turns",
+                (_, true) => "completed",
+                (_, false) => "failed",
+            }
+            .into(),
+        );
         session.last_turn_error = (!result.ok).then(|| {
             // Persist the fixed terminal classification, never a raw provider body.
             result.stop_reason.clone()
@@ -6315,12 +6329,11 @@ mod tests {
         }
     }
 
-    /// A turn that runs out of rounds on a tool call succeeds, but its tool
-    /// results were saved after the last measured request, so that reading is
-    /// a floor exactly as it is for a turn that failed there.
     #[tokio::test]
-    async fn a_turn_stopped_at_its_limit_marks_its_context_reading_a_floor() {
-        let config_dir = temp_config_dir("turn-limit-context-floor");
+    async fn turn_limit_reports_the_outcome_and_persists_the_reply() {
+        use ocean_protocol::{AssistantMessageEvent, StopReason};
+
+        let config_dir = temp_config_dir("turn-limit-outcome");
         let mut runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
@@ -6338,43 +6351,69 @@ mod tests {
             total_tokens: 40_000,
             ..Default::default()
         };
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
-            calls: calls.clone(),
-            rounds: vec![vec![ocean_protocol::AssistantMessageEvent::Done {
-                reason: ocean_protocol::StopReason::ToolUse,
-                message: tool_round,
-            }]],
-        })));
+        let tool = vec![AssistantMessageEvent::Done {
+            reason: StopReason::ToolUse,
+            message: tool_round,
+        }];
+        let reply = |text| {
+            vec![AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message: scripted_assistant(text),
+            }]
+        };
+        let note = "I reached the step limit for this turn.";
+        let cases = [
+            (vec![tool.clone()], "max_turns", note, true),
+            (vec![tool.clone(), reply("")], "max_turns", note, false),
+            (vec![tool, reply("Summary.")], "max_turns", note, false),
+            (vec![reply("Done.")], "completed", "Done.", false),
+        ];
 
-        let res = runtime
-            .prompt(
-                PromptRequest {
-                    prompt: "list the directory".into(),
-                    images: None,
-                    request_id: None,
-                    session_id: Some(SessionId::new_v4()),
-                    create_if_missing: true,
-                    max_turns: Some(1),
-                    yolo: true,
-                    cwd: config_dir.display().to_string(),
-                    project_id: None,
-                    client_type: None,
-                    decision_token: None,
-                },
-                PromptControl::yolo(true),
-            )
-            .await;
+        for (rounds, status, expected_text, context_is_floor) in cases {
+            let max_turns = rounds.len();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            runtime.test_turn_provider =
+                Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
+                    calls: calls.clone(),
+                    rounds,
+                })));
+            let session_id = SessionId::new_v4();
+            let lease = runtime.try_session_operation(session_id).unwrap();
+            let res = runtime
+                .prompt_with_lease(
+                    PromptRequest {
+                        prompt: "list the directory".into(),
+                        images: None,
+                        request_id: None,
+                        session_id: Some(session_id),
+                        create_if_missing: true,
+                        max_turns: Some(max_turns as u32),
+                        yolo: true,
+                        cwd: config_dir.display().to_string(),
+                        project_id: None,
+                        client_type: None,
+                        decision_token: None,
+                    },
+                    PromptControl::yolo(true),
+                    &lease,
+                )
+                .await;
 
-        assert!(res.ok, "{}", res.stderr);
-        assert!(
-            res.stderr.contains("stopped at max turns"),
-            "{}",
-            res.stderr
-        );
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(res.usage.context_tokens, 40_000);
-        assert!(res.usage.context_is_floor);
+            assert!(res.ok, "{}", res.stderr);
+            assert_eq!(res.stop_reason, status);
+            assert!(res.stdout.contains(expected_text), "{}", res.stdout);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), max_turns);
+            assert_eq!(res.usage.context_is_floor, context_is_floor);
+            if context_is_floor {
+                assert_eq!(res.usage.context_tokens, 40_000);
+            }
+            let detail = runtime.session_detail(session_id).unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some(status));
+            assert_eq!(detail.last_turn_error, None);
+            let last = detail.transcript.last().unwrap();
+            assert_eq!(last.role, "assistant");
+            assert!(last.text.contains(expected_text), "{}", last.text);
+        }
         let _ = std::fs::remove_dir_all(config_dir);
     }
 

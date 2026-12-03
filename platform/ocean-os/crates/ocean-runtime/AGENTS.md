@@ -14,7 +14,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Native CLI activity events forward to tool lifecycle events without dispatching native calls again. Launch marks the attempt observable (no failover/retry after possible native effects); cancellation/error/timeout closes outstanding native activities. Native execution authority remains Agent-owned explicit skip-all delegation, not a per-tool permission bridge.
 
-- Report max-round synthesis as max_turns while retaining a successful reply. Preserve the recent user instruction in tight GLM tool loops when it fits the trimming margin.
+- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight GLM tool loops when it fits the trimming margin.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - A turn that is waiting must say why. Both retry layers — the provider layer's
   request retry (via the `retry_observer` the loop installs on `StreamOptions`)

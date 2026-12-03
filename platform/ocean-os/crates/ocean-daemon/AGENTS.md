@@ -267,7 +267,9 @@ target.
 - Product turns and legacy/call turns (legacy requests pin a session id before
   admission) take the shared non-blocking session operation lease before
   `TurnStarted`, invalidation, or request registration and retain it through
-  persistence plus terminal publication. The registry's exact terminal
+  persistence plus terminal publication. `AgentRuntime::prompt_with_lease`
+  saves the session's terminal outcome, including `max_turns`, before the
+  daemon publishes completion. The registry's exact terminal
   transition is authoritative for the agent-rail `TurnFinished`: a cancel race
   must publish `Cancelled` with no failure error even when the runtime result
   was res-derived as failed or completed, and an orphan guard that settles a
