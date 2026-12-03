@@ -92,7 +92,11 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(a['status'],'unresolved')
         self.assertEqual(a['task_id'],b['task_id'])
         self.assertEqual(sum(p=='/v1/agent/turns' for _,p,_ in self.daemon.calls),1)
-        with self.assertRaises(Refused): self.start(operation_key='new-key')
+        # A different key may start another task when workspace sharing is allowed.
+        # The unresolved dispatch itself stays held and is not reset or replayed.
+        other=self.start(operation_key='new-key')
+        self.assertEqual(other['status'],'unresolved')
+        self.assertNotEqual(other['task_id'],a['task_id'])
         self.assertEqual(self.c.refresh(a['task_id'])['status'],'unresolved')
 
     def test_restarted_dispatch_reservation_is_not_replayed(self):
@@ -130,7 +134,14 @@ class ControlTests(unittest.TestCase):
             with self.assertRaises(Refused): self.c.invoke(name,{'task_id':str(uuid.uuid4())})
         self.assertEqual(self.daemon.calls,[])
 
-    def test_one_active_writer_per_workspace(self):
+    def test_shared_workspace_allowed_by_default(self):
+        first=self.start()
+        second=self.start(operation_key='other')
+        self.assertNotEqual(first['task_id'],second['task_id'])
+        self.assertEqual(len(self.daemon.requests),2)
+
+    def test_one_active_writer_per_workspace_when_sharing_disabled(self):
+        self.c=Controller(self.daemon,self.store,{'posting':str(self.home),'review':str(self.home)},allow_shared_workspace=False)
         self.start()
         with self.assertRaises(Refused): self.start(operation_key='other')
         self.assertEqual(len(self.daemon.requests),1)
@@ -216,6 +227,7 @@ class ControlTests(unittest.TestCase):
         self.assertLess(paths.index('/v1/agents/controller'),paths.index('/v1/agent/turns'))
 
     def test_workspace_alias_does_not_bypass_single_writer(self):
+        self.c=Controller(self.daemon,self.store,{'posting':str(self.home),'review':str(self.home)},allow_shared_workspace=False)
         self.start()
         with self.assertRaises(Refused): self.start(workspace='review',operation_key='alias-attack')
         self.assertEqual(len(self.daemon.requests),1)
@@ -304,6 +316,132 @@ class CustodyTests(unittest.TestCase):
             db.unlink();home.chmod(0o755)
             with self.assertRaises(Refused):
                 with custody(home): pass
+
+
+
+def _git_repo(path):
+    path=Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    (path/'.git').mkdir()
+    return path
+
+
+class WorkspaceRootTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.home=Path(self.temp.name)
+        self.store=Store(self.home/'db')
+        self.daemon=FakeDaemon()
+
+    def tearDown(self):
+        self.store.db.close()
+        self.temp.cleanup()
+
+    def test_roots_discover_nested_git_repos_and_skip_dotdirs(self):
+        dev=_git_repo(self.home/'dev'/'harbor')
+        nested=_git_repo(self.home/'dev'/'oceanwork'/'north-star')
+        _git_repo(self.home/'dev'/'.hidden'/'secret')
+        (self.home/'dev'/'node_modules'/'pkg').mkdir(parents=True)
+        _git_repo(self.home/'dev'/'node_modules'/'pkg')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'dev':str(self.home/'dev')})
+        self.assertEqual(c.workspaces['harbor'],str(dev.resolve()))
+        self.assertEqual(c.workspaces['oceanwork/north-star'],str(nested.resolve()))
+        self.assertNotIn('secret',c.workspaces)
+        self.assertFalse(any('node_modules' in name or 'hidden' in name for name in c.workspaces))
+        self.assertEqual(c.invoke('ocean_workspaces',{})['workspaces'],sorted(c.workspaces))
+
+    def test_symlink_escape_is_not_granted(self):
+        root=self.home/'root';root.mkdir()
+        outside=_git_repo(self.home/'outside')
+        escape=root/'escape'
+        escape.symlink_to(outside)
+        _git_repo(root/'safe')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'root':str(root)})
+        self.assertIn('safe',c.workspaces)
+        self.assertFalse(any(Path(path).resolve()==outside.resolve() for path in c.workspaces.values()))
+
+    def test_explicit_grant_keeps_name_when_also_under_a_root(self):
+        harbor=_git_repo(self.home/'dev'/'harbor')
+        c=Controller(self.daemon,self.store,{'harbor':str(harbor)},workspace_roots={'dev':str(self.home/'dev')})
+        self.assertEqual(c.workspaces['harbor'],str(harbor.resolve()))
+        self.assertEqual(list(c.workspaces),['harbor'])
+
+    def test_name_collision_across_roots_is_prefixed(self):
+        a=_git_repo(self.home/'one'/'app')
+        b=_git_repo(self.home/'two'/'app')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'one':str(self.home/'one'),'two':str(self.home/'two')})
+        self.assertEqual(c.workspaces['one/app'],str(a.resolve()))
+        self.assertEqual(c.workspaces['two/app'],str(b.resolve()))
+        self.assertNotIn('app',c.workspaces)
+
+    def test_unambiguous_bare_names_are_kept(self):
+        harbor=_git_repo(self.home/'dev'/'harbor')
+        ship=_git_repo(self.home/'rest'/'shipstream')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'dev':str(self.home/'dev'),'home':str(self.home/'rest')})
+        self.assertEqual(c.workspaces['harbor'],str(harbor.resolve()))
+        self.assertEqual(c.workspaces['shipstream'],str(ship.resolve()))
+
+    def test_root_that_is_itself_a_repo_is_granted(self):
+        repo=_git_repo(self.home/'solo')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'solo':str(repo)})
+        self.assertEqual(c.workspaces['solo'],str(repo.resolve()))
+
+    def test_nested_roots_prefer_the_more_specific_root(self):
+        home=self.home/'home';home.mkdir()
+        dev=home/'dev';dev.mkdir()
+        harbor=_git_repo(dev/'harbor')
+        other=_git_repo(home/'clawd')
+        c=Controller(self.daemon,self.store,{},workspace_roots={'home':str(home),'dev':str(dev)})
+        self.assertEqual(c.workspaces['harbor'],str(harbor.resolve()))
+        self.assertEqual(c.workspaces['clawd'],str(other.resolve()))
+        self.assertNotIn('dev/harbor',c.workspaces)
+        self.assertNotIn('home/dev/harbor',c.workspaces)
+
+    def test_more_than_32_explicit_grants_are_accepted(self):
+        grants={}
+        for i in range(40):
+            grants['ws%d'%i]=str(_git_repo(self.home/'w'/str(i)))
+        c=Controller(self.daemon,self.store,grants)
+        self.assertEqual(len(c.workspaces),40)
+
+    def test_discovery_respects_workspace_cap(self):
+        for i in range(5):
+            _git_repo(self.home/'dev'/('r%d'%i))
+        c=Controller(self.daemon,self.store,{},workspace_roots={'dev':str(self.home/'dev')},max_workspaces=3)
+        self.assertEqual(len(c.workspaces),3)
+
+
+class ConcurrencyLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.home=Path(self.temp.name)
+        self.store=Store(self.home/'db')
+        self.daemon=FakeDaemon()
+
+    def tearDown(self):
+        self.store.db.close()
+        self.temp.cleanup()
+
+    def _controller(self, **kwargs):
+        return Controller(self.daemon,self.store,{'posting':str(self.home)},**kwargs)
+
+    def test_max_active_tasks_is_enforced(self):
+        c=self._controller(max_active_tasks=2,allow_shared_workspace=True)
+        c.submit({'workspace':'posting','model':'claude','instruction':'one','operation_key':'a'})
+        c.submit({'workspace':'posting','model':'claude','instruction':'two','operation_key':'b'})
+        with self.assertRaises(Refused):
+            c.submit({'workspace':'posting','model':'claude','instruction':'three','operation_key':'c'})
+        self.assertEqual(len(self.daemon.requests),2)
+
+    def test_retention_limits_are_configurable(self):
+        self.store.db.close()
+        self.store=Store(self.home/'db2',max_tasks=1,max_operations=10)
+        c=self._controller()
+        c.submit({'workspace':'posting','model':'claude','instruction':'one','operation_key':'a'})
+        self.daemon.requests[0]['state']='completed'
+        c.refresh(c.store.jobs()[0]['id'])
+        with self.assertRaises(Refused):
+            c.submit({'workspace':'posting','model':'claude','instruction':'two','operation_key':'b'})
 
 
 if __name__=='__main__': unittest.main()
