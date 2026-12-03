@@ -40,7 +40,7 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
   `ocean-agent` internal seams; verify planned sections before acting.
 - [`../crates/ocean-search/README.md`](../crates/ocean-search/README.md) — standalone,
   bounded typed-search M1 contract and its explicit trusted-root/non-confinement boundary.
-- [`PLUGINS.md`](PLUGINS.md) — subprocess plugin contract.
+- [`PLUGINS.md`](PLUGINS.md) — subprocess plugin contract and local scaffolding, build, and validation.
 - [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md) — detailed
   session/surface ecosystem invariants.
 - [`examples/agents/README.md`](examples/agents/README.md) — folder-as-agent
