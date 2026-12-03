@@ -439,6 +439,8 @@ struct RoomGetResponse {
     #[serde(default)]
     ok: bool,
     #[serde(default)]
+    replica_client_event_id: bool,
+    #[serde(default)]
     room: Option<Room>,
     #[serde(default)]
     transcript: Vec<RoomMessage>,
@@ -640,8 +642,82 @@ struct AgentJoinBody<'a> {
 struct PostMessageBody<'a> {
     author_kind: RoomParticipantKind,
     body: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_event_id: Option<&'a str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread_parent_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplicaReceiptState {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+#[derive(Deserialize)]
+struct ReplicaReceipt {
+    ok: bool,
+    client_event_id: String,
+    state: ReplicaReceiptState,
+    #[serde(default)]
+    message_seq: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplicaReservation {
+    client_event_id: String,
+    record_key: String,
+    recovered: bool,
+}
+
+// Cross-tab Web Locks protect each durable ID reservation and cleanup.
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/replica_send.mjs")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = reserveReplicaSend)]
+    fn reserve_replica_send(
+        key: &str,
+        digest: &str,
+    ) -> Result<js_sys::Promise, wasm_bindgen::JsValue>;
+    #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = settleReplicaSend)]
+    fn settle_replica_send(
+        key: &str,
+        event_id: &str,
+        state: &str,
+    ) -> Result<js_sys::Promise, wasm_bindgen::JsValue>;
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn replica_send_key(base: &str, room: &str) -> String {
+    let mut bytes = base.as_bytes().to_vec();
+    bytes.push(0);
+    bytes.extend_from_slice(room.as_bytes());
+    format!("ocean.replica-send.{}", sha256_hex(&bytes))
+}
+
+fn verified_replica_receipt(
+    receipt: &ReplicaReceipt,
+    expected: &str,
+) -> Option<ReplicaReceiptState> {
+    if !receipt.ok || receipt.client_event_id != expected {
+        return None;
+    }
+    match receipt.state {
+        ReplicaReceiptState::Accepted if receipt.message_seq.is_some() => {
+            Some(ReplicaReceiptState::Accepted)
+        }
+        ReplicaReceiptState::Rejected => Some(ReplicaReceiptState::Rejected),
+        _ => None,
+    }
 }
 
 #[allow(dead_code)]
@@ -750,6 +826,15 @@ pub struct Rooms {
     pub runs: RwSignal<Vec<RoomAgentRun>>,
     /// Free-form status line (errors, in-flight notices).
     pub status: RwSignal<String>,
+    /// Set only by a room-open response that explicitly supports retry IDs.
+    pub replica_client_event_id: RwSignal<bool>,
+    pub replica_send_id: RwSignal<Option<String>>,
+    pub replica_record_key: RwSignal<Option<String>>,
+    pub replica_recovered: RwSignal<bool>,
+    pub replica_start_failed: RwSignal<bool>,
+    pub replica_cleanup_pending: RwSignal<bool>,
+    /// Terminal ordering-node receipts keyed by exact client event ID.
+    pub replica_receipts: RwSignal<HashMap<String, ReplicaReceiptState>>,
     /// Monotonic generation: bumped when the open room changes so a stale
     /// poll/SSE loop retires instead of writing into the wrong room.
     generation: RwSignal<u64>,
@@ -938,6 +1023,13 @@ impl Rooms {
             transcript: RwSignal::new(Vec::new()),
             runs: RwSignal::new(Vec::new()),
             status: RwSignal::new(String::new()),
+            replica_client_event_id: RwSignal::new(false),
+            replica_send_id: RwSignal::new(None),
+            replica_record_key: RwSignal::new(None),
+            replica_recovered: RwSignal::new(false),
+            replica_start_failed: RwSignal::new(false),
+            replica_cleanup_pending: RwSignal::new(false),
+            replica_receipts: RwSignal::new(HashMap::new()),
             generation: RwSignal::new(0),
             identity_id: RwSignal::new(""),
             identity_name: RwSignal::new(""),
@@ -1331,6 +1423,13 @@ impl Rooms {
         self.transcript.set(Vec::new());
         self.runs.set(Vec::new());
         self.access.set(None);
+        self.replica_client_event_id.set(false);
+        self.replica_send_id.set(None);
+        self.replica_record_key.set(None);
+        self.replica_recovered.set(false);
+        self.replica_start_failed.set(false);
+        self.replica_cleanup_pending.set(false);
+        self.replica_receipts.set(HashMap::new());
         self.open_read_cursor.set(None);
         self.read_cursor_in_flight.set(None);
         self.tail_state.set(TailState::Replaying);
@@ -1889,6 +1988,7 @@ impl Rooms {
                         r.room,
                         OpenCatchUp::start(r.transcript, r.has_more, r.next_seq),
                         r.access,
+                        r.replica_client_event_id,
                     )),
                     Ok(r) => Err(format!(
                         "room load failed: {}",
@@ -1912,7 +2012,7 @@ impl Rooms {
                 return;
             }
             match result {
-                Ok((room, mut catch_up, access)) => {
+                Ok((room, mut catch_up, access, replica_client_event_id)) => {
                     // Bounded one-time catch-up past the daemon's open page.
                     // Not polling: it ends at the first exhausted page and the
                     // SSE tail below stays the sole forward-ingest path.
@@ -1938,6 +2038,7 @@ impl Rooms {
                     me.open_room.set(room);
                     me.transcript.set(transcript.clone());
                     me.access.set(Some(access.clone()));
+                    me.replica_client_event_id.set(replica_client_event_id);
                     update_open_summary_from_open_room(
                         &me.read_summaries,
                         me.open_key.get_untracked().as_deref(),
@@ -2634,24 +2735,86 @@ impl Rooms {
 
     /// Post a message to the open room (`POST .../messages`). `@id` mentions in
     /// the body drive the daemon's trigger-policy auto-convene.
-    pub fn post_message(&self, body: String, thread_parent_seq: Option<u64>) {
+    pub fn post_message(
+        &self,
+        body: String,
+        thread_parent_seq: Option<u64>,
+    ) -> Result<bool, String> {
         if !access_allows_writes(self.access.get_untracked().as_ref()) {
-            return;
+            return Err("message room access unavailable".into());
         }
         let body = body.trim().to_string();
         if body.is_empty() {
-            return;
+            return Err("message is empty".into());
         }
         let Some(key) = self.open_key.get_untracked() else {
-            return;
+            return Err("message room unavailable".into());
         };
         let base = self.base();
+        let replica = self.replica_client_event_id.get_untracked();
+        if replica {
+            if self.replica_cleanup_pending.get_untracked() {
+                return Err("message receipt is settling".into());
+            }
+            if thread_parent_seq.is_some() {
+                return Err("message replies are unavailable in this room".into());
+            }
+            self.replica_send_id.set(None);
+            self.replica_record_key.set(None);
+            self.replica_recovered.set(false);
+            self.replica_start_failed.set(false);
+        }
         let me = *self;
         let generation_id = self.generation.get_untracked();
         spawn_local(async move {
+            let storage_key = replica_send_key(&base, &key);
+            let sent_event = if replica {
+                let promise = reserve_replica_send(&storage_key, &sha256_hex(body.as_bytes()));
+                let reservation = match promise {
+                    Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise)
+                        .await
+                        .ok()
+                        .and_then(|value| value.as_string())
+                        .and_then(|json| serde_json::from_str::<ReplicaReservation>(&json).ok())
+                        .filter(|record| {
+                            record.client_event_id.len() == 64
+                                && record
+                                    .client_event_id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_hexdigit())
+                                && record
+                                    .record_key
+                                    .strip_prefix(&format!("{storage_key}."))
+                                    .is_some_and(|suffix| {
+                                        suffix.len() == 64
+                                            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                        }),
+                    Err(_) => None,
+                };
+                if !me.room_is_current(generation_id, &key) {
+                    return;
+                }
+                let Some(reservation) = reservation else {
+                    me.replica_start_failed.set(true);
+                    me.status.set(
+                        "message retry storage unavailable or an earlier draft is unresolved"
+                            .into(),
+                    );
+                    return;
+                };
+                me.replica_recovered.set(reservation.recovered);
+                me.replica_record_key.set(Some(reservation.record_key));
+                me.replica_send_id
+                    .set(Some(reservation.client_event_id.clone()));
+                Some(reservation.client_event_id)
+            } else {
+                None
+            };
             let payload = PostMessageBody {
                 author_kind: RoomParticipantKind::Human,
                 body: &body,
+                client_event_id: sent_event.as_deref(),
                 thread_parent_seq,
             };
             let post_url = format!("{base}/v1/rooms/persistent/{}/messages", encode(&key));
@@ -2676,6 +2839,75 @@ impl Rooms {
             // competing forward read of `/transcript`.
             if let Err(error) = result {
                 me.status.set(error);
+            }
+            if let Some(event_id) = sent_event {
+                // The POST response can be lost after the ordering commit.
+                // Only the exact authenticated receipt can settle this ID.
+                loop {
+                    if !me.room_is_current(generation_id, &key) {
+                        break;
+                    }
+                    let url = format!(
+                        "{base}/v1/rooms/persistent/{}/replication/receipts/{}",
+                        encode(&key),
+                        encode(&event_id)
+                    );
+                    if let Ok(response) = Request::get(&url).send().await {
+                        if !me.room_is_current(generation_id, &key) {
+                            break;
+                        }
+                        if matches!(response.status(), 401 | 403) {
+                            me.status.set("message awaiting room authorization".into());
+                            break;
+                        }
+                        if response.ok() {
+                            if let Ok(receipt) = response.json::<ReplicaReceipt>().await {
+                                if !me.room_is_current(generation_id, &key) {
+                                    break;
+                                }
+                                if let Some(state) = verified_replica_receipt(&receipt, &event_id) {
+                                    me.replica_receipts.update(|receipts| {
+                                        receipts.insert(event_id.clone(), state);
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    gloo_timers::future::TimeoutFuture::new(5_000).await;
+                }
+            }
+        });
+        Ok(replica)
+    }
+
+    /// Called only after the composer has consumed the exact terminal receipt.
+    /// Navigation before that point leaves the durable retry record intact.
+    pub fn acknowledge_replica_receipt(&self, id: String, state: ReplicaReceiptState) {
+        let Some(room) = self.open_key.get_untracked() else {
+            return;
+        };
+        let Some(key) = self.replica_record_key.get_untracked() else {
+            return;
+        };
+        let state = match state {
+            ReplicaReceiptState::Accepted => "accepted",
+            ReplicaReceiptState::Rejected => "rejected",
+            ReplicaReceiptState::Pending => return,
+        };
+        let generation = self.generation.get_untracked();
+        let me = *self;
+        self.replica_cleanup_pending.set(true);
+        spawn_local(async move {
+            let cleared = match settle_replica_send(&key, &id, state) {
+                Ok(promise) => wasm_bindgen_futures::JsFuture::from(promise).await.is_ok(),
+                Err(_) => false,
+            };
+            if me.room_is_current(generation, &room) {
+                me.replica_cleanup_pending.set(false);
+                if !cleared {
+                    me.status.set("message receipt could not be saved".into());
+                }
             }
         });
     }
@@ -5324,6 +5556,7 @@ mod tests {
         let root = serde_json::to_value(PostMessageBody {
             author_kind: RoomParticipantKind::Human,
             body: "root body",
+            client_event_id: None,
             thread_parent_seq: None,
         })
         .expect("root post message body should serialize");
@@ -5338,6 +5571,7 @@ mod tests {
         let reply = serde_json::to_value(PostMessageBody {
             author_kind: RoomParticipantKind::Human,
             body: "reply body",
+            client_event_id: None,
             thread_parent_seq: Some(7),
         })
         .expect("reply post message body should serialize");
@@ -5348,6 +5582,36 @@ mod tests {
                 "body": "reply body",
                 "thread_parent_seq": 7
             })
+        );
+    }
+
+    #[test]
+    fn replica_retry_reuses_persisted_id_and_confirms_only_the_exact_receipt() {
+        let id = "a".repeat(64);
+        assert_ne!(sha256_hex(b"hello"), sha256_hex(b"different"));
+        let wire = serde_json::to_value(PostMessageBody {
+            author_kind: RoomParticipantKind::Human,
+            body: "hello",
+            client_event_id: Some(&id),
+            thread_parent_seq: None,
+        })
+        .unwrap();
+        assert_eq!(wire["client_event_id"], id);
+        let mut receipt: ReplicaReceipt = serde_json::from_value(
+            serde_json::json!({"ok":true,"client_event_id":id,"state":"accepted","message_seq":7}),
+        )
+        .unwrap();
+        assert_eq!(
+            verified_replica_receipt(&receipt, &id),
+            Some(ReplicaReceiptState::Accepted)
+        );
+        assert_eq!(verified_replica_receipt(&receipt, &"b".repeat(64)), None);
+        receipt.message_seq = None;
+        assert_eq!(verified_replica_receipt(&receipt, &id), None);
+        receipt.state = ReplicaReceiptState::Rejected;
+        assert_eq!(
+            verified_replica_receipt(&receipt, &id),
+            Some(ReplicaReceiptState::Rejected)
         );
     }
 

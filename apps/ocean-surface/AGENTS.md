@@ -610,6 +610,19 @@ ships today and are updated slice by slice.
   drops stale POST results; the draft remains available when the outcome is
   unknown.
   Verify with `cargo test -p ocean-surface-ui rooms_workspace::composer::tests`.
+- Only a room-open response explicitly advertising `replica_client_event_id`
+  enables replica retry IDs. Before sending, persist the random event ID and
+  a body digest per origin/room and tab; retain it through uncertainty and
+  restored sessions, refuse a changed draft while it is unresolved, and retain
+  a terminal tombstone only after an exact accepted or rejected receipt. Web
+  Locks distinguish live tabs. A matching orphan or unacknowledged tombstone
+  recovers its original ID; the composer keeps the draft and asks for a new
+  send after the recovered receipt. An unrelated orphan holds the send rather
+  than guessing. Replica confirmation never matches body text. Legacy daemons
+  receive the original JSON shape. Replica thread replies
+  remain disabled until their ordering semantics exist. Verify with
+  `cargo test -p ocean-surface-ui replica_retry_reuses_persisted_id` and
+  `node crates/ocean-surface-ui/src/replica_send.test.mjs`.
 - Read PATCH dedupe uses confirmed cursors and the current request ticket. A
   clamped acknowledgement remains retryable; a completion clears only its own
   in-flight request.

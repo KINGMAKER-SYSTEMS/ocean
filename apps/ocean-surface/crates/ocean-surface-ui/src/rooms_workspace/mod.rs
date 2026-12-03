@@ -640,6 +640,13 @@ pub fn RoomsWorkspace(
             .unwrap_or(0);
         rooms.status.set(String::new());
         let current_draft = draft.clone();
+        let replica_id_mode = match rooms.post_message(wire.clone(), None) {
+            Ok(id) => id,
+            Err(error) => {
+                rooms.status.set(error);
+                return;
+            }
+        };
         pending_room_sends.update(|pending| {
             pending.insert(
                 sent_room.clone(),
@@ -647,6 +654,7 @@ pub fn RoomsWorkspace(
                     original_draft: current_draft.clone(),
                     wire: wire.clone(),
                     sent_at_seq: max_seq,
+                    replica_id_mode,
                 },
             );
         });
@@ -654,7 +662,6 @@ pub fn RoomsWorkspace(
             drafts.insert(sent_room, current_draft);
         });
         send_in_flight.set(true);
-        rooms.post_message(wire, None);
     };
 
     let do_send_thread_reply = move || {
@@ -683,7 +690,10 @@ pub fn RoomsWorkspace(
         thread_last_sent_wire.set(wire.clone());
         thread_last_sent_seq.set(max_seq);
         thread_send_in_flight.set(true);
-        rooms.post_message(wire, Some(root_seq));
+        if let Err(error) = rooms.post_message(wire, Some(root_seq)) {
+            thread_send_in_flight.set(false);
+            rooms.status.set(error);
+        }
     };
 
     Effect::new(move |_: Option<()>| {
@@ -699,24 +709,48 @@ pub fn RoomsWorkspace(
         }
         let me = speaker_id(rooms);
         let me = me.as_str();
-        let confirmed = rooms.transcript.get().iter().any(|m| {
-            m.seq > pending.sent_at_seq
-                && m.body == pending.wire
-                && m.author_id == me
-                && m.thread_parent_seq.is_none()
-        });
+        let receipt = rooms
+            .replica_send_id
+            .get()
+            .as_ref()
+            .and_then(|id| rooms.replica_receipts.with(|items| items.get(id).copied()));
+        let confirmed = if pending.replica_id_mode {
+            receipt == Some(crate::rooms::ReplicaReceiptState::Accepted)
+        } else {
+            rooms.transcript.get().iter().any(|m| {
+                m.seq > pending.sent_at_seq
+                    && m.body == pending.wire
+                    && m.author_id == me
+                    && m.thread_parent_seq.is_none()
+            })
+        };
         if confirmed {
             let mut drafts = room_drafts.get_untracked();
             let mut visible = composer.get_untracked();
-            if clear_confirmed_room_draft(
-                &mut drafts,
-                Some(&sent_room),
-                &mut visible,
-                &sent_room,
-                &pending.original_draft,
-            ) {
+            if !(pending.replica_id_mode && rooms.replica_recovered.get())
+                && clear_confirmed_room_draft(
+                    &mut drafts,
+                    Some(&sent_room),
+                    &mut visible,
+                    &sent_room,
+                    &pending.original_draft,
+                )
+            {
                 room_drafts.set(drafts);
                 composer.set(visible);
+            }
+            if pending.replica_id_mode && rooms.replica_recovered.get() {
+                rooms
+                    .status
+                    .set("previous message confirmed; send again for a new message".into());
+            }
+            if pending.replica_id_mode {
+                if let Some(id) = rooms.replica_send_id.get_untracked() {
+                    rooms.acknowledge_replica_receipt(
+                        id,
+                        crate::rooms::ReplicaReceiptState::Accepted,
+                    );
+                }
             }
             pending_room_sends.update(|pending| {
                 pending.remove(&sent_room);
@@ -732,11 +766,32 @@ pub fn RoomsWorkspace(
                 .any(|item| outbox_matches_failed_message(item, me, &pending.wire, None))
         });
         let request_failed = rooms.status.get().starts_with("message ");
-        if failed_outbox || request_failed {
+        if receipt == Some(crate::rooms::ReplicaReceiptState::Rejected)
+            || (pending.replica_id_mode && rooms.replica_start_failed.get())
+            || (!pending.replica_id_mode && (failed_outbox || request_failed))
+        {
+            if receipt == Some(crate::rooms::ReplicaReceiptState::Rejected) {
+                if let Some(id) = rooms.replica_send_id.get_untracked() {
+                    rooms.acknowledge_replica_receipt(
+                        id,
+                        crate::rooms::ReplicaReceiptState::Rejected,
+                    );
+                }
+            }
             pending_room_sends.update(|pending| {
                 pending.remove(&sent_room);
             });
             send_in_flight.set(false);
+            if receipt == Some(crate::rooms::ReplicaReceiptState::Rejected) {
+                rooms.status.set(
+                    if rooms.replica_recovered.get() {
+                        "previous message rejected; send again for a new message"
+                    } else {
+                        "message rejected"
+                    }
+                    .into(),
+                );
+            }
         }
     });
 

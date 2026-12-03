@@ -3213,3 +3213,13 @@ area: [backend]: Authorization and recovery
 
 Added outbound certificate-pinned mTLS, transactional certificate and factory-policy checks, durable exact rejection receipts, and cancellation/drain permits with socket shutdown. Pending certificate and rule revocations survive restart and remain denied until finalized. Focused replication 9/9, factory 3/3, authority 6/6, enrollment 3/3, permit 6/6 and real stalled mTLS stream tests passed. Replica clients, roster-writer fencing and general remote admission remain closed. Updated daemon and store devlogs; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [19:26] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Replica client retry identity
+area: [frontend]: Durable message intent
+
+Added capability-gated client event IDs with durable per-tab intents, exact receipt matching, terminal tombstones and orphan recovery; legacy daemons keep their prior request shape. Full Surface UI tests passed (1,112 unit tests plus integration suites), the WASM compile and Node retry tests passed. Trunk asset generation remains under investigation because offline wasm-bindgen 0.2.122 was unavailable. The capability is not advertised until server authorization and receipt routing are safe. Updated the Surface devlog; no child index changed.
+_________________________________________________________________________________
