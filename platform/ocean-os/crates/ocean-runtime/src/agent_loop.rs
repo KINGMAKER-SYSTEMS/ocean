@@ -844,7 +844,8 @@ pub async fn run_agent_with_history(
                     let clean_final_synthesis_failure = final_answer_round
                         && !attempt_emitted
                         && !matches!(&e, AgentError::Cancelled);
-                    let retryable = attempt < MAX_ROUND_ATTEMPTS
+                    let retryable = !options.single_attempt
+                        && attempt < MAX_ROUND_ATTEMPTS
                         && !attempt_emitted
                         && (is_transient_stream_error(&e) || clean_final_synthesis_failure);
                     if !retryable {

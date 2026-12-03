@@ -123,6 +123,18 @@ pub fn streaming_client() -> reqwest::Client {
         .expect("build streaming reqwest client")
 }
 
+/// A single-attempt request must not be silently replayed by reqwest's
+/// redirect handler or its default protocol-NACK retry policy. It also must
+/// not inherit ambient proxy routing for its explicitly selected credential.
+pub fn single_attempt_streaming_client() -> reqwest::Client {
+    streaming_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .build()
+        .expect("build single-attempt streaming reqwest client")
+}
+
 /// The pre-configured builder behind [`streaming_client`], exposed so a caller
 /// can layer on additional, provider-specific options before building.
 pub fn streaming_client_builder() -> reqwest::ClientBuilder {

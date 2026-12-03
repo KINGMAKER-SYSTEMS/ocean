@@ -129,6 +129,19 @@ fn config(provider: Arc<FlakyProvider>) -> AgentConfig {
         .with_provider(provider)
 }
 
+#[tokio::test]
+async fn explicit_single_attempt_never_replays_a_clean_failed_round() {
+    let provider = Arc::new(FlakyProvider::clean_failures(1));
+    let mut cfg = config(provider.clone());
+    cfg.stream_options.single_attempt = true;
+    let error = ocean_runtime::run_agent(&cfg, user("hi"), None)
+        .await
+        .err()
+        .expect("an uncertain failure must not be replayed");
+    assert!(format!("{error}").contains("overloaded"));
+    assert_eq!(provider.call_count(), 1);
+}
+
 // ===========================================================================
 // 1 — Clean-round transient failure: retried, turn succeeds. Two failures then
 // success exercises more than one retry (budget is 3 attempts).

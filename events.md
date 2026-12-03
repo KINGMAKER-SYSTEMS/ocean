@@ -3413,3 +3413,13 @@ area: [backend]: Room client transport
 
 Added a direct ordering-room CLI using a literal tailnet address, CA/server-name validation, exact server certificate pin, protected client key and explicit event IDs without automatic retry. The full ocean-cli suite passed 17/17, including real TLS client identity, wrong-pin no-HTTP and private-key custody. This does not prove same-host ordering ingress, Surface or two-node acceptance. Added the CLI devlog and updated the crates index.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:58] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Disable worker retry layers per call
+area: [backend]: Harness isolation prerequisites
+
+Disabled Cursor SDK local agent retries, bounded clone diagnostics by discarding unneeded captured stderr, and added opt-in per-call single-attempt controls across provider HTTP and runtime round retries, including redirects and transport NACKs. Cursor tests passed 4/4 and typecheck, checkout 5/5, real-loopback protocol tests 2/2 across provider paths, and runtime round-retry 5/5. AgentRuntime failover, explicit credentials, provider frame bounds and production worker confinement remain unresolved; no harness was enabled. Updated factory/protocol/runtime devlogs; no child index changed.
+_________________________________________________________________________________

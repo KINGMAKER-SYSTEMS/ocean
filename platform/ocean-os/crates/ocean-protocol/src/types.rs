@@ -220,6 +220,10 @@ pub enum AuthMethod {
 
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
+    /// Attempt the provider request and runtime round at most once. Use for
+    /// durable jobs whose remote execution outcome can be uncertain. This is
+    /// scoped to this call and does not alter the process-wide retry policy.
+    pub single_attempt: bool,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_status, parse_retry_after, retry_config_for, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -821,12 +821,16 @@ impl Provider for AnthropicProvider {
                 &model.id,
                 &body,
             );
-            let client = self.client.clone();
+            let client = if options.single_attempt {
+                    crate::http::single_attempt_streaming_client()
+                } else {
+                    self.client.clone()
+                };
             let url = url.clone();
             let api_key = api_key.clone();
             let extra_headers = extra_headers.clone();
             with_retry_observed(
-                retry_config(),
+                retry_config_for(options),
                 cancel.as_ref(),
                 options.retry_observer.as_ref(),
                 move |_attempt| {
@@ -893,7 +897,7 @@ impl Provider for AnthropicProvider {
             Err(Error::ProviderError {
                 status: 400,
                 body: text,
-            }) if checks_bindings && !dropping && names_binding_mismatch(&text) => {
+            }) if !options.single_attempt && checks_bindings && !dropping && names_binding_mismatch(&text) => {
                 remember_binding_enforced(credential);
                 let recovered = request_block_drop(&mut body) || strip_thinking_blocks(&mut body);
                 if !recovered {

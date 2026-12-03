@@ -12,6 +12,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Local Contracts
 
+- `StreamOptions::single_attempt` disables runtime clean-round replay as well
+  as protocol request retries for that run. It does not disable a caller's
+  outer provider failover or establish worker isolation. Verify `cargo test -p
+  ocean-runtime --test round_retry`.
+
 - Report max-round synthesis as max_turns while retaining a successful reply. Preserve the recent user instruction in tight GLM tool loops when it fits the trimming margin.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - A turn that is waiting must say why. Both retry layers — the provider layer's

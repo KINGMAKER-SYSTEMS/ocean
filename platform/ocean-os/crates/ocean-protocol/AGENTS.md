@@ -149,6 +149,13 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   is a fixed `RetryReason` vocabulary classified from the error type — never
   provider body text, which is attacker-influenced, unbounded, and fans out to
   every connected client.
+- `StreamOptions::single_attempt` is an opt-in per-call no-retry boundary:
+  all HTTP provider requests use one attempt, including Anthropic binding
+  recovery; reqwest redirect and protocol-NACK retries and ambient proxy
+  routing are disabled for that call. It does not scope credentials, prevent
+  caller-level failover, bound provider output, or make a worker confined.
+  Ordinary calls retain the process retry policy. Verify `cargo test -p
+  ocean-protocol --test single_attempt`.
 - Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
   `timeout_error`, or `overloaded_error` carry their 429/500/504/529 availability
   class as a typed stream error. Caller/content and unknown SSE errors remain

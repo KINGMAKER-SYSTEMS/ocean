@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_status, parse_retry_after, retry_config_for, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -947,11 +947,15 @@ impl Provider for OpenAiProvider {
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
 
         let resp = with_retry_observed(
-            retry_config(),
+            retry_config_for(options),
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = self.client.clone();
+                let client = if options.single_attempt {
+                    crate::http::single_attempt_streaming_client()
+                } else {
+                    self.client.clone()
+                };
                 let url = url.clone();
                 let api_key = api_key.clone();
                 let body = body.clone();
