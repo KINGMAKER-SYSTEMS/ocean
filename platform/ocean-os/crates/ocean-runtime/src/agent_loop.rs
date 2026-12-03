@@ -73,10 +73,14 @@ const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
 const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
 
+fn essential_tool(name: &str) -> bool {
+    matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
+}
+
 fn search_tool_def() -> ocean_protocol::Tool {
     ocean_protocol::Tool {
         name: DYNAMIC_SEARCH_TOOL.into(),
-        description: "Search the available Ocean tools by keyword. Matching full tool definitions become callable on the next provider round.".into(),
+        description: "Search available Ocean tools by keyword. Matches marked loaded are callable in the next round.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -91,43 +95,68 @@ fn search_tool_def() -> ocean_protocol::Tool {
     }
 }
 
-fn tool_search_score(tool: &ocean_protocol::Tool, query: &str) -> u32 {
-    let query = query.trim().to_ascii_lowercase();
-    if query.is_empty() {
-        return 0;
-    }
-    let name: String = tool
-        .name
-        .chars()
-        .take(MAX_DYNAMIC_SEARCH_TEXT_CHARS)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let description: String = tool
-        .description
-        .chars()
-        .take(MAX_DYNAMIC_SEARCH_TEXT_CHARS)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let mut score = 0u32;
-    if name == query {
-        score = score.saturating_add(1_000);
-    } else if name.starts_with(&query) {
-        score = score.saturating_add(500);
-    } else if name.contains(&query) {
-        score = score.saturating_add(250);
-    }
-    for term in query.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if term.is_empty() {
-            continue;
-        }
-        if name.contains(term) {
-            score = score.saturating_add(100);
-        }
-        if description.contains(term) {
-            score = score.saturating_add(10);
+struct SearchableTool<'a> {
+    definition: &'a ocean_protocol::Tool,
+    name: String,
+    description: String,
+    properties: String,
+}
+
+impl<'a> SearchableTool<'a> {
+    fn new(definition: &'a ocean_protocol::Tool) -> Self {
+        let normalize = |text: &str| {
+            text.chars()
+                .take(MAX_DYNAMIC_SEARCH_TEXT_CHARS)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        };
+        let properties = definition
+            .parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|properties| properties.keys())
+            .flat_map(|key| key.chars().chain(std::iter::once(' ')))
+            .take(MAX_DYNAMIC_SEARCH_TEXT_CHARS)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        Self {
+            definition,
+            name: normalize(&definition.name),
+            description: normalize(&definition.description),
+            properties,
         }
     }
-    score
+
+    fn score(&self, query: &str, terms: &HashSet<&str>) -> u32 {
+        let phrase_score = if self.name == query {
+            1_000
+        } else if self.name.starts_with(query) {
+            500
+        } else if self.name.contains(query) {
+            250
+        } else {
+            0
+        };
+        phrase_score
+            + terms
+                .iter()
+                .map(|term| {
+                    100 * u32::from(self.name.contains(*term))
+                        + 10 * u32::from(self.description.contains(*term))
+                        + 5 * u32::from(self.properties.contains(*term))
+                })
+                .sum::<u32>()
+    }
+
+    fn catalog(tools: &'a [ocean_protocol::Tool], eager_essentials: bool) -> Vec<Self> {
+        tools
+            .iter()
+            .filter(|tool| !(eager_essentials && essential_tool(&tool.name)))
+            .take(MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
+            .map(Self::new)
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -138,60 +167,52 @@ struct LoadedDynamicTools {
 }
 
 impl LoadedDynamicTools {
-    fn try_add(&mut self, name: &str, tool_defs: &HashMap<&str, &ocean_protocol::Tool>) -> bool {
-        if self.names_set.contains(name) {
-            return true;
+    /// Returns true when the tool was already active.
+    fn try_add(&mut self, tool: &ocean_protocol::Tool) -> std::result::Result<bool, &'static str> {
+        if self.names_set.contains(&tool.name) {
+            return Ok(true);
         }
-        let Some(tool) = tool_defs.get(name).copied() else {
-            return false;
-        };
         if self.names.len() >= MAX_DYNAMIC_TOOLS {
-            return false;
+            return Err("tool_limit");
         }
-        let Ok(schema) = serde_json::to_vec(tool) else {
-            return false;
-        };
-        if schema.len() > MAX_DYNAMIC_TOOL_SCHEMA_BYTES
-            || self.schema_bytes.saturating_add(schema.len()) > MAX_DYNAMIC_DECLARATION_BYTES
-        {
-            return false;
+        let schema_bytes = serde_json::to_vec(tool)
+            .map_err(|_| "schema_encoding")?
+            .len();
+        if schema_bytes > MAX_DYNAMIC_TOOL_SCHEMA_BYTES {
+            return Err("schema_too_large");
         }
-        self.schema_bytes = self.schema_bytes.saturating_add(schema.len());
-        self.names.push(name.to_string());
-        self.names_set.insert(name.to_string());
-        true
+        if self.schema_bytes + schema_bytes > MAX_DYNAMIC_DECLARATION_BYTES {
+            return Err("byte_budget");
+        }
+        self.schema_bytes += schema_bytes;
+        self.names.push(tool.name.clone());
+        self.names_set.insert(tool.name.clone());
+        Ok(false)
     }
 }
 
-fn kimi_k3_search_call_ids(messages: &[Message]) -> HashSet<&str> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::Assistant(assistant)
-                if assistant.provider == "kimi" && assistant.model == "kimi-k3" =>
-            {
-                Some(assistant)
-            }
-            _ => None,
-        })
-        .flat_map(|assistant| assistant.content.iter())
-        .filter_map(|content| match content {
-            Content::ToolCall { id, name, .. } if name == DYNAMIC_SEARCH_TOOL => Some(id.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn search_result_matches(
-    message: &Message,
-    valid_search_call_ids: &HashSet<&str>,
-) -> Option<Vec<(String, bool)>> {
-    let Message::ToolResult(result) = message else {
+fn kimi_search_result_matches(messages: &[Message], index: usize) -> Option<Vec<(String, bool)>> {
+    let Message::ToolResult(result) = &messages[index] else {
         return None;
     };
-    if result.tool_name != DYNAMIC_SEARCH_TOOL
-        || result.is_error
-        || !valid_search_call_ids.contains(result.tool_call_id.as_str())
+    if result.tool_name != DYNAMIC_SEARCH_TOOL || result.is_error {
+        return None;
+    }
+    // Provider IDs can repeat across rounds and routes. Bind the result to its
+    // own assistant batch before using it as a Kimi declaration epoch.
+    let Message::Assistant(assistant) = messages[..index]
+        .iter()
+        .rev()
+        .find(|message| !matches!(message, Message::ToolResult(_)))?
+    else {
+        return None;
+    };
+    if assistant.provider != "kimi"
+        || assistant.model != "kimi-k3"
+        || !assistant.content.iter().any(|content| {
+            matches!(content, Content::ToolCall { id, name, .. }
+                if id == &result.tool_call_id && name == DYNAMIC_SEARCH_TOOL)
+        })
     {
         return None;
     }
@@ -234,35 +255,46 @@ fn reconstruct_loaded_dynamic_tools(
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
         .collect();
-    let valid_search_call_ids = kimi_k3_search_call_ids(messages);
     let mut loaded = LoadedDynamicTools::default();
 
     // Durable successful K3 search results are authoritative. Names only are
     // persisted; current full schemas are resolved from this turn's registry.
-    for message in messages {
-        let Some(matches) = search_result_matches(message, &valid_search_call_ids) else {
+    for index in 0..messages.len() {
+        let Some(matches) = kimi_search_result_matches(messages, index) else {
             continue;
         };
         for (name, _) in matches {
-            let _ = loaded.try_add(&name, &tool_defs);
+            if let Some(tool) = tool_defs.get(name.as_str()) {
+                let _ = loaded.try_add(tool);
+            }
         }
     }
 
     // Compaction may remove a search result while retaining a later historical
-    // call. That surviving provider-authored call is the fallback evidence that
-    // the tool had previously been loaded.
-    for message in messages {
+    // call. Require its paired successful result: a model can guess a name
+    // without activating it and must not gain visibility from that error.
+    for (index, message) in messages.iter().enumerate() {
         let Message::Assistant(assistant) = message else {
             continue;
         };
         if assistant.provider != "kimi" || assistant.model != "kimi-k3" {
             continue;
         }
-        for content in &assistant.content {
-            if let Content::ToolCall { name, .. } = content {
-                if name != DYNAMIC_SEARCH_TOOL {
-                    let _ = loaded.try_add(name, &tool_defs);
-                }
+        let successful_results = messages[index + 1..]
+            .iter()
+            .take_while(|message| matches!(message, Message::ToolResult(_)))
+            .filter_map(|message| match message {
+                Message::ToolResult(result) if !result.is_error => Some(result),
+                _ => None,
+            });
+        for result in successful_results {
+            if let Some(tool) = tool_defs.get(result.tool_name.as_str()).filter(|_| {
+                assistant.content.iter().any(|content| {
+                    matches!(content, Content::ToolCall { id, name, .. }
+                        if id == &result.tool_call_id && name == &result.tool_name)
+                })
+            }) {
+                let _ = loaded.try_add(tool);
             }
         }
     }
@@ -278,13 +310,12 @@ fn dynamic_declarations_for_messages(
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
         .collect();
-    let valid_search_call_ids = kimi_k3_search_call_ids(messages);
     let mut declared = HashSet::new();
     let mut declarations = Vec::new();
 
     // Preserve each retained search epoch as its own unchanged group.
-    for (message_index, message) in messages.iter().enumerate() {
-        let Some(matches) = search_result_matches(message, &valid_search_call_ids) else {
+    for message_index in 0..messages.len() {
+        let Some(matches) = kimi_search_result_matches(messages, message_index) else {
             continue;
         };
         let tools: Vec<ocean_protocol::Tool> = matches
@@ -344,8 +375,8 @@ fn dynamic_declarations_for_messages(
 }
 
 fn search_dynamic_tools(
-    all_tools: &[ocean_protocol::Tool],
-    loaded: &mut HashSet<String>,
+    catalog: &[SearchableTool<'_>],
+    loaded: &mut LoadedDynamicTools,
     args: &Value,
 ) -> std::result::Result<String, String> {
     let query = args
@@ -361,13 +392,16 @@ fn search_dynamic_tools(
         ));
     }
 
-    let mut ranked: Vec<(u32, &ocean_protocol::Tool)> = all_tools
+    let normalized = query.to_ascii_lowercase();
+    let terms = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .collect();
+    let mut ranked: Vec<_> = catalog
         .iter()
-        .take(MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
-        .filter(|tool| tool.name != DYNAMIC_SEARCH_TOOL)
         .filter_map(|tool| {
-            let score = tool_search_score(tool, query);
-            (score > 0).then_some((score, tool))
+            let score = tool.score(&normalized, &terms);
+            (score > 0).then_some((score, tool.definition))
         })
         .collect();
     ranked.sort_by(|(left_score, left), (right_score, right)| {
@@ -377,38 +411,12 @@ fn search_dynamic_tools(
     });
     ranked.truncate(MAX_DYNAMIC_SEARCH_RESULTS);
 
-    let mut loaded_bytes = all_tools
-        .iter()
-        .filter(|tool| loaded.contains(&tool.name))
-        .filter_map(|tool| serde_json::to_vec(tool).ok().map(|bytes| bytes.len()))
-        .fold(0usize, usize::saturating_add);
     let mut matches = Vec::with_capacity(ranked.len());
     let mut excluded_count = 0usize;
     for (_, tool) in ranked {
-        let was_loaded = loaded.contains(&tool.name);
-        if !was_loaded {
-            // A match the budget rejects is still reported — as loaded:false
-            // with a machine-readable reason — so callers can see exactly what
-            // the 16-tool / 512-KiB bounds excluded instead of a silent gap
-            // in the result list (pad TASK-17).
-            let excluded_reason = if loaded.len() >= MAX_DYNAMIC_TOOLS {
-                Some("tool_limit")
-            } else {
-                let schema_bytes = serde_json::to_vec(tool)
-                    .map_err(|error| format!("failed to size tool schema: {error}"))?
-                    .len();
-                if schema_bytes > MAX_DYNAMIC_TOOL_SCHEMA_BYTES {
-                    Some("schema_too_large")
-                } else if loaded_bytes.saturating_add(schema_bytes) > MAX_DYNAMIC_DECLARATION_BYTES
-                {
-                    Some("byte_budget")
-                } else {
-                    loaded_bytes = loaded_bytes.saturating_add(schema_bytes);
-                    loaded.insert(tool.name.clone());
-                    None
-                }
-            };
-            if let Some(reason) = excluded_reason {
+        let was_loaded = match loaded.try_add(tool) {
+            Ok(was_loaded) => was_loaded,
+            Err(reason) => {
                 excluded_count += 1;
                 matches.push(serde_json::json!({
                     "name": tool.name,
@@ -417,7 +425,7 @@ fn search_dynamic_tools(
                 }));
                 continue;
             }
-        }
+        };
         // Do not persist descriptions in the synthetic ToolResult. The full
         // schema is supplied only in the request-scoped declaration on the next
         // round, while durable history records only the selected public name.
@@ -430,7 +438,7 @@ fn search_dynamic_tools(
     serde_json::to_string(&serde_json::json!({
         "query": query,
         "matches": matches,
-        "loaded_count": loaded.len(),
+        "loaded_count": loaded.names.len(),
         "loaded_limit": MAX_DYNAMIC_TOOLS,
         "excluded_count": excluded_count
     }))
@@ -514,7 +522,35 @@ pub async fn run_agent_with_history(
             "tool name `{DYNAMIC_SEARCH_TOOL}` is reserved for Kimi K3 dynamic discovery"
         )));
     }
-    let dynamic_tool_mode = config.model.supports_dynamic_tools() && !tool_defs.is_empty();
+    let kimi_declarations = config.model.supports_dynamic_tools() && !tool_defs.is_empty();
+    let top_level_discovery = config.tool_discovery
+        && !kimi_declarations
+        && !reserved_search_collision
+        && config.max_turns >= 3
+        && (MAX_DYNAMIC_SEARCH_RESULTS + 1..=MAX_DYNAMIC_SEARCH_CATALOG_TOOLS)
+            .contains(&tool_defs.len())
+        && matches!(
+            config.model.api.as_str(),
+            "anthropic-messages"
+                | "openai-completions"
+                | "openai-responses"
+                | "codex-responses"
+                | "google-generative-ai"
+        );
+    let discovery = kimi_declarations || top_level_discovery;
+    let mut loaded_state = if kimi_declarations {
+        reconstruct_loaded_dynamic_tools(&messages, &tool_defs)
+    } else {
+        LoadedDynamicTools::default()
+    };
+    let tool_defs_by_name: HashMap<_, _> = tool_defs
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect();
+    // Cache searchable metadata only for this immutable, already-authorized
+    // definition snapshot. New runs rebuild it from current schemas (including
+    // provider/extension upgrades). Clean retries reuse the frozen round below.
+    let mut search_catalog = None;
 
     let mut session_allowed: HashSet<String> = HashSet::new();
     let mut turn: u32 = 0;
@@ -577,35 +613,48 @@ pub async fn run_agent_with_history(
         // it already has.
         let final_answer_round =
             turn == config.max_turns && matches!(messages.last(), Some(Message::ToolResult(_)));
+        let can_discover = turn < config.max_turns.saturating_sub(1);
         let system_prompt = if final_answer_round {
             format!(
                 "{}\n\n[Ocean runtime: tool-call budget is exhausted. Do not call tools. \
                  Reply to the user now with a concise text summary of what you found or did.]",
                 config.system_prompt
             )
-        } else if dynamic_tool_mode {
+        } else if discovery && can_discover {
             format!(
-                "{}\n\n[Ocean runtime: most tools are loaded on demand. Call search_tools with a \
-                 capability or domain keyword before using a non-core tool. Matching tools become \
-                 callable on the next provider round; do not call a newly found tool in the same batch.]",
+                "{}\n\n[Ocean runtime: call search_tools with a capability or domain keyword to \
+                 find tools absent from this request. Use matches marked loaded starting in the \
+                 next round.]",
+                config.system_prompt
+            )
+        } else if discovery {
+            format!(
+                "{}\n\n[Ocean runtime: use already offered tools. There is no round left to \
+                 activate additional tools through search_tools.]",
                 config.system_prompt
             )
         } else {
             config.system_prompt.clone()
         };
-        // Reconstruct loaded names from durable transcript truth on every
-        // provider round. A resumed run therefore starts with the same tool
-        // visibility as the prior run without persisting request-only schemas.
-        let loaded_state = if dynamic_tool_mode {
-            reconstruct_loaded_dynamic_tools(&messages, &tool_defs)
-        } else {
-            LoadedDynamicTools::default()
-        };
-        let mut loaded_tool_names = loaded_state.names_set.clone();
         let round_tools = if final_answer_round {
             Vec::new()
-        } else if dynamic_tool_mode {
+        } else if kimi_declarations {
             vec![search_tool_def()]
+        } else if top_level_discovery {
+            std::iter::once(search_tool_def())
+                .chain(
+                    tool_defs
+                        .iter()
+                        .filter(|tool| essential_tool(&tool.name))
+                        .cloned(),
+                )
+                .chain(
+                    loaded_state
+                        .names
+                        .iter()
+                        .map(|name| tool_defs_by_name[name.as_str()].clone()),
+                )
+                .collect()
         } else {
             tool_defs.clone()
         };
@@ -635,7 +684,7 @@ pub async fn run_agent_with_history(
             }
         }
         let trimmed_messages = provider_overrides.provider_messages(&messages, &kept);
-        let dynamic_tool_declarations = if dynamic_tool_mode {
+        let dynamic_tool_declarations = if kimi_declarations {
             dynamic_declarations_for_messages(&trimmed_messages, &loaded_state, &tool_defs)
         } else {
             Vec::new()
@@ -660,7 +709,7 @@ pub async fn run_agent_with_history(
             messages: trimmed_messages,
             tools: round_tools,
             dynamic_tool_declarations,
-            tool_choice: if final_answer_round && dynamic_tool_mode {
+            tool_choice: if final_answer_round && kimi_declarations {
                 ocean_protocol::ToolChoice::None
             } else {
                 ocean_protocol::ToolChoice::Auto
@@ -1059,7 +1108,7 @@ pub async fn run_agent_with_history(
         // Phase 1 — permission gate, in order.
         let mut gated: Vec<Gated> = Vec::with_capacity(tool_calls.len());
         for (id, name, args) in tool_calls {
-            if dynamic_tool_mode && !offered_this_round.contains(&name) {
+            if discovery && !offered_this_round.contains(&name) {
                 gated.push(Gated::ReadyResult {
                     id,
                     name: name.clone(),
@@ -1070,8 +1119,15 @@ pub async fn run_agent_with_history(
                 });
                 continue;
             }
-            if dynamic_tool_mode && name == DYNAMIC_SEARCH_TOOL {
-                let result = search_dynamic_tools(&tool_defs, &mut loaded_tool_names, &args);
+            if discovery && name == DYNAMIC_SEARCH_TOOL {
+                let result = if can_discover {
+                    let catalog = search_catalog.get_or_insert_with(|| {
+                        SearchableTool::catalog(&tool_defs, top_level_discovery)
+                    });
+                    search_dynamic_tools(catalog, &mut loaded_state, &args)
+                } else {
+                    Err("search_tools needs another tool-use round to activate matches".into())
+                };
                 let (content, is_error) = match result {
                     Ok(content) => (content, false),
                     Err(error) => (error, true),
@@ -2169,9 +2225,10 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
             })
             .collect();
-        let mut loaded = HashSet::new();
+        let mut loaded = LoadedDynamicTools::default();
+        let catalog = SearchableTool::catalog(&tools, false);
         let result =
-            search_dynamic_tools(&tools, &mut loaded, &serde_json::json!({"query": "tool"}))
+            search_dynamic_tools(&catalog, &mut loaded, &serde_json::json!({"query": "tool"}))
                 .expect("search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
         let matches = json["matches"].as_array().expect("matches");
@@ -2193,27 +2250,30 @@ mod tests {
 
         for index in 8..20 {
             let _ = search_dynamic_tools(
-                &tools,
+                &catalog,
                 &mut loaded,
                 &serde_json::json!({"query": format!("tool{index:02}")}),
             )
             .expect("exact-name search succeeds");
         }
         assert_eq!(
-            loaded.len(),
+            loaded.names.len(),
             MAX_DYNAMIC_TOOLS,
             "loaded registry is capped at 16"
         );
         assert!(
-            !loaded.contains("tool19"),
+            !loaded.names_set.contains("tool19"),
             "later matches cannot exceed the cap"
         );
 
         // TASK-17: once the registry is full, a fresh match is reported as an
         // explicit exclusion, never silently dropped from the result list.
-        let result =
-            search_dynamic_tools(&tools, &mut loaded, &serde_json::json!({"query": "tool19"}))
-                .expect("post-cap search succeeds");
+        let result = search_dynamic_tools(
+            &catalog,
+            &mut loaded,
+            &serde_json::json!({"query": "tool19"}),
+        )
+        .expect("post-cap search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
         let entry = json["matches"]
             .as_array()
@@ -2240,9 +2300,10 @@ mod tests {
             description: "x".repeat(MAX_DYNAMIC_TOOL_SCHEMA_BYTES + 1),
             parameters: serde_json::json!({"type": "object"}),
         }];
-        let mut loaded = HashSet::new();
+        let mut loaded = LoadedDynamicTools::default();
+        let catalog = SearchableTool::catalog(&tools, false);
         let result = search_dynamic_tools(
-            &tools,
+            &catalog,
             &mut loaded,
             &serde_json::json!({"query": "oversized"}),
         )
@@ -2254,7 +2315,7 @@ mod tests {
         assert_eq!(entry["excluded_reason"], "schema_too_large");
         assert_eq!(json["excluded_count"], 1);
         assert!(
-            loaded.is_empty(),
+            loaded.names.is_empty(),
             "rejected schema must not enter the registry"
         );
     }
@@ -2268,21 +2329,33 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
             })
             .collect();
-        let mut loaded = HashSet::new();
-        search_dynamic_tools(&tools, &mut loaded, &serde_json::json!({"query": "large"}))
-            .expect("bounded search succeeds");
+        let mut loaded = LoadedDynamicTools::default();
+        let catalog = SearchableTool::catalog(&tools, false);
+        search_dynamic_tools(
+            &catalog,
+            &mut loaded,
+            &serde_json::json!({"query": "large"}),
+        )
+        .expect("bounded search succeeds");
         let bytes = tools
             .iter()
-            .filter(|tool| loaded.contains(&tool.name))
+            .filter(|tool| loaded.names_set.contains(&tool.name))
             .map(|tool| serde_json::to_vec(tool).expect("schema serializes").len())
             .sum::<usize>();
         assert!(bytes <= MAX_DYNAMIC_DECLARATION_BYTES);
-        assert_eq!(loaded.len(), 4, "the fifth 120-KiB schema exceeds 512 KiB");
+        assert_eq!(
+            loaded.names.len(),
+            4,
+            "the fifth 120-KiB schema exceeds 512 KiB"
+        );
 
         // TASK-17: byte-budget rejections are explicit in the same result.
-        let result =
-            search_dynamic_tools(&tools, &mut loaded, &serde_json::json!({"query": "large"}))
-                .expect("post-budget search succeeds");
+        let result = search_dynamic_tools(
+            &catalog,
+            &mut loaded,
+            &serde_json::json!({"query": "large"}),
+        )
+        .expect("post-budget search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
         let excluded: Vec<&str> = json["matches"]
             .as_array()
@@ -2308,7 +2381,7 @@ mod tests {
             description: "echo".into(),
             parameters: serde_json::json!({"type": "object"}),
         }];
-        let messages = vec![
+        let mut messages = vec![
             Message::user_text("old turn"),
             Message::Assistant(AssistantMessage {
                 content: vec![Content::ToolCall {
@@ -2339,10 +2412,18 @@ mod tests {
         assert_eq!(declarations.len(), 1);
         assert_eq!(declarations[0].before_message, 1);
         assert_eq!(declarations[0].tools[0].name, "echo");
+
+        let Message::ToolResult(result) = &mut messages[2] else {
+            unreachable!();
+        };
+        result.is_error = true;
+        assert!(reconstruct_loaded_dynamic_tools(&messages, &tools)
+            .names
+            .is_empty());
     }
 
     #[test]
-    fn persisted_excluded_matches_never_reconstruct_as_loaded() {
+    fn excluded_and_other_route_matches_never_reconstruct_as_loaded() {
         // TASK-17 follow-up: the persisted result shape now carries
         // loaded:false exclusion entries. Resume/reconstruction must treat
         // them as *not loaded* — execution authority stays with the budget
@@ -2363,7 +2444,7 @@ mod tests {
             "loaded_limit": MAX_DYNAMIC_TOOLS,
             "excluded_count": 1
         });
-        let messages = vec![
+        let mut messages = vec![
             Message::user_text("turn"),
             Message::Assistant(AssistantMessage {
                 content: vec![Content::ToolCall {
@@ -2388,11 +2469,26 @@ mod tests {
             }),
             Message::user_text("resumed"),
         ];
+        let Message::Assistant(mut standard_search) = messages[1].clone() else {
+            unreachable!();
+        };
+        standard_search.provider = "anthropic".into();
+        let Message::ToolResult(mut standard_result) = messages[2].clone() else {
+            unreachable!();
+        };
+        standard_result.content = vec![Content::text(
+            serde_json::json!({"matches": [{"name": "rejected", "loaded": true}]}).to_string(),
+        )];
+        messages.extend([
+            Message::Assistant(standard_search),
+            Message::ToolResult(standard_result),
+            Message::user_text("resumed on Kimi"),
+        ]);
         let loaded = reconstruct_loaded_dynamic_tools(&messages, &tools);
         assert_eq!(
             loaded.names,
             vec!["kept"],
-            "excluded persisted matches must not reconstruct as loaded"
+            "an excluded match must stay unloaded even if another route loaded it under the same call ID"
         );
         let declarations = dynamic_declarations_for_messages(&messages, &loaded, &tools);
         assert_eq!(declarations.len(), 1);

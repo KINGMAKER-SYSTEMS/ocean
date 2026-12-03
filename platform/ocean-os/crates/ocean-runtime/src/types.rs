@@ -395,6 +395,9 @@ pub struct AgentConfig {
     /// exceeds this window aborts the turn with [`crate::error::AgentError::Timeout`].
     pub turn_timeout_secs: Option<u32>,
     pub tools: Vec<Arc<dyn AgentTool>>,
+    /// Use bounded discovery for large catalogs on standard tool-call routes.
+    /// The input tools must already reflect every session capability ceiling.
+    pub tool_discovery: bool,
     pub system_prompt: String,
     pub permission: Arc<dyn PermissionPolicy>,
     /// Session this run belongs to, when known. Every [`AgentEvent`] the loop
@@ -430,6 +433,7 @@ impl AgentConfig {
             max_turns: Self::DEFAULT_MAX_TURNS,
             turn_timeout_secs: None,
             tools: Vec::new(),
+            tool_discovery: false,
             system_prompt: system_prompt.into(),
             permission: Arc::new(AllowAllPolicy),
             session_id: None,
@@ -465,6 +469,11 @@ impl AgentConfig {
 
     pub fn with_tools(mut self, tools: Vec<Arc<dyn AgentTool>>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    pub fn with_tool_discovery(mut self, enabled: bool) -> Self {
+        self.tool_discovery = enabled;
         self
     }
 
