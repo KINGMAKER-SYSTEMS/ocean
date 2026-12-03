@@ -71,6 +71,14 @@ pub struct ProviderBroker {
 }
 impl ProviderBroker {
     pub async fn start(credential: ProviderCredential) -> Result<Self, &'static str> {
+        // Seatbelt's localhost:<port> grant also covers link-local and other
+        // loopback addresses. Reserving just 127.0.0.1 and ::1 does not fence
+        // the entire port, especially if loopback aliases change. No real
+        // worker may rely on this broker until the full address space is
+        // atomically reserved or an equivalent kernel boundary is proven.
+        if !complete_loopback_port_exclusivity_is_proven() {
+            return Err("provider broker loopback exclusivity unavailable");
+        }
         let upstream = match credential.route {
             ProviderRoute::AnthropicMessages => "https://api.anthropic.com/v1/messages",
             ProviderRoute::OpenAiResponses => "https://api.openai.com/v1/responses",
@@ -129,6 +137,12 @@ impl ProviderBroker {
         &self.capability
     }
 }
+// Deliberately fail closed until the launcher has a tested OS-level guard
+// for all loopback aliases, including addresses added after broker startup.
+fn complete_loopback_port_exclusivity_is_proven() -> bool {
+    false
+}
+
 impl Drop for ProviderBroker {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -570,6 +584,13 @@ mod tests {
                 .is_ok()
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn public_start_fails_closed_without_full_loopback_exclusivity() {
+        let credential =
+            ProviderCredential::new(ProviderRoute::OpenAiResponses, "real-secret".into()).unwrap();
+        assert!(ProviderBroker::start(credential).await.is_err());
     }
 
     #[test]

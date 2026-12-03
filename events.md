@@ -3503,3 +3503,13 @@ area: [backend]: Harness isolation
 
 Added an unhosted loopback provider broker with a job capability, fixed provider routes, bounded streams, no proxy/redirect/retry, credential injection outside the worker and process-local exact-request replay refusal. Broker tests passed 6/6 and sandbox probes 2/2; probes demonstrated the current offline profile cannot establish same-UID credential isolation or race-safe checkout custody. Semantic re-encoding, restart, all loopback aliases, CLI overrides and production launcher remain unproved; no harness was enabled. Updated factory devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:36] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Hold provider broker on loopback alias gap
+area: [backend]: Harness isolation
+
+A live Seatbelt probe showed the localhost port rule also reaches a link-local loopback address; IPv4 aliases and dynamic changes are not fully reserved. Public provider-broker startup now fails closed; private mock-only tests continue. Focused broker tests passed 7/7. No worker or provider request was enabled. Updated factory devlog; no child index changed.
+_________________________________________________________________________________
