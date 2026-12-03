@@ -56,6 +56,15 @@ pub(super) const ROOM_RETIREMENT_DDL: &str = r#"
         consumed_at    TEXT NOT NULL,
         PRIMARY KEY (room_id, decision_id)
     );
+    CREATE TABLE IF NOT EXISTS room_retirement_pending (
+        room_id TEXT NOT NULL,
+        from_id TEXT NOT NULL,
+        successor_id TEXT NOT NULL,
+        decision_id TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        PRIMARY KEY(room_id, from_id),
+        FOREIGN KEY(room_id, from_id) REFERENCES participants(room_id, id) ON DELETE CASCADE
+    );
 "#;
 
 /// One durable merge.
@@ -138,6 +147,131 @@ pub(super) fn resolve_alias_on(conn: &Connection, key: &RoomKey, id: &str) -> Re
 }
 
 impl SqliteRoomStore {
+    /// Read an exact pending or completed receipt for operator recovery.
+    pub fn retirement_recovery_matches(
+        &self,
+        key: &RoomKey,
+        input: &RetireParticipantInput,
+    ) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM room_retirement_pending WHERE room_id=?1 AND from_id=?2 AND successor_id=?3 AND decision_id=?4 AND request_digest=?5) OR EXISTS(SELECT 1 FROM room_retirement_decisions WHERE room_id=?1 AND from_id=?2 AND decision_id=?4 AND request_digest=?5)", params![key.as_str(),input.from_id,input.successor_id,input.decision_id,input.request_digest], |r|r.get(0))?)
+    }
+
+    /// Reserve a validated retirement and deny its source member before the
+    /// daemon drains readers. An interrupted reservation is exact-retry only.
+    pub fn begin_participant_retirement(
+        &mut self,
+        key: &RoomKey,
+        input: &RetireParticipantInput,
+    ) -> Result<()> {
+        if [
+            &input.decision_id,
+            &input.request_digest,
+            &input.actor,
+            &input.from_id,
+            &input.successor_id,
+        ]
+        .iter()
+        .any(|s| s.trim().is_empty())
+            || input.from_id == input.successor_id
+        {
+            return Err(RoomStoreError::Encode("invalid retirement request".into()));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, key)? {
+            return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+        super::room_authority::require_roster_add_on(&tx, key, &input.successor_id)?;
+        if let Some(prior) =
+            super::room_resources::consumed_decision_on(&tx, key, &input.decision_id)?
+        {
+            let from: Option<String> = tx.query_row("SELECT from_id FROM room_retirement_decisions WHERE room_id=?1 AND decision_id=?2", params![key.as_str(),input.decision_id], |r|r.get(0)).optional()?;
+            if prior != input.request_digest || from.as_deref() != Some(input.from_id.as_str()) {
+                return Err(RoomStoreError::DecisionReplayMismatch {
+                    room: key.clone(),
+                    decision_id: input.decision_id.clone(),
+                });
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+        let source: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM participants WHERE room_id=?1 AND id=?2",
+                params![key.as_str(), input.from_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match source.as_deref() {
+            None => {
+                return Err(RoomStoreError::UnknownParticipant {
+                    room: key.clone(),
+                    participant: input.from_id.clone(),
+                })
+            }
+            Some("human") => {}
+            Some(other) => {
+                return Err(RoomStoreError::ParticipantKindConflict {
+                    room: key.clone(),
+                    participant: input.from_id.clone(),
+                    existing: other.into(),
+                    offered: "retirable human".into(),
+                })
+            }
+        }
+        let successor: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM participants WHERE room_id=?1 AND id=?2",
+                params![key.as_str(), input.successor_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match successor.as_deref() {
+            None => {
+                return Err(RoomStoreError::UnknownParticipant {
+                    room: key.clone(),
+                    participant: input.successor_id.clone(),
+                })
+            }
+            Some("human") => {}
+            Some(other) => {
+                return Err(RoomStoreError::ParticipantKindConflict {
+                    room: key.clone(),
+                    participant: input.successor_id.clone(),
+                    existing: other.into(),
+                    offered: "human successor".into(),
+                })
+            }
+        }
+        let previous: Option<(String,String,String)> = tx.query_row("SELECT successor_id,decision_id,request_digest FROM room_retirement_pending WHERE room_id=?1 AND from_id=?2", params![key.as_str(),input.from_id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        if let Some(previous) = previous {
+            if previous
+                != (
+                    input.successor_id.clone(),
+                    input.decision_id.clone(),
+                    input.request_digest.clone(),
+                )
+            {
+                return Err(RoomStoreError::Encode(
+                    "conflicting pending retirement".into(),
+                ));
+            }
+        } else {
+            let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1 AND member_id=?2)", params![key.as_str(),input.from_id], |r|r.get(0))?;
+            if pending {
+                return Err(RoomStoreError::Encode("roster revocation pending".into()));
+            }
+            tx.execute("INSERT INTO room_retirement_pending(room_id,from_id,successor_id,decision_id,request_digest) VALUES(?1,?2,?3,?4,?5)", params![key.as_str(),input.from_id,input.successor_id,input.decision_id,input.request_digest])?;
+            tx.execute(
+                "INSERT INTO room_roster_pending_revocation(room_id,member_id) VALUES(?1,?2)",
+                params![key.as_str(), input.from_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Read only identity metadata without hydrating the room transcript.
     pub fn inspect_room_identity(&self, key: &RoomKey) -> Result<Option<RoomIdentityInspection>> {
         self.conn
@@ -273,6 +407,22 @@ impl SqliteRoomStore {
             ));
         }
 
+        super::room_authority::require_roster_add_on(&tx, key, &input.successor_id)?;
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM room_roster_pending_revocation WHERE room_id=?1 AND member_id=?2)", params![key.as_str(),input.from_id], |r|r.get(0))?;
+        if pending {
+            let expected: Option<(String,String,String)> = tx.query_row("SELECT successor_id,decision_id,request_digest FROM room_retirement_pending WHERE room_id=?1 AND from_id=?2", params![key.as_str(),input.from_id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            if expected
+                != Some((
+                    input.successor_id.clone(),
+                    input.decision_id.clone(),
+                    input.request_digest.clone(),
+                ))
+            {
+                return Err(RoomStoreError::Encode(
+                    "another roster revocation is pending".into(),
+                ));
+            }
+        }
         let kind_of = |id: &str| -> Result<Option<String>> {
             Ok(tx
                 .query_row(
@@ -508,6 +658,60 @@ mod tests {
             decision_id: decision.into(),
             request_digest: format!("digest-{from}-{to}"),
         }
+    }
+
+    #[test]
+    fn pending_retirement_is_exact_and_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let room = RoomKey::new("shared");
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        store
+            .create(room.clone(), "Shared", None, Utc::now())
+            .unwrap();
+        store
+            .add_participant(&room, human("surface-operator"), Utc::now())
+            .unwrap();
+        store
+            .add_participant(&room, human("alice"), Utc::now())
+            .unwrap();
+        let request = input("surface-operator", "alice", "decision-1");
+        store.begin_participant_retirement(&room, &request).unwrap();
+        assert!(!store
+            .authority_room_member(&room, "surface-operator")
+            .unwrap());
+        assert!(store
+            .authority_begin_roster_revoke(&room, "surface-operator")
+            .is_err());
+        assert!(store
+            .remove_participant(&room, "surface-operator", Utc::now())
+            .is_err());
+        let mut conflict = request.clone();
+        conflict.decision_id = "decision-2".into();
+        assert!(store
+            .begin_participant_retirement(&room, &conflict)
+            .is_err());
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        assert!(!store
+            .authority_room_member(&room, "surface-operator")
+            .unwrap());
+        assert!(store.retirement_recovery_matches(&room, &request).unwrap());
+        assert!(!store.retirement_recovery_matches(&room, &conflict).unwrap());
+        store.begin_participant_retirement(&room, &request).unwrap();
+        assert!(
+            store
+                .retire_participant(&room, request.clone(), Utc::now())
+                .unwrap()
+                .1
+        );
+        assert!(store.retirement_recovery_matches(&room, &request).unwrap());
+        assert!(
+            !store
+                .retire_participant(&room, request, Utc::now())
+                .unwrap()
+                .1
+        );
     }
 
     fn seed_alias(s: &SqliteRoomStore, key: &RoomKey, from: &str, to: &str) {

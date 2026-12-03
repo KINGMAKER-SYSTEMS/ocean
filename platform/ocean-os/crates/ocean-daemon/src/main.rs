@@ -119,6 +119,7 @@ mod extension_service;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "extension_service_unsupported.rs"]
 mod extension_service_unsupported_test;
+mod factory;
 /// Home-sandboxed directory listing and capped file-read HTTP policy.
 mod filesystem;
 /// Public, read-only GitHub projection for registered project origins.
@@ -172,20 +173,29 @@ mod room_agent_runs;
 mod room_attachments;
 /// Operator-owned first team-service selection (GET/PUT /v1/rooms/connection).
 mod room_connection;
+mod room_enrollment;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
+mod room_ordering_receipt;
+mod room_ordering_sse;
+mod room_permit;
 mod room_profile;
+mod room_remote_permit;
+mod room_replica_conduit;
+mod room_replication;
 mod room_resources;
 /// Rooms S0 — retire a placeholder human into a real member (operator lane).
 mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
+mod room_tls;
 mod room_tools;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+mod tailnet;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -308,8 +318,6 @@ use yolo_settings::{yolo_env_enabled, PermissionPolicyInputs, YoloSetRequest};
 struct AppState {
     runtime: Arc<AgentRuntime>,
     events: EventBus,
-    /// Shared admission fence: dialing and live tasks both own their room.
-    call_sessions: Arc<Mutex<HashMap<String, CallSessionReservation>>>,
     /// Dedicated metadata-only extension lifecycle authority. It is separate
     /// from both client buses and every publication call is synchronous.
     extension_lifecycle: Arc<LifecycleDispatcher>,
@@ -352,6 +360,8 @@ struct AppState {
     room_wakes: RoomWakeBus,
     /// Bounded room-scoped wake hints for access-projection changes.
     room_access_wakes: RoomAccessWakeBus,
+    /// Shared ordering-node fence for enrollment and protected output.
+    room_authority_fence: Arc<room_permit::AuthorityFence>,
     /// Bounded room-scoped wake hints for read-cursor changes.
     room_read_cursor_wakes: RoomReadCursorWakeBus,
     /// AppState-owned cloneable outbound Bedrock supervisor. P2-C reuses its
@@ -734,6 +744,187 @@ fn parse_agent_replay_anchor(headers: &HeaderMap) -> (Option<String>, Option<Res
     (raw, parsed)
 }
 
+/// The tailnet listener exposes only room routes. It never trusts a local
+/// source: those requests belong on the explicitly opted-in local listener.
+#[derive(Clone)]
+struct RoomListenerSources(Vec<std::net::IpAddr>);
+
+async fn refuse_local_room_listener_source(
+    axum::Extension(local): axum::Extension<RoomListenerSources>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let remote = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>();
+    if remote.is_none_or(|remote| remote.0.ip().is_loopback() || local.0.contains(&remote.0.ip())) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "room_access_denied"})),
+        )
+            .into_response();
+    }
+    // The identity middleware handles /v1/me directly. Until that response
+    // passes the per-request self-key check, refuse it on the remote listener.
+    if request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/v1/me")
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "room_route_unavailable"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// The public Room surface includes host-local paths and legacy operator
+/// controls. Expose only the collaboration wire on a remote listener.
+fn remote_room_route_allowed(method: &axum::http::Method, path: &str) -> bool {
+    // Only replication reads bind membership and data to one SQLite snapshot.
+    // Legacy handlers still need transactional authorization.
+    matches!(
+        (method.as_str(), path),
+        ("POST", "/v1/rooms/persistent/{key}/replication/submit")
+            | ("POST", "/v1/rooms/persistent/{key}/work")
+            | ("GET", "/v1/rooms/persistent/{key}/replication/transcript")
+    )
+}
+
+async fn restrict_remote_room_routes(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let matched = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str())
+        .unwrap_or_default();
+    if !remote_room_route_allowed(request.method(), matched) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "room_route_unavailable"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// Recheck local node identity per request so a key/IP rotation cannot make
+/// a local proxy appear to be a remote tailnet peer.
+async fn refuse_self_room_listener_identity(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use crate::tailnet::PeerProvider as _;
+    let Some(peer) = request.extensions().get::<tailnet::PeerIdentity>() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "room_access_denied"})),
+        )
+            .into_response();
+    };
+    let local = tailnet::TailscaleLocalApi::from_config()
+        .identify(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await;
+    if local
+        .as_ref()
+        .map_or(true, |local| local.node_key == peer.node_key)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"ok": false, "error": "room_access_denied"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn room_only_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> {
+    room_routes()
+        .route_layer(axum::middleware::from_fn(restrict_remote_room_routes))
+        .route_layer(axum::middleware::from_fn(
+            refuse_self_room_listener_identity,
+        ))
+        .route_layer(axum::middleware::from_fn(tailnet::authorize))
+        .route_layer(axum::middleware::from_fn(refuse_local_room_listener_source))
+        .layer(axum::middleware::from_fn_with_state(
+            origins.clone(),
+            cross_site_write::refuse_cross_site_writes,
+        ))
+        .layer(cors_layer(origins))
+        .layer(axum::middleware::from_fn_with_state(
+            hosts,
+            host_guard::refuse_foreign_hosts,
+        ))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// Validate against the local API, not a caller-provided IP inventory.
+fn validate_room_bind_status(
+    addr: SocketAddr,
+    status: &Value,
+) -> anyhow::Result<RoomListenerSources> {
+    anyhow::ensure!(
+        !addr.ip().is_loopback() && !addr.ip().is_unspecified() && addr.port() != 0,
+        "OCEAN_ROOM_BIND must name a specific Tailscale IP and port"
+    );
+    anyhow::ensure!(
+        status["BackendState"].as_str() == Some("Running"),
+        "Tailscale is not running"
+    );
+    let addresses = status["Self"]["TailscaleIPs"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("Tailscale status has no local IPs"))?;
+    let ips = addresses
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .ok_or_else(|| anyhow::anyhow!("invalid Tailscale IP"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        ips.contains(&addr.ip()),
+        "OCEAN_ROOM_BIND is not an assigned local Tailscale IP"
+    );
+    Ok(RoomListenerSources(ips))
+}
+
+enum RoomTransportListener {
+    Plain(tokio::net::TcpListener),
+    MutualTls(room_tls::RoomTlsListener),
+}
+
+fn open_room_store_for_startup(
+    path: &std::path::Path,
+    multiplayer: bool,
+) -> anyhow::Result<ocean_store::SqliteRoomStore> {
+    let result = if multiplayer {
+        ocean_store::SqliteRoomStore::open_multiplayer_exclusive(path)
+    } else {
+        ocean_store::SqliteRoomStore::open(path)
+    };
+    result.with_context(|| format!("opening rooms DB at {}", path.display()))
+}
+
+async fn room_listener_sources(addr: SocketAddr) -> anyhow::Result<RoomListenerSources> {
+    #[cfg(unix)]
+    {
+        let status = tailnet::TailscaleLocalApi::from_config()
+            .local_api("/localapi/v0/status?peers=false")
+            .await?;
+        validate_room_bind_status(addr, &status)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = addr;
+        anyhow::bail!("Tailscale LocalAPI socket unsupported on this platform")
+    }
+}
+
 /// Assemble the complete daemon router before binding [`AppState`].
 ///
 /// Route registration, grouped merges, Axum's default fallback, and middleware
@@ -812,7 +1003,28 @@ fn app_router(origins: BrowserOrigins, hosts: AllowedHosts) -> Router<AppState> 
         .route("/v1/requests/{id}/cancel", post(cancel_request))
         .route("/v1/permissions", get(permissions))
         .route("/v1/permissions/{id}/decision", post(permission_decision))
-        .merge(room_routes())
+        .route(
+            "/v1/multiplayer/enrollments",
+            axum::routing::put(room_enrollment::enroll).delete(room_enrollment::revoke),
+        )
+        .route(
+            "/v1/multiplayer/factory-rules",
+            axum::routing::put(room_enrollment::allow_factory_rule)
+                .delete(room_enrollment::revoke_factory_rule),
+        )
+        .route(
+            "/v1/multiplayer/roster",
+            axum::routing::delete(room_enrollment::revoke_roster),
+        )
+        .route(
+            "/v1/multiplayer/rooms/{key}/close",
+            post(room_enrollment::finish_pending_close),
+        )
+        .route(
+            "/v1/multiplayer/rooms/{key}/participants/{id}/retire",
+            post(room_retirement::recover_pending_retirement),
+        )
+        .merge(room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize)))
         .route("/v1/sessions", get(sessions))
         .route("/v1/sessions/{id}", get(session))
         .route("/v1/sessions/{id}/compact", post(compact_session))
@@ -934,11 +1146,7 @@ async fn main() -> anyhow::Result<()> {
     // one-time readiness summary. Returning here aborts boot with a clear error
     // instead of letting a typo surface at first call/turn. Optional features are
     // never *required* — a daemon with no telephony/provider creds still boots.
-    // The returned config carries the resolved-and-parsed `OCEAN_BIND` address:
-    // validation and listen-time binding share one resolution (OCEAN-259), so a
-    // set-but-empty or padded value can no longer pass validation here and then
-    // abort a fully built daemon at the listener.
-    let startup_config = startup::validate_startup_config()?;
+    startup::validate_startup_config()?;
 
     // The daemon is workspace-agnostic: turns carry their own cwd/project and
     // sessions bind to it. But unbound/legacy fallback paths still reach for the
@@ -1005,11 +1213,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // OCEAN-259: `startup::validate_startup_config` resolved this once —
-    // trimmed, defaulted, parsed — before any runtime/DB work. Listen on that
-    // exact address instead of re-reading the raw variable here (the old
-    // disagreement let `OCEAN_BIND=`/padded values validate and then abort).
-    let addr = startup_config.bind;
+    let bind = env::var("OCEAN_BIND").unwrap_or_else(|_| "127.0.0.1:4780".to_string());
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1038,8 +1242,15 @@ async fn main() -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating rooms DB directory {}", parent.display()))?;
     }
-    let mut room_store = ocean_store::SqliteRoomStore::open(&rooms_db_path)
-        .with_context(|| format!("opening rooms DB at {}", rooms_db_path.display()))?;
+    // A multiplayer authority must be the only supported store opener so a
+    // second daemon or maintenance process cannot revoke outside its in-memory
+    // response fence. Raw SQLite writers do not participate in this contract.
+    let multiplayer_store = env::var_os("OCEAN_ROOM_BIND").is_some()
+        || env::var_os("OCEAN_ROOM_LOCAL_SESSION").is_some()
+        || ocean_agent::config_dir_from_env()
+            .join("room-replicas.toml")
+            .exists();
+    let mut room_store = open_room_store_for_startup(&rooms_db_path, multiplayer_store)?;
     // Team-platform P3: agent-run cards whose turn died with the previous
     // daemon end as Failed instead of spinning forever.
     match room_store.interrupt_open_room_agent_runs(chrono::Utc::now()) {
@@ -1106,14 +1317,13 @@ async fn main() -> anyhow::Result<()> {
 
     // Hoist the event bus so the Observatory durability pump subscribes before
     // any turn can emit a fact. One boot id scopes auth and all read models.
-    let shutdown = CancellationToken::new();
     let agent_event_bus = AgentEventBus::new(1024);
     let observatory_boot_id = Uuid::new_v4().to_string();
     let observatory_auth =
         observatory_auth::ObservatoryAuthState::load(&config_dir, observatory_boot_id.clone())
             .context("initializing Observatory authentication")?;
     let observatory_services =
-        observatory::ObservatoryServices::load(&config_dir, observatory_boot_id, shutdown.clone());
+        observatory::ObservatoryServices::load(&config_dir, observatory_boot_id);
     let observatory_adapter = Arc::new(observatory_adapter::ObservatoryAdapter::new(
         observatory_services.observatory_id().to_owned(),
         observatory_services.daemon_instance_id().to_owned(),
@@ -1161,6 +1371,7 @@ async fn main() -> anyhow::Result<()> {
     let room_wakes = RoomWakeBus::default();
     let room_access_wakes = RoomAccessWakeBus::default();
     let room_read_cursor_wakes = RoomReadCursorWakeBus::default();
+    let shutdown = CancellationToken::new();
 
     // Observatory retention (G3): the Gate 0 7-day / 1-GiB bounds were dead
     // code with no production caller. Run a pass shortly after boot and then
@@ -1213,7 +1424,6 @@ async fn main() -> anyhow::Result<()> {
         runtime,
         roles: Arc::new(roles),
         events: EventBus::new(1024),
-        call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
         agent_events: agent_event_bus.clone(),
@@ -1229,6 +1439,7 @@ async fn main() -> anyhow::Result<()> {
         provider_logins: Arc::default(),
         room_wakes,
         room_access_wakes,
+        room_authority_fence: Arc::new(room_permit::AuthorityFence::default()),
         room_read_cursor_wakes,
         room_federation,
         titles: Arc::new(Mutex::new(title_registry)),
@@ -1328,13 +1539,27 @@ async fn main() -> anyhow::Result<()> {
     if !extra_origins.is_empty() {
         tracing::info!(origins = ?extra_origins, "OCEAN_ALLOWED_ORIGINS: extra CORS origins");
     }
+    let addr: SocketAddr = bind.parse().context("invalid OCEAN_BIND")?;
+    validate_daemon_bind(addr)?;
     // Startup already rejected malformed entries; retain every configured host.
-    let extra_hosts = host_guard::allowed_host_entries(
+    let extra_hosts: Vec<String> = host_guard::allowed_host_entries(
         &env::var(host_guard::ALLOWED_HOSTS_ENV).unwrap_or_default(),
     )
     .into_iter()
     .map(|(entry, _)| entry)
     .collect();
+    let room_bind = env::var("OCEAN_ROOM_BIND")
+        .ok()
+        .map(|raw| raw.parse::<SocketAddr>().context("invalid OCEAN_ROOM_BIND"))
+        .transpose()?;
+    let room_config = match room_bind {
+        Some(room_addr) => Some((room_addr, room_listener_sources(room_addr).await?)),
+        None => None,
+    };
+    let room_hosts = room_config
+        .as_ref()
+        .map(|(room_addr, _)| AllowedHosts::new(*room_addr, &extra_origins, extra_hosts.clone()));
+    let room_origins = BrowserOrigins::new(extra_origins.clone());
     let allowed_hosts = AllowedHosts::new(addr, &extra_origins, extra_hosts);
     allowed_hosts.log_effective();
     let github_service = github::GitHubService::new()?;
@@ -1354,8 +1579,43 @@ async fn main() -> anyhow::Result<()> {
     // `with_graceful_shutdown` actually complete instead of hanging forever.
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
+    room_replication::start_replica_sync(
+        state.runtime.config_dir(),
+        state.rooms.clone(),
+        state.shutdown.clone(),
+        state.room_authority_fence.clone(),
+    );
+    let room_auth = tailnet::RoomAuth::from_config(state.runtime.config_dir(), state.rooms.clone());
+    let room_service = match (room_config, room_hosts) {
+        (Some((room_addr, sources)), Some(hosts)) => {
+            let listener = tokio::net::TcpListener::bind(room_addr)
+                .await
+                .with_context(|| format!("binding OCEAN_ROOM_BIND {room_addr}"))?;
+            let router = room_only_router(room_origins, hosts)
+                .with_state(state.clone())
+                .layer(axum::Extension(room_auth.clone()))
+                .layer(axum::Extension(sources));
+            let listener = if let Some(dir) = env::var_os("OCEAN_ROOM_TLS_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                let tls = room_tls::RoomTls::load(
+                    &dir.join("ca.pem"),
+                    &dir.join("node.pem"),
+                    &dir.join("node.key"),
+                )
+                .context("loading room mTLS configuration")?;
+                tracing::info!(%room_addr, "room-only mTLS listener ready; remote authorization remains closed");
+                RoomTransportListener::MutualTls(room_tls::RoomTlsListener::new(listener, tls))
+            } else {
+                tracing::info!(%room_addr, "room-only listener ready; remote authorization remains closed");
+                RoomTransportListener::Plain(listener)
+            };
+            Some((listener, router))
+        }
+        _ => None,
+    };
     let app = app
         .with_state(state)
+        .layer(axum::Extension(room_auth))
         .layer(axum::Extension(observatory_auth))
         .layer(axum::Extension(observatory_services))
         .layer(axum::Extension(github_service));
@@ -1398,23 +1658,62 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    match listener_v6 {
-        Some(l6) => {
-            let (r4, r6) = tokio::join!(
-                axum::serve(listener, app.clone())
+    let main_server = async {
+        match listener_v6 {
+            Some(l6) => {
+                let (r4, r6) = tokio::join!(
+                    axum::serve(
+                        listener,
+                        app.clone()
+                            .into_make_service_with_connect_info::<SocketAddr>()
+                    )
                     .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-                axum::serve(l6, app)
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-            );
-            r4?;
-            r6?;
-        }
-        None => {
-            axum::serve(listener, app)
+                    axum::serve(l6, app.into_make_service_with_connect_info::<SocketAddr>())
+                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
+                );
+                r4?;
+                r6?;
+            }
+            None => {
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
                 .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
                 .await?;
+            }
         }
-    }
+        Ok::<(), std::io::Error>(())
+    };
+    let room_server = async {
+        if let Some((listener, router)) = room_service {
+            match listener {
+                RoomTransportListener::Plain(listener) => {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+                    .await?;
+                }
+                RoomTransportListener::MutualTls(listener) => {
+                    let router =
+                        router.layer(axum::middleware::from_fn(room_tls::attach_socket_info));
+                    axum::serve(
+                        listener,
+                        router
+                            .into_make_service_with_connect_info::<room_tls::RoomConnectionInfo>(),
+                    )
+                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+                    .await?;
+                }
+            }
+        } else {
+            shutdown_token.cancelled().await;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    tokio::try_join!(main_server, room_server)?;
 
     // daemon_stopping is the last accepted lifecycle fact. Publish it
     // immediately before native-service drain; crash/SIGKILL naturally skips it.
@@ -1631,6 +1930,16 @@ async fn wait_for_signal() {
 ///
 /// Extracted from `root()` so tests can assert no-duplicates without
 /// starting the server (OCEAN-333). Keep this in sync with both the
+/// The general daemon exposes local-only capabilities beyond rooms. Do not
+/// expose them to a tailnet until a separate room-only listener exists.
+fn validate_daemon_bind(addr: SocketAddr) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "OCEAN_BIND must be loopback; use OCEAN_ROOM_BIND for the room-only listener"
+    );
+    Ok(())
+}
+
 /// `Router::route()` calls in `main()` and the operator guide
 /// (`docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md`) whenever a route is added or
 /// removed.
@@ -1670,6 +1979,13 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/requests/{id}/cancel",
         "GET /v1/permissions",
         "POST /v1/permissions/{id}/decision",
+        "PUT /v1/multiplayer/enrollments",
+        "DELETE /v1/multiplayer/enrollments",
+        "PUT /v1/multiplayer/factory-rules",
+        "DELETE /v1/multiplayer/factory-rules",
+        "DELETE /v1/multiplayer/roster",
+        "POST /v1/multiplayer/rooms/{key}/close",
+        "POST /v1/multiplayer/rooms/{key}/participants/{id}/retire",
         "POST /v1/rooms/{room_id}/livekit-token",
         "GET /v1/me",
         "PUT /v1/me",
@@ -1715,6 +2031,12 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/rooms/persistent/invites/redeem",
         "POST /v1/rooms/persistent/{key}/members/agents",
         "GET /v1/rooms/persistent/{key}/transcript",
+        "GET /v1/rooms/persistent/{key}/replication/transcript",
+        "GET /v1/rooms/persistent/{key}/replication/authority",
+        "POST /v1/rooms/persistent/{key}/replication/submit",
+        "POST /v1/rooms/persistent/{key}/replication/cancel",
+        "GET /v1/rooms/persistent/{key}/replication/receipts/{client_event_id}",
+        "POST /v1/rooms/persistent/{key}/work",
         "GET /v1/rooms/persistent/{key}/board",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "GET /v1/rooms/persistent/{key}/artifacts",
@@ -1935,8 +2257,8 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// once shutdown has begun the stream reports `Poll::Ready(None)` (completed)
 /// and stops yielding, regardless of the inner stream still being live.
 ///
-/// Why this exists: live SSE rails (events, room events, Observatory, and
-/// browser screencast) do not complete on their own, so their HTTP
+/// Why this exists: the two live SSE rails (`/v1/events`, `/v1/agent/events`)
+/// run over a `BroadcastStream` that never completes on its own, so their HTTP
 /// connections stay open forever. While such a connection is open,
 /// `axum::serve(...).with_graceful_shutdown(...)` blocks indefinitely waiting
 /// for it to close, and the in-flight turn drain (`drain_request_tasks`) never
@@ -2175,8 +2497,6 @@ async fn prompt(
         RequestState::Running,
     )
     .await;
-    // Arm before any further await, including advisory preparation.
-    let mut terminal_guard = LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id);
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
@@ -2241,7 +2561,6 @@ async fn prompt(
     };
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result(&state, request_id, &res, None, None).await;
-    terminal_guard.disarm();
     if let Some(session_id) = res.session_id {
         emit_session_changed(&state.agent_events, AgentSessionId(session_id));
     }
@@ -2322,8 +2641,6 @@ async fn create_request(
         RequestState::Running,
     )
     .await;
-    // Arm before any further await, including advisory preparation.
-    let terminal_guard = LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id);
     let session_id = req.session_id;
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
     let permission_mode = resolve_request_permission_mode(req.yolo);
@@ -2347,8 +2664,6 @@ async fn create_request(
         // `permit` is moved in and dropped when this future ends (or is aborted),
         // releasing the turn slot on every exit path (OCEAN-304).
         let _turn_permit = permit;
-        // Capture an already-armed guard so even abort-before-first-poll settles.
-        let mut terminal_guard = terminal_guard;
         // OCEAN-318: Longhouse pre-turn consult inside the spawned task so the
         // async await does not block the `create_request` response path. Same
         // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
@@ -2365,7 +2680,6 @@ async fn create_request(
         };
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result(&task_state, request_id, &res, None, None).await;
-        terminal_guard.disarm();
         if let Some(session_id) = res.session_id {
             emit_session_changed(&task_state.agent_events, AgentSessionId(session_id));
         }
@@ -3090,7 +3404,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent",
-            get(rooms_list_persistent).post(room_create),
+            get(rooms_list_persistent).post(tailnet::create_room),
         )
         .route(
             "/v1/rooms/persistent/{key}",
@@ -3145,7 +3459,10 @@ fn room_routes() -> Router<AppState> {
             "/v1/rooms/maintenance/run",
             post(room_maintenance::room_maintenance_run),
         )
-        .route("/v1/rooms/persistent/{key}/participants", post(room_join))
+        .route(
+            "/v1/rooms/persistent/{key}/participants",
+            post(tailnet::admit_participant),
+        )
         .route(
             "/v1/rooms/persistent/{key}/participants/{participant_id}",
             axum::routing::delete(room_leave),
@@ -3210,7 +3527,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/messages",
-            post(room_post_message),
+            post(tailnet::post_message),
         )
         .route(
             "/v1/rooms/persistent/{key}/invites",
@@ -3231,6 +3548,30 @@ fn room_routes() -> Router<AppState> {
         .route(
             "/v1/rooms/persistent/{key}/transcript",
             get(room_transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/transcript",
+            get(room_replica_conduit::transcript_dispatch),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/authority",
+            get(room_remote_permit::issue),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/submit",
+            post(room_replication::submit_authenticated),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/cancel",
+            post(room_replication::cancel_authenticated),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}",
+            get(room_ordering_receipt::get),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/work",
+            post(factory::submit_authenticated),
         )
         .route(
             "/v1/rooms/persistent/{key}/artifacts",
@@ -3276,7 +3617,10 @@ fn room_routes() -> Router<AppState> {
         )
         // Merged SSE: room_message + room_access frames, with durable replay
         // and access-projection tail (S2-P1).
-        .route("/v1/rooms/persistent/{key}/events", get(room_events))
+        .route(
+            "/v1/rooms/persistent/{key}/events",
+            get(room_replica_conduit::events_dispatch),
+        )
         .route(
             "/v1/rooms/persistent/{key}/read-cursor",
             get(room_get_read_cursor).patch(room_patch_read_cursor),
@@ -4196,8 +4540,6 @@ fn record_persist_drop_exhausted_labeled(
 #[derive(Clone)]
 struct BusSink {
     events: EventBus,
-    /// Live admission already published the start; persistence still needs it.
-    suppress_started: bool,
     /// When set, call events are mirrored into this durable room store under
     /// [`Self::room_key`]. `None` = bus-only (no persistence).
     rooms: Option<RoomStoreHandle>,
@@ -4222,7 +4564,6 @@ impl BusSink {
     fn bus_only(events: EventBus) -> Self {
         Self {
             events,
-            suppress_started: false,
             rooms: None,
             room_key: String::new(),
             persist_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4239,7 +4580,6 @@ impl BusSink {
     fn with_persistence(events: EventBus, rooms: RoomStoreHandle) -> Self {
         Self {
             events,
-            suppress_started: false,
             rooms: Some(rooms),
             room_key: String::new(),
             persist_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4257,7 +4597,6 @@ impl BusSink {
     ) -> Self {
         Self {
             events,
-            suppress_started: false,
             rooms: Some(rooms),
             room_key: String::new(),
             persist_failures,
@@ -4400,9 +4739,6 @@ impl ocean_call::EventSink for BusSink {
         // before emit means a subscriber that immediately reads back the transcript
         // sees the row that triggered its notification.
         self.persist(&event);
-        if self.suppress_started && matches!(event, ocean_core::OceanEvent::CallStarted { .. }) {
-            return;
-        }
         self.events.emit(ocean_core::EventEnvelope::new(event));
     }
 }
@@ -4509,101 +4845,6 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
     }
 }
 
-/// One generation of room ownership, including the no-tap lifecycle fallback.
-struct CallSessionReservation {
-    id: Uuid,
-    awaiting_room_finished: bool,
-    finished: bool,
-}
-
-/// Owns a room from admission (before an outbound dial awaits) through task
-/// teardown. Drop also releases failed dials, panicked, or cancelled tasks.
-struct CallSessionLease {
-    rooms: Arc<Mutex<HashMap<String, CallSessionReservation>>>,
-    room: String,
-    id: Uuid,
-    release_on_drop: bool,
-}
-
-impl Drop for CallSessionLease {
-    fn drop(&mut self) {
-        if self.release_on_drop {
-            let mut rooms = self.rooms.lock().unwrap();
-            if rooms
-                .get(&self.room)
-                .is_some_and(|entry| entry.id == self.id)
-            {
-                rooms.remove(&self.room);
-            }
-        }
-    }
-}
-
-impl CallSessionLease {
-    /// No tap owns teardown (feature/config unavailable). Keep the admission
-    /// fence until LiveKit ends the room rather than reopening it on redelivery.
-    fn await_room_finished(mut self) {
-        let mut rooms = self.rooms.lock().unwrap();
-        if let Some(entry) = rooms
-            .get_mut(&self.room)
-            .filter(|entry| entry.id == self.id)
-        {
-            if entry.finished {
-                // room_finished raced dial/setup; there will be no later signal.
-                rooms.remove(&self.room);
-            } else {
-                entry.awaiting_room_finished = true;
-            }
-        }
-        self.release_on_drop = false;
-    }
-}
-
-fn finish_call_session(state: &AppState, room: &str) {
-    let mut rooms = state.call_sessions.lock().unwrap();
-    // An in-flight dial or live tap still owns its lease. Do not admit a second
-    // tap until that owner actually exits, even if room_finished arrived first.
-    if let Some(entry) = rooms.get_mut(room) {
-        entry.finished = true;
-        if entry.awaiting_room_finished {
-            rooms.remove(room);
-        }
-    }
-}
-
-fn begin_call_session(
-    state: &AppState,
-    room: &str,
-    participants: Vec<String>,
-) -> Option<CallSessionLease> {
-    let mut rooms = state.call_sessions.lock().unwrap();
-    if rooms.contains_key(room) {
-        return None;
-    }
-    let id = Uuid::new_v4();
-    rooms.insert(
-        room.to_string(),
-        CallSessionReservation {
-            id,
-            awaiting_room_finished: false,
-            finished: false,
-        },
-    );
-    state.events.emit(ocean_core::EventEnvelope::new(
-        ocean_core::OceanEvent::CallStarted {
-            call_id: room.to_string(),
-            room_id: room.to_string(),
-            participants,
-        },
-    ));
-    Some(CallSessionLease {
-        rooms: state.call_sessions.clone(),
-        room: room.to_string(),
-        id,
-        release_on_drop: true,
-    })
-}
-
 /// Spawn the long-running per-call session task: audio tap → STT → orchestrator
 /// → (wake) agent turn → TTS, with every event forwarded onto the SSE rail via
 /// [`BusSink`] (so transcripts both stream and, once OCEAN-170 is in, persist).
@@ -4619,18 +4860,11 @@ fn begin_call_session(
 /// (minted via the existing `ocean_call::token`) and `XAI_API_KEY` for STT; when
 /// those aren't set it logs and returns without spawning, exactly like the dial
 /// path returns 503 — the only thing between here and a live call is the creds.
-fn spawn_call_session(
-    state: &AppState,
-    room: &str,
-    participants: Vec<String>,
-    lease: CallSessionLease,
-) {
+fn spawn_call_session(state: &AppState, room: &str, participants: Vec<String>) {
     let _ = participants; // used by the live arm below
     #[cfg(not(feature = "livekit-tap"))]
     {
         let _ = (state, room);
-        // No task will end this lifecycle; room_finished releases it instead.
-        lease.await_room_finished();
         tracing::info!(
             room = %room,
             "call-session task not spawned: live LiveKit tap requires the \
@@ -4656,7 +4890,6 @@ fn spawn_call_session(
                     missing = %missing,
                     "call-session task not spawned: LiveKit not configured"
                 );
-                lease.await_room_finished();
                 return;
             }
         };
@@ -4691,7 +4924,6 @@ fn spawn_call_session(
                 "call-session task not spawned: no STT key (set DEEPGRAM_API_KEY for \
                  streaming STT, or XAI_API_KEY for batch STT)"
             );
-            lease.await_room_finished();
             return;
         }
 
@@ -4717,7 +4949,6 @@ fn spawn_call_session(
             Ok(t) => t.token,
             Err(e) => {
                 tracing::warn!(room = %room, error = %e, "call-session token mint failed");
-                lease.await_room_finished();
                 return;
             }
         };
@@ -4731,14 +4962,11 @@ fn spawn_call_session(
         // this is safe whether or not the room was minted elsewhere first.
         // Counter-shared (OCEAN-255): any dropped transcript write folds into the
         // daemon-wide `persist_failures_total` reported at `GET /health`.
-        let mut sink = BusSink::with_persistence_counter(
+        let sink = BusSink::with_persistence_counter(
             state.events.clone(),
             state.rooms.clone(),
             state.persist_failures.clone(),
         );
-        // The admission path already announced the start. Still let persist()
-        // initialize the transcript from the orchestrator's start event.
-        sink.suppress_started = true;
         let runner = DaemonTurnRunner::new(state.clone(), room.to_string());
         // The active lane speaks via xAI TTS (silence fallback if no key / xai-tts
         // off). Both STT modes share this — TTS is independent of the STT provider.
@@ -4755,7 +4983,6 @@ fn spawn_call_session(
         let _ = &xai_key;
 
         tokio::spawn(async move {
-            let _lease = lease;
             let (source, lk_room) = match LiveKitFrameSource::connect(&url, &token).await {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -5004,15 +5231,20 @@ async fn call_place(
 
     // Mint a call room and emit CallStarted so subscribers see the attempt.
     let room = format!("call:{}", Uuid::new_v4());
-    let lease = begin_call_session(&state, &room, vec![format!("sip:{dialed}")])
-        .expect("new outbound room is unique");
+    state.events.emit(ocean_core::EventEnvelope::new(
+        ocean_core::OceanEvent::CallStarted {
+            call_id: room.clone(),
+            room_id: room.clone(),
+            participants: vec![format!("sip:{dialed}")],
+        },
+    ));
 
     match bridge.place_call(&dialed, &room).await {
         Ok(call) => {
             // Dial accepted — spawn the running call-session task so audio →
             // STT → orchestrator → TTS starts the moment the room has media.
             // (Inert without the `livekit-tap` feature / live creds; logs why.)
-            spawn_call_session(&state, &call.room, vec![format!("sip:{dialed}")], lease);
+            spawn_call_session(&state, &call.room, vec![format!("sip:{dialed}")]);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -5104,10 +5336,14 @@ async fn call_webhook(
                 ocean_call::WebhookAction::JoinCall { room } => room.clone(),
                 _ => unreachable!(),
             };
-            if let Some(lease) = begin_call_session(&state, &room, vec![]) {
-                tracing::info!(%room, "call room started");
-                spawn_call_session(&state, &room, vec![], lease);
+            if let Some(event) = webhook_action_to_event(action) {
+                state.events.emit(ocean_core::EventEnvelope::new(event));
             }
+            tracing::info!(%room, "inbound call room started");
+            // Inbound call: a real caller SIP-routed into this room. Spawn the
+            // running session task so Ocean joins, transcribes, and (on wake)
+            // answers. Inert without the `livekit-tap` feature / live creds.
+            spawn_call_session(&state, &room, vec![]);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "action": "join", "room": room })),
@@ -5121,7 +5357,6 @@ async fn call_webhook(
             if let Some(event) = webhook_action_to_event(action) {
                 state.events.emit(ocean_core::EventEnvelope::new(event));
             }
-            finish_call_session(&state, &room);
             tracing::info!(%room, "call room finished — emitting CallEnded");
             (
                 StatusCode::OK,
@@ -6025,61 +6260,6 @@ async fn terminate_orphaned_turn(
         None,
     )
     .await;
-}
-
-const LEGACY_ORPHANED_PROMPT_ERROR: &str = "legacy prompt dropped or panicked before completing";
-
-/// Registry-only counterpart to `TurnTerminalGuard` for legacy prompt routes.
-/// These routes have no agent turn identity and must not fabricate agent-bus
-/// terminal frames. Arm immediately after registration and move into an async
-/// request's task before its first poll; disarm only after recording the result.
-struct LegacyPromptTerminalGuard {
-    requests: RequestRegistry,
-    request_id: RequestId,
-    armed: bool,
-}
-
-impl LegacyPromptTerminalGuard {
-    fn arm(requests: RequestRegistry, request_id: RequestId) -> Self {
-        Self {
-            requests,
-            request_id,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for LegacyPromptTerminalGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let requests = self.requests.clone();
-        let request_id = self.request_id;
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(async move {
-                    update_request_finished(
-                        &requests,
-                        request_id,
-                        None,
-                        RequestState::Errored,
-                        LEGACY_ORPHANED_PROMPT_ERROR.to_owned(),
-                        |_| {},
-                    )
-                    .await;
-                });
-            }
-            Err(_) => tracing::error!(
-                %request_id,
-                "legacy prompt dropped without a tokio runtime; registry entry lingers until process exit"
-            ),
-        }
-    }
 }
 
 /// RAII guard that orphan-proofs a spawned turn task (TASK-56), mirroring the
@@ -10348,184 +10528,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn call_session_outbound_reservation_deduplicates_concurrent_webhooks() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let mut events = state.events.subscribe();
-        let room = "call:outbound";
-        // Reserve before awaiting the dial: room_started may arrive before the
-        // dial returns, after it returns, or be redelivered concurrently.
-        let lease = begin_call_session(&state, room, vec!["sip:+17035551234".into()])
-            .expect("first admission");
-        std::thread::scope(|scope| {
-            for _ in 0..16 {
-                let state = &state;
-                scope.spawn(move || assert!(begin_call_session(state, room, vec![]).is_none()));
-            }
-        });
-        match events.try_recv().unwrap().event {
-            OceanEvent::CallStarted { participants, .. } => {
-                assert_eq!(participants, vec!["sip:+17035551234"]);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-        assert!(events.try_recv().is_err());
-        // Teardown (including dial/setup failure) permits a fresh session.
-        drop(lease);
-        assert!(begin_call_session(&state, room, vec![]).is_some());
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn call_session_inbound_redelivery_and_independent_rooms() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let first = begin_call_session(&state, "call_inbound", vec![]).unwrap();
-        assert!(begin_call_session(&state, "call_inbound", vec![]).is_none());
-        let second = begin_call_session(&state, "call_other", vec![]).unwrap();
-        drop(first);
-        assert!(begin_call_session(&state, "call_inbound", vec![]).is_some());
-        assert!(begin_call_session(&state, "call_other", vec![]).is_none());
-        drop(second);
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn call_session_cancelled_task_releases_its_room() {
-        let _env = process_env_guard_async().await;
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let lease = begin_call_session(&state, "call:cancelled", vec![]).unwrap();
-        let task = tokio::spawn(async move {
-            let _lease = lease;
-            std::future::pending::<()>().await;
-        });
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-        assert!(begin_call_session(&state, "call:cancelled", vec![]).is_some());
-    }
-
-    #[cfg(not(feature = "livekit-tap"))]
-    #[test]
-    fn call_session_without_tap_keeps_reservation_for_room_lifecycle() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let room = "call:no-tap";
-        let lease = begin_call_session(&state, room, vec![]).unwrap();
-        spawn_call_session(&state, room, vec![], lease);
-        assert!(begin_call_session(&state, room, vec![]).is_none());
-        assert!(begin_call_session(&state.clone(), room, vec![]).is_none());
-    }
-
-    #[cfg(feature = "livekit-tap")]
-    #[test]
-    fn call_session_missing_live_config_deduplicates_redelivery() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL", "LIVEKIT_URL"]);
-        std::env::remove_var("LIVEKIT_URL");
-        let state = permission_test_state();
-        let room = "call:missing-live-config";
-        let lease = begin_call_session(&state, room, vec![]).unwrap();
-        spawn_call_session(&state, room, vec![], lease);
-        assert!(begin_call_session(&state, room, vec![]).is_none());
-        finish_call_session(&state, room);
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn call_session_setup_unavailable_keeps_fence_until_room_finishes() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let room = "call:no-config";
-        let lease = begin_call_session(&state, room, vec![]).unwrap();
-        // Same ownership transfer as every feature/config/token setup refusal.
-        lease.await_room_finished();
-        assert!(begin_call_session(&state, room, vec![]).is_none());
-        finish_call_session(&state, room);
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-        assert!(begin_call_session(&state, room, vec![]).is_some());
-    }
-
-    #[test]
-    fn call_session_end_during_dial_or_tap_cannot_release_owned_room() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let room = "call:ending";
-        let lease = begin_call_session(&state, room, vec![]).unwrap();
-        finish_call_session(&state, room);
-        assert!(begin_call_session(&state, room, vec![]).is_none());
-        drop(lease);
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn call_session_end_before_no_tap_handoff_releases_room() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let room = "call:finished-during-setup";
-        let lease = begin_call_session(&state, room, vec![]).unwrap();
-        finish_call_session(&state, room);
-        assert!(begin_call_session(&state, room, vec![]).is_none());
-        lease.await_room_finished();
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn call_session_old_lease_cannot_remove_new_generation() {
-        let _env = process_env_guard();
-        let _restore = TestEnvRestore::capture(&["OCEAN_MODEL"]);
-        let state = permission_test_state();
-        let room = "call:generation";
-        let old = begin_call_session(&state, room, vec![]).unwrap();
-        state.call_sessions.lock().unwrap().remove(room);
-        let new = begin_call_session(&state, room, vec![]).unwrap();
-        drop(old);
-        assert!(begin_call_session(&state, room, vec![]).is_none());
-        drop(new);
-        assert!(state.call_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn call_session_sink_persists_start_without_republishing_it() {
-        use ocean_call::EventSink;
-        let events = EventBus::new(16);
-        let mut rx = events.subscribe();
-        let rooms = Arc::new(Mutex::new(
-            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
-        ));
-        let mut sink = BusSink::with_persistence(events, rooms.clone());
-        sink.suppress_started = true;
-        sink.emit(OceanEvent::CallStarted {
-            call_id: "call:test".into(),
-            room_id: "call:test".into(),
-            participants: vec![],
-        });
-        assert_eq!(sink.room_key, "call:test");
-        assert!(rooms
-            .lock()
-            .unwrap()
-            .get(&RoomKey::new("call:test"))
-            .unwrap()
-            .is_some());
-        assert!(rx.try_recv().is_err());
-        sink.emit(OceanEvent::CallEnded {
-            call_id: "call:test".into(),
-            duration_ms: 0,
-        });
-        assert!(matches!(
-            rx.try_recv().unwrap().event,
-            OceanEvent::CallEnded { .. }
-        ));
-    }
-
     /// Symmetry guard: a `room_started` on a call room maps to CallStarted, so
     /// the start/end pair stays balanced and correlated by the same `call_id`.
     #[test]
@@ -11628,137 +11630,6 @@ mod tests {
             .expect("dropping an unattached JoinHandle must detach, not abort")
             .expect("detached task must still complete");
         assert!(requests.read().await.is_empty());
-    }
-
-    async fn await_legacy_terminal(requests: &RequestRegistry, request_id: RequestId) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if requests.read().await[&request_id].is_terminal() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("legacy prompt guard must settle the registry");
-    }
-
-    #[tokio::test]
-    async fn legacy_prompt_terminal_guard_settles_panic_and_abort() {
-        // Panic during execution, drop after polling (disconnected inline
-        // handler), and abort before the async request task is ever polled.
-        for exit in 0..3 {
-            let request_id = RequestId::new_v4();
-            let session_id = SessionId::new_v4();
-            let mut entry = status(request_id, RequestState::Running);
-            entry.status.session_id = Some(session_id);
-            let requests = Arc::new(RwLock::new(HashMap::from([(request_id, entry)])));
-            let guard = LegacyPromptTerminalGuard::arm(requests.clone(), request_id);
-            if exit == 1 {
-                let mut handler = Box::pin(async move {
-                    let _guard = guard;
-                    std::future::pending::<()>().await;
-                });
-                assert!(futures::poll!(&mut handler).is_pending());
-                drop(handler);
-            } else {
-                let task = tokio::spawn(async move {
-                    let _guard = guard;
-                    if exit == 0 {
-                        panic!("simulated legacy prompt panic");
-                    }
-                    std::future::pending::<()>().await;
-                });
-                if exit == 2 {
-                    task.abort();
-                }
-                assert!(task.await.is_err());
-            }
-            await_legacy_terminal(&requests, request_id).await;
-            let registry = requests.read().await;
-            let entry = &registry[&request_id];
-            assert_eq!(entry.status.state, RequestState::Errored);
-            assert_eq!(entry.status.session_id, Some(session_id));
-            assert_eq!(entry.status.message.as_deref(), Some(LEGACY_ORPHANED_PROMPT_ERROR));
-            assert!(entry.status.finished_at.is_some());
-            assert!(entry.is_terminal(), "orphan must be GC-eligible");
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_prompt_terminal_guard_preserves_cancellation_and_completion() {
-        for initial in [RequestState::Cancelling, RequestState::Completed] {
-            let request_id = RequestId::new_v4();
-            let requests = Arc::new(RwLock::new(HashMap::from([(
-                request_id,
-                status(request_id, initial),
-            )])));
-            drop(LegacyPromptTerminalGuard::arm(requests.clone(), request_id));
-            // The cleanup owns the only other registry Arc. Await its release
-            // even when the entry was already terminal before the guard dropped.
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while Arc::strong_count(&requests) > 1 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("legacy cleanup task must finish");
-            let registry = requests.read().await;
-            let expected = if initial == RequestState::Cancelling {
-                RequestState::Cancelled
-            } else {
-                RequestState::Completed
-            };
-            assert_eq!(registry[&request_id].status.state, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_prompt_terminal_guard_disarmed_is_inert() {
-        let request_id = RequestId::new_v4();
-        let requests = Arc::new(RwLock::new(HashMap::from([(
-            request_id,
-            status(request_id, RequestState::Running),
-        )])));
-        let mut guard = LegacyPromptTerminalGuard::arm(requests.clone(), request_id);
-        guard.disarm();
-        drop(guard);
-        assert_eq!(
-            Arc::strong_count(&requests),
-            1,
-            "disarmed guard must not spawn cleanup"
-        );
-        assert_eq!(
-            requests.read().await[&request_id].status.state,
-            RequestState::Running
-        );
-    }
-
-    #[test]
-    fn legacy_prompt_terminal_guards_cover_both_handlers() {
-        let source = include_str!("main.rs");
-        for (start, end) in [
-            ("async fn prompt(", "async fn create_request("),
-            ("async fn create_request(", "async fn cancel_request("),
-        ] {
-            let section = source
-                .split_once(start)
-                .unwrap()
-                .1
-                .split_once(end)
-                .unwrap()
-                .0;
-            let register = section.find("register_running_request(").unwrap();
-            let arm = section.find("LegacyPromptTerminalGuard::arm(").unwrap();
-            let prep = section.find("let consult =").unwrap();
-            let record = section.find("record_prompt_result(").unwrap();
-            let disarm = section.find("terminal_guard.disarm()").unwrap();
-            assert!(register < arm && arm < prep && prep < record && record < disarm);
-            if let Some(spawn) = section.find("tokio::spawn(async move") {
-                assert!(arm < spawn);
-                assert!(section.contains("let mut terminal_guard = terminal_guard;"));
-            }
-        }
     }
 
     /// Await the next `TurnFinished` off a live agent-bus receiver, returning its
@@ -13479,8 +13350,8 @@ mod tests {
 
     /// OCEAN-300 end-to-end: prove the LIVE INCIDENT is fixed against real axum.
     /// A real `axum::serve(...).with_graceful_shutdown(...)` over a real socket,
-    /// with real clients holding event, Observatory, and browser SSE connections
-    /// OPEN, must still complete graceful shutdown when the shutdown token fires.
+    /// with a real client holding the `/v1/agent/events` SSE connection OPEN,
+    /// must still complete graceful shutdown the moment the shutdown token fires.
     /// Before the fix, the never-ending broadcast stream kept the connection (and
     /// thus `serve`) alive forever; `serve().await` would never return. We assert
     /// it returns within a tight bound after cancelling the token.
@@ -13495,33 +13366,11 @@ mod tests {
         };
         let shutdown = state.shutdown.clone();
 
-        // Mount all affected real handlers, including an authenticated Observatory
-        // tail backed by a disposable durable store. The browser route resolves
-        // to the stub or legacy implementation according to the build feature.
-        let observatory_dir = tempfile::tempdir().expect("observatory tempdir");
-        let observatory_auth = observatory_auth::ObservatoryAuthState::load(
-            observatory_dir.path(),
-            "shutdown-test".to_owned(),
-        )
-        .expect("observatory auth");
-        let observer_token =
-            std::fs::read_to_string(observatory_dir.path().join("observatory-token"))
-                .expect("observer token");
-        let observatory_services = observatory::ObservatoryServices::load(
-            observatory_dir.path(),
-            "shutdown-test".to_owned(),
-            shutdown.clone(),
-        );
+        // A minimal router carrying the two REAL infinite SSE handlers, wired to
+        // a real AppState — the same handlers `main` mounts at these paths.
         let app = Router::new()
             .route("/v1/agent/events", get(agent_events))
             .route("/v1/events", get(events))
-            .route("/v1/observatory/events", get(observatory::events))
-            .route(
-                "/v1/browser/screencast",
-                get(browser_stream::screencast_stream),
-            )
-            .layer(axum::Extension(observatory_auth))
-            .layer(axum::Extension(observatory_services))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -13542,56 +13391,42 @@ mod tests {
                 .await
         });
 
-        // Keep every connection alive across shutdown, not just the last one.
-        let mut sockets = Vec::new();
-        for path in [
-            "/v1/agent/events?all=1",
-            "/v1/events",
-            "/v1/observatory/events",
-            "/v1/browser/screencast",
-        ] {
-            let mut sock = tokio::net::TcpStream::connect(addr)
-                .await
-                .expect("client connect");
-            let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\
-                 Accept: text/event-stream\r\nAuthorization: Bearer {}\r\n\r\n",
-                observer_token.trim()
-            );
-            {
-                use tokio::io::AsyncWriteExt;
-                sock.write_all(req.as_bytes()).await.expect("write request");
-                sock.flush().await.expect("flush");
-            }
+        // Open a real client connection and start the never-ending SSE stream.
+        let mut sock = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("client connect");
+        let req = format!(
+            "GET /v1/agent/events?all=1 HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        {
+            use tokio::io::AsyncWriteExt;
+            sock.write_all(req.as_bytes()).await.expect("write request");
+            sock.flush().await.expect("flush");
+        }
 
-            // Read until we have the response head — proves the SSE connection is
-            // open and the handler is streaming (the connection axum must now drain).
-            {
-                use tokio::io::AsyncReadExt;
-                let mut buf = [0u8; 1024];
-                let mut seen = Vec::new();
-                loop {
-                    let read = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        sock.read(&mut buf),
-                    )
-                    .await
-                    .expect("timed out reading SSE response head")
-                    .expect("read SSE response");
-                    assert!(read > 0, "server closed before sending response head");
-                    seen.extend_from_slice(&buf[..read]);
-                    if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break; // got status line + headers
-                    }
+        // Read until we have the response head — proves the SSE connection is
+        // open and the handler is streaming (the connection axum must now drain).
+        {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 1024];
+            let mut seen = Vec::new();
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
+                        .await
+                        .expect("timed out reading SSE response head")
+                        .expect("read SSE response");
+                assert!(read > 0, "server closed before sending response head");
+                seen.extend_from_slice(&buf[..read]);
+                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break; // got status line + headers
                 }
-                let head = String::from_utf8_lossy(&seen);
-                assert!(
-                    head.starts_with("HTTP/1.1 200"),
-                    "expected 200 SSE response for {path}, got: {head:?}"
-                );
             }
-
-            sockets.push(sock);
+            let head = String::from_utf8_lossy(&seen);
+            assert!(
+                head.starts_with("HTTP/1.1 200"),
+                "expected 200 SSE response, got: {head:?}"
+            );
         }
 
         // The connection is open and held by our client. Fire shutdown. With the
@@ -13610,7 +13445,7 @@ mod tests {
 
         // Keep the client socket alive until after shutdown so the connection was
         // genuinely open across the drain (not closed early by a dropped client).
-        drop(sockets);
+        drop(sock);
     }
 
     // ---- OCEAN-301: shutdown watchdog + second-signal force-exit -------------
@@ -14095,7 +13930,7 @@ mod tests {
             })
         })
         .unwrap();
-        let app = room_routes().with_state(state);
+        let app = legacy_room_routes().with_state(state);
 
         let (status, content_type, raw) = persistent_room_http_request(
             app.clone(),
@@ -14319,7 +14154,7 @@ mod tests {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
         let tmp = tempfile::tempdir().unwrap();
-        let app = room_routes().with_state(fake_convene_state(&tmp));
+        let app = legacy_room_routes().with_state(fake_convene_state(&tmp));
 
         let create = |key: &str| json!({ "key": key, "name": "Error Room" }).to_string();
         let (status, content_type, raw) = persistent_room_http_request(
@@ -15326,7 +15161,6 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(64),
-            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(64),
@@ -15347,6 +15181,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -15402,9 +15237,7 @@ mod tests {
         let top = body
             .as_object()
             .expect("model list response must be an object");
-        assert_eq!(top.len(), 5, "legacy keys plus auth routes and native status");
-        let native = top["native_cli_status"].as_object().expect("native status metadata");
-        assert!(native.contains_key("grok") && native.contains_key("cursor"));
+        assert_eq!(top.len(), 4, "legacy keys plus additive auth routes");
         assert_eq!(top.get("ok"), Some(&json!(true)));
         assert_eq!(
             top.get("current"),
@@ -17551,7 +17384,6 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(1024),
-            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(1024),
@@ -17572,6 +17404,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -17639,8 +17472,8 @@ mod tests {
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let state = isolated_room_fixture_state(&tmp);
-        let app =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state.clone());
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
         let bucket = tmp.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&bucket).unwrap();
 
@@ -17728,8 +17561,8 @@ mod tests {
         let mut control = status(request_id, RequestState::Running);
         control.status.session_id = Some(core_sid(id));
         state.requests.write().await.insert(request_id, control);
-        let app =
-            app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state.clone());
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone());
 
         for suffix in ["", "?workspace=/fixture/project"] {
             let (status, raw) = session_config_http_request(
@@ -18229,7 +18062,6 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(1024),
-            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(1024),
@@ -18250,6 +18082,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(
@@ -20497,7 +20330,6 @@ mod tests {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             events: EventBus::new(64),
-            call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
             agent_events: AgentEventBus::new(64),
@@ -20518,6 +20350,7 @@ mod tests {
             ),
             room_wakes,
             room_access_wakes,
+            room_authority_fence: Arc::new(room_permit::AuthorityFence::for_test()),
             room_read_cursor_wakes: RoomReadCursorWakeBus::default(),
             room_federation,
             titles: Arc::new(Mutex::new(titles)),
@@ -26402,10 +26235,12 @@ mod tests {
 
         let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
         assert_eq!(agent.matches(&apply_call).count(), 1);
-        let agent_cwd = agent.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        let agent_cwd = agent
+            .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
+            .unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
-            .find("            (guided_prompt, None, None, None)\n        }\n    };")
+            .find("None => (guided_prompt, None, None, None),")
             .unwrap();
         let agent_prep = agent.find(&prep_call).unwrap();
         let agent_apply = agent.find(&apply_call).unwrap();
@@ -27394,7 +27229,7 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = room_routes().with_state(fake_convene_state(&tmp));
+        let app = legacy_room_routes().with_state(fake_convene_state(&tmp));
 
         for path in [
             "/v1/rooms",
@@ -27662,9 +27497,12 @@ mod tests {
         );
         assert_eq!(
             merge_targets,
-            ["longhouse_routes()", "room_routes()"]
-                .into_iter()
-                .collect(),
+            [
+                "longhouse_routes()",
+                "room_routes().route_layer(axum::middleware::from_fn(tailnet::authorize))"
+            ]
+            .into_iter()
+            .collect(),
             "new route groups must be added to the parity parser"
         );
         let sections = [
@@ -27737,7 +27575,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            151,
+            164,
             "route baseline changed; review the manifest"
         );
 
@@ -27880,7 +27718,7 @@ mod tests {
     /// with the operator too but only "when the header is present" (an absent
     /// header selects its roster-asserted member lane), so it does not count.
     fn table_row_claims_operator_only(auth: &str) -> bool {
-        auth.starts_with("`X-Ocean-Operator`") && !auth.contains("when the header is present")
+        auth.contains("legacy-operator-only")
     }
 
     /// Marker the contract puts in the Auth cell of the per-reader room-state
@@ -27910,6 +27748,9 @@ mod tests {
         "POST /v1/rooms/persistent/{key}/invites",
         "POST /v1/rooms/persistent/invites/redeem",
         "POST /v1/rooms/persistent/{key}/members/agents",
+        "POST /v1/rooms/persistent/{key}/replication/submit",
+        "POST /v1/rooms/persistent/{key}/replication/cancel",
+        "POST /v1/rooms/persistent/{key}/work",
         "POST /v1/rooms/persistent/{key}/artifacts",
         "POST /v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",
         "PUT /v1/rooms/persistent/{key}/prefs",
@@ -28005,6 +27846,153 @@ mod tests {
             registered.len(),
             "ARCHITECTURE.md's room-route count must equal the router's own /v1/rooms registrations"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multiplayer_startup_requires_exclusive_supported_store_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let existing = ocean_store::SqliteRoomStore::open(&path).unwrap();
+        assert!(open_room_store_for_startup(&path, true).is_err());
+        drop(existing);
+        let owner = open_room_store_for_startup(&path, true).unwrap();
+        assert!(open_room_store_for_startup(&path, true).is_err());
+        assert!(open_room_store_for_startup(&path, false).is_err());
+        drop(owner);
+        assert!(open_room_store_for_startup(&path, true).is_ok());
+    }
+
+    #[test]
+    fn room_listener_requires_running_assigned_tailnet_address() {
+        let running = json!({"BackendState":"Running", "Self":{"TailscaleIPs":["100.64.1.2", "fd7a:115c:a1e0::1"]}});
+        assert!(validate_room_bind_status("100.64.1.2:4781".parse().unwrap(), &running).is_ok());
+        assert!(
+            validate_room_bind_status("[fd7a:115c:a1e0::1]:4781".parse().unwrap(), &running)
+                .is_ok()
+        );
+        assert!(validate_room_bind_status("100.64.1.3:4781".parse().unwrap(), &running).is_err());
+        assert!(validate_room_bind_status("0.0.0.0:4781".parse().unwrap(), &running).is_err());
+        assert!(validate_room_bind_status("127.0.0.1:4781".parse().unwrap(), &running).is_err());
+        assert!(validate_room_bind_status(
+            "100.64.1.2:4781".parse().unwrap(),
+            &json!({"BackendState":"Stopped"})
+        )
+        .is_err());
+        assert!(!remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent/{key}/transcript"
+        ));
+        assert!(remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent/{key}/replication/transcript"
+        ));
+        assert!(!remote_room_route_allowed(&Method::GET, "/v1/me"));
+        assert!(remote_room_route_allowed(
+            &Method::POST,
+            "/v1/rooms/persistent/{key}/replication/submit"
+        ));
+        assert!(!remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent/{key}"
+        ));
+        assert!(!remote_room_route_allowed(
+            &Method::GET,
+            "/v1/rooms/persistent"
+        ));
+        assert!(!remote_room_route_allowed(
+            &Method::POST,
+            "/v1/rooms/persistent"
+        ));
+    }
+
+    #[tokio::test]
+    async fn room_only_listener_isolated_over_real_socket_and_drains() {
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        let auth = tailnet::RoomAuth::from_config(state.runtime.config_dir(), state.rooms.clone());
+        let remote_probe = room_only_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state.clone())
+            .layer(axum::Extension(auth.clone()))
+            .layer(axum::Extension(RoomListenerSources(vec![])));
+        let mut remote_request = axum::http::Request::builder()
+            .uri("/v1/me")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        remote_request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(
+                "100.64.1.4:1234".parse::<SocketAddr>().unwrap(),
+            ));
+        assert_eq!(
+            remote_probe.oneshot(remote_request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let app = room_only_router(BrowserOrigins::default(), AllowedHosts::default())
+            .with_state(state)
+            .layer(axum::Extension(auth))
+            .layer(axum::Extension(RoomListenerSources(vec!["127.0.0.1"
+                .parse()
+                .unwrap()])));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/health", "/v1/fs/file", "/v1/agent/turns"] {
+            assert_eq!(
+                client
+                    .get(format!("http://{addr}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/v1/me"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/v1/me"))
+                .header("host", "foreign.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn room_auth_rejects_public_and_tailnet_binds() {
+        assert!(validate_daemon_bind("127.0.0.1:4780".parse().unwrap()).is_ok());
+        assert!(validate_daemon_bind("[::1]:4780".parse().unwrap()).is_ok());
+        assert!(validate_daemon_bind("0.0.0.0:4780".parse().unwrap()).is_err());
+        assert!(validate_daemon_bind("100.64.0.1:4780".parse().unwrap()).is_err());
     }
 
     #[test]
@@ -28328,7 +28316,7 @@ mod tests {
             "the probe must run against a configured operator key so a missing header \
              is the 503 refusal rather than operator_identity_unavailable"
         );
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default()).with_state(state);
+        let app = room_routes().with_state(state);
 
         let table = contract_room_route_table_with_auth();
         assert_eq!(
@@ -28538,8 +28526,13 @@ mod tests {
         use tower::ServiceExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
-            .with_state(route_contract_state(&tmp).await);
+        let app = legacy_room_routes()
+            .with_state(route_contract_state(&tmp).await)
+            .layer(axum::Extension(tailnet::PeerIdentity {
+                node_key: "nodekey:test".into(),
+                user_id: 1,
+                member_id: "test".into(),
+            }));
 
         let detail = app
             .clone()
@@ -29956,8 +29949,9 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = app_router(BrowserOrigins::default(), AllowedHosts::default())
-            .with_state(state.clone());
+        // Exercise the legacy handler authority directly; production adds the
+        // tailnet gate before these handlers and refuses legacy mutations.
+        let app = legacy_room_routes().with_state(state.clone());
         (state, app, key)
     }
 
@@ -31178,7 +31172,7 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = room_routes().with_state(state.clone());
+        let app = legacy_room_routes().with_state(state.clone());
         let (status, _) = operator_room_http_request(
             app.clone(),
             axum::http::Method::POST,
@@ -31853,7 +31847,7 @@ prunable gitdir file points to non-existent location
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
-        let app = room_routes().with_state(state.clone());
+        let app = legacy_room_routes().with_state(state.clone());
         let path = "/v1/rooms/persistent/bootstrap-route/agents/bootstrap";
         let bootstrap_body = json!({
             "owner_member_id": "human-1",
@@ -32232,4 +32226,227 @@ prunable gitdir file points to non-existent location
                 .is_none()
         );
     }
+}
+
+/// Test-only composition for frozen legacy handler and federation contract fixtures.
+#[cfg(test)]
+fn legacy_room_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/permissions/{id}/decision", post(permission_decision))
+        // Team-platform P2: the daemon owner identity every room author derives from.
+        .route("/v1/me", get(me_get).put(me_put))
+        .route(
+            "/v1/rooms/connection",
+            get(room_connection::get).put(room_connection::put),
+        )
+        .route(
+            "/v1/rooms/persistent",
+            get(rooms_list_persistent).post(room_create),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}",
+            get(room_get).patch(room_update),
+        )
+        .route("/v1/rooms/persistent/{key}/inspect", get(room_inspect))
+        .route(
+            "/v1/rooms/persistent/{key}/close",
+            post(persistent_rooms::room_close),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents",
+            get(room_agent_authority::room_agent_bindings)
+                .post(room_agent_authority::room_agent_authorize),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/bootstrap",
+            post(room_agent_authority::room_agent_bootstrap),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/preview/{package_id}",
+            get(room_agent_authority::room_agent_preview),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}",
+            get(room_agent_authority::room_agent_binding),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/reauthorize",
+            post(room_agent_authority::room_agent_reauthorize),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/suspend",
+            post(room_agent_authority::room_agent_suspend),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/resume",
+            post(room_agent_authority::room_agent_resume),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/revoke",
+            post(room_agent_authority::room_agent_revoke),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_member_id}/invoke",
+            post(persistent_rooms::room_agent_invoke),
+        )
+        // Store-wide, so it hangs off `/v1/rooms/` rather than under a `{key}`
+        // that would have to be invented for it. Static second segment, so it
+        // cannot be shadowed by `/v1/rooms/{room_id}/livekit-token`.
+        .route(
+            "/v1/rooms/maintenance/run",
+            post(room_maintenance::room_maintenance_run),
+        )
+        .route("/v1/rooms/persistent/{key}/participants", post(room_join))
+        .route(
+            "/v1/rooms/persistent/{key}/participants/{participant_id}",
+            axum::routing::delete(room_leave),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/participants/{participant_id}/retire",
+            post(room_retirement::room_participant_retire),
+        )
+        // Room attachments: durable file bytes beside the DB. The sized cap
+        // plus slack lets a just-over-cap body reach the handler for the typed
+        // attachment_too_large JSON while huge bodies are refused by the layer.
+        .route(
+            "/v1/rooms/persistent/{key}/attachments",
+            post(room_attachments::room_upload_attachment)
+                .get(room_attachments::room_list_attachments)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    room_attachments::MAX_ATTACHMENT_BYTES + room_attachments::BODY_LIMIT_SLACK,
+                )),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/attachments/{attachment_id}",
+            get(room_attachments::room_download_attachment)
+                .delete(room_attachments::room_delete_attachment),
+        )
+        // Rooms Phase 2 Stage 2c: contributed-folder grants and confined
+        // operator previews. Enforcement (§5 cwd rule, per-call authority)
+        // already lives in resolve_turn_cwd and DurableRoomResourceAuthority.
+        .route(
+            "/v1/rooms/persistent/{key}/resources",
+            get(room_resources::room_resources_list).post(room_resources::room_resource_grant),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}",
+            get(room_resources::room_resource_get).delete(room_resources::room_resource_revoke),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/suspend",
+            post(room_resources::room_resource_suspend),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/resume",
+            post(room_resources::room_resource_resume),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/list",
+            post(room_resources::room_resource_preview_list),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/resources/{resource_id}/read",
+            post(room_resources::room_resource_preview_read),
+        )
+        // Room summarize: one bounded model turn folded into the room's
+        // single well-known summary artifact.
+        .route(
+            "/v1/rooms/persistent/{key}/summarize",
+            post(persistent_rooms::room_summarize),
+        )
+        // Rooms Phase 2 Stage 2b: the room profile and credential-slot status.
+        .route(
+            "/v1/rooms/persistent/{key}/profile",
+            get(room_profile::room_profile_get).put(room_profile::room_profile_put),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/messages",
+            post(room_post_message),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/invites",
+            post(room_create_invite),
+        )
+        .route(
+            "/v1/rooms/persistent/invites/redeem",
+            post(room_redeem_invite),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/members/agents",
+            post(room_register_agents),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/board",
+            get(persistent_rooms::room_board),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/transcript",
+            get(room_transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/transcript",
+            get(room_replication::transcript),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/replication/submit",
+            post(room_replication::submit),
+        )
+        .route("/v1/rooms/persistent/{key}/work", post(factory::submit))
+        .route(
+            "/v1/rooms/persistent/{key}/artifacts",
+            post(persistent_rooms::room_create_artifact).get(persistent_rooms::room_list_artifacts),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/artifacts/{artifact_id}",
+            get(persistent_rooms::room_get_artifact),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/artifacts/{artifact_id}/amend",
+            post(persistent_rooms::room_amend_artifact),
+        )
+        .route("/v1/rooms/persistent/{key}/snapshot", get(room_snapshot))
+        // Team-platform P3: the room's agent work cards.
+        .route(
+            "/v1/rooms/persistent/{key}/runs",
+            get(persistent_rooms::room_agent_runs_list),
+        )
+        // Team-platform P4: owner approve/deny from the room card, and
+        // per-room agent overrides (local only).
+        .route(
+            "/v1/rooms/persistent/{key}/runs/{run_id}/permission",
+            post(persistent_rooms::room_agent_run_permission),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/agents/{agent_id}/settings",
+            get(persistent_rooms::room_agent_settings_get)
+                .put(persistent_rooms::room_agent_settings_put),
+        )
+        // Team-platform P6 (owner-local): message search, the cross-room
+        // mentions/replies inbox, and per-room mute prefs. The inbox lives
+        // outside `/v1/rooms/persistent/{key}` so it never shadows a room
+        // keyed `inbox`.
+        .route(
+            "/v1/rooms/persistent/{key}/search",
+            get(persistent_rooms::room_search),
+        )
+        .route("/v1/rooms/inbox", get(persistent_rooms::room_inbox))
+        .route(
+            "/v1/rooms/persistent/{key}/prefs",
+            get(persistent_rooms::room_prefs_get).put(persistent_rooms::room_prefs_put),
+        )
+        // Merged SSE: room_message + room_access frames, with durable replay
+        // and access-projection tail (S2-P1).
+        .route("/v1/rooms/persistent/{key}/events", get(room_events))
+        .route(
+            "/v1/rooms/persistent/{key}/read-cursor",
+            get(room_get_read_cursor).patch(room_patch_read_cursor),
+        )
+        .route(
+            "/v1/rooms/persistent/{key}/outbox/retry",
+            post(room_retry_outbox),
+        )
+        .route(
+            "/v1/rooms/{room_id}/livekit-token",
+            post(room_livekit_token),
+        )
 }

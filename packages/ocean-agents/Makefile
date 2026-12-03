@@ -3,7 +3,7 @@
 # The assistants/<SURFACE>/system.md profiles the Ocean daemon loads are COMPOSED
 # artifacts (assistants/tools/compose_profile.py). Do not hand-edit them — edit the
 # _shared/ + _base/<SURFACE>/ sources and re-compose. These targets make that flow
-# one manual command. Routine monorepo CI does not run this drift check.
+# one command and give CI / pre-commit a single drift gate.
 
 PY ?= python3
 COMPOSER := assistants/tools/compose_profile.py

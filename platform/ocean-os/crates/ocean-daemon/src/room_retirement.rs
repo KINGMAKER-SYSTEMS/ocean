@@ -13,8 +13,8 @@
 //! only ids it can fold into someone are ids nobody was.
 
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Request, State},
+    http::StatusCode,
     Json,
 };
 use chrono::Utc;
@@ -82,12 +82,26 @@ pub(super) fn aliases_projection(
 pub(super) async fn room_participant_retire(
     State(state): State<AppState>,
     Path((key, participant_id)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: Result<Json<RetireBody>, JsonRejection>,
+    request: Request,
 ) -> (StatusCode, Json<Value>) {
-    let result = (|| -> Result<(StatusCode, Value), ApiError> {
-        let principal = operator(&state, &headers)?;
-        let Json(body) = body.map_err(|_| ApiError::bad_request("invalid_request"))?;
+    let principal = match operator(&state, request.headers()) {
+        Ok(value) => value,
+        Err(error) => return error.response(),
+    };
+    let Some(body) = crate::room_enrollment::read_body::<RetireBody>(request).await else {
+        return ApiError::bad_request("invalid_request").response();
+    };
+    retire_checked(state, key, participant_id, principal, body).await
+}
+
+async fn retire_checked(
+    state: AppState,
+    key: String,
+    participant_id: String,
+    principal: crate::room_operator::OperatorPrincipal,
+    body: RetireBody,
+) -> (StatusCode, Json<Value>) {
+    let prepare = (|| -> Result<(RoomKey, RetireParticipantInput), ApiError> {
         let room = RoomKey::new(key.trim());
         if room.as_str().is_empty() {
             return Err(ApiError::bad_request("invalid_room_key"));
@@ -109,39 +123,43 @@ pub(super) async fn room_participant_retire(
             from_id: &from_id,
             successor_id: &successor_id,
         })?;
-        let outcome = with_rooms(&state, |store| {
-            store.retire_participant(
-                &room,
-                RetireParticipantInput {
-                    from_id: from_id.clone(),
-                    successor_id: successor_id.clone(),
-                    actor: principal.id().to_string(),
-                    decision_id,
-                    request_digest: digest,
-                },
-                Utc::now(),
-            )
-        });
-        let (retired, changed, audit) = match outcome {
-            Ok(value) => value,
-            Err(RoomStoreError::UnknownParticipant { participant, .. })
-                if participant == from_id =>
-            {
-                return Err(ApiError::not_found("participant_not_found"))
-            }
-            Err(RoomStoreError::UnknownParticipant { .. }) => {
-                return Err(ApiError::conflict("successor_not_human"))
-            }
-            Err(RoomStoreError::ParticipantKindConflict { participant, .. })
-                if participant == from_id =>
-            {
-                return Err(ApiError::bad_request("participant_not_retirable"))
-            }
-            Err(RoomStoreError::ParticipantKindConflict { .. }) => {
-                return Err(ApiError::conflict("successor_not_human"))
-            }
-            Err(error) => return Err(ApiError::from(error)),
-        };
+        Ok((
+            room,
+            RetireParticipantInput {
+                from_id,
+                successor_id,
+                actor: principal.id().to_string(),
+                decision_id,
+                request_digest: digest,
+            },
+        ))
+    })();
+    let (room, input) = match prepare {
+        Ok(value) => value,
+        Err(error) => return error.response(),
+    };
+    if let Err(error) = with_rooms(&state, |store| {
+        store.begin_participant_retirement(&room, &input)
+    }) {
+        return retirement_error(error, &input.from_id).response();
+    }
+    let outcome = state
+        .room_authority_fence
+        .revoke_all(|| {
+            Ok(with_rooms(&state, |store| {
+                store.retire_participant(&room, input.clone(), Utc::now())
+            }))
+        })
+        .await;
+    let outcome = match outcome {
+        Ok(value) => value,
+        Err(_) => return ApiError::service_unavailable("room_authority_unavailable").response(),
+    };
+    let (retired, changed, audit) = match outcome {
+        Ok(value) => value,
+        Err(error) => return retirement_error(error, &input.from_id).response(),
+    };
+    let result = (|| -> Result<(StatusCode, Value), ApiError> {
         if let Some(audit) = audit.as_ref() {
             publish_room_wake(&state, &room, audit);
         }
@@ -171,9 +189,182 @@ pub(super) async fn room_participant_retire(
     }
 }
 
+fn retirement_error(error: RoomStoreError, from_id: &str) -> ApiError {
+    match error {
+        RoomStoreError::UnknownParticipant { participant, .. } if participant == from_id => {
+            ApiError::not_found("participant_not_found")
+        }
+        RoomStoreError::UnknownParticipant { .. } => ApiError::conflict("successor_not_human"),
+        RoomStoreError::ParticipantKindConflict { participant, .. } if participant == from_id => {
+            ApiError::bad_request("participant_not_retirable")
+        }
+        RoomStoreError::ParticipantKindConflict { .. } => ApiError::conflict("successor_not_human"),
+        error => ApiError::from(error),
+    }
+}
+
+/// Local operator recovery may finish only the exact already-reserved or
+/// completed retirement; this route cannot initiate an unrelated retirement.
+pub(super) async fn recover_pending_retirement(
+    State(state): State<AppState>,
+    Path((key, participant_id)): Path<(String, String)>,
+    request: Request,
+) -> (StatusCode, Json<Value>) {
+    let principal = match operator(&state, request.headers()) {
+        Ok(value) => value,
+        Err(error) => return error.response(),
+    };
+    let Some(body) = crate::room_enrollment::read_body::<RetireBody>(request).await else {
+        return ApiError::bad_request("invalid_request").response();
+    };
+    let room = RoomKey::new(key.trim());
+    let from_id = participant_id.trim().to_owned();
+    if room.as_str().is_empty() || !is_retirable_placeholder(&from_id) {
+        return ApiError::bad_request("participant_not_retirable").response();
+    }
+    let successor_id = match validate_member_id(&body.successor_id, "invalid_successor_id") {
+        Ok(value) => value,
+        Err(error) => return error.response(),
+    };
+    let decision_id = match validate_decision_id(&body.decision_id) {
+        Ok(value) => value,
+        Err(error) => return error.response(),
+    };
+    let digest = match decision_digest(&RetireDigestInput {
+        room_id: room.as_str(),
+        from_id: &from_id,
+        successor_id: &successor_id,
+    }) {
+        Ok(value) => value,
+        Err(error) => return error.response(),
+    };
+    let input = RetireParticipantInput {
+        from_id,
+        successor_id,
+        actor: principal.id().to_owned(),
+        decision_id,
+        request_digest: digest,
+    };
+    match with_rooms(&state, |store| {
+        store.retirement_recovery_matches(&room, &input)
+    }) {
+        Ok(true) => retire_checked(state, key, participant_id, principal, body).await,
+        Ok(false) => ApiError::conflict("retirement_not_pending").response(),
+        Err(error) => ApiError::from(error).response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_requires_exact_receipt_and_drains_permits() {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use ocean_core::{RoomParticipant, RoomParticipantKind};
+        use ocean_store::RoomStore;
+        use tower::ServiceExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&tmp);
+        let room = RoomKey::new("shared");
+        {
+            let mut store = state.rooms.lock().unwrap();
+            store
+                .create(room.clone(), "Shared", None, Utc::now())
+                .unwrap();
+            for id in ["surface-operator", "alice"] {
+                store
+                    .add_participant(
+                        &room,
+                        RoomParticipant {
+                            id: id.into(),
+                            display_name: id.into(),
+                            kind: RoomParticipantKind::Human,
+                        },
+                        Utc::now(),
+                    )
+                    .unwrap();
+            }
+        }
+        let app = Router::new()
+            .route(
+                "/v1/multiplayer/rooms/{key}/participants/{id}/retire",
+                post(recover_pending_retirement),
+            )
+            .with_state(state.clone());
+        let request = |operator: bool| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/v1/multiplayer/rooms/shared/participants/surface-operator/retire")
+                .header("content-type", "application/json");
+            if operator {
+                builder = builder.header("x-ocean-operator", "test-room-operator");
+            }
+            builder
+                .body(Body::from(
+                    r#"{"decision_id":"11111111-1111-4111-8111-111111111111","successor_id":"alice"}"#,
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request(false)).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            app.clone().oneshot(request(true)).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let mut permit = state
+            .room_authority_fence
+            .acquire([1; 32], || true)
+            .await
+            .unwrap()
+            .unwrap();
+        let digest = decision_digest(&RetireDigestInput {
+            room_id: "shared",
+            from_id: "surface-operator",
+            successor_id: "alice",
+        })
+        .unwrap();
+        let input = RetireParticipantInput {
+            from_id: "surface-operator".into(),
+            successor_id: "alice".into(),
+            actor: "operator:test".into(),
+            decision_id: "11111111-1111-4111-8111-111111111111".into(),
+            request_digest: digest,
+        };
+        state
+            .rooms
+            .lock()
+            .unwrap()
+            .begin_participant_retirement(&room, &input)
+            .unwrap();
+        let mut pending =
+            tokio::spawn(async move { app.clone().oneshot(request(true)).await.unwrap() });
+        tokio::time::timeout(std::time::Duration::from_secs(1), permit.cancelled())
+            .await
+            .unwrap();
+        assert!(!state
+            .rooms
+            .lock()
+            .unwrap()
+            .authority_room_member(&room, "surface-operator")
+            .unwrap());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut pending)
+                .await
+                .is_err()
+        );
+        drop(permit);
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
 
     #[test]
     fn only_the_two_placeholder_shapes_are_retirable() {

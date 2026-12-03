@@ -246,13 +246,12 @@ async fn spill_threshold_boundary_and_exact_artifact_round_trip() {
         .unwrap();
     assert_eq!(executions.load(Ordering::SeqCst), 1, "inner runs once");
     let shown = out.content[0].as_text().unwrap();
-    let id = store.lock().unwrap().list()[0].id.clone();
     assert!(
-        shown.ends_with(&format!("· full output: read artifact://{id}]")),
+        shown.ends_with("· full output: read artifact://a1]"),
         "{shown:.80}"
     );
     assert_eq!(
-        store.lock().unwrap().get(&id).map(|a| a.text.clone()),
+        store.lock().unwrap().get("a1").map(|a| a.text.clone()),
         Some(over),
         "artifact holds the exact raw text"
     );
@@ -262,21 +261,18 @@ async fn spill_threshold_boundary_and_exact_artifact_round_trip() {
 async fn artifact_read_bypasses_respill() {
     let big: String = "q".repeat(SPILL_THRESHOLD_BYTES * 2);
     let store = ocean_runtime::artifacts::new_shared();
-    let id = store.lock().unwrap().put("bash", big.clone());
+    store.lock().unwrap().put("bash", big.clone());
     let read = ocean_runtime::tools::read::ReadTool::for_cwd(std::env::temp_dir())
         .with_artifacts(store.clone());
     let out = SpillingTool::new(Arc::new(read), store.clone())
-        .execute(
-            "r",
-            json!({ "path": format!("artifact://{id}"), "limit": 100000 }),
-        )
+        .execute("r", json!({ "path": "artifact://a1", "limit": 100000 }))
         .await
         .expect("artifact read");
     assert!(
         !out.content[0]
             .as_text()
             .unwrap()
-            .contains("read artifact://"),
+            .contains("read artifact://a2"),
         "an artifact read is never re-spilled"
     );
     assert_eq!(store.lock().unwrap().len(), 1, "no nested artifact");

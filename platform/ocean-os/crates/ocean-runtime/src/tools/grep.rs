@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 
-use super::walk_control::{WalkControl, WALK_BUDGET};
 use crate::tools::path::resolve_against_cwd;
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -91,16 +90,52 @@ impl AgentTool for GrepTool {
         let compiled = regex::Regex::new(&pattern).ok();
         let literal_fallback = compiled.is_none();
 
-        let (_guard, control) = WalkControl::new(WALK_BUDGET);
         let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            search(
-                &path,
-                &pattern,
-                compiled.as_ref(),
-                literal_fallback,
-                max,
-                &control,
-            )
+            let matches_line = |line: &str| -> bool {
+                match &compiled {
+                    Some(re) => re.is_match(line),
+                    None => line.contains(&pattern),
+                }
+            };
+            let mut buf = String::new();
+            if literal_fallback {
+                buf.push_str("(pattern is not valid regex; searched as a literal substring)\n");
+            }
+            let mut hits = 0usize;
+            let walker = WalkBuilder::new(&path).follow_links(false).build();
+            for entry in walker.flatten() {
+                if hits >= max {
+                    buf.push_str(&format!("... (truncated at {max} matches)\n"));
+                    break;
+                }
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                // Size guard: skip anything over the cap rather than pulling a
+                // multi-hundred-MB artifact into memory per file.
+                if entry
+                    .metadata()
+                    .map(|m| m.len() > MAX_FILE_BYTES)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let text = match fs::read_to_string(p) {
+                    Ok(t) => t,
+                    Err(_) => continue, // skip binary or unreadable
+                };
+                for (i, line) in text.lines().enumerate() {
+                    if matches_line(line) {
+                        buf.push_str(&format!("{}:{}:{}\n", p.display(), i + 1, clip_line(line)));
+                        hits += 1;
+                        if hits >= max {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(buf)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -110,100 +145,5 @@ impl AgentTool for GrepTool {
         } else {
             result
         }))
-    }
-}
-
-fn search(
-    path: &std::path::Path,
-    pattern: &str,
-    compiled: Option<&regex::Regex>,
-    literal_fallback: bool,
-    max: usize,
-    control: &WalkControl,
-) -> Result<String, String> {
-    let matches_line = |line: &str| -> bool {
-        match &compiled {
-            Some(re) => re.is_match(line),
-            None => line.contains(&pattern),
-        }
-    };
-    let mut buf = String::new();
-    if literal_fallback {
-        buf.push_str("(pattern is not valid regex; searched as a literal substring)\n");
-    }
-    let mut hits = 0usize;
-    control.check()?;
-    let walker = WalkBuilder::new(&path).follow_links(false).build();
-    for entry in walker {
-        control.check()?;
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
-        if hits >= max {
-            buf.push_str(&format!("... (truncated at {max} matches)\n"));
-            break;
-        }
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        // Size guard: skip anything over the cap rather than pulling a
-        // multi-hundred-MB artifact into memory per file.
-        if entry
-            .metadata()
-            .map(|m| m.len() > MAX_FILE_BYTES)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let text = match fs::read_to_string(p) {
-            Ok(t) => t,
-            Err(_) => continue, // skip binary or unreadable
-        };
-        for (i, line) in text.lines().enumerate() {
-            control.check()?;
-            if matches_line(line) {
-                buf.push_str(&format!("{}:{}:{}\n", p.display(), i + 1, clip_line(line)));
-                hits += 1;
-                if hits >= max {
-                    break;
-                }
-            }
-        }
-    }
-    control.check()?;
-    Ok(buf)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grep_rejects_expired_and_cancelled_walks() {
-        let (guard, control) = WalkControl::new(WALK_BUDGET);
-        drop(guard);
-        assert!(search(
-            std::path::Path::new("/"),
-            "absent",
-            None,
-            true,
-            200,
-            &control
-        )
-        .unwrap_err()
-        .contains("cancelled"));
-        let (_guard, control) = WalkControl::new(std::time::Duration::ZERO);
-        assert!(search(
-            std::path::Path::new("/"),
-            "absent",
-            None,
-            true,
-            200,
-            &control
-        )
-        .unwrap_err()
-        .contains("time budget"));
     }
 }
