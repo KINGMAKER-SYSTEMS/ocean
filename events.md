@@ -3036,3 +3036,127 @@ area: [docs]
 
 Moved the #360 compaction-source receipt (events/2026-12-02-0455-issue360-compaction-source.md) into this canonical ledger on Codex PR #362 review, which flagged the new dated event file against root AGENTS.md. The dated file is removed; its content is preserved as the entry above. Existing ledger bytes, historical dated events/ files and locks are unchanged.
 validation: `cd platform/ocean-os && cargo test --locked -p ocean-agent --lib compact_` — 17 passed, 0 failed (re-run after this ledger repair; no Rust source changed); `cargo xtask docs-check` — PASS (31 packages, 168 active Markdown files, 194 local links). `git diff --check` passed. Earlier bytes of events.md verified byte-identical to the pre-change file.
+
+_________________________________________________________________________________
+time: [03:55 UTC] [03-12-26]
+agent: [ocean-codex]
+worktree: [codex/issue368-diagnostic-version]
+type: [bug fix] [review correction]: Reject stale-version LSP diagnostics receipt
+area: [backend] [testing] [docs]
+
+Issue #368 was read back as OPEN before implementation. Work starts from pinned
+canonical main ce12c9c6dc124d7b20014b6f0835fbb07430e4ec, after external issue264 /
+PR369 lifecycle ownership completed and its changes merged. Those lifecycle
+changes remain intact; no other owner's worktree or frozen branch was edited.
+
+Document sync now records its version in the existing locked diagnostics entry
+before queuing didOpen/didChange. Incoming versioned diagnostics older than that
+sync are discarded without replacing cached results, marking freshness or waking
+waiters. Versionless servers keep their existing behavior. The same diagnostics
+lock protects both the sync version and publication state, with no additional
+lock or reverse acquisition. Cached fallback, fresh empty results and early
+publishes remain supported.
+
+Four deterministic route-level fixtures exercise actual ensure_open version1
+then version2 messages. Against unmodified production main, the stale wait and
+both current-result preservation assertions fail (3 failed / 1 versionless
+control passed); the stale publish returned after 7.834 microseconds instead of
+the 30ms fallback deadline. The repaired suite checks stale-cache retention until
+timeout, current early results, an empty current publish waking a registered
+waiter, rejection of late stale errors, and versionless nonempty/empty results.
+The early/current and versionless checks require return before fallback timeout.
+
+Prior implementation validation reported by the original builder (not rerun for
+this documentation-only correction), on Mac mini with jobs1, released PR342
+target cache, absolute absent synthetic auth/config paths, and inherited HOME:
+- cargo test --locked -p ocean-lsp: 24 unit +9 integration tests passed; one
+  existing real_rust_analyzer_smoke test ignored; zero doctests.
+- rustfmt --edition 2021 --check on client.rs: passed.
+- git diff --check: passed.
+Logs: /tmp/ocean-issue368/baseline.log and /tmp/ocean-issue368/final.log.
+These are source/fixture checks, not real-server or deployed acceptance.
+Issue #370 separately tracks reader-EOF and cancelled-shutdown lifecycle
+findings; this diagnostics repair does not resolve or prove those paths.
+
+Prior pending receipt incorporated from
+pending-review367-issue368-20261202T0550.md:
+PR367 exact d6b6961b020a9143408177730983c4e3b3a9e1e1 received source
+ACK6145428838 and detached 23-test success (one ignored), recorded by verification
+comment7336341571. The inherited version1-after-version2 reproduction failed in
+4.25 microseconds with versionless compatibility passing. Issue368 was created,
+read back and factory:skip assigned; implementation waited for the external264
+owner to finish. No root merge, deployment or live outcome was claimed.
+
+The original devlog pass updated the nearest ocean-lsp diagnostics contract.
+Parent ownership, crate index and child boundaries are unchanged.
+
+PR #371 review correction: moved the receipt introduced by this PR from
+events/2026-12-02-0600-issue368-diagnostic-version.md to this canonical root
+ledger, as required by AGENTS.md. Earlier ledger bytes and historical dated
+events are preserved. No runtime code changed.
+
+validation: python3 inline unittest ledger checks — 3 passed (existing ledger
+prefix unchanged, receipt present with required metadata, no newly added dated
+event files); git diff --check passed. No CI test failure was supplied; runtime
+tests were not rerun for this documentation-only correction.
+
+Release custody remains with the factory; this correction performs no push,
+PR mutation, merge, deployment or production credential changes.
+time: [23:57] [02-12-26] EST
+agent: [ocean-codex]
+worktree: [codex/issue349-lsp-fixture-paths]
+type: [review correction]
+area: [testing / devlog]
+
+Issue #349 / PR #350: moved the fixture portability receipt from the newly
+added events/2026-12-02-0415-issue349-lsp-fixture-paths.md into this canonical
+root ledger, as required by AGENTS.md. Removed only that PR-added dated file;
+existing ledger bytes, historical dated events, and locks are unchanged.
+
+Original work (aee3798a1fff239e250c4bdab1118c48f9d5548b): the rename-edit
+and fake-server diagnostics disk fixtures now use Unicode, spaces, hash and
+literal percent-escape text without question marks in actual filenames.
+Pure URI conversion and location-rendering tests retain question marks and
+explicit percent-encoding / exactly-once decoding assertions. Production
+code is unchanged. Original validation reported cargo test --locked -p
+ocean-lsp passing 18 unit and 2 integration tests, with the existing real
+rust-analyzer smoke test ignored; package formatting and diff checks passed.
+Native Windows execution was not performed and no CI matrix was added.
+
+Review correction changes documentation only; owning guides and indexes still
+accurately describe the unchanged fixture contract. Validation: Python ledger
+invariant checks verify an append-only events.md change, required receipt
+metadata, removal of only the PR-added dated receipt, unchanged historical
+events, and no source changes; git diff --check passed. LSP tests were not
+rerun for this ledger-only correction. No push, PR edit, merge, deployment,
+or live acceptance performed.
+
+_________________________________________________________________________________
+time: [00:45] [03-12-26] EST
+agent: [ocean-codex]
+worktree: [codex/issue349-lsp-fixture-paths]
+type: [conflict resolution]
+area: [devlog]
+
+Resolved the PR #350 append-only ledger conflict by retaining main's entries
+and then the PR fixture-portability receipt, with original bytes preserved.
+No source or fixture behavior changed during resolution.
+validation: python3 ledger invariant unittest (3 tests) passed; git diff --check passed.
+_________________________________________________________________________________
+time: [23:16] [02-12-26]
+agent: [Ocean ocean-glm]
+worktree: [codex/issue356-glob-patterns]
+type: [bug fix]
+area: [backend] [testing]
+
+Restored glob matches after #354 (issue #356). The cooperative glob walker now treats an empty relative prefix as process cwd without adding "./" to its results or emitting the empty traversal root. Matching normalizes dot components and repeated separators consistently. Literal-prefix construction retains legacy dot spelling and parent components, without canonicalizing symlinks or wildcard paths. Cancellation ownership, walk budget, and per-entry checks remain unchanged.
+
+Before the repair, both new regression tests failed: unbound wildcard patterns and bound ./src/*.rs returned no matches. Final tests compare exact legacy glob::glob output for unbound *.rs, **/*.rs, *, **, **/, leading dots, empty patterns, bound repeated separators, literal/trailing dots, literal-prefix parent components and escaped bracket names. Unbound tests use a child test process with an isolated fixture cwd; the parent test process never changes cwd.
+
+This receipt replaces the dated file events/2026-12-02-0444-issue356-glob-patterns.md, which was removed per the root AGENTS.md ledger contract (no new dated event files). The runtime matching contract was updated in platform/ocean-os/crates/ocean-runtime/AGENTS.md with the #358 boundary.
+
+Known scoped limitation, separately tracked in issue #358: a temporary exact-output characterization of */./*.rs failed on baseline354 with no matches and on this candidate with /src/lib.rs instead of legacy /src/./lib.rs. This candidate finds the correct file but does not preserve that after-wildcard dot spelling. It does not claim complete legacy glob parity. The temporary characterization was removed after recording both outcomes; the independently scoped follow-up owns that remaining behavior.
+
+Validation (builder, Mac mini, Rust 1.97.0, CARGO_BUILD_JOBS=1): cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests: 4 passed; tools::walk_control::tests: 3 passed (owner drop, async timeout, exhausted budget); tools::grep::tests: 1 passed; rustfmt --edition 2021 --check and git diff --check passed. Both new regression fixtures fail on the baseline with no matches.
+
+Validation (this repair, PR #359 review fix): re-ran cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests — 4 passed; git diff --check passed; events.md is append-only (earlier bytes unchanged, verified by hash). Docs/ledger-only change; no runtime code changed.
