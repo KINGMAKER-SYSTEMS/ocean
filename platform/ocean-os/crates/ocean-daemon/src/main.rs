@@ -14368,14 +14368,14 @@ mod tests {
 
     #[test]
     fn parse_mentions_extracts_dedup_in_order() {
-        let ids = parse_mentions("@ocean fix it then @reviewer check, cc @ocean");
+        let ids = parse_mentions("@ocean fix it then @reviewer check, cc @ocean.");
         assert_eq!(ids, vec!["ocean".to_string(), "reviewer".to_string()]);
     }
 
     #[test]
     fn parse_mentions_accepts_canonical_dotted_agent_ids() {
         assert_eq!(
-            parse_mentions("ask @ops.reviewer then @other_agent"),
+            parse_mentions("ask @ops.reviewer... or @other_agent"),
             vec!["ops.reviewer".to_string(), "other_agent".to_string()]
         );
     }
@@ -14385,8 +14385,10 @@ mod tests {
         assert!(parse_mentions("just a plain line").is_empty());
         // trailing punctuation terminates the id.
         assert_eq!(parse_mentions("ping @ocean!"), vec!["ocean".to_string()]);
-        // bare @ is not a mention.
+        assert_eq!(parse_mentions("thanks @ocean."), vec!["ocean".to_string()]);
+        // A mention needs an id before any trailing punctuation.
         assert!(parse_mentions("email me @ work").is_empty());
+        assert!(parse_mentions("try @...").is_empty());
     }
 
     /// The runtime assertions prove the emitted payload and final transcript;

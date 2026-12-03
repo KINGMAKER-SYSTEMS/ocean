@@ -3488,8 +3488,9 @@ pub(super) async fn run_federated_trigger_dispatcher(
 }
 
 /// Extract `@id` mentions from a message body. A mention is `@` followed by a
-/// run of id-safe characters (alphanumerics, `-`, `_`, `.`). Returns ids without the
-/// leading `@`, de-duplicated in first-seen order.
+/// run of id-safe characters (alphanumerics, `-`, `_`, `.`). Trailing periods are
+/// sentence punctuation. Returns nonempty ids without the leading `@`,
+/// de-duplicated in first-seen order.
 pub(super) fn parse_mentions(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let bytes = body.as_bytes();
@@ -3506,11 +3507,9 @@ pub(super) fn parse_mentions(body: &str) -> Vec<String> {
                     break;
                 }
             }
-            if j > start {
-                let id = body[start..j].to_string();
-                if !out.contains(&id) {
-                    out.push(id);
-                }
+            let id = body[start..j].trim_end_matches('.');
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_owned());
             }
             i = j;
         } else {
