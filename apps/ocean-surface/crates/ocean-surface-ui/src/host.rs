@@ -10,8 +10,7 @@
 //!
 //! ## Interop mechanism
 //!
-//! We talk to Tauri 2 through `window.__TAURI_INTERNALS__` (the same global
-//! the daemon uses for `running_as_tauri()` detection). This path is always
+//! We talk to Tauri 2 through `window.__TAURI_INTERNALS__`. This path is always
 //! present in a Tauri webview and requires **no** `tauri.conf.json` change —
 //! no `withGlobalTauri`, no CSP relaxation, no extra plugin. Every call is
 //! gated on `running_in_tauri()`; on any other host the functions return
@@ -76,10 +75,10 @@ pub struct RepoState {
 
 // ── public API ──────────────────────────────────────────────────────────
 
-/// True inside the Tauri shell (WKWebView/WebView2). Wraps the daemon
-/// module's detection so callers have one import point.
+/// True inside the Tauri shell (WKWebView/WebView2).
 pub fn running_in_tauri() -> bool {
-    crate::daemon::running_as_tauri()
+    web_sys::window()
+        .is_some_and(|window| Reflect::has(&window, &"__TAURI_INTERNALS__".into()).unwrap_or(false))
 }
 /// How a rendered anchor's raw `href` should be handled inside the native
 /// shell, decided *before* any `prevent_default`. The three arms are mutually
@@ -715,6 +714,18 @@ pub async fn team_connection(origin: Option<&str>) -> Result<TeamConnection, Str
                 .unwrap_or_else(|| "team_request_failed".into())
         })?;
     consent_decode(&value)
+}
+
+/// The shell's runtime daemon endpoint, used when no same-origin proxy answers.
+pub async fn daemon_endpoint() -> Option<String> {
+    if !running_in_tauri() {
+        return None;
+    }
+    tauri_invoke("daemon_endpoint", &JsValue::NULL)
+        .await
+        .ok()?
+        .as_string()
+        .filter(|endpoint| !endpoint.is_empty())
 }
 
 /// Current daemon supervision state (cached from the shell's background

@@ -9,7 +9,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::components::{PermissionPrompts, PinnedRail};
-use crate::daemon::{daemon_url_from_env, Daemon, ProjectInfo, TokenStats, TurnImage};
+use crate::daemon::{Daemon, ProjectInfo, TokenStats, TurnImage};
 use crate::host::DaemonStatus;
 use crate::island_dynamic::{DynamicIsland, IslandMode};
 use crate::model::{Block, Role, Turn};
@@ -1517,8 +1517,7 @@ fn workspace_overlay_can_dismiss(open: bool, viewport_w: f64) -> bool {
 }
 
 #[component]
-pub fn App() -> impl IntoView {
-    let daemon = Daemon::new(daemon_url_from_env());
+pub fn App(daemon: Daemon) -> impl IntoView {
     // Prompts typed while a turn runs queue up and are sent when it ends.
     daemon.install_queue_drain();
     let endpoint_ready = daemon.endpoint_ready;
@@ -1555,16 +1554,8 @@ pub fn App() -> impl IntoView {
             }
         });
     }
-    // Zero-config boot: fetch /api/config from the same-origin proxy to learn
-    // the daemon URL + confirm auth is preconfigured, THEN connect AND fetch the
-    // model catalogue — in that order, inside bootstrap. Falls back to
-    // daemon_url_from_env() if no proxy answers.
-    //
-    // Do NOT add an eager daemon.fetch_models() (or any url-dependent call)
-    // here: it would run before bootstrap learns the real origin, succeed by
-    // luck on localhost, and silently fail from ocean.risingtidesviral.com
-    // (wrong URL → empty model picker). Any startup fetch that needs the daemon
-    // URL belongs INSIDE bootstrap_then_connect, after url.set().
+    // Native mounting waits for endpoint bootstrap. On web, startup fetches
+    // belong inside bootstrap_then_connect, after the proxy config attempt.
     daemon.bootstrap_then_connect();
 
     // Daemon supervision (Tauri shell only). The shell supervises the

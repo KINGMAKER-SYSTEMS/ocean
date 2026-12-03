@@ -1048,10 +1048,8 @@ fn ui_debug_resize(window: tauri::WebviewWindow, width: f64, height: f64) -> Res
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Poll interval for the background liveness poller.
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Default daemon URL — matches the wasm surface's `DEFAULT_DAEMON_URL` and
-/// the daemon's `OCEAN_BIND` default (`127.0.0.1:4780`). Reading
-/// `OCEAN_DAEMON_URL` keeps the shell and the wasm bundle pointed at one
-/// configurable origin.
+/// Default endpoint for native launches without an override. Matches the
+/// daemon's default `OCEAN_BIND` (`127.0.0.1:4780`).
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 
 /// Liveness state of the supervised daemon, reported to the webview. Wire
@@ -1264,10 +1262,55 @@ impl DaemonSup {
     }
 }
 
-/// Resolve the daemon URL from `OCEAN_DAEMON_URL` (matching the wasm surface)
-/// or the loopback default.
+/// Resolve the daemon URL from the shell's environment or the loopback default.
 fn daemon_url_from_env() -> String {
     std::env::var("OCEAN_DAEMON_URL").unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string())
+}
+
+struct NativeDaemonEndpoint(Option<String>);
+
+impl NativeDaemonEndpoint {
+    fn new(url: &str) -> Self {
+        let url = url.trim();
+        let valid = tauri::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+        });
+        Self(valid.then(|| url.trim_end_matches('/').to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod daemon_endpoint_tests {
+    use super::{NativeDaemonEndpoint, DEFAULT_DAEMON_URL};
+
+    #[test]
+    fn endpoint_bootstrap_publishes_the_configured_endpoint() {
+        let isolated = "http://127.0.0.1:24780";
+        assert_eq!(
+            NativeDaemonEndpoint::new(isolated).0.as_deref(),
+            Some(isolated)
+        );
+        assert_eq!(
+            NativeDaemonEndpoint::new(DEFAULT_DAEMON_URL).0.as_deref(),
+            Some(DEFAULT_DAEMON_URL)
+        );
+    }
+
+    #[test]
+    fn endpoint_bootstrap_rejects_invalid_or_credential_bearing_urls() {
+        for invalid in [
+            "",
+            "//127.0.0.1:24780",
+            "http://user:secret@127.0.0.1:24780",
+        ] {
+            assert!(NativeDaemonEndpoint::new(invalid).0.is_none());
+        }
+    }
 }
 
 /// Binary resolution order (testable via [`resolve_daemon_bin_with`]):
@@ -1585,6 +1628,19 @@ fn spawn_daemon_poller(app: AppHandle, daemon: Arc<DaemonSup>) {
         }
         thread::sleep(DAEMON_POLL_INTERVAL);
     });
+}
+
+/// Hand the launch endpoint to the prebuilt bundle before mounting Surface.
+#[tauri::command]
+fn daemon_endpoint(
+    window: tauri::WebviewWindow,
+    endpoint: State<'_, NativeDaemonEndpoint>,
+) -> Result<String, String> {
+    daemon_transport::require_main_window(window.label(), "Open Ocean in the main window.")?;
+    endpoint
+        .0
+        .clone()
+        .ok_or_else(|| "Invalid daemon endpoint.".into())
 }
 
 /// Current daemon supervision state (cached from the poller). The wasm side
@@ -2760,13 +2816,14 @@ mod external_url_tests {
 pub fn run_rooms_acceptance(context: tauri::Context<tauri::Wry>) {
     tauri::Builder::default()
         .plugin(tauri_plugin_wdio_webdriver::init())
+        .manage(NativeDaemonEndpoint::new(&daemon_url_from_env()))
+        .invoke_handler(tauri::generate_handler![daemon_endpoint])
         .run(context)
         .expect("error while running Ocean Rooms acceptance shell");
 }
 
 pub fn run() {
-    // Daemon probe target: parse once from `OCEAN_DAEMON_URL` so the shell
-    // and the wasm bundle share one configurable origin (default 127.0.0.1:4780).
+    // Share the launch endpoint with the webview and native transports.
     let url = daemon_url_from_env();
     let (host, port) = parse_host_port(&url).unwrap_or_else(|| ("127.0.0.1".to_string(), 4780));
     let operator_transport =
@@ -2795,6 +2852,7 @@ pub fn run() {
                 })
                 .build(),
         )
+        .manage(NativeDaemonEndpoint::new(&url))
         // Operator-gated Room requests (owner mutations, agent consent) share
         // one numeric-loopback transport; an untrusted OCEAN_DAEMON_URL
         // (including `localhost`) leaves every one of them unsent.
@@ -3154,6 +3212,7 @@ pub fn run() {
             repo_state,
             set_badge,
             open_file,
+            daemon_endpoint,
             daemon_status,
             daemon_setup,
             daemon_start,
