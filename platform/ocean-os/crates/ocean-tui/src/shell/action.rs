@@ -380,6 +380,11 @@ pub enum Action {
     ComposerInsert(String),
     /// Open a file in the editor (from the file tree or the graph).
     OpenFile(PathBuf),
+    /// Background Git status poll completed for a workspace generation.
+    GitStatusLoaded {
+        generation: u64,
+        status: crate::shell::git::Status,
+    },
     /// Blocking session discovery for the startup resume picker completed.
     /// The workspace key prevents a late result from replacing a newer root.
     ResumeSessionsLoaded {

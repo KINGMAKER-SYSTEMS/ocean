@@ -2294,6 +2294,13 @@ impl SqliteRoomStore {
             CREATE UNIQUE INDEX IF NOT EXISTS idx_federated_events_global
                 ON federated_events(room_id, global_sequence);
 
+            -- Confirmed ingest orders the room's ordering baseline by
+            -- `local_seq`, a real INTEGER column (not canonical-decimal TEXT).
+            -- Without this index that lookup visited every index row of the room
+            -- and sorted, once per ingested event; with it the read is one seek.
+            CREATE INDEX IF NOT EXISTS idx_federated_events_room_local_seq
+                ON federated_events(room_id, local_seq);
+
             -- Exact addressees from Bedrock's validated message payload. This
             -- normalized private table lets the daemon count mentions without
             -- parsing prose or loading an unbounded transcript into memory.
@@ -9012,7 +9019,8 @@ impl SqliteRoomStore {
 
         // 2. Strict monotonic global sequence against BOTH baselines: the
         //    last indexed row (found by ORDER BY local_seq — never ORDER/MAX
-        //    the canonical-decimal TEXT column, lexicographic ≠ numeric) and
+        //    the canonical-decimal TEXT column, lexicographic ≠ numeric — as a
+        //    single seek on idx_federated_events_room_local_seq) and
         //    the persisted access cursor. A cursor set ahead of the local
         //    index (bootstrap/recovery) must reject stale lower sequences.
         let last_gs: Option<String> = tx
@@ -17887,6 +17895,170 @@ mod tests {
             s.room_access(&key).unwrap().last_confirmed_global_sequence,
             Some(105)
         );
+    }
+
+    /// Index names SQLite reports for `federated_events`.
+    fn federated_event_index_names(s: &SqliteRoomStore) -> Vec<String> {
+        let mut stmt = s
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'federated_events'")
+            .unwrap();
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        names
+    }
+
+    /// The query plan SQLite picks for the ingest ordering-baseline read.
+    /// `(detail, ...)` rows of `EXPLAIN QUERY PLAN`, lowercased.
+    fn ordering_baseline_plan(s: &SqliteRoomStore, key: &RoomKey) -> Vec<String> {
+        let mut stmt = s
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT global_sequence FROM federated_events
+                  WHERE room_id = ?1 ORDER BY local_seq DESC LIMIT 1",
+            )
+            .unwrap();
+        stmt.query_map(params![key.as_str()], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap().to_ascii_lowercase())
+            .collect()
+    }
+
+    // ── #300: the ingest ordering baseline must be an index seek ─────────
+    // `ingest_confirmed_event` reads the room's last indexed sequence with
+    // `ORDER BY local_seq DESC LIMIT 1`, once per confirmed event, inside an
+    // IMMEDIATE transaction under the daemon's single rooms mutex. Only the
+    // primary key and the (room_id, global_sequence) unique index existed, so
+    // SQLite visited every index row of the room, fetched each table row and
+    // sorted — cost linear in room history. `local_seq` is a real INTEGER
+    // column, so ordering it breaches no canonical-decimal-TEXT rule.
+
+    #[test]
+    fn migrate_creates_federated_events_room_local_seq_index() {
+        let s = store();
+        let names = federated_event_index_names(&s);
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "idx_federated_events_room_local_seq"),
+            "expected idx_federated_events_room_local_seq in {names:?}"
+        );
+    }
+
+    #[test]
+    fn ingest_ordering_baseline_uses_the_room_local_seq_index() {
+        // Assert the plan, not merely that the index exists: this is the exact
+        // statement `ingest_confirmed_event` runs, and it must be served by
+        // the index in descending order rather than by a scan plus sort.
+        let (s, key) = fed_store_with_room("r-plan");
+        let plan = ordering_baseline_plan(&s, &key);
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_federated_events_room_local_seq")),
+            "ordering baseline read does not use the local_seq index: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.contains("temp b-tree for order by")),
+            "ordering baseline read still sorts: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn reopening_an_existing_db_adds_the_room_local_seq_index() {
+        // A database first created before this index existed (the DDL batch
+        // stopped at the global-sequence index) is upgraded on reopen, with
+        // its indexed rows intact.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reopen-fed-local-seq.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE rooms (
+                    id             TEXT PRIMARY KEY,
+                    name           TEXT NOT NULL,
+                    trigger_policy TEXT,
+                    workspace_root TEXT,
+                    created_at     TEXT NOT NULL,
+                    updated_at     TEXT NOT NULL,
+                    closed_at      TEXT
+                );
+                CREATE TABLE federated_events (
+                    room_id          TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                    ledger_event_id  TEXT NOT NULL,
+                    global_sequence  TEXT NOT NULL,
+                    local_seq        INTEGER NOT NULL,
+                    source_id        TEXT NOT NULL,
+                    source_sequence  TEXT NOT NULL,
+                    client_event_id  TEXT NOT NULL,
+                    PRIMARY KEY (room_id, ledger_event_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_federated_events_global
+                    ON federated_events(room_id, global_sequence);
+                INSERT INTO rooms VALUES ('r-reopen', 'Reopen', NULL, NULL,
+                    '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z', NULL);
+                -- Inserted with local_seq NOT following rowid or
+                -- global_sequence, so the lookup below can only be right if
+                -- it follows the indexed column.
+                INSERT INTO federated_events VALUES
+                    ('r-reopen', 'l-old-1', '7', 5, 'src-a', '1', 'evt-1'),
+                    ('r-reopen', 'l-old-2', '9', 1, 'src-a', '2', 'evt-2');
+                "#,
+            )
+            .unwrap();
+        }
+        let s = SqliteRoomStore::open(&path).unwrap();
+        let names = federated_event_index_names(&s);
+        assert!(
+            names
+                .iter()
+                .any(|n| n == "idx_federated_events_room_local_seq"),
+            "reopen did not add idx_federated_events_room_local_seq: {names:?}"
+        );
+        let key = RoomKey::new("r-reopen");
+        // Fresh reopen, so `federated_events` is still exactly the two
+        // pre-existing rows and the new index was built over them: the latest
+        // row by local_seq is the FIRST inserted one ('7' at 5), not the last
+        // inserted or the highest sequence ('9' at 1).
+        let plan = ordering_baseline_plan(&s, &key);
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_federated_events_room_local_seq")),
+            "upgraded database does not use the local_seq index: {plan:?}"
+        );
+        let last: String = s
+            .conn
+            .query_row(
+                "SELECT global_sequence FROM federated_events
+                  WHERE room_id = ?1 ORDER BY local_seq DESC LIMIT 1",
+                params![key.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(last, "7");
+        let plan = ordering_baseline_plan(&s, &key);
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_federated_events_room_local_seq")),
+            "upgraded database does not use the local_seq index: {plan:?}"
+        );
+        // Index re-creation must be idempotent: a second migrate is a no-op.
+        let mut s = s;
+        s.migrate().unwrap();
+        let count: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM federated_events WHERE room_id = ?1",
+                params!["r-reopen"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
