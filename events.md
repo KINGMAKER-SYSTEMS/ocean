@@ -3323,3 +3323,13 @@ area: [backend]: Revocation recovery
 
 Added a test-only direct pinned-mTLS release client and separate-store restart regression. The real TLS test passed 1/1, covering persisted obligation, pending revoke, pin mismatch, idempotent release and exact settlement. The client is not registered or automatically run: downstream socket drain and startup recovery must be proven first. Updated the daemon devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:22] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Hold remote SSE pending safe projection
+area: [backend]: Room privacy and resource bounds
+
+Independent review found remote ordering SSE retained machine-local session identifiers, did not enforce the non-federated-room boundary, and used unbounded legacy catch-up. Removed SSE from the shared remote allowlist pending the bounded and projected stream. The actual production-router real TLS test passed 1/1 with SSE and raw transcript denied. Updated the daemon devlog and design; no child index changed.
+_________________________________________________________________________________

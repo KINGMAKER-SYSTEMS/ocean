@@ -1458,28 +1458,16 @@ mod direct_tls_admission_tests {
             response.starts_with("HTTP/1.1 200") && response.contains("policy_denied"),
             "{response}"
         );
-        let mut stream = alice
-            .connect(
-                tokio::net::TcpStream::connect(address).await.unwrap(),
-                "ocean-room.test".into(),
-                &server_pin,
-            )
-            .await
-            .unwrap();
-        stream
-            .write_all(
-                b"GET /v1/rooms/persistent/shared/events HTTP/1.1\r\nHost: localhost\r\nX-Test-Source: remote\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut buf = [0; 4096];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(std::str::from_utf8(&buf[..n])
-            .unwrap()
-            .starts_with("HTTP/1.1 200"));
+        assert!(request(
+            &alice,
+            &server_pin,
+            address,
+            "GET",
+            "/v1/rooms/persistent/shared/events",
+            ""
+        )
+        .await
+        .starts_with("HTTP/1.1 403"));
         state
             .rooms
             .lock()

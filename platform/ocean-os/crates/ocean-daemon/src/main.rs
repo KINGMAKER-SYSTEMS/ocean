@@ -793,7 +793,6 @@ fn remote_room_route_allowed(method: &axum::http::Method, path: &str) -> bool {
         (method.as_str(), path),
         ("POST", "/v1/rooms/persistent/{key}/replication/submit")
             | ("POST", "/v1/rooms/persistent/{key}/work")
-            | ("GET", "/v1/rooms/persistent/{key}/events")
             | (
                 "GET",
                 "/v1/rooms/persistent/{key}/replication/receipts/{client_event_id}"
