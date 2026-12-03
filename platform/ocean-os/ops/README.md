@@ -1,5 +1,56 @@
 # Ocean OS — Ops
 
+## Offline coding-agent evaluation
+
+On macOS or Linux, use Python 3.11+, Git, and an Ocean daemon binary built from
+the candidate you want to evaluate. From `platform/ocean-os`, choose a fresh
+run path outside Git checkouts.
+
+```sh
+cargo build --locked -p ocean-daemon
+run_dir="$(mktemp -d)/run"
+python3 ops/ocean_eval.py run "$run_dir" --daemon target/debug/ocean-daemon
+python3 ops/ocean_eval.py resume "$run_dir"
+```
+
+The built-in suite deliberately scores one pass and one failure. A run returns
+0 when every case passes, 1 for a scored failure, 2 for an error, timeout, or
+interrupted case, and 130 when the runner is interrupted. `results.json`
+records the pinned commit, candidate binary digest, selected model and profile,
+scores, and artifact paths. Each completed case records the daemon revision,
+session and turn identifiers, scoped SSE trace, binary-capable Git patch
+including unignored new files, and test output.
+
+- `--endpoint scripted` selects the bundled local OpenAI-compatible
+  `openai-compatible/qa01-scripted` model. Its deterministic write must receive
+  normal daemon permission for the exact fixture arguments. `--endpoint fake`
+  selects the daemon's diagnostic `fake-ok` model, which runs without tools.
+  `--model` may explicitly select the model for the chosen endpoint.
+- `--profile` forwards `cli`, `tui`, `acp-zed`, or `surface-web` as the
+  daemon client type. `--timeout` bounds each case attempt, including startup,
+  turn collection, and verification. The default is 30 seconds.
+- The runner starts and verifies a fresh loopback-only daemon for each case.
+  Config, databases, temporary files, and credential lookups are isolated from
+  the operator profile. The only accepted cost budget is `--max-cost-usd 0`.
+  Paid provider evaluation requires a separate opt-in integration.
+- `--suite path/to/suite.json --repo path/to/checkout` selects a trusted local
+  fixture. Follow [smoke.json](eval-fixtures/smoke.json) for the schema. Pin
+  a full SHA-1 commit and define each case's prompt, verifier argv, and scripted
+  relative write. The runner fetches the pinned commit into its own Git
+  repository, where each case gets a fresh detached worktree. Use trusted
+  repositories, binaries, and verifier commands.
+- Resume uses the saved inputs and retains completed results. It can score a
+  recorded terminal turn with a verifier that has yet to start. A case with
+  an outstanding turn or verifier at interruption is reported as interrupted
+  and the remaining cases continue without resubmitting that work. To retry
+  an interrupted case, create a fresh run.
+
+```sh
+python3 -B -m unittest discover -s ops -p test_ocean_eval.py
+OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
+  python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
+```
+
 ## Local model sessions
 
 Configure local models in the **Ocean daemon** environment. Each list takes
