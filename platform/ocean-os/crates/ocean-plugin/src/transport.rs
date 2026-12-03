@@ -63,6 +63,21 @@ fn try_take_line(pending: &mut Vec<u8>) -> Option<Result<String>> {
     Some(String::from_utf8(line).context("plugin sent invalid UTF-8"))
 }
 
+/// Reject an oversized frame before `try_take_line` drains it. A newline at
+/// index `MAX_MESSAGE_BYTES` is valid because the index counts only payload
+/// bytes; a newline after that is an oversized message even though it is
+/// already complete.
+fn check_pending_size(pending: &[u8]) -> Result<()> {
+    let payload_len = pending
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .unwrap_or(pending.len());
+    if payload_len as u64 > MAX_MESSAGE_BYTES {
+        bail!("plugin message exceeded {MAX_MESSAGE_BYTES} bytes; dropping connection");
+    }
+    Ok(())
+}
+
 /// Spawn the child, retrying a small bounded number of times on `ETXTBSY`
 /// (os error 26 — "text file busy"). Under parallel `cargo test`, a sibling
 /// process can briefly inherit the write fd of a just-written plugin script, so
@@ -163,8 +178,9 @@ impl Transport for StdioTransport {
 
     async fn recv(&mut self) -> Result<Option<String>> {
         loop {
-            // A complete line already buffered (e.g. the tail of a previous read
-            // that also pulled in the start of this one)? Hand it back.
+            // Defend the extraction boundary even if a future reader supplies a
+            // larger buffer; the bounded read below already caps normal input.
+            check_pending_size(&self.pending)?;
             if let Some(line) = try_take_line(&mut self.pending) {
                 return Ok(Some(line?));
             }
@@ -186,6 +202,7 @@ impl Transport for StdioTransport {
                 .await?;
             if n == 0 {
                 // EOF. Surface a trailing newline-less line once, then None.
+                check_pending_size(&self.pending)?;
                 if self.pending.is_empty() {
                     return Ok(None);
                 }
@@ -225,6 +242,102 @@ mod tests {
         assert_eq!(partial, b"half", "no newline -> buffer untouched");
         let mut crlf = b"x\r\n".to_vec();
         assert_eq!(try_take_line(&mut crlf).unwrap().unwrap(), "x");
+    }
+
+    #[test]
+    fn message_size_check_rejects_complete_and_partial_oversize_frames() {
+        let mut complete = vec![b'x'; MAX_MESSAGE_BYTES as usize + 1];
+        complete.push(b'\n');
+        assert!(check_pending_size(&complete).is_err());
+
+        let partial = vec![b'x'; MAX_MESSAGE_BYTES as usize + 1];
+        assert!(check_pending_size(&partial).is_err());
+
+        let mut exact = vec![b'x'; MAX_MESSAGE_BYTES as usize];
+        exact.push(b'\n');
+        assert!(check_pending_size(&exact).is_ok());
+    }
+
+    #[test]
+    fn message_size_check_bounds_each_frame_not_the_whole_buffer() {
+        let mut pending = b"first\n".to_vec();
+        pending.resize(pending.len() + MAX_MESSAGE_BYTES as usize + 1, b'x');
+        pending.push(b'\n');
+        assert!(check_pending_size(&pending).is_ok());
+        assert_eq!(try_take_line(&mut pending).unwrap().unwrap(), "first");
+        assert!(check_pending_size(&pending).is_err());
+    }
+
+    /// Exercise the real bounded reader with a disposable, finite byte producer.
+    /// These cases pin the existing read cap; they do not reproduce a bypass on
+    /// main. No JSON parsing occurs at this transport layer.
+    #[cfg(unix)]
+    async fn receive_fixture(payload_len: u64, newline: bool) -> Result<Vec<String>> {
+        let suffix = if newline { "printf '\\nnext\\n'" } else { ":" };
+        let script = format!("/bin/dd if=/dev/zero bs={payload_len} count=1 2>/dev/null; {suffix}");
+        let options = LaunchOptions::new(std::env::temp_dir());
+        let mut transport =
+            StdioTransport::spawn("/bin/sh", &["-c".into(), script], &options).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut frames = Vec::new();
+            while let Some(frame) = transport.recv().await? {
+                frames.push(frame);
+                if frames.len() > 2 {
+                    bail!("fixture emitted an unexpected extra frame");
+                }
+            }
+            Ok::<_, anyhow::Error>(frames)
+        })
+        .await;
+        transport.close().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), transport.child.wait())
+            .await
+            .expect("fixture child must terminate")
+            .expect("reap fixture child");
+        result.expect("bounded fixture receive must finish")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_accepts_exact_limit_newline_frame_and_next_frame() {
+        let frames = receive_fixture(MAX_MESSAGE_BYTES, true).await.unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].len(), MAX_MESSAGE_BYTES as usize);
+        assert!(frames[0].bytes().all(|byte| byte == 0));
+        assert_eq!(frames[1], "next");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_accepts_exact_limit_eof_frame_once() {
+        let frames = receive_fixture(MAX_MESSAGE_BYTES, false).await.unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), MAX_MESSAGE_BYTES as usize);
+        assert!(frames[0].bytes().all(|byte| byte == 0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_rejects_oversized_newline_frame() {
+        let err = receive_fixture(MAX_MESSAGE_BYTES + 1, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("plugin message exceeded"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_rejects_oversized_eof_frame() {
+        let err = receive_fixture(MAX_MESSAGE_BYTES + 1, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("plugin message exceeded"),
+            "{err:#}"
+        );
     }
 
     #[test]
