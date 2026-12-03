@@ -15,10 +15,10 @@ use chrono::Utc;
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
 use ocean_core::{
     evaluate_trigger_policy, PermissionMode, PromptRequest, PublicAgentDescriptor, RequestState,
-    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentSettings, RoomArtifactKind,
-    RoomArtifactState, RoomKey, RoomMessage, RoomMessageKind, RoomParticipant, RoomParticipantKind,
-    RoomPrefs, RoomReadCursorProjection, RoomReadCursorUpdateRequest, RoomTriggerEvent,
-    RoomTriggerPolicy,
+    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentSchedule, RoomAgentSettings,
+    RoomArtifactKind, RoomArtifactState, RoomKey, RoomMessage, RoomMessageKind, RoomParticipant,
+    RoomParticipantKind, RoomPrefs, RoomReadCursorProjection, RoomReadCursorUpdateRequest,
+    RoomTriggerEvent, RoomTriggerPolicy,
 };
 #[cfg(test)]
 use ocean_core::{OutboxItemState, RoomOutboxItem};
