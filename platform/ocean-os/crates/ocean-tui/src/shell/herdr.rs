@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
 use ocean_core::PermissionId;
 
-use super::action::Action;
+use super::{action::Action, envelope_matches_session};
 
 /// Official Herdr source label. Must match a planner entry in Herdr's
 /// `agent_resume` table (`herdr:ocean` / `ocean`) for native restore.
@@ -297,16 +297,6 @@ impl Reporter {
     pub fn is_ever_bound(&self) -> bool {
         self.ever_bound
     }
-}
-
-fn envelope_matches_session(
-    envelope: &ocean_core::EventEnvelope,
-    bound_session: Option<AgentSessionId>,
-) -> bool {
-    matches!(
-        (envelope.session_id, bound_session),
-        (Some(event_session), Some(bound)) if event_session == bound.0
-    )
 }
 
 #[cfg(not(test))]

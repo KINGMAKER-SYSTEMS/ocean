@@ -2825,9 +2825,16 @@ impl SqliteRoomStore {
         Ok(exists.is_some())
     }
 
-    /// Load a full record (room + roster + transcript). `include_closed` decides
-    /// whether soft-closed rooms are visible.
-    fn load_record(&self, key: &RoomKey, include_closed: bool) -> Result<Option<RoomRecord>> {
+    /// Load the room row and its roster, and NOTHING else. `include_closed`
+    /// decides whether soft-closed rooms are visible.
+    ///
+    /// The transcript-free half of [`load_record`](Self::load_record). `get`
+    /// exists to serve a transcript, so it always pays for the oldest
+    /// [`MAX_TRANSCRIPT_LIMIT`] rows; a caller that only wants the `Room`
+    /// (the room list, the bootstrap read-back) must come here instead, because
+    /// hydrating a thousand messages to keep six roster fields is the cost
+    /// [`list_page`](Self::list_page) used to pay once per listed room.
+    fn load_room(&self, key: &RoomKey, include_closed: bool) -> Result<Option<Room>> {
         let sql = if include_closed {
             "SELECT id, name, trigger_policy, workspace_root, created_at, updated_at FROM rooms WHERE id = ?1"
         } else {
@@ -2858,6 +2865,23 @@ impl SqliteRoomStore {
 
         let trigger_policy = decode_policy(policy_json.as_deref())?;
         let participants = self.load_participants(key)?;
+        Ok(Some(Room {
+            id: RoomKey::new(id),
+            name,
+            participants,
+            created_at: parse_ts(&created_at)?,
+            updated_at: parse_ts(&updated_at)?,
+            trigger_policy,
+            workspace_root,
+        }))
+    }
+
+    /// Load a full record (room + roster + transcript). `include_closed` decides
+    /// whether soft-closed rooms are visible.
+    fn load_record(&self, key: &RoomKey, include_closed: bool) -> Result<Option<RoomRecord>> {
+        let Some(room) = self.load_room(key, include_closed)? else {
+            return Ok(None);
+        };
         // A record's transcript is bounded (OCEAN-249): even the audit/closed-room
         // view caps at MAX_TRANSCRIPT_LIMIT rather than hydrating an unbounded log.
         // This reads the first (oldest) page and KEEPS its `has_more`, because the
@@ -2866,16 +2890,6 @@ impl SqliteRoomStore {
         // holder — the audit view through `get_including_closed` included — with an
         // unmarked prefix and no way to ask.
         let page = self.load_transcript_page(key, None, MAX_TRANSCRIPT_LIMIT)?;
-
-        let room = Room {
-            id: RoomKey::new(id),
-            name,
-            participants,
-            created_at: parse_ts(&created_at)?,
-            updated_at: parse_ts(&updated_at)?,
-            trigger_policy,
-            workspace_root,
-        };
         Ok(Some(RoomRecord {
             room,
             transcript: page.messages,
@@ -3494,12 +3508,16 @@ impl SqliteRoomStore {
     /// Is there an OPEN room under this key?
     ///
     /// The public form of the private `room_is_open` guard every mutation
-    /// already opens with. It exists for the daemon's SSE tails, which have to
-    /// ask that question on every wake hint and must not pay `get`'s price to
-    /// learn it — `get` loads the room's oldest [`MAX_TRANSCRIPT_LIMIT`] rows,
-    /// and a tail that decoded a thousand messages per wake just to discover the
-    /// room is still open would be the most expensive way in this crate to
-    /// answer a boolean.
+    /// already opens with. It exists for the daemon, which has to ask that
+    /// question on every wake hint, every message post and every route that
+    /// only needs to know the room still exists, and must not pay `get`'s
+    /// price to learn it — `get` loads the room's oldest
+    /// [`MAX_TRANSCRIPT_LIMIT`] rows, and a tail that decoded a thousand
+    /// messages per wake just to discover the room is still open would be the
+    /// most expensive way in this crate to answer a boolean. A caller that
+    /// needs the roster as well (and nothing else) reads
+    /// [`room_participants`](Self::room_participants), which checks openness
+    /// itself.
     ///
     /// An absent room and a soft-closed one are both `false`: the caller asking
     /// this wants to know whether the room still accepts writes, and neither
@@ -4180,10 +4198,12 @@ impl SqliteRoomStore {
             Self::touch_on(&tx, key, now)?;
         }
         tx.commit()?;
+        // Read back the room and roster only. Nothing here reads the transcript,
+        // and `load_record` would decode up to MAX_TRANSCRIPT_LIMIT rows for a
+        // bootstrap whose caller keeps just the `Room`.
         let room = self
-            .load_record(key, false)?
-            .ok_or_else(|| RoomStoreError::UnknownRoom(key.clone()))?
-            .room;
+            .load_room(key, false)?
+            .ok_or_else(|| RoomStoreError::UnknownRoom(key.clone()))?;
         Ok(LocalRoomAgentBootstrap {
             room,
             created,
@@ -4777,8 +4797,12 @@ impl RoomStore for SqliteRoomStore {
         let mut rooms = Vec::with_capacity(kept.len());
         for (k, _) in kept {
             let key = RoomKey::new(k.clone());
-            if let Some(rec) = self.load_record(&key, false)? {
-                rooms.push(rec.room);
+            // Roster only, never the transcript: a page of `Room` cards used to
+            // hydrate the oldest MAX_TRANSCRIPT_LIMIT rows per room and drop them
+            // on the floor one line later (up to a million decoded rows on a
+            // full page), all under the daemon's single store lock.
+            if let Some(room) = self.load_room(&key, false)? {
+                rooms.push(room);
             }
         }
         Ok(RoomPage {
@@ -5567,11 +5591,12 @@ pub struct RoomOutboxDepth {
 /// (Ocean Rooms definition-of-done §4.1).
 ///
 /// This exists because the obvious enumeration is far too expensive to sit
-/// behind a scrape: `RoomStore::list` delegates to `list_page`, which calls
-/// `load_record` per room, and `load_record` loads the roster AND the oldest
-/// `MAX_TRANSCRIPT_LIMIT` transcript rows. Sampling a hundred rooms that way
-/// decodes up to a hundred thousand messages to count five access states. Two
-/// aggregate queries answer the same question without touching a transcript.
+/// behind a scrape: `RoomStore::list` delegates to `list_page`, which loads a
+/// room and roster per room, and the record read behind `get` adds the oldest
+/// `MAX_TRANSCRIPT_LIMIT` transcript rows to each. Sampling a hundred rooms
+/// through `get` decodes up to a hundred thousand messages to count five access
+/// states. Two aggregate queries answer the same question without touching a
+/// room, a roster or a transcript.
 ///
 /// Both queries are over OPEN rooms only (`closed_at IS NULL`), matching what
 /// `list_page` considers a room; a closed room is not a live access state and
@@ -8142,6 +8167,7 @@ impl SqliteRoomStore {
 
     /// Latest conversation entry for room-list attention. Routine execution
     /// audits remain in the durable transcript but do not request attention.
+    /// Match the stored audit JSON and guard extraction for plain-text rows.
     /// SQL filters before LIMIT; no transcript is materialized in memory.
     pub fn room_latest_attention_seq(&self, key: &RoomKey) -> Result<Option<u64>> {
         if !self.room_exists(key)? {
@@ -8150,19 +8176,18 @@ impl SqliteRoomStore {
         self.conn
             .query_row(
                 "SELECT seq FROM messages WHERE room_id = ?1
-                 AND NOT (kind = 'system' AND (
-                    instr(body, 'auto-convene: ') = 1
-                    OR body IN (?2, ?3, ?4)
-                    OR substr(body, 1, length(?2) + 1) = ?2 || ' '
-                    OR substr(body, 1, length(?3) + 1) = ?3 || ' '
-                    OR substr(body, 1, length(?4) + 1) = ?4 || ' '
-                 )) ORDER BY seq DESC LIMIT 1",
-                params![
-                    key.as_str(),
-                    "[room agent bootstrap audit]",
-                    "[room agent admission audit]",
-                    "[room agent output audit]",
-                ],
+                 AND NOT CASE
+                    WHEN kind <> 'system' THEN 0
+                    WHEN instr(body, 'auto-convene: ') = 1 THEN 1
+                    WHEN author_kind <> 'system' OR NOT json_valid(body) THEN 0
+                    ELSE CASE json_extract(body, '$.type')
+                        WHEN 'room.agent.bootstrap' THEN 1
+                        WHEN 'room.agent.output' THEN 1
+                        WHEN 'room.agent.admission' THEN json_extract(body, '$.outcome') IS 'admitted'
+                        ELSE 0
+                    END
+                 END ORDER BY seq DESC LIMIT 1",
+                params![key.as_str()],
                 |row| row.get(0),
             )
             .optional()
@@ -11320,6 +11345,143 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["room-002".to_string(), "room-000".to_string()]);
         assert!(!page.has_more);
+    }
+
+    #[test]
+    fn list_page_returns_the_room_without_hydrating_a_transcript() {
+        // A listed room carries its roster, policy and workspace binding — the
+        // whole `Room` — and the transcript is simply not part of the read. A
+        // room holding more than MAX_TRANSCRIPT_LIMIT rows used to have every
+        // one of those decoded per page just to be discarded; the observable
+        // contract is that a page is identical whether the room is empty or
+        // long, and that it equals `get`'s room half.
+        let mut s = store();
+        let long = RoomKey::new("long");
+        let short = RoomKey::new("short");
+        let policy = RoomTriggerPolicy {
+            on_mention: true,
+            on_thread_reply: true,
+            ..Default::default()
+        };
+        s.create_in_workspace(
+            long.clone(),
+            "Long",
+            Some("/tmp/long-root".into()),
+            Some(policy.clone()),
+            now(),
+        )
+        .unwrap();
+        s.create(short.clone(), "Short", None, now()).unwrap();
+        s.add_participant(&long, human("alice", "Alice"), now())
+            .unwrap();
+        s.add_participant(&long, owned_agent("scribe", "Scribe"), now())
+            .unwrap();
+        for i in 0..(MAX_TRANSCRIPT_LIMIT + 5) {
+            s.append_message(
+                &long,
+                "alice",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                &format!("msg-{i}"),
+                now(),
+            )
+            .unwrap();
+        }
+
+        let page = s.list_page(None, Some(10)).unwrap();
+        assert_eq!(page.rooms.len(), 2);
+        let listed = page
+            .rooms
+            .iter()
+            .find(|room| room.id == long)
+            .expect("long room is listed");
+        let record = s.get(&long).unwrap().expect("open room");
+        // The transcript really is long, so the read below had rows to skip.
+        assert_eq!(record.transcript.len(), MAX_TRANSCRIPT_LIMIT);
+        assert!(record.transcript_has_more);
+        // ...and the listed card is exactly the record's room half.
+        assert_eq!(&listed, &record.room);
+        assert_eq!(listed.participants.len(), 2);
+        assert_eq!(listed.workspace_root.as_deref(), Some("/tmp/long-root"));
+        assert_eq!(listed.trigger_policy, Some(policy));
+
+        // The record still carries its transcript: splitting the loader must not
+        // narrow `get`.
+        let short_record = s.get(&short).unwrap().expect("open room");
+        assert!(short_record.transcript.is_empty());
+        assert_eq!(
+            page.rooms
+                .iter()
+                .find(|room| room.id == short)
+                .map(|room| room.clone()),
+            Some(short_record.room)
+        );
+    }
+
+    #[test]
+    fn bootstrap_local_room_agent_returns_the_room_without_hydrating_a_transcript() {
+        // The bootstrap result's `room` is the room and roster; only the
+        // participant/audit markers are transcript rows, and those are minted
+        // inside the transaction. The read-back used to go through the record
+        // loader and decode the oldest MAX_TRANSCRIPT_LIMIT rows for it.
+        let mut s = store();
+        let key = RoomKey::new("bootstrap-room");
+        s.create(key.clone(), "Bootstrap", None, now()).unwrap();
+        s.add_participant(&key, human("human-1", "Human One"), now())
+            .unwrap();
+        for i in 0..(MAX_TRANSCRIPT_LIMIT + 5) {
+            s.append_message(
+                &key,
+                "human-1",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                &format!("msg-{i}"),
+                now(),
+            )
+            .unwrap();
+        }
+
+        let bootstrapped = s
+            .bootstrap_local_room_agent(
+                &key,
+                "human-1",
+                owned_agent("builder", "Builder"),
+                "builder",
+                "operator-1",
+                now(),
+            )
+            .unwrap();
+        assert!(bootstrapped.created);
+        assert!(bootstrapped.participant_message.is_some());
+        let record = s.get(&key).unwrap().expect("open room");
+        assert_eq!(record.transcript.len(), MAX_TRANSCRIPT_LIMIT);
+        // The roster is the post-commit truth, markers included in the record.
+        assert_eq!(bootstrapped.room, record.room);
+        assert_eq!(bootstrapped.room.participants.len(), 2);
+        assert_eq!(
+            bootstrapped
+                .room
+                .participants
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["human-1", "builder"]
+        );
+
+        // The exact replay is idempotent and reads back the same room.
+        let replay = s
+            .bootstrap_local_room_agent(
+                &key,
+                "human-1",
+                owned_agent("builder", "Builder"),
+                "builder",
+                "operator-1",
+                now(),
+            )
+            .unwrap();
+        assert!(!replay.created);
+        assert!(replay.participant_message.is_none());
+        assert_eq!(replay.room, bootstrapped.room);
     }
 
     fn artifact_room() -> (SqliteRoomStore, RoomKey) {
@@ -15013,72 +15175,150 @@ mod tests {
     }
 
     #[test]
-    fn room_latest_attention_preserves_messages_and_failures_but_skips_routine_audits() {
+    fn room_latest_attention_skips_admitted_audits_but_keeps_refusals() {
         let mut s = store();
         let key = RoomKey::new("attention-filter");
         s.create(key.clone(), "Attention", None, now()).unwrap();
         assert_eq!(s.room_latest_attention_seq(&key).unwrap(), None);
-        for body in [
+        s.append_message(
+            &key,
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
             "auto-convene: kobe (on_mention)",
-            "[room agent bootstrap audit]",
-            "[room agent admission audit] kobe",
-            "[room agent output audit]",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(s.room_latest_attention_seq(&key).unwrap(), None);
+
+        let mut append_audit = |outcome: &str, reason_code: &str| {
+            s.append_room_agent_admission_audit(
+                &key,
+                RoomAgentAdmissionAuditInput {
+                    admission_id: format!("admission-{outcome}"),
+                    agent_member_id: "kobe".into(),
+                    agent_package_id: "kobe".into(),
+                    approved_definition_digest: Some("sha256:def-1".into()),
+                    observed_definition_digest: "sha256:def-1".into(),
+                    generation: Some(1),
+                    operator_principal_id: Some("operator-1".into()),
+                    decision_id: Some("dec-1".into()),
+                    outcome: outcome.into(),
+                    reason_code: reason_code.into(),
+                },
+                now(),
+            )
+            .unwrap()
+        };
+        let refused = append_audit("refused", "suspended");
+        let admitted = append_audit("admitted", "active_binding");
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(refused.seq)
+        );
+        assert_eq!(s.room_latest_durable_seq(&key).unwrap(), Some(admitted.seq));
+    }
+
+    #[test]
+    fn room_latest_attention_keeps_other_messages_and_system_rows() {
+        let mut s = store();
+        let key = RoomKey::new("attention-visible");
+        s.create(key.clone(), "Attention", None, now()).unwrap();
+        for (author_kind, kind, body) in [
+            (
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                r#"{"type":"room.agent.output"}"#,
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                "[room agent output audit]",
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                r#"{"type":"room.agent.authority"}"#,
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                r#"{"type":"room.agent.output""#,
+            ),
+            (RoomParticipantKind::System, RoomMessageKind::System, "{}"),
         ] {
-            s.append_message(
-                &key,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                body,
-                now(),
-            )
-            .unwrap();
-            assert_eq!(s.room_latest_attention_seq(&key).unwrap(), None);
-        }
-        assert_eq!(s.room_latest_durable_seq(&key).unwrap(), Some(3));
-        for (kind, body) in [
-            (RoomMessageKind::Message, "[room agent output audit]"),
-            (
-                RoomMessageKind::System,
-                "[room agent admission refused: suspended] kobe",
-            ),
-            (RoomMessageKind::System, "[room agent authority audit]"),
-            (
-                RoomMessageKind::System,
-                "auto-convene failed for kobe: turn_failed",
-            ),
-            (
-                RoomMessageKind::System,
-                "[room agent output audit]unexpected",
-            ),
-            (RoomMessageKind::System, "[ROOM AGENT OUTPUT AUDIT]"),
-        ] {
-            s.append_message(
-                &key,
-                "system",
-                RoomParticipantKind::System,
-                kind,
-                body,
-                now(),
-            )
-            .unwrap();
-            let visible = s.room_latest_durable_seq(&key).unwrap();
-            s.append_message(
-                &key,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                "[room agent output audit] kobe",
-                now(),
-            )
-            .unwrap();
-            assert_eq!(s.room_latest_attention_seq(&key).unwrap(), visible);
-            assert!(s.room_latest_durable_seq(&key).unwrap() > visible);
+            let message = s
+                .append_message(&key, "author", author_kind, kind, body, now())
+                .unwrap();
+            assert_eq!(
+                s.room_latest_attention_seq(&key).unwrap(),
+                Some(message.seq)
+            );
         }
         assert!(matches!(
             s.room_latest_attention_seq(&RoomKey::new("absent")),
             Err(RoomStoreError::UnknownRoom(_))
         ));
+    }
+
+    #[test]
+    fn room_latest_attention_skips_bootstrap_and_output_audits() {
+        let (mut s, key) = room_with_agent("kobe");
+        s.add_participant(&key, human("human-1", "Human One"), now())
+            .unwrap();
+        let bootstrap = s
+            .bootstrap_local_room_agent(
+                &key,
+                "human-1",
+                RoomParticipant {
+                    id: "new-agent".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "New Agent".into(),
+                },
+                "new-agent",
+                "operator-1",
+                now(),
+            )
+            .unwrap();
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(bootstrap.participant_message.unwrap().seq)
+        );
+        assert_eq!(
+            s.room_latest_durable_seq(&key).unwrap(),
+            Some(bootstrap.audit_message.unwrap().seq)
+        );
+
+        let (reply, output_audit) = s
+            .append_authorized_agent_reply(
+                &key,
+                "kobe",
+                1,
+                "admission-1",
+                "done",
+                now(),
+                None,
+                "session-1",
+                None,
+            )
+            .unwrap();
+        assert_eq!(s.room_latest_attention_seq(&key).unwrap(), Some(reply.seq));
+        assert_eq!(
+            s.room_latest_durable_seq(&key).unwrap(),
+            Some(output_audit.seq)
+        );
+
+        let (failure, failure_audit) = s
+            .append_authorized_agent_failure(&key, "kobe", 1, "admission-2", now(), "session-1")
+            .unwrap();
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(failure.seq)
+        );
+        assert_eq!(
+            s.room_latest_durable_seq(&key).unwrap(),
+            Some(failure_audit.seq)
+        );
     }
 
     #[test]

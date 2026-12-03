@@ -5464,7 +5464,10 @@ fn call_room_token_allowed(store: &ocean_store::SqliteRoomStore, room_id: &str) 
         return true;
     }
     let key = RoomKey::new(room_id);
-    matches!(store.get(&key), Ok(Some(_)))
+    // `is_open`, not `get`: this gate runs on every LiveKit token mint and
+    // only ever asked a boolean, which `get` answered by decoding the room's
+    // oldest MAX_TRANSCRIPT_LIMIT transcript rows.
+    matches!(store.is_open(&key), Ok(true))
 }
 
 /// `POST /v1/rooms/{room_id}/livekit-token` — mint a LiveKit join token for a

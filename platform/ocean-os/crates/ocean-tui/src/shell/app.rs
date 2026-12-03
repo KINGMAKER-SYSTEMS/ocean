@@ -54,7 +54,7 @@ use super::{
         session_usage::SessionUsageComponent,
         workflow_graph::WorkflowGraphComponent,
     },
-    daemon_boot, dictation, errfmt,
+    daemon_boot, dictation, envelope_matches_session, errfmt,
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
@@ -3908,7 +3908,8 @@ impl App {
             }
             Action::OceanEvent(env) => match &env.event {
                 ocean_core::OceanEvent::PermissionRequest { .. } => {
-                    if env.session_id != self.session_id.map(|id| id.0) {
+                    // Gate both App tracking and the downstream chat update.
+                    if !envelope_matches_session(env, self.session_id) {
                         return;
                     }
                     if let (Some(rid), Some(pid)) = (env.request_id, env.permission_id) {
@@ -9543,6 +9544,8 @@ mod tests {
     #[test]
     fn permission_picker_navigation_and_env_override_feedback_are_truthful() {
         let mut app = offline_app();
+        let session = AgentSessionId::new_v4();
+        app.session_id = Some(session);
         app.permissions_open = true;
         app.permissions_sel = permission_mode_index(PermissionMode::Automatic);
         app.permissions_key(crossterm::event::KeyEvent::new(
@@ -9599,8 +9602,84 @@ mod tests {
             });
         request.request_id = Some(next_request);
         request.permission_id = Some(next_permission);
+        request.session_id = Some(session.0);
         while app.actions_rx.try_recv().is_ok() {}
         app.dispatch(Action::OceanEvent(Box::new(request)));
+        assert!(app.pending_permission_ids.contains(&next_permission));
+        assert!(matches!(
+            app.actions_rx.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn global_permission_requests_require_a_matching_bound_session() {
+        use ocean_core::{EventEnvelope, OceanEvent};
+
+        let mut app = offline_app();
+        let session = AgentSessionId::new_v4();
+        app.pending_permission_submit = Some(PendingPermissionSubmit {
+            token: "submit-token".into(),
+            decisions: HashMap::new(),
+        });
+        let request = |event_session, request_id, permission_id| {
+            let mut env = EventEnvelope::new(OceanEvent::PermissionRequest {
+                tool: "session_tool".into(),
+                reason: "approval required".into(),
+                args: serde_json::json!({}),
+            });
+            env.session_id = event_session;
+            env.request_id = Some(request_id);
+            env.permission_id = Some(permission_id);
+            Action::OceanEvent(Box::new(env))
+        };
+
+        for (bound_session, event_session) in [
+            (None, None),
+            (None, Some(session.0)),
+            (Some(session), None),
+            (Some(session), Some(uuid::Uuid::new_v4())),
+        ] {
+            app.session_id = bound_session;
+            app.dispatch(request(
+                event_session,
+                RequestId::new_v4(),
+                PermissionId::new_v4(),
+            ));
+            assert!(app.perm_request.is_empty());
+            assert!(app.pending_permission_ids.is_empty());
+            assert!(!render_app_to_string(&mut app, 90, 24).contains("session_tool"));
+        }
+        for key in ['y', 'n'] {
+            assert!(!matches!(
+                app.chat.handle_key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char(key),
+                    KeyModifiers::CONTROL,
+                )),
+                Some(Action::PermissionDecided { .. })
+            ));
+        }
+
+        let request_id = RequestId::new_v4();
+        let permission_id = PermissionId::new_v4();
+        app.active_request_id = Some(request_id);
+        app.dispatch(request(Some(session.0), request_id, permission_id));
+        assert_eq!(app.decision_tokens[&request_id], "submit-token");
+        assert!(render_app_to_string(&mut app, 90, 24).contains("session_tool"));
+
+        app.dispatch(Action::PermissionModeSaved(Ok(
+            PermissionSettingsResponse {
+                ok: true,
+                error: None,
+                persisted: Some(PermissionMode::SkipAll),
+                effective: PermissionMode::SkipAll,
+                env_override: None,
+            },
+        )));
+        assert!(matches!(
+            app.actions_rx.try_recv(),
+            Ok(Action::PermissionDecided { permission_id: id, allow: true }) if id == permission_id
+        ));
         assert!(matches!(
             app.actions_rx.try_recv(),
             Err(TryRecvError::Empty)

@@ -26,8 +26,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Keep TUI behavior aligned with daemon API contracts; clients do not own sessions.
 - The global `/v1/events` stream resumes with `Last-Event-ID` and reconciles
   `GET /v1/permissions` after reconnecting or receiving a subscriber-lag notice.
-  Apply the snapshot and subsequent frames in stream order. App scopes pending
-  cards to the bound session and keys their decisions by daemon request id.
+  Apply the snapshot and subsequent frames in stream order. App accepts
+  permission requests only when their session id matches a bound session,
+  before tracking them or forwarding them to Chat. Decisions are keyed by
+  daemon request id.
   Replay keeps one card per permission and preserves request-specific tokens.
   Decisions made before the submit token is bound wait for the matching
   request ID from the acknowledgement or scoped turn start. Reconciliation
