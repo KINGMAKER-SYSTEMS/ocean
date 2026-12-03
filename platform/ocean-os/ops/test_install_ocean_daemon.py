@@ -344,5 +344,74 @@ class InstallerFixture(unittest.TestCase):
         self.assertTrue(self.old_binary.exists())
 
 
+class ToolchainPinContract(unittest.TestCase):
+    """PATH values must keep rustup's proxies so rust-toolchain.toml is honored.
+
+    A direct ~/.rustup/toolchains/<name>/bin directory holds the real
+    cargo/rustc, so prepending it silently overrides the pinned channel.
+    """
+
+    OPERATIONS = SOURCE.parent
+    DEPLOY = OPERATIONS.parent / "deploy"
+    # (path, expected leading PATH entry). Entries are matched as prefixes
+    # because `${HOME:-}` itself contains a colon.
+    CONTRACTS = (
+        (OPERATIONS / "install-ocean-daemon.sh", "$HOME/.cargo/bin:"),
+        (OPERATIONS / "install-ocean-tui.sh", "$HOME/.cargo/bin:"),
+        (DEPLOY / "ocean-daemon.sh", "${HOME:-}/.cargo/bin:"),
+        (DEPLOY / f"{LABEL}.plist", "__OCEAN_HOME__/.cargo/bin:"),
+    )
+
+    def test_path_entries_never_bypass_the_rust_toolchain_pin(self):
+        for path, first in self.CONTRACTS:
+            with self.subTest(path=path.name):
+                text = path.read_text()
+                self.assertNotIn(".rustup/toolchains/", text,
+                                 f"{path.name} must not prepend a direct toolchain directory")
+                if path.suffix == ".plist":
+                    match = re.search(r"<key>PATH</key>\s*<string>([^<]+)</string>", text)
+                else:
+                    match = re.search(r'^export PATH="([^"]+)"', text, re.M)
+                    self.assertTrue(match.group(1).endswith(":$PATH"),
+                                    f"{path.name} must preserve the inherited PATH")
+                self.assertIsNotNone(match, f"{path.name} must define a PATH")
+                self.assertTrue(match.group(1).startswith(first),
+                                f"{path.name} must prefer rustup's proxies: {match.group(1)}")
+
+
+class OpsDocContract(unittest.TestCase):
+    """ops/README.md and the uninstall script may only teach install and
+    hand-launch steps the current daemon and installer actually accept."""
+
+    README = SOURCE.with_name("README.md")
+    UNINSTALL = SOURCE.with_name("uninstall-ocean-daemon.sh")
+    TEMPLATE = SOURCE.parent.parent / "deploy" / f"{LABEL}.plist"
+
+    def test_tracked_plist_is_a_rendered_by_installer_template(self):
+        # The premise of the README warning: the tracked plist cannot be
+        # bootstrapped as-is, only install-ocean-daemon.sh renders it.
+        self.assertIn("__OCEAN_HOME__", self.TEMPLATE.read_text())
+        installer = SOURCE.read_text()
+        self.assertRegex(installer, r'sed "s\|__OCEAN_HOME__\|')
+
+    def test_readme_never_teaches_copying_the_plist_template_into_launchagents(self):
+        readme = self.README.read_text()
+        # A template copied into ~/Library/LaunchAgents keeps __OCEAN_HOME__ and
+        # execs a non-existent launcher under KeepAlive.
+        self.assertNotRegex(
+            readme,
+            r"cp\s+deploy/dev\.risingtides\.ocean-daemon\.plist\s+~/Library/LaunchAgents",
+        )
+        self.assertNotIn("Equivalent manual steps", readme)
+        self.assertIn("__OCEAN_HOME__", readme)
+
+    def test_uninstall_hint_launches_from_a_neutral_directory(self):
+        # The daemon refuses to boot from inside a git working tree, so a
+        # hand-launch hint must cd out of the repo first.
+        hint = self.UNINSTALL.read_text()
+        self.assertNotIn("cd <repo>", hint)
+        self.assertIn("cd ~ && OCEAN_YOLO=1 <repo>/target/release/ocean-daemon", hint)
+
+
 if __name__ == "__main__":
     unittest.main()
