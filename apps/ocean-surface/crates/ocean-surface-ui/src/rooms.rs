@@ -3206,7 +3206,10 @@ pub struct RoomAgentRun {
     pub reply_seq: Option<u64>,
     /// The tool approval this run is blocked on (owner-local).
     #[serde(default)]
+    #[serde(default)]
     pub pending_permission: Option<RoomRunPermission>,
+    #[serde(default)]
+    pub pending_mail_draft: Option<RoomMailDraftCard>,
     /// The daemon request executing this turn — the id an invoke response
     /// acknowledges (#93). An identifier only, never a credential; absent on
     /// runs from daemons before #93.
@@ -3224,7 +3227,16 @@ pub struct RoomRunPermission {
     pub tool_label: String,
 }
 
-/// Per-room agent overrides. Mirrors `ocean_core::RoomAgentSettings`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RoomMailDraftCard {
+    pub draft_id: String,
+    pub version_id: String,
+    pub version: u64,
+    pub recipient: String,
+    pub subject: String,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomAgentSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3275,6 +3287,18 @@ pub fn run_permission_body(permission: &RoomRunPermission, allow: bool) -> Strin
         body["tool"] = serde_json::Value::String(permission.tool.clone());
     }
     body.to_string()
+}
+
+pub fn mail_draft_decision_body(card: &RoomMailDraftCard, approve: bool) -> String {
+    serde_json::json!({
+        "draft_id": card.draft_id,
+        "version_id": card.version_id,
+        "decision": if approve { "approve" } else { "reject" },
+        "recipient": card.recipient,
+        "subject": card.subject,
+        "body": card.body,
+    })
+    .to_string()
 }
 
 /// A Room owner mutation that needs daemon Room operator authority. Exactly
