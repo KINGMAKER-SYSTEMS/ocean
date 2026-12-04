@@ -711,6 +711,10 @@ ships today and are updated slice by slice.
   a stale click is a daemon 409 ("Already decided."), never a decision on a
   later request. Never apply a decision optimistically; the next
   `room_agent_run` frame clears it.
+  A synthetic run projection with a `pending_mail_draft` renders its recipient,
+  subject and full body as text. The daemon in this checkout defines the draft
+  model and store. Mail actions and delivery status require its run projection
+  and an owner-authorized mail decision contract.
   Permission/settings mutations and the owner rename keep daemon header-only
   Room operator authority. Operator decision (2026-10-08): any first-party
   Ocean surface the operator is signed into may act as the Room operator for

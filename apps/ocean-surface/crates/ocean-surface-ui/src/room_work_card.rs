@@ -17,7 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::daemon::Daemon;
 use crate::model::{Block, Role, Turn};
-use crate::rooms::{name_initials, RoomAgentRun, RoomAgentRunState, Rooms};
+use crate::rooms::{name_initials, RoomAgentRun, RoomAgentRunState, RoomMailDraftCard, Rooms};
 
 /// Short status label for a run state (no instructional copy).
 pub(crate) fn state_label(state: &RoomAgentRunState) -> String {
@@ -119,6 +119,16 @@ fn steps_request_is_current(
 
 fn parse_ms(rfc3339: &str) -> f64 {
     js_sys::Date::parse(rfc3339)
+}
+
+fn mail_draft_preview(draft: RoomMailDraftCard) -> impl IntoView {
+    view! {
+        <div class="room-card__mail" role="group" aria-label="Mail draft">
+            <div>"To " {draft.recipient}</div>
+            <div>"Subject " {draft.subject}</div>
+            <div class="room-card__mail-body">{draft.body}</div>
+        </div>
+    }
 }
 
 /// One live work card for `run_id` in the open room.
@@ -258,9 +268,9 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
             let file_count = files.len();
             let tool_count = r.tool_count;
             let summary = r.summary.clone();
-            let pending = matches!(r.state, RoomAgentRunState::AwaitingPermission)
-                .then(|| r.pending_permission.clone())
-                .flatten();
+            let awaiting_permission = matches!(r.state, RoomAgentRunState::AwaitingPermission);
+            let draft = awaiting_permission.then_some(r.pending_mail_draft).flatten();
+            let pending = awaiting_permission.then_some(r.pending_permission).flatten();
             view! {
                 <section
                     class="room-card"
@@ -311,6 +321,7 @@ pub fn RoomWorkCard(run_id: String, rooms: Rooms, daemon: StoredValue<Daemon>) -
                         </button>
                     })}
                     </div>
+                    {draft.map(|draft| mail_draft_preview(*draft))}
                     {pending.map(|p| {
                         let allow_p = p.clone();
                         let deny_p = p.clone();
@@ -407,6 +418,42 @@ mod tests {
 
     fn prompt(seq: u64) -> String {
         format!("header\n--- recent room transcript ---\n[#{}] ada: earlier\n[#{seq}] ada: @helper fix it  «— mention\n--- end transcript ---", seq - 1)
+    }
+
+    #[test]
+    fn mail_draft_preview_renders_the_full_body_as_text() {
+        // This CSR crate cannot serialize a complete view to HTML. Check the
+        // card uses text children, then exercise Leptos's text renderer.
+        let source = include_str!("room_work_card.rs");
+        let (_, preview) = source.split_once("fn mail_draft_preview(").unwrap();
+        let (preview, _) = preview.split_once("/// One live work card").unwrap();
+        assert!(preview.contains(r#"<div class="room-card__mail-body">{draft.body}</div>"#));
+        assert!(preview.contains("{draft.recipient}") && preview.contains("{draft.subject}"));
+        assert!(!preview.contains("inner_html"));
+
+        let body = format!(
+            "First line\n\n{}  Last line with <script>alert(1)</script> & a [link](https://example.test)",
+            "Long line\n".repeat(500)
+        );
+        let draft: RoomMailDraftCard = serde_json::from_value(serde_json::json!({
+            "draft_id": "draft-1",
+            "version_id": "v1",
+            "version": 1,
+            "kind": {"kind": "compose"},
+            "recipient": "recipient@example.test",
+            "subject": "<b>Draft</b>",
+            "body": body
+        }))
+        .unwrap();
+        assert_eq!(draft.recipient.to_html(), "recipient@example.test");
+        assert_eq!(draft.subject.to_html(), "&lt;b&gt;Draft&lt;/b&gt;");
+        let rendered = draft.body.to_html();
+        assert_eq!(
+            rendered,
+            body.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        );
     }
 
     #[test]
