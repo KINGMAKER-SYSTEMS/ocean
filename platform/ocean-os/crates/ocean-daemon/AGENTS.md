@@ -36,7 +36,9 @@ and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exac
 
 Device-action quota admission uses bounded per-key snapshots beside the audit
 ledger, with streaming legacy import and durable unfinished-dispatch fences for
-actions with a cooldown.
+actions with a cooldown. Settlements of uncooled actions also retain the latest
+completion time, so enabling a cooldown takes effect without an audit reimport
+or an exclusive fence for uncooled dispatches.
 Refused audit traffic does not occupy quota replay space. Validate with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions`.
 

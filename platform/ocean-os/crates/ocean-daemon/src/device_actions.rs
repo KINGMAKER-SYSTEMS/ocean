@@ -358,12 +358,18 @@ fn record_ledger(path: Option<&Path>, record: &DeviceActionRecord) {
                 return Ok(());
             }
             let mut quota = quota_load(path, record, Utc::now().date_naive())?;
-            if quota.attempt.as_deref() != Some(&record.attempt_id) {
-                return Ok(());
-            }
             if record.status != "refused" {
                 quota.usage.last =
                     Some(Utc::now().max(quota.usage.last.unwrap_or(DateTime::<Utc>::MIN_UTC)));
+            }
+            if quota.attempt.as_deref() != Some(&record.attempt_id) {
+                // Uncooled attempts can overlap and have no exclusive fence, but
+                // their settlements must date a cooldown enabled by a registry edit.
+                return if record.status != "refused" {
+                    quota_write(&target, &quota)
+                } else {
+                    Ok(())
+                };
             }
             quota.usage.pending = false;
             quota.attempt = None;
@@ -1482,6 +1488,56 @@ mod tests {
             let second = reserve_one().expect("overlapping reservation");
             drop((first, second)); // Simulate restart without settling either attempt.
             assert_eq!(reserve_one().map(drop), expected);
+        }
+    }
+
+    #[test]
+    fn uncooled_settlements_date_a_newly_enabled_cooldown() {
+        for limits in ["", "daily_cap = 3"] {
+            for status in ["ok", "failed"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let ledger = tmp.path().join(LEDGER_FILE);
+                let config = REGISTRY.replace(
+                    "daily_cap = 2\n        cooldown_minutes = 5\n        writes = true",
+                    limits,
+                );
+                let registry = DeviceRegistry::parse(&config).unwrap();
+                let action = registry
+                    .action_for_grant("device:adb-rail:kill_switch")
+                    .unwrap();
+                let mut first = record_of(status, "allowed");
+                let mut second = record_of(status, "allowed");
+                first.requester = uuid::Uuid::new_v4().to_string();
+                second.requester.clone_from(&first.requester);
+                let active = reserve(Some(&ledger), action, &first).unwrap();
+                let overlapping = reserve(Some(&ledger), action, &second).unwrap();
+                let target = quota_path(&ledger, &first);
+                assert!(!target.with_extension("fence").exists());
+                for record in [&first, &second] {
+                    let before = Utc::now();
+                    record_ledger(Some(&ledger), record);
+                    let reopened = quota_load(&ledger, record, before.date_naive()).unwrap();
+                    assert!(reopened.usage.last.unwrap() >= before, "{limits}: {status}");
+                    assert_eq!(reopened.usage.used, 2);
+                    assert!(!reopened.usage.pending);
+                    assert!(reopened.attempt.is_none());
+                    assert!(!target.with_extension("fence").exists());
+                }
+                drop((active, overlapping));
+                let cooled = DeviceRegistry::parse(&config.replace(
+                    "reason_required = true",
+                    "reason_required = true\n        cooldown_minutes = 5",
+                ))
+                .unwrap();
+                assert!(matches!(
+                    reserve(
+                        Some(&ledger),
+                        cooled.action_for_grant(&first.grant()).unwrap(),
+                        &first
+                    ),
+                    Err("cooldown_active")
+                ));
+            }
         }
     }
 
