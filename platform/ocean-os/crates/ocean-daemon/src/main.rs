@@ -104,8 +104,8 @@ mod cors;
 /// Daemon-wide cookie and foreign-browser write refusal.
 mod cross_site_write;
 mod debug_adapter;
-/// Daemon-owned device-action registry (`devices.toml`); execution stays
-/// dormant until the Room tool integration lands (#526).
+/// Daemon-owned registry and guarded Room device-action execution.
+#[path = "device_actions/mod.rs"]
 mod device_actions;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
@@ -32941,9 +32941,27 @@ prunable gitdir file points to non-existent location
         ]);
         let tmp = tempfile::tempdir().unwrap();
         let agents_root = tmp.path().join("agents");
-        write_agent_fixture(&agents_root, "builder", "description = 'Builder'\n", None);
+        let device_grant = "device:studio:status";
+        write_agent_fixture(
+            &agents_root,
+            "builder",
+            &format!("description = 'Builder'\ncapabilities = ['{device_grant}', 'bash']\n"),
+            None,
+        );
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         let state = isolated_room_fixture_state(&tmp);
+        let registry_path = state.runtime.config_dir().join("devices.toml");
+        std::fs::write(
+            &registry_path,
+            r#"[devices.studio]
+ssh_alias = "studio"
+identity_file = "/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["status", "--requester", "{requester}"]
+"#,
+        )
+        .unwrap();
         let key = RoomKey::new("bootstrap-route");
         // The literal `persistent_rooms.rs` and `room_summary.rs` use as their
         // poison, so both halves of the audit link-forgery vector answer for one
@@ -33103,6 +33121,11 @@ prunable gitdir file points to non-existent location
         assert_eq!(preview["owner_member_id"], "human-1");
         assert_eq!(preview["owner_eligible"], true);
         assert_eq!(preview["binding"], serde_json::Value::Null);
+        assert_eq!(preview["grantable_capabilities"], json!([device_grant]));
+        assert_eq!(
+            preview["unavailable_capabilities"],
+            json!([{"capability": "bash", "reason": "phase1_resource_confinement_unavailable"}])
+        );
         let (status, bindings) = operator_room_http_request(
             app.clone(),
             axum::http::Method::GET,
@@ -33172,13 +33195,36 @@ prunable gitdir file points to non-existent location
                 "activation_policy": "explicit_only",
                 "context_policy": "invocation_only",
                 "memory_scope": "none",
-                "room_capability_grants": [],
+                "room_capability_grants": [device_grant],
             })),
             operator,
         )
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(authorized["binding"]["status"], "active");
+        assert_eq!(
+            authorized["binding"]["device_action_grants"],
+            json!([device_grant])
+        );
+        assert_eq!(
+            authorized["binding"]["effective_capabilities"],
+            json!([device_grant])
+        );
+
+        std::fs::remove_file(registry_path).unwrap();
+        let (status, bindings) = operator_room_http_request(
+            app.clone(),
+            axum::http::Method::GET,
+            "/v1/rooms/persistent/bootstrap-route/agents",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let binding = &bindings["bindings"][0];
+        assert_eq!(binding["room_capability_grants"], json!([device_grant]));
+        assert!(binding.get("device_action_grants").is_none());
+        assert_eq!(binding["effective_capabilities"], json!([]));
 
         let (status, reauthorized) = operator_room_http_request(
             app.clone(),

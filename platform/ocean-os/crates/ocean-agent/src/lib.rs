@@ -645,8 +645,9 @@ impl AgentRuntime {
         AdmittedRoomHistory::from_admission(admission, source)
     }
 
-    /// Mint the two fixed room-voice tools from the same final admission.
-    /// Concrete tools must enforce that admission on every operation.
+    /// Mint a handle for room voice and grant-only tools from the same final
+    /// admission. Concrete tools must enforce that
+    /// admission on every operation.
     pub fn admit_room_turn_tools(
         &self,
         admission: &impl RoomHistoryAdmission,
@@ -3852,13 +3853,17 @@ fn apply_admitted_room_tools(
     tools
 }
 
-/// Daemon-admitted room voice tools. Names are reserved, while each concrete
+/// The reserved name of the daemon-owned device action tool (#526). Only the
+/// opaque admitted handle below can supply it.
+pub const DEVICE_ACTION_TOOL: &str = "device_action";
+
+/// Daemon-admitted room voice tools and, for a binding that holds a device
+/// grant, the device action tool. Names are reserved, while each concrete
 /// implementation owns generation/session/cancellation validation at its write.
 ///
 /// The first two are every Local turn's own thread voice (`room_post_update`,
-/// `room_ask`). The rest are the grant-only outbound tools (#504): each is
-/// admitted only when the room's binding grants its capability, and the daemon
-/// owns that grant check before the tool is ever built.
+/// `room_ask`). The remaining tools require grants on the room binding.
+/// The daemon checks those grants before building each tool.
 #[derive(Clone)]
 pub struct AdmittedRoomTurnTools {
     tools: Vec<SharedTool>,
@@ -3866,12 +3871,13 @@ pub struct AdmittedRoomTurnTools {
 
 /// Reserved room-turn tool names, in admission order. A name here is stripped
 /// from every ambient provider so nothing can impersonate an admitted handle.
-pub const ROOM_TURN_TOOL_NAMES: [&str; 5] = [
+pub const ROOM_TURN_TOOL_NAMES: [&str; 6] = [
     "room_post_update",
     "room_ask",
     "file_issue",
     "room_post",
     "web_fetch",
+    DEVICE_ACTION_TOOL,
 ];
 
 impl AdmittedRoomTurnTools {
@@ -5852,6 +5858,17 @@ mod tests {
             tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
             vec!["room_post_update", "room_ask"]
         );
+        assert!(apply_admitted_room_tools(
+            vec![tool("write")],
+            Some(&[]),
+            &PromptMemory::Disabled,
+            None,
+            None,
+            None,
+            Some(&voice),
+            true
+        )
+        .is_empty());
     }
 
     /// #504: the grant-only outbound tools ride the same opaque handle. Their
@@ -5907,6 +5924,7 @@ mod tests {
             &PromptMemory::Operator,
             None,
             None,
+            None,
             Some(&outbound),
             false,
         );
@@ -5927,10 +5945,68 @@ mod tests {
 
     #[test]
     fn room_turn_tool_names_is_the_reserved_set() {
-        assert_eq!(ROOM_TURN_TOOL_NAMES.len(), 5);
-        assert!(ROOM_TURN_TOOL_NAMES.contains(&"file_issue"));
-        assert!(ROOM_TURN_TOOL_NAMES.contains(&"room_post"));
-        assert!(ROOM_TURN_TOOL_NAMES.contains(&"web_fetch"));
+        assert_eq!(
+            ROOM_TURN_TOOL_NAMES,
+            [
+                "room_post_update",
+                "room_ask",
+                "file_issue",
+                "room_post",
+                "web_fetch",
+                DEVICE_ACTION_TOOL
+            ]
+        );
+    }
+
+    /// Issue #526: `device_action` is a reserved name. An ambient provider
+    /// cannot contribute it. The admitted handle can carry it alone or with
+    /// the voice and outbound tools, even under an empty capability ceiling.
+    #[test]
+    fn device_action_is_reserved_and_rides_the_room_turn_handle() {
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![tool(DEVICE_ACTION_TOOL)],
+        )
+        .is_ok());
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool(DEVICE_ACTION_TOOL),
+                tool(DEVICE_ACTION_TOOL)
+            ],
+        )
+        .is_err());
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool("room_ask"),
+                tool(DEVICE_ACTION_TOOL),
+                tool("write")
+            ],
+        )
+        .is_err());
+        let granted = AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            ROOM_TURN_TOOL_NAMES.into_iter().map(tool).collect(),
+        )
+        .unwrap();
+        let tools = apply_admitted_room_tools(
+            vec![tool("write"), tool(DEVICE_ACTION_TOOL)],
+            Some(&[]),
+            &PromptMemory::Disabled,
+            None,
+            None,
+            None,
+            Some(&granted),
+            false,
+        );
+        // The ambient `device_action` is stripped; the admitted one survives.
+        assert_eq!(
+            tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            ROOM_TURN_TOOL_NAMES
+        );
         assert!(apply_admitted_room_tools(
             vec![tool("write")],
             Some(&[]),
@@ -5938,7 +6014,7 @@ mod tests {
             None,
             None,
             None,
-            Some(&voice),
+            Some(&granted),
             true
         )
         .is_empty());
