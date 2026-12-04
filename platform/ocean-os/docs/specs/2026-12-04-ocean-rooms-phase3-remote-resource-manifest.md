@@ -254,6 +254,108 @@ Unknown resources return a non-enumerating refusal to unauthorized peers. Local 
 compatible; new transport outcomes use an explicit versioned adapter rather than changing legacy response
 shapes silently.
 
+### 4.1. UNRULED audit, replay and recovery envelope
+
+All defaults in this section are **UNRULED recommendations**, not accepted policy or measured capacity.
+They complete the storage/page/watermark choices requested by the
+[assurance checklist §3](2026-12-04-ocean-rooms-phase3-security-and-rollout-checklist.md#3-durable-audit-replay-and-recovery-acceptance).
+Caps are owner-daemon-wide across rooms unless explicitly per stream/page; MiB means 1,048,576 bytes.
+The first applicable byte, entry, time or page bound wins; no cap promises a particular throughput.
+
+**Recommended storage and delivery limits:**
+
+| State / interface | UNRULED recommended default |
+| --- | --- |
+| Owner-local metadata audit journal | Retain at least 30 days; 256 MiB total, including a 16 MiB emergency reserve unavailable to ordinary admissions/events. Maximum encoded event: 8 KiB. |
+| Request replay/dedup journal | Retain each admission, cancellation and terminal receipt for at least 24 hours from its last state transition and through request deadline + 5-second skew, whichever is later; 65,536 entries and 128 MiB, including in-flight reservations. Duplicates do not extend retention. |
+| Protected authority/recovery state | 65,536 records and 64 MiB for durable generation/sequence high-water marks, revoke tombstones and recovery fences; never time-expire these to reclaim room. |
+| Audit replay page | At most 256 events and 256 KiB encoded response, including metadata/cursor; no event splitting. Authenticated room-reader scope, one owner/room stream per call. |
+| Projection snapshot | At most 65,536 records and 64 MiB encoded total; at most 256 pages, each at most 256 records and 256 KiB including envelope. Maximum record: 8 KiB. One snapshot in flight per owner; 60-second lifetime, no renewal. |
+
+Storage caps charge durable encoded state, indexes, WAL and outstanding transaction reservations to their
+owning bucket; no uncharged spill files or unbounded queue. Snapshot construction/pins/staging have a
+separate 64 MiB owner-wide workspace cap. Reserve worst-case admission, cancellation and terminal growth
+in both journals before issuing a ticket/admitting I/O; this may fill byte capacity before entry capacity.
+Emergency audit space is only for bounded refusal/terminal/revoke/recovery facts, not extra read capacity.
+Rate-limit/coalesce repeated unauthenticated refusal summaries without suppressing admitted operations'
+required facts. Exhaustion or a persistence error stops remote service with redacted local health; never
+recursively journal a journal-full error. Local revocation closes the gate even if its durable write fails;
+restart remains closed until durable reconciliation proves the revoke.
+
+**Retention and acceptance watermarks:** Audit compaction removes only complete committed prefixes older
+than 30 days, after durable protected state and a usable snapshot cover their stateful consequences
+needed for projection recovery. Expired historical operation facts may age out; snapshots need not retain
+those audit events or their private replay metadata. Persist the
+oldest-retained sequence L and committed high-water H atomically with compaction; never advance L past
+unexpired facts merely to fit the cap. If capacity runs out first, refuse new admissions (`busy`) before
+I/O; do not shorten retention, discard a live replay entry, or overwrite safety state. Protected revoke
+and generation high-water records survive ordinary audit/replay compaction, including expired authorities.
+When their cap is reached, refuse new identities/authority growth; reclamation requires a separately
+reviewed recovery contract, never ordinary TTL eviction.
+
+Persist a monotonic replay acceptance time floor F with replay compaction: reject every envelope whose
+absolute deadline + skew is at or below F, even if its key is absent. Advance F only to a proven trusted
+expiry cutoff; never beyond a still-valid admitted request. Entries can be deleted only after their full
+retention interval and deadline + skew have passed and F covers that full deadline + skew cutoff. A new
+request still needs a fresh session/ticket, current authority and a deadline no more than 30 seconds away.
+Thus the minimum retention floor is maximum request validity plus skew (currently 35 seconds), never a
+capacity-driven shorter interval. Clock rollback, untrusted time or lost floor evidence closes admission;
+use monotonic timers only to shorten deadlines, not invent durable UTC continuity.
+
+**Stream and snapshot watermarks:** Each `(owner_node_id, room_id)` has a durable opaque stream epoch E,
+strictly increasing sequence allocator, oldest-retained L and committed H. Allocate sequence and stable
+event ID atomically with the fact and its authority/replay mutation. Rotation, restart, compaction and
+re-enrollment do not reset E or reuse sequences. Epoch is a continuity fence, not a reset permission;
+only reviewed recovery may replace it, preserving proven high-water marks or using fresh authority IDs.
+Replay cursors bind authenticated reader, room, owner, E and last applied sequence C. Return E/L/H and
+contiguous events after C; C < L - 1, C > H, unknown epoch or conflicting event reuse requires recovery,
+not silent cursor advancement. Empty streams use H=0 and L=1; a fully pruned prefix uses L=H+1.
+
+A versioned, authenticated owner snapshot fixes `(E, Hs)` at a single committed transaction and includes
+redacted enrollment/binding/grant/advertisement states, generations, revoke tombstones and stream markers.
+It contains no roots, credentials, request digests or content and grants no local authority. Page tokens
+bind reader/scope, snapshot ID/version, E, Hs, page index, record count and total encoded bytes; authenticate
+the complete ordered page set. Never mix pages across snapshots or expose a partial snapshot as current.
+Pin events after Hs for the snapshot lifetime within the audit cap; if pin/workspace/page/total capacity
+cannot be reserved, return `busy`, not a truncated snapshot. Expiry releases pins, invalidates all tokens
+and requires a new snapshot; it does not extend retention or silently resume the old one.
+Every authority, advertisement, tombstone or stream-marker mutation must fit a complete future snapshot
+within all record/byte/page caps, not just its own storage bucket. Reserve worst-case future revoke and
+generation growth when creating authority; refuse new growth before violating that invariant. Revocation
+uses its reserved capacity and always closes the local gate even if durable snapshot maintenance fails.
+
+**Gap and recovery rules:** A gap, below-watermark cursor, unknown epoch or stale snapshot makes the
+projection Unavailable. Fetch a complete authenticated snapshot, atomically replace the projection at Hs,
+then apply only contiguous events Hs+1 onward under the same E, deduplicating stable IDs/sequences. If that
+suffix is no longer retained, discard the incomplete recovery and restart; never infer grants from absence
+or display Live before current enrollment/lease checks. Reader projections cannot repair owner authority.
+
+Owner crash recovery atomically restores authority, protected state, retained audit events,
+allocator/E/L/H/F and replay ledger. Validate that the retained audit range is contiguous from L through H
+(or empty when L=H+1), with event integrity matching the committed watermark; otherwise quarantine.
+Persist admission before I/O and terminal outcome before release; nonterminal admissions recover as
+`interrupted`, never replay I/O or claim success. Cancel/complete/deadline races have one durable terminal
+winner. An atomic backup includes all these stores and a versioned integrity manifest with their common
+commit watermark; projection snapshots are not backups. Compare restore against independently durable
+non-regression evidence for sequence/generation/replay floors and revokes. Missing evidence, stale/partial
+backup, corruption or epoch mismatch quarantines remote service across restart. Reviewed recovery must
+prove non-regression, or retire old enrollments/resources/bindings and establish fresh non-reusable IDs,
+keys/sessions and explicit operator authority; never recover by resetting counters or clearing tombstones.
+
+**Remaining measurement and operator gate:** No source characterization of a Phase 3 journal/snapshot
+implementation exists here. Before acceptance, record an explicit operator choice and fixture sizing of
+worst-case encoded records, indexes/WAL, atomic-write headroom, 30-day event volume, 24-hour distinct
+requests, authority/tombstone growth and snapshot/pin concurrency. Prove reserve sufficiency and crash/full
+store refusal; numbers alone are not evidence of capacity. Bounded alternatives are audit 128–512 MiB
+(with 1/16 reserved), replay 16,384–65,536 entries / 64–256 MiB, protected state 16,384–65,536 records /
+32–128 MiB, and snapshot/workspace 16–64 MiB / 16,384–65,536 records / 64–256 pages. Replay/snapshot
+pages may be lowered to 64 events/records and 64 KiB; retain the 8 KiB per-record ceiling. Choose a
+coherent combination that fits complete snapshots, not independently maximal settings. Retention may be
+longer only with fixed caps and the same stop-on-full rule; any shorter window needs explicit privacy,
+capacity and expired-key refusal review and must still exceed validity + skew. If fixtures cannot meet
+these bounds, lower admitted load/authority cardinality or hold acceptance for a reviewed amendment; do
+not fabricate sustainable request rates, silently raise ceilings or activate any service.
+
 ## 5. Credentials and the #500 boundary
 
 Credential references and resolver results are daemon-local only. A remote-safe profile projection may name
@@ -298,7 +400,8 @@ amendment, not inference.
   Alternative: folder-only first implementation with repository reads held. Both alternatives defer
   `factory_status` service reads and `factory_request` control/writes; neither creates ambient authority.
 - **Budgets / replay:** default the ceilings, 5-second clock skew and 24-hour metadata-only tombstones
-  above; lower ceilings/longer retention are alternatives within bounded storage. Raising Gate 0 ceilings
+  above, plus the UNRULED storage/page/watermark/recovery defaults and measurement gate in §4.1;
+  bounded alternatives there require explicit ruling. Raising Gate 0 ceilings
   requires a new reviewed ruling.
 
 Future implementations must prove identity/channel replay refusal, independent admission,
