@@ -3206,10 +3206,9 @@ pub struct RoomAgentRun {
     pub reply_seq: Option<u64>,
     /// The tool approval this run is blocked on (owner-local).
     #[serde(default)]
-    #[serde(default)]
     pub pending_permission: Option<RoomRunPermission>,
     #[serde(default)]
-    pub pending_mail_draft: Option<RoomMailDraftCard>,
+    pub pending_mail_draft: Option<Box<RoomMailDraftCard>>,
     /// The daemon request executing this turn — the id an invoke response
     /// acknowledges (#93). An identifier only, never a credential; absent on
     /// runs from daemons before #93.
@@ -3227,16 +3226,26 @@ pub struct RoomRunPermission {
     pub tool_label: String,
 }
 
+/// Mirrors the immutable draft version in `ocean_core::RoomMailDraftCard`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RoomMailDraftCard {
     pub draft_id: String,
     pub version_id: String,
     pub version: u64,
+    pub kind: RoomMailDraftKind,
     pub recipient: String,
     pub subject: String,
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoomMailDraftKind {
+    Reply { source_thread_id: String },
+    Compose,
+}
+
+/// Per-room agent overrides. Mirrors `ocean_core::RoomAgentSettings`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomAgentSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3287,18 +3296,6 @@ pub fn run_permission_body(permission: &RoomRunPermission, allow: bool) -> Strin
         body["tool"] = serde_json::Value::String(permission.tool.clone());
     }
     body.to_string()
-}
-
-pub fn mail_draft_decision_body(card: &RoomMailDraftCard, approve: bool) -> String {
-    serde_json::json!({
-        "draft_id": card.draft_id,
-        "version_id": card.version_id,
-        "decision": if approve { "approve" } else { "reject" },
-        "recipient": card.recipient,
-        "subject": card.subject,
-        "body": card.body,
-    })
-    .to_string()
 }
 
 /// A Room owner mutation that needs daemon Room operator authority. Exactly
@@ -5919,6 +5916,60 @@ mod tests {
             panic!("unknown states still decode");
         };
         assert_eq!(run.state, RoomAgentRunState::Unknown);
+    }
+
+    #[test]
+    fn run_frames_replace_and_clear_mail_draft_versions() {
+        let mut wire: serde_json::Value = serde_json::from_str(&run_wire(
+            "r1",
+            "room-1",
+            "awaiting_permission",
+            "2026-10-03T10:00:00Z",
+        ))
+        .unwrap();
+        let decode = |wire: &serde_json::Value| match decode_room_tail_frame(
+            "room_agent_run",
+            &wire.to_string(),
+            "room-1",
+        ) {
+            Some(RoomTailFrame::Run(run)) => run,
+            _ => panic!("run frame must decode"),
+        };
+        wire["pending_mail_draft"] = serde_json::json!({
+            "draft_id": "draft-1",
+            "version_id": "v1",
+            "version": 1,
+            "kind": {"kind": "reply", "source_thread_id": "thread-1"},
+            "recipient": "recipient@example.test",
+            "subject": "Draft",
+            "body": "First line\n\nLast line"
+        });
+        let mut runs = vec![decode(&wire)];
+        let draft = runs[0].pending_mail_draft.as_ref().unwrap();
+        assert_eq!(draft.version_id, "v1");
+        assert_eq!(draft.body, "First line\n\nLast line");
+
+        wire["pending_mail_draft"]["version_id"] = "v2".into();
+        wire["pending_mail_draft"]["version"] = 2.into();
+        wire["pending_mail_draft"]["body"] = "Edited last line".into();
+        upsert_run(&mut runs, decode(&wire));
+        assert_eq!(runs.len(), 1);
+        let draft = runs[0].pending_mail_draft.as_ref().unwrap();
+        assert_eq!(draft.version_id, "v2");
+        assert_eq!(draft.body, "Edited last line");
+
+        wire.as_object_mut().unwrap().remove("pending_mail_draft");
+        wire["pending_permission"] = serde_json::json!({
+            "permission_id": "perm-1",
+            "tool": "bash",
+            "tool_label": "bash ls"
+        });
+        upsert_run(&mut runs, decode(&wire));
+        assert!(runs[0].pending_mail_draft.is_none());
+        assert_eq!(
+            runs[0].pending_permission.as_ref().unwrap().tool_label,
+            "bash ls"
+        );
     }
 
     #[test]
