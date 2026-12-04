@@ -3,7 +3,7 @@
 //! `platform/ocean-os/crates/ocean-daemon/tests/fixtures/room-wire/*.json` is
 //! written by the daemon test `room_wire_fixtures_match_the_daemon_serializers`
 //! (`crates/ocean-daemon/src/persistent_rooms/tests/wire_fixtures.rs`) from the
-//! real `room_routes()` router, and that test goes red whenever a daemon
+//! real `room_routes()` router and package preview handler, and that test goes red whenever a daemon
 //! serializer drifts from the committed files. This side feeds every fixture
 //! through the PRODUCTION decoders in `rooms.rs` and `rooms_workspace/` and
 //! asserts the fields the panel reads survive the trip, so a daemon change that
@@ -67,6 +67,9 @@ const ROOM_FIXTURES: &[&str] = &[
     "owner_identity",
     "room_access",
     "room_agent_bindings",
+    "room_agent_bindings_devices",
+    "room_agent_preview_empty",
+    "room_agent_preview_devices",
     "room_agent_settings",
     "room_create",
     "room_events_tail",
@@ -313,6 +316,17 @@ fn agent_bindings_projection_decodes() {
     // The daemon serializes the generation as a decimal string.
     assert_eq!(binding.generation, "1");
     assert!(!binding.owner_eligible);
+    assert!(binding.device_action_grants.is_empty());
+    let populated = parse_agent_bindings(&fixture_value("room_agent_bindings_devices")).unwrap();
+    assert_eq!(populated[0].device_action_grants, ["device:studio:status"]);
+    let mut legacy = fixture_value("room_agent_bindings_devices");
+    legacy["bindings"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("device_action_grants");
+    assert!(parse_agent_bindings(&legacy).unwrap()[0]
+        .device_action_grants
+        .is_empty());
 }
 
 #[test]
@@ -562,4 +576,17 @@ fn merged_tail_frames_decode_through_the_production_tail_decoder() {
     // A run naming another room is dropped by construction.
     let foreign = serde_json::to_string(&runs[0]["data"]).unwrap();
     assert!(decode_room_tail_frame("room_agent_run", &foreign, "other-room").is_none());
+}
+
+#[test]
+fn device_action_package_previews_decode() {
+    let empty: RoomAgentPackagePreview = decode("room_agent_preview_empty");
+    assert!(empty.device_action_grants.is_empty());
+    let populated: RoomAgentPackagePreview = decode("room_agent_preview_devices");
+    assert_eq!(
+        populated.device_action_grants,
+        ["device:studio:restart", "device:studio:status"]
+    );
+    let legacy: RoomAgentPackagePreview = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(legacy.device_action_grants.is_empty());
 }

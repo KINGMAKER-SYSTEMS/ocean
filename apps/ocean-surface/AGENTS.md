@@ -25,6 +25,17 @@ replacement preview. The Island attention row summarizes the request and keeps
 its approval controls on that card. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui permission_actions_require_focused_submitter_authority`.
 
+## Room device action projections
+
+`rooms.rs` decodes additive `device_action_grants` lists, defaulting missing
+fields to empty. The native consent bridge forwards eligible package declarations
+without changing authorization intents; `rooms_workspace/agents.rs` labels these
+as eligible (not grants) and displays held grants on binding rows on every host.
+Daemon-generated populated/empty fixtures are covered by
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui wire_fixtures`;
+the bridge has `device_action_preview_preserves_eligible_declarations_without_granting`
+in the standalone Tauri crate.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule

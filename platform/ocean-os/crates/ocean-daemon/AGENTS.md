@@ -19,7 +19,11 @@ registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
 Before constructing argv, the registry rejects argument slot values that start
 with `-`, even if the declared enum or pattern permits them. The argv template
 sets the positions of fixed command words and the binding-supplied requester.
-Binding projections include `device_action_grants` when a grant is effective.
+Binding projections always include `device_action_grants` (empty or effective
+registry-backed operator grants). Package previews publish the same additive list
+as eligible declarations only; the nested binding retains held grants. Neither
+projection includes SSH aliases, identity paths or argv. The daemon-generated
+`room_wire_fixtures` and Surface `wire_fixtures` decoder tests pin both shapes.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact

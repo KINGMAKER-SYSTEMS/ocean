@@ -6,7 +6,7 @@
 //! In the retired two-repo world the Surface vendored hand-copied snapshots of
 //! this wire (legacy ocean-surface#225/#233); nothing regenerated them, so they
 //! rotted. Here every fixture is produced by driving the real `room_routes()`
-//! router over a disposable store: the handler's own `json!` envelopes and
+//! router (or the package preview handler) over a disposable store: the handler's own `json!` envelopes and
 //! `ocean_core` serializers write the file, never a copy of them typed into a
 //! test. Only two things are normalised after the fact so the files are
 //! stable: RFC3339 clock readings under the timestamp keys, and the one
@@ -490,7 +490,12 @@ fn settle_fixtures(fixtures: BTreeMap<&'static str, Value>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn room_wire_fixtures_match_the_daemon_serializers() {
     let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-    let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+    let _restore = TestEnvRestore::capture(&[
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+        "OCEAN_AGENTS_DIR",
+    ]);
     let tmp = tempfile::tempdir().unwrap();
     let state = fake_convene_state(&tmp);
     let key = RoomKey::new(ROOM);
@@ -731,8 +736,13 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
                 activation_policy: ActivationPolicy::Mention,
                 context_policy: ContextPolicy::RoomRecent,
                 memory_scope: MemoryScope::Room,
-                requested_capabilities: vec!["room.post".into(), "room.read".into()],
-                room_capability_grants: vec!["room.read".into()],
+                requested_capabilities: vec![
+                    "room.post".into(),
+                    "room.read".into(),
+                    "device:studio:status".into(),
+                    "device:studio:restart".into(),
+                ],
+                room_capability_grants: vec!["room.read".into(), "device:studio:status".into()],
                 decision_id: "decision-wire-1".into(),
                 request_digest: "digest-wire-1".into(),
             },
@@ -750,7 +760,78 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
         json!(AgentBindingStatus::Active.as_str()),
         "the seeded binding is projected"
     );
+    assert_eq!(bindings["bindings"][0]["device_action_grants"], json!([]));
     fixtures.insert("room_agent_bindings", bindings);
+
+    let agents = tmp.path().join("agents");
+    crate::tests::write_agent_fixture(
+        &agents,
+        "builder",
+        r#"capabilities = ["device:studio:status", "device:studio:restart", "device:missing:status"]"#,
+        None,
+    );
+    std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+    // Call the production handler, as the package preview route lives on the
+    // main router rather than this fixture's room_routes() router.
+    let preview = |state| {
+        crate::room_agent_authority::room_agent_preview(
+            State(state),
+            axum::extract::Path((ROOM.to_string(), "builder".to_string())),
+        )
+    };
+    let (status, axum::Json(body)) = preview(state.clone()).await;
+    let empty = expect_status((status, body), StatusCode::OK, "empty device preview");
+    assert_eq!(empty["device_action_grants"], json!([]));
+    fixtures.insert("room_agent_preview_empty", empty);
+    std::fs::write(
+        tmp.path().join("devices.toml"),
+        r#"
+[devices.studio]
+ssh_alias = "private-studio-alias"
+identity_file = "/private/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["private-status-command", "--requester", "{requester}"]
+[[devices.studio.actions]]
+name = "restart"
+argv = ["private-restart-command", "--requester", "{requester}"]
+"#,
+    )
+    .unwrap();
+    let (status, axum::Json(body)) = preview(state.clone()).await;
+    let populated = expect_status((status, body), StatusCode::OK, "device preview");
+    assert_eq!(
+        populated["device_action_grants"],
+        json!(["device:studio:restart", "device:studio:status"])
+    );
+    fixtures.insert("room_agent_preview_devices", populated);
+    let populated = expect_status(
+        get(&state, &format!("{room_uri}/agents")).await,
+        StatusCode::OK,
+        "device bindings",
+    );
+    assert_eq!(
+        populated["bindings"][0]["device_action_grants"],
+        json!(["device:studio:status"])
+    );
+    for value in [&populated, &fixtures["room_agent_preview_devices"]] {
+        let wire = value.to_string();
+        for secret in [
+            "private-studio-alias",
+            "/private/keys/studio",
+            "private-status-command",
+            "private-restart-command",
+            "ssh_alias",
+            "identity_file",
+            "argv",
+        ] {
+            assert!(
+                !wire.contains(secret),
+                "device execution detail leaked: {secret}"
+            );
+        }
+    }
+    fixtures.insert("room_agent_bindings_devices", populated);
 
     // One work card per run state, replayed by the merged tail below.
     let runs = seeded_runs(root_seq, agent_reply_seq);
