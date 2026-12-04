@@ -63,6 +63,10 @@ async fn run_with_program(
         return Err(SshError::InvalidInput);
     }
 
+    if cancellation.is_cancelled() {
+        return Err(SshError::Cancelled);
+    }
+
     let remote = argv
         .iter()
         .map(|word| quote_remote_word(word))
@@ -122,7 +126,7 @@ async fn run_with_program(
             let json = serde_json::from_slice(&stdout).ok();
             Ok(SshOutput {
                 stdout,
-                stderr: diagnostic(&stderr),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
                 json,
             })
         }
@@ -201,7 +205,7 @@ fn quote_remote_word(word: &str) -> String {
     quoted
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
@@ -222,10 +226,12 @@ mod tests {
             .arg(script)
             .output()
             .unwrap();
+        assert!(output.status.success());
         let actual = output
             .stdout
+            .strip_suffix(&[0])
+            .expect("NUL-terminated words")
             .split(|b| *b == 0)
-            .filter(|v| !v.is_empty())
             .map(|v| String::from_utf8_lossy(v).into_owned())
             .collect::<Vec<_>>();
         assert_eq!(actual, words);
@@ -262,6 +268,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.json, Some(serde_json::json!({"ok": true})));
+        assert!(result.stderr.is_empty());
         let args = std::fs::read_to_string(capture).unwrap();
         assert!(args.contains("BatchMode=yes"));
         assert!(args.contains("IdentitiesOnly=yes"));

@@ -937,6 +937,10 @@ struct RoomTurnCapture {
     /// provider can never contribute one: `apply_admitted_room_tools` strips
     /// them first and appends them back only from the handle.
     room_reader_tools: Vec<String>,
+    /// The admitted turn handle's names beyond the two voice tools. An ambient
+    /// provider can never contribute one, so a turn whose control carries
+    /// `device_action` proves the device tool was offered (#526).
+    extra_reserved_tools: Vec<String>,
 }
 
 #[cfg(test)]
@@ -952,6 +956,16 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
         room_reader_tools: control.room_reader_tool_names(),
+        // The turn handle's names beyond the two voice tools. `capture_room_turn`
+        // reads them through `room_turn_tool_names` (always compiled) rather
+        // than a private field or a test-only accessor: the daemon's test build
+        // compiles `ocean-agent` without `cfg(test)`, so only feature-gated
+        // seams cross the crate boundary.
+        extra_reserved_tools: control
+            .room_turn_tool_names()
+            .into_iter()
+            .filter(|name| name != "room_post_update" && name != "room_ask")
+            .collect(),
     };
     match ROOM_TURN_CAPTURES.lock() {
         Ok(mut captures) => captures.push(capture),
@@ -4211,11 +4225,10 @@ pub(super) async fn spawn_room_agent_turn(
             Some(history) => control.with_room_history(history),
             None => control,
         };
-        // Room tools post into this run's thread. Local rooms only: federated
-        // threads are not writable yet. A scheduled wake has no thread, so its
-        // one output is the turn's own top-level reply (#502). The grant-only
-        // outbound tools (#504) ride the same handle, each present only when the
-        // room granted it.
+        // Threaded local turns can use room voice and any granted outbound
+        // tools. Device actions follow the room binding and can also be
+        // admitted on their own when a turn has no writable local thread.
+        let device_tool = crate::device_actions::admitted_device_tool(state.clone(), &admission);
         let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
             let binding = crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
@@ -4227,7 +4240,18 @@ pub(super) async fn spawn_room_agent_turn(
             };
             let mut tools = crate::room_tools::room_turn_tools(binding.clone());
             tools.extend(crate::room_tools::granted_outbound_tools(&binding));
+            tools.extend(device_tool);
             match state.runtime.admit_room_turn_tools(&admission, tools) {
+                Ok(tools) => control.with_room_turn_tools(tools),
+                Err(_) => control,
+            }
+        } else if let Some(device_tool) = device_tool {
+            // No thread to post into (a scheduled wake, or a federated room):
+            // the device tool still rides the admitted handle on its own.
+            match state
+                .runtime
+                .admit_room_turn_tools(&admission, vec![device_tool])
+            {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,
             }
@@ -11068,7 +11092,23 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let agents_root = tmp.path().join("agents");
-        write_agent_fixture(&agents_root, "asker", "model = \"fake-ok\"\n", None);
+        write_agent_fixture(
+            &agents_root,
+            "asker",
+            "model = 'fake-ok'\ncapabilities = ['web_fetch', 'device:studio:status']\n",
+            None,
+        );
+        std::fs::write(
+            state.runtime.config_dir().join("devices.toml"),
+            r#"[devices.studio]
+ssh_alias = "studio"
+identity_file = "/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["status", "--requester", "{requester}"]
+"#,
+        )
+        .unwrap();
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         let key = RoomKey::new("p4-ask");
         create_mention_room(&state, &key);
@@ -11098,6 +11138,21 @@ env = { FIXTURE = "1" }
             "test-room-operator".parse().unwrap(),
         );
         let path = |agent: &str| Path((key.as_str().to_string(), agent.to_string()));
+
+        let grants = serde_json::from_value(json!({
+            "decision_id": Uuid::new_v4().to_string(),
+            "activation_policy": "task_and_thread",
+            "room_capability_grants": ["web_fetch", "device:studio:status"],
+        }))
+        .unwrap();
+        let (status, Json(body)) = room_agent_authority::room_agent_reauthorize(
+            State(state.clone()),
+            path("asker"),
+            operator_headers.clone(),
+            Ok(Json(grants)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
 
         // Per-room settings: normalized on write, scoped to room agents.
         let (status, _) = room_agent_settings_put(
@@ -11158,6 +11213,10 @@ env = { FIXTURE = "1" }
         assert_eq!(capture.model.as_deref(), Some("fake-ok"));
         assert!(capture.extra_tools.iter().any(|t| t == "room_post_update"));
         assert!(capture.extra_tools.iter().any(|t| t == "room_ask"));
+        assert_eq!(
+            capture.extra_reserved_tools,
+            ["web_fetch", ocean_agent::DEVICE_ACTION_TOOL]
+        );
 
         // Nothing pending: the in-room decision route refuses honestly.
         let (status, _) = room_agent_run_permission(

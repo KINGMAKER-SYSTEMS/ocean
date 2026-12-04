@@ -14,7 +14,9 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 
 `src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
 fixed argv templates and typed arguments. Its crate-visible loader and exact
-grant lookup support `room_agent_authority.rs`; execution remains dormant.
+grant lookup support `room_agent_authority.rs`. Room tool execution uses that
+registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
+Binding projections include `device_action_grants` when a grant is effective.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
@@ -520,6 +522,12 @@ target.
   registered routes, matching banner/operator reference, required AppState and
   request fixtures, and meaningful original Room fixtures. No ordinary provider,
   session, prompt or authentication implementation is replaced.
+- `device_actions.rs` reserves each attempt in the durable ledger before SSH.
+  The ledger falls back to the daemon's persistent config directory when no
+  absolute Ocean state path can be resolved. Cooldown checks use both the live
+  reservation for the requester and grant across Rooms and the recorded
+  settlement time. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions:: -- --test-threads=1`.
 - Verification: original operator/package/admission, registration linearization
   and audit rollback, activation/owner-kind/cross-Room/digest/slot refusal,
   generation-scoped history/resources/output, cancellation/close/permission,

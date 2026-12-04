@@ -5,8 +5,7 @@
 //! action, and the daemon builds one fixed argv from the registry: the template's
 //! fixed words plus typed `{slot}` placeholders filled from validated arguments.
 //! This file owns loading and validating that contract; `room_agent_authority.rs`
-//! matches `device:<device>:<action>` grants against it, and execution (the ssh
-//! hop, caps, cooldowns, logging) stays dormant until the Room tool lands.
+//! matches `device:<device>:<action>` grants against it before Room tool admission.
 //!
 //! The file lives in the daemon's Ocean config directory beside `member.toml`
 //! and `rooms.db`. A missing, unreadable or invalid file is an EMPTY registry:
@@ -192,7 +191,8 @@ impl DeviceRegistry {
         Ok(Self { devices })
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.devices.is_empty()
     }
 
@@ -203,7 +203,8 @@ impl DeviceRegistry {
 
     /// Every grant string the registry can back, in `device:<device>:<action>`
     /// form. A grant outside this set names something that does not exist.
-    pub(super) fn grant_ids(&self) -> Vec<String> {
+    #[cfg(test)]
+    fn grant_ids(&self) -> Vec<String> {
         self.devices
             .values()
             .flat_map(|device| device.actions.iter().map(|a| a.grant_id()))
@@ -228,7 +229,9 @@ impl Device {
 impl DeviceActionSpec {
     fn build(device_id: String, action: ActionFile) -> Result<Self, RegistryError> {
         let action_name = valid_name(&action.name).ok_or(RegistryError::Invalid)?;
-        if action.argv.is_empty() || action.argv.len() > MAX_ARGV_WORDS {
+        if action.argv.len() > MAX_ARGV_WORDS
+            || !action.argv.first().is_some_and(|word| is_fixed_word(word))
+        {
             return Err(RegistryError::Invalid);
         }
         let mut declared: Vec<ArgSpec> = Vec::with_capacity(action.args.len());
@@ -354,8 +357,21 @@ impl DeviceActionSpec {
     }
 
     /// `device:<device>:<action>`, the exact grant string a binding must hold.
-    pub(super) fn grant_id(&self) -> String {
+    #[cfg(test)]
+    fn grant_id(&self) -> String {
         grant_id(&self.device, &self.action)
+    }
+
+    pub(super) fn argument_descriptions(&self) -> impl Iterator<Item = String> + '_ {
+        self.args.iter().map(|arg| {
+            let rule = match &arg.kind {
+                ArgKind::Text => "text".to_owned(),
+                ArgKind::Pattern { source } => format!("text matching /{source}/"),
+                ArgKind::Enum(values) => format!("one of {}", values.join("|")),
+                ArgKind::Int { min, max } => format!("an integer {min}..={max}"),
+            };
+            format!("{} = {rule} (up to {} characters)", arg.name, arg.max_chars)
+        })
     }
 
     pub(super) fn reason_required(&self) -> bool {
@@ -456,6 +472,7 @@ impl ArgSpec {
     }
 }
 
+#[cfg(test)]
 fn grant_id(device: &str, action: &str) -> String {
     format!("{DEVICE_GRANT_PREFIX}{device}:{action}")
 }
@@ -577,6 +594,22 @@ struct ArgFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_word_cannot_come_from_a_tool_argument() {
+        let registry = r#"
+[devices.studio]
+ssh_alias = "studio"
+identity_file = "/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["{command}", "--requester", "{requester}"]
+[[devices.studio.actions.arg]]
+name = "command"
+one_of = ["status"]
+"#;
+        assert_eq!(DeviceRegistry::parse(registry), Err(RegistryError::Invalid));
+    }
 
     const REGISTRY: &str = r#"
 [devices.rt-studio]
@@ -1058,7 +1091,7 @@ argv = ["rail", "operator", "phone", "--requester", "{requester}", "pause", "--p
     #[test]
     fn grants_split_exactly_and_unknown_actions_stay_unknown() {
         let registry = registry();
-        assert_eq!(registry.is_empty(), false);
+        assert!(!registry.is_empty());
         assert_eq!(
             split_grant("device:adb-rail:kill_switch"),
             Some(("adb-rail", "kill_switch"))
