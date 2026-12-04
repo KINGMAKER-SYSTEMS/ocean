@@ -10,12 +10,15 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
-## Device action registry validation (#588)
+## Device action registry validation (#588, #599)
 
 `src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
 fixed argv templates and typed arguments. Its crate-visible loader and exact
 grant lookup support `room_agent_authority.rs`. Room tool execution uses that
 registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
+Before constructing argv, the registry rejects argument slot values that start
+with `-`, even if the declared enum or pattern permits them. The argv template
+sets the positions of fixed command words and the binding-supplied requester.
 Binding projections include `device_action_grants` when a grant is effective.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
 The SSH transport explicitly enables public-key authentication and disables
