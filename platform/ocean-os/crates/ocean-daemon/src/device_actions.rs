@@ -50,10 +50,6 @@ const MAX_AUDIT_ARGS_BYTES: usize = 16 * 67 + 64;
 const MAX_AUDIT_NAMES: usize = 16;
 /// Upper bound of the reason the model gives.
 const MAX_REASON_CHARS: usize = 500;
-/// A ledger past either bound cannot be scanned to its end: it proves no
-/// headroom, so a capped action and a cooled action both refuse.
-const MAX_LEDGER_SCAN_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_LEDGER_SCAN_LINES: u64 = 20_000;
 /// The `status` of a reservation row: written before ssh so a concurrent
 /// attempt in another room sees the cap already spent.
 const RESERVATION_STATUS: &str = "reserved";
@@ -283,25 +279,27 @@ fn reserve(
     let grant = record.grant();
     let count = reservation_count(&record.requester, &grant);
     let mut in_flight = count.lock().unwrap_or_else(|poison| poison.into_inner());
-    if action_spec.daily_cap().is_some() || action_spec.cooldown_minutes().is_some() {
-        let today = Utc::now().date_naive();
-        let usage = ledger_usage(ledger, today, &record.requester, &grant)
-            .map_err(|_| "ledger_unreadable")?;
-        if let Some(cap) = action_spec.daily_cap() {
-            if usage.used >= cap {
-                return Err("daily_cap_reached");
-            }
-        }
-        if let Some(minutes) = action_spec.cooldown_minutes() {
-            if *in_flight > 0
-                || usage.last.is_some_and(|last| {
-                    Utc::now() < last + chrono::Duration::minutes(minutes as i64)
-                })
-            {
-                return Err("cooldown_active");
-            }
+    let now = Utc::now();
+    let mut quota = load_quota(ledger, now.date_naive(), &record.requester, &grant)
+        .map_err(|_| "ledger_unreadable")?;
+    if quota.pending > *in_flight as u64 {
+        return Err("cooldown_active"); // An unfinished or unrecorded dispatch never ages out.
+    }
+    if action_spec.daily_cap().is_some_and(|cap| quota.used >= cap) {
+        return Err("daily_cap_reached");
+    }
+    if let Some(minutes) = action_spec.cooldown_minutes() {
+        if *in_flight > 0
+            || quota
+                .last
+                .is_some_and(|last| now < last + chrono::Duration::minutes(minutes as i64))
+        {
+            return Err("cooldown_active");
         }
     }
+    quota.used += 1;
+    quota.pending += 1;
+    save_quota(ledger, &record.requester, &grant, &quota).map_err(|_| "ledger_unwritable")?;
     // The reservation claims the cap now. It is never shown in the room.
     let mut reservation = record.clone();
     reservation.result = "reserved".into();
@@ -393,41 +391,130 @@ fn ledger_sync_fault(_barrier: &'static str) -> std::io::Result<()> {
 
 /// Record a settled attempt (never a reservation). A ledger write that fails
 /// here is logged, and never changes the outcome already decided.
-fn record_ledger(path: Option<&Path>, record: &DeviceActionRecord) {
+fn record_ledger(path: Option<&Path>, record: &DeviceActionRecord, reserved: bool) {
     if let Some(path) = path {
-        if let Err(error) = append_ledger(path, record) {
-            tracing::warn!(path = %path.display(), %error, "device action ledger append failed");
+        let count = reservation_count(&record.requester, &record.grant());
+        let _key = count.lock().unwrap_or_else(|poison| poison.into_inner());
+        let result = append_ledger(path, record).and_then(|()| {
+            if reserved {
+                let mut quota = load_quota(
+                    path,
+                    Utc::now().date_naive(),
+                    &record.requester,
+                    &record.grant(),
+                )?;
+                // A refusal with an owned reservation is the post-reserve
+                // authority recheck: nothing ran, but the cap stays spent.
+                quota.pending = quota
+                    .pending
+                    .checked_sub(1)
+                    .ok_or_else(|| std::io::Error::other("missing dispatch fence"))?;
+                if record.status != "refused" {
+                    quota.last = Some(Utc::now());
+                }
+                save_quota(path, &record.requester, &record.grant(), &quota)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::warn!(path = %path.display(), %error, "device action settlement failed; fence retained");
         }
     }
 }
 
-/// A ledger scan that could not be completed: the file is past a scan bound
-/// or stopped mid-read. Its count is unknown, so no cap can be proven and no
-/// cooldown can be dated.
+/// One bounded snapshot per exact key; the original ledger remains evidence.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Quota {
+    day: NaiveDate,
+    used: u64,
+    last: Option<DateTime<Utc>>,
+    pending: u64,
+}
+
+fn quota_path(ledger: &Path, requester: &str, grant: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = serde_json::to_vec(&(requester, grant)).expect("string tuple");
+    ledger.with_file_name(format!("device-quota-{:x}.json", Sha256::digest(key)))
+}
+
+fn load_quota(
+    ledger: &Path,
+    day: NaiveDate,
+    requester: &str,
+    grant: &str,
+) -> std::io::Result<Quota> {
+    use std::io::Read as _;
+    let mut quota: Quota = match std::fs::File::open(quota_path(ledger, requester, grant)) {
+        Ok(file) => {
+            if file.metadata()?.len() > 1024 {
+                return Err(std::io::Error::other("oversized quota"));
+            }
+            serde_json::from_reader(file.take(1024))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (usage, pending) = match std::fs::File::open(ledger) {
+                Ok(file) => replay_legacy(file, day, requester, grant)
+                    .map_err(|_| std::io::Error::other("legacy quota unreadable"))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    (LedgerUsage::default(), false)
+                }
+                Err(e) => return Err(e),
+            };
+            let migrated = Quota {
+                day,
+                used: usage.used,
+                last: usage.last,
+                pending: u64::from(pending),
+            };
+            if ledger.exists() {
+                save_quota(ledger, requester, grant, &migrated)?;
+            }
+            migrated
+        }
+        Err(e) => return Err(e),
+    };
+    if quota.day != day {
+        quota.day = day;
+        quota.used = 0;
+    }
+    Ok(quota)
+}
+
+fn durable_directory(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        durable_directory(parent)?;
+        if !path.exists() {
+            std::fs::create_dir(path)?;
+        }
+        // Also retry barriers for directories left by a failed creation.
+        sync_parent_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn save_quota(ledger: &Path, requester: &str, grant: &str, quota: &Quota) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let path = quota_path(ledger, requester, grant);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    durable_directory(parent)?;
+    let temporary = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    file.write_all(&serde_json::to_vec(quota)?)?;
+    ledger_sync_fault("quota")?;
+    ledger_sync_fault("file")?;
+    file.sync_all()?;
+    std::fs::rename(temporary, &path)?;
+    sync_parent_directory(parent)
+}
+
+/// Malformed or unreadable legacy evidence cannot prove headroom.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LedgerUnreadable;
 
-/// Count today's attempts by `requester` on `grant`, and the time of the most
-/// recent one. A missing file has no usage. A read failure leaves usage unknown.
-fn ledger_usage(
-    path: &Path,
-    today: NaiveDate,
-    requester: &str,
-    grant: &str,
-) -> Result<LedgerUsage, LedgerUnreadable> {
-    match std::fs::File::open(path) {
-        Ok(file) => usage_from_reader(file, today, requester, grant),
-        // A ledger that has never been written proves headroom: nothing has
-        // run. Any other open failure (permissions, a directory) proves
-        // nothing, so it is unreadable.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LedgerUsage::default()),
-        Err(_) => Err(LedgerUnreadable),
-    }
-}
-
-/// Read the ledger line by line, bounded in bytes and lines. Past either bound
-/// the read is incomplete and the scan fails: a ledger too large to read
-/// cannot prove headroom for a cap or date a cooldown, so both refuse.
+/// Stream legacy records once for a key before its first snapshot. Unknown
+/// payload fields (including args/reason) are skipped without materializing them.
+/// Live admission reads only the bounded snapshot, never the shared audit file.
 ///
 /// One unit of usage is one `reserved` row: every attempt that claims the cap
 /// writes exactly one before ssh, and its settled `ok`/`failed` row carries the
@@ -442,55 +529,57 @@ fn ledger_usage(
 /// The UTC date bounds the daily counter alone. The most recent attempt is
 /// taken from the whole ledger, so a cooldown that began before midnight is
 /// still honoured after it while the cap resets.
-pub(crate) fn usage_from_reader(
+#[cfg(test)]
+fn usage_from_reader(
     reader: impl std::io::Read,
     today: NaiveDate,
     requester: &str,
     grant: &str,
 ) -> Result<LedgerUsage, LedgerUnreadable> {
-    use std::io::BufRead as _;
-    let mut reader = std::io::BufReader::new(reader);
+    replay_legacy(reader, today, requester, grant).map(|(usage, _)| usage)
+}
+
+fn replay_legacy(
+    reader: impl std::io::Read,
+    today: NaiveDate,
+    requester: &str,
+    grant: &str,
+) -> Result<(LedgerUsage, bool), LedgerUnreadable> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        ts: String,
+        requester: String,
+        grant: String,
+        status: String,
+        attempt_id: Option<String>,
+    }
     let mut usage = LedgerUsage::default();
     let mut reserved_ids = HashSet::new();
     let mut settled_today = HashSet::new();
-    let mut line = String::new();
-    let (mut bytes, mut lines) = (0u64, 0u64);
-    loop {
-        line.clear();
-        let read = match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(n) => n as u64,
-            // A crash mid-append leaves a partial final line, which is not a
-            // record. Any other read failure (or invalid UTF-8) means the rest
-            // of the ledger is unknown: the count is unknown, so refuse.
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(LedgerUnreadable),
-        };
-        bytes += read;
-        lines += 1;
-        if bytes > MAX_LEDGER_SCAN_BYTES || lines > MAX_LEDGER_SCAN_LINES {
-            tracing::warn!(
-                "device action ledger is too large to scan; refusing capped and cooled actions"
-            );
-            return Err(LedgerUnreadable);
-        }
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            // Not a record (a blank or torn line). It proves nothing either way.
-            continue;
-        };
-        let field = |name: &str| value.get(name).and_then(Value::as_str);
-        let status = field("status");
-        if field("requester") != Some(requester) || field("grant") != Some(grant) {
+    let mut finished = HashSet::new();
+    let mut anonymous_pending = false;
+    let rows =
+        serde_json::Deserializer::from_reader(std::io::BufReader::new(reader)).into_iter::<Row>();
+    for row in rows {
+        let row = row.map_err(|_| LedgerUnreadable)?;
+        if row.requester != requester || row.grant != grant {
             continue;
         }
-        let Some(ts) = field("ts").and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()) else {
-            continue;
-        };
+        let status = Some(row.status.as_str());
+        let ts = DateTime::parse_from_rfc3339(&row.ts).map_err(|_| LedgerUnreadable)?;
+        let id = row.attempt_id.as_deref();
+        if matches!(status, Some("ok" | "failed" | "refused")) {
+            if let Some(id) = id {
+                finished.insert(id.to_string());
+            }
+        }
         let ts = ts.with_timezone(&Utc);
         match status {
             Some(RESERVATION_STATUS) => {
-                if let Some(id) = field("attempt_id") {
+                if let Some(id) = id {
                     reserved_ids.insert(id.to_string());
+                } else {
+                    anonymous_pending = true;
                 }
                 if ts.date_naive() == today {
                     usage.used += 1;
@@ -498,7 +587,7 @@ pub(crate) fn usage_from_reader(
             }
             Some("ok") | Some("failed") => {
                 if ts.date_naive() == today {
-                    if let Some(id) = field("attempt_id") {
+                    if let Some(id) = id {
                         settled_today.insert(id.to_string());
                     } else {
                         usage.used += 1;
@@ -512,7 +601,8 @@ pub(crate) fn usage_from_reader(
     // Count standalone settlements after reading all reservations, including
     // when a reservation appears later or was made on a previous UTC day.
     usage.used += settled_today.difference(&reserved_ids).count() as u64;
-    Ok(usage)
+    let pending = anonymous_pending || reserved_ids.difference(&finished).next().is_some();
+    Ok((usage, pending))
 }
 
 // ---------------------------------------------------------------------------
@@ -776,8 +866,8 @@ impl DeviceToolBinding {
     /// decision was already made, and a closed room must not turn it into an
     /// error. The wake is published only after `with_rooms` has returned, so
     /// the allocating transaction has committed and the store guard is released.
-    fn record(&self, record: &DeviceActionRecord) {
-        record_ledger(self.ledger.as_deref(), record);
+    fn record(&self, record: &DeviceActionRecord, reserved: bool) {
+        record_ledger(self.ledger.as_deref(), record, reserved);
         let line = record.room_line();
         let room = self.admission.room.clone();
         let committed = crate::persistent_rooms::with_rooms(&self.state, |store| {
@@ -821,7 +911,7 @@ impl AttemptGuard<'_> {
         record.duration_ms = self.started.elapsed().as_millis() as u64;
         record.result = outcome.as_str().to_string();
         record.status = outcome.status().to_string();
-        self.binding.record(&record);
+        self.binding.record(&record, self.reservation.is_some());
     }
 }
 
@@ -841,7 +931,7 @@ impl Drop for AttemptGuard<'_> {
             record.result = Outcome::Interrupted.as_str().into();
             record.status = Outcome::Interrupted.status().into();
         }
-        self.binding.record(&record);
+        self.binding.record(&record, self.reservation.is_some());
     }
 }
 
@@ -1151,7 +1241,6 @@ mod tests {
             // Before midnight UTC the cap resets, but the cooldown clock keeps running.
             r#"{"ts":"2026-12-02T23:59:00Z","attempt_id":"e","requester":"rt-ops","grant":"device:adb-rail:kill_switch","status":"reserved"}"#,
             "\n",
-            "not a record\n",
         );
         let usage = usage_from_reader(
             ledger.as_bytes(),
@@ -1475,7 +1564,7 @@ mod tests {
 
         first.status = "ok".into();
         first.result = "allowed".into();
-        append_ledger(&ledger, &first).expect("settled");
+        record_ledger(Some(&ledger), &first, true);
         drop(active);
         assert!(matches!(
             reserve(Some(&ledger), action, &second),
@@ -1489,7 +1578,115 @@ mod tests {
             })
             .collect();
         std::fs::write(&ledger, rows.concat()).expect("backdate both rows");
+        let mut quota = load_quota(
+            &ledger,
+            Utc::now().date_naive(),
+            &first.requester,
+            &first.grant(),
+        )
+        .unwrap();
+        quota.last = Some(Utc::now() - chrono::Duration::minutes(10));
+        save_quota(&ledger, &first.requester, &first.grant(), &quota).unwrap();
         assert!(reserve(Some(&ledger), action, &second).is_ok());
+    }
+
+    #[test]
+    fn isolated_quota_reopens_after_refusal_flood_and_legacy_migration() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join(LEDGER_FILE);
+        let mut file = std::fs::File::create(&ledger).unwrap();
+        let row = format!(
+            "{}\n",
+            json!({"ts":"2026-12-03T00:00:00Z",
+            "requester":"flood", "grant":"device:other:kill_switch", "status":"refused",
+            "args":{"value":"x".repeat(500)}, "reason":"y".repeat(500)})
+        );
+        for _ in 0..20_001 {
+            file.write_all(row.as_bytes()).unwrap();
+        }
+        assert!(file.metadata().unwrap().len() > 8 * 1024 * 1024);
+        let original = std::fs::read(&ledger).unwrap();
+        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let action = registry
+            .action_for_grant("device:adb-rail:kill_switch")
+            .unwrap();
+        for (requester, device) in [("unrelated", "other"), ("flood", "adb-rail")] {
+            let mut record = record_of("ok", "allowed");
+            record.requester = requester.into();
+            record.device = device.into();
+            let active = reserve(Some(&ledger), action, &record).unwrap();
+            record_ledger(Some(&ledger), &record, true);
+            drop(active);
+            let quota =
+                load_quota(&ledger, Utc::now().date_naive(), requester, &record.grant()).unwrap();
+            assert_eq!((quota.used, quota.pending), (1, 0));
+            assert!(matches!(
+                reserve(Some(&ledger), action, &record),
+                Err("cooldown_active")
+            ));
+            let capped = Quota {
+                used: action.daily_cap().unwrap(),
+                ..quota
+            };
+            save_quota(&ledger, requester, &record.grant(), &capped).unwrap();
+            assert!(matches!(
+                reserve(Some(&ledger), action, &record),
+                Err("daily_cap_reached")
+            ));
+        }
+        assert!(std::fs::read(&ledger).unwrap().starts_with(&original));
+        let mut record = record_of("reserved", "reserved");
+        record.requester = "legacy-unfinished".into();
+        append_ledger(&ledger, &record).unwrap();
+        assert!(matches!(
+            reserve(Some(&ledger), action, &record),
+            Err("cooldown_active")
+        ));
+    }
+
+    #[test]
+    fn quota_failure_and_restart_never_age_an_unfinished_dispatch() {
+        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let action = registry
+            .action_for_grant("device:adb-rail:kill_switch")
+            .unwrap();
+        for failure in ["unfinished", "file", "directory", "quota", "torn"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ledger = tmp.path().join(LEDGER_FILE);
+            let mut record = record_of("ok", "allowed");
+            record.requester = format!("restart-{failure}");
+            let active = reserve(Some(&ledger), action, &record).unwrap();
+            if !matches!(failure, "unfinished" | "torn") {
+                let _fault = SyncFaultGuard::arm(failure);
+                record_ledger(Some(&ledger), &record, true);
+            }
+            drop(active); // The same durable state a new daemon would see.
+            let path = quota_path(&ledger, &record.requester, &record.grant());
+            if failure == "torn" {
+                std::fs::write(path, b"{broken").unwrap();
+            } else {
+                let mut quota = load_quota(
+                    &ledger,
+                    Utc::now().date_naive(),
+                    &record.requester,
+                    &record.grant(),
+                )
+                .unwrap();
+                quota.day = Utc::now().date_naive() - chrono::Duration::days(1);
+                quota.last = Some(Utc::now() - chrono::Duration::days(1));
+                save_quota(&ledger, &record.requester, &record.grant(), &quota).unwrap();
+            }
+            assert!(
+                reserve(Some(&ledger), action, &record).is_err(),
+                "{failure}"
+            );
+            let other = DeviceActionRecord {
+                requester: "unaffected".into(),
+                ..record
+            };
+            assert!(reserve(Some(&ledger), action, &other).is_ok(), "{failure}");
+        }
     }
 
     /// A stub device that records every argv it is asked to run.
@@ -1689,9 +1886,9 @@ mod tests {
         );
         assert!(runner.runs.lock().unwrap().is_empty(), "ssh never ran");
         let rows = ledger_lines(&ledger);
-        assert_eq!(rows.len(), 2, "the reservation, then the refusal");
-        assert_eq!(rows[1]["status"], "refused");
-        assert_eq!(rows[1]["result"], "ledger_unwritable");
+        assert_eq!(rows.len(), 1, "quota failed before the audit reservation");
+        assert_eq!(rows[0]["status"], "refused");
+        assert_eq!(rows[0]["result"], "ledger_unwritable");
         for row in &rows {
             assert_eq!(row["reason"], "", "no reason before dispatch or on refusal");
             assert_eq!(
