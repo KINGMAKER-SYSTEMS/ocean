@@ -82,6 +82,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 semver.workspace = true
+# Device-action registry (#526): whole-match argument patterns from the
+# daemon-owned devices.toml. Already locked through ocean-runtime/ocean-agent.
+regex.workspace = true
 sha2.workspace = true
 fs2.workspace = true
 # Voice phases 2-4: the Realtime client-secret mint POSTs to api.openai.com,
