@@ -798,7 +798,22 @@ target.
   confirmed global frontier. Transcript pagination/SSE and read cursor PATCH still
   use the full durable sequence. Deploy with Surface's matching attention filter.
 
+## Scheduled wake prompts
+
+`RoomAgentAdmission.trigger` carries the admitted trigger into `build_room_prompt`.
+Scheduled turns follow standing room instructions, use transcript rows only as
+context, and never mark the durable transcript anchor as a mention. Mention
+prompts retain their existing behavior. Both prompt kinds include a `Room agent run: <run_id>`
+line outside the transcript so Surface can locate steps without treating scheduled
+anchors as mentions or confusing ticks that share an anchor. Verify with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon room_prompt_distinguishes_scheduled_wakes_from_mentions -- --test-threads=1`.
+
 ## Verification
+
+- `room_agent_schedule.rs` persists a new schedule's initial deadline before
+  evaluating its first tick. Polls and daemon restarts reuse that position;
+  stale-generation or failed initialization writes must not dispatch a wake.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon room_agent_schedule::tests:: -- --test-threads=1`.
 
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon steer -- --test-threads=1`
   covers fenced admission, replacement, queue limits and outcome reconciliation.
@@ -895,3 +910,12 @@ target.
   `1c2e2993` / `2026-08-31` provenance. These pin the workspace-producer action
   subset, not the full Room stream or a fresh upstream export. No vendor script
   or additional producer source is imported.
+
+## PR #552 conflict reconciliation
+
+Scheduled wakes retain the no-trigger-row sentinel and top-level output from
+main while using the scheduler's explicit admission trigger, quiet hours and
+stable run-id prompt correlation. Schedule admission reads one settings snapshot
+for both the gate and prompt overlay; an owner schedule permits waking even under
+explicit-only traffic activation. Verify with `cargo test --locked -p ocean-daemon
+--bin ocean-daemon schedule -- --test-threads=1`.

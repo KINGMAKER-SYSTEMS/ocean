@@ -15,6 +15,10 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 - Last-turn status and failure classification are additive, optional session detail fields.
 - Prompt responses include a stable terminal reason and integer result code; decode older daemons without either field.
 - Treat public type changes as cross-crate contract changes.
+- `RoomAgentSchedule.quiet_hours` is optional and defaults absent on legacy
+  settings; the UTC window includes both endpoints and can wrap midnight.
+  The daily cap bounds scheduled wakes and top-level scheduled output, not
+  threaded replies.
 - Preserve serde compatibility unless the breaking change is intentional and documented.
 - Keep protocol types free of daemon/runtime implementation details.
 - Session synchronization uses a bounded `SessionSyncSnapshot` plus opaque

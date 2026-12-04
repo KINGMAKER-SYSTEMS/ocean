@@ -173,6 +173,8 @@ mod request_control;
 mod room_agent_authority;
 /// Room agent work cards: per-turn run projections over agent-session events.
 mod room_agent_runs;
+/// Scheduled wakes of bound room agents on their owner-set cadence (#501).
+mod room_agent_schedule;
 /// Room attachments: durable file bytes beside the DB that indexes them.
 mod room_attachments;
 /// Operator-owned first team-service selection (GET/PUT /v1/rooms/connection).
@@ -1292,6 +1294,14 @@ async fn main() -> anyhow::Result<()> {
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
     room_maintenance::spawn_maintenance_loop(&state);
+
+    // Scheduled wakes of bound room agents (#501): each wake is admitted by
+    // the ordinary binding gate and runs exactly like a convened turn. The
+    // loop reads durable positions, so a restart resumes every schedule.
+    tokio::spawn(room_agent_schedule::run_scheduler(
+        state.clone(),
+        state.shutdown.clone(),
+    ));
 
     // The sovereign trigger receiver must exist before federation startup can
     // ingest and claim a confirmed mention. It only validates and spawns; agent

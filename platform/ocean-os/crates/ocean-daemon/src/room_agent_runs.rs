@@ -184,6 +184,10 @@ impl RunTracker {
         Ok(tracker)
     }
 
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run.run_id
+    }
+
     pub(crate) fn is_parked(&self) -> bool {
         self.run.state.is_parked()
     }
