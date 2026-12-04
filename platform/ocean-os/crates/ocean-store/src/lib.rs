@@ -1205,31 +1205,6 @@ pub struct AuthorizeAgentInput {
     pub request_digest: String,
 }
 
-/// The durable scheduler position of one scheduled room agent (#501): when
-/// its next wake is due and how many wakes it has already had today.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoomAgentScheduleState {
-    pub next_due_at: DateTime<Utc>,
-    /// UTC calendar day `fired_today` counts wakes for, `YYYY-MM-DD`.
-    pub day: String,
-    /// Wakes already fired on `day`.
-    pub fired_today: u64,
-}
-
-/// One live scheduled binding the store enumerates for the daemon scheduler
-/// (#501): an `active` binding in an open local room whose per-room settings
-/// carry a schedule, with its durable position when a wake was ever planned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScheduledRoomAgent {
-    pub room_id: RoomKey,
-    pub agent_member_id: String,
-    /// Generation of the active binding at read time.
-    pub generation: u64,
-    /// The schedule as stored in `room_agent_settings`.
-    pub schedule: RoomAgentSchedule,
-    pub state: Option<RoomAgentScheduleState>,
-}
-
 /// One replay-safe room-agent status decision.
 ///
 /// The caller owns canonical request hashing. The store persists and compares
@@ -1242,6 +1217,32 @@ pub struct SetAgentBindingStatusInput {
     pub actor: String,
     pub decision_id: String,
     pub request_digest: String,
+}
+
+/// The durable scheduler position of one scheduled room agent (issue #501).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomAgentScheduleState {
+    pub room_id: RoomKey,
+    pub agent_member_id: String,
+    /// When the next wake is due.
+    pub next_due_at: DateTime<Utc>,
+    /// UTC calendar day `fired_today` counts wakes for, `YYYY-MM-DD`.
+    pub day: String,
+    /// Wakes already fired on `day`.
+    pub fired_today: u64,
+}
+
+/// One live scheduled binding the store enumerates for the daemon scheduler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledRoomAgent {
+    pub room_id: RoomKey,
+    pub agent_member_id: String,
+    /// Generation of the active binding at read time.
+    pub generation: u64,
+    /// The schedule as stored in `room_agent_settings`.
+    pub schedule: RoomAgentSchedule,
+    /// Scheduler position, when a wake has ever been planned for it.
+    pub state: Option<RoomAgentScheduleState>,
 }
 
 /// Content-minimal admission decision supplied by the daemon after resolving
@@ -6556,34 +6557,57 @@ impl SqliteRoomStore {
         if !self.room_exists(key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        if settings.schedule.is_none() {
-            self.clear_room_agent_schedule_state(key, agent_id)?;
-        }
+        let previous = self.room_agent_settings(key, agent_id)?;
+        let body = serde_json::to_string(settings)
+            .map_err(|e| RoomStoreError::Encode(format!("agent settings: {e}")))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if *settings == RoomAgentSettings::default() {
-            self.conn.execute(
+            tx.execute(
                 "DELETE FROM room_agent_settings WHERE room_id = ?1 AND agent_id = ?2",
                 params![key.as_str(), agent_id],
             )?;
-            return Ok(());
+        } else {
+            tx.execute(
+                "INSERT INTO room_agent_settings (room_id, agent_id, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (room_id, agent_id) DO UPDATE SET body = excluded.body",
+                params![key.as_str(), agent_id, body],
+            )?;
         }
-        let body = serde_json::to_string(settings)
-            .map_err(|e| RoomStoreError::Encode(format!("agent settings: {e}")))?;
-        self.conn.execute(
-            "INSERT INTO room_agent_settings (room_id, agent_id, body) VALUES (?1, ?2, ?3)
-             ON CONFLICT (room_id, agent_id) DO UPDATE SET body = excluded.body",
-            params![key.as_str(), agent_id, body],
-        )?;
+        match (&previous.schedule, &settings.schedule) {
+            (Some(old), Some(new)) if old.every_minutes != new.every_minutes => {
+                // Replan from acceptance, retaining today's usage. Model, instructions,
+                // cap and quiet-hour edits must not postpone an existing deadline.
+                let due = Utc::now() + chrono::Duration::minutes(i64::from(new.every_minutes));
+                tx.execute(
+                    "UPDATE room_agent_schedule_state SET next_due_at = ?3
+                     WHERE room_id = ?1 AND agent_member_id = ?2",
+                    params![key.as_str(), agent_id, due.to_rfc3339()],
+                )?;
+            }
+            (_, None) | (None, Some(_)) => {
+                // Removing/re-enabling a schedule must never inherit an old deadline.
+                tx.execute(
+                    "DELETE FROM room_agent_schedule_state WHERE room_id = ?1 AND agent_member_id = ?2",
+                    params![key.as_str(), agent_id],
+                )?;
+            }
+            _ => {}
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Every `active` binding in an open room whose per-room settings carry a
-    /// schedule, with its durable scheduler position (#501). A suspended,
-    /// stale or revoked binding has nothing to schedule from the moment it
-    /// changes, and a settings row without a schedule is never returned.
+    /// Every open-room binding that carries a schedule, with its durable
+    /// scheduler position (issue #501). Local open rooms only: a closed room
+    /// never wakes, and a federated room's agent turns belong to its owner
+    /// node. Only an `active` binding is returned, so a suspended, stale or
+    /// revoked binding has nothing to schedule from the moment it changes.
     pub fn scheduled_room_agents(&self) -> Result<Vec<ScheduledRoomAgent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT b.room_id, b.agent_member_id, b.generation, s.body,
-                    x.next_due_at, x.day, x.fired_today
+            "SELECT b.room_id, b.agent_member_id, b.generation, s.body, x.next_due_at, x.day,
+                    x.fired_today
                FROM room_agent_bindings b
                JOIN rooms r ON r.id = b.room_id AND r.closed_at IS NULL
                JOIN room_agent_settings s
@@ -6594,26 +6618,35 @@ impl SqliteRoomStore {
               ORDER BY b.room_id, b.agent_member_id",
         )?;
         let rows = stmt.query_map([], |r| {
+            let room_id = RoomKey::new(r.get::<_, String>(0)?);
+            let agent_member_id: String = r.get(1)?;
+            let generation: String = r.get(2)?;
+            let settings: String = r.get(3)?;
+            let next_due_at: Option<String> = r.get(4)?;
+            let day: Option<String> = r.get(5)?;
+            let fired: Option<String> = r.get(6)?;
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                room_id,
+                agent_member_id,
+                generation,
+                settings,
+                next_due_at,
+                day,
+                fired,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (room_id, agent_member_id, generation, body, next_due_at, day, fired) = row?;
-            let settings: RoomAgentSettings = serde_json::from_str(&body)
+            let (room_id, agent_member_id, generation, settings, next_due_at, day, fired) = row?;
+            let settings: RoomAgentSettings = serde_json::from_str(&settings)
                 .map_err(|e| RoomStoreError::Encode(format!("agent settings: {e}")))?;
             let Some(schedule) = settings.schedule else {
                 continue;
             };
             let state = match (next_due_at, day, fired) {
                 (Some(next_due_at), Some(day), Some(fired)) => Some(RoomAgentScheduleState {
+                    room_id: room_id.clone(),
+                    agent_member_id: agent_member_id.clone(),
                     next_due_at: parse_ts(&next_due_at)?,
                     day,
                     fired_today: parse_canonical_u64_text(&fired)?,
@@ -6621,7 +6654,7 @@ impl SqliteRoomStore {
                 _ => None,
             };
             out.push(ScheduledRoomAgent {
-                room_id: RoomKey::new(room_id),
+                room_id,
                 agent_member_id,
                 generation: parse_canonical_u64_text(&generation)?,
                 schedule,
@@ -6631,48 +6664,55 @@ impl SqliteRoomStore {
         Ok(out)
     }
 
-    /// Plan or advance one scheduled agent's durable position (#501).
+    /// Plan or advance one scheduled agent's durable position (issue #501).
     ///
-    /// One IMMEDIATE transaction so a wake and its bookkeeping commit together
-    /// or not at all. `expected_generation` pins the binding the caller read:
-    /// if the binding was re-authorized, suspended or revoked in between, the
-    /// write is refused and no wake is planned for stale authority. `None` is
-    /// that refusal.
+    /// One IMMEDIATE transaction so a wake and its bookkeeping commit
+    /// together or not at all. `expected_generation` pins the binding the
+    /// caller read: if the binding was re-authorized, suspended or revoked in
+    /// between, the write is refused and no wake is planned for stale
+    /// authority. `None` is that refusal.
     pub fn put_room_agent_schedule_state(
         &mut self,
-        room: &RoomKey,
-        agent_member_id: &str,
-        expected_generation: u64,
+        agent: &ScheduledRoomAgent,
         next_due_at: DateTime<Utc>,
         day: &str,
         fired_today: u64,
     ) -> Result<Option<RoomAgentScheduleState>> {
+        let room = &agent.room_id;
+        let agent_member_id = &agent.agent_member_id;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !Self::room_exists_on(&tx, room)? {
             return Err(RoomStoreError::UnknownRoom(room.clone()));
         }
-        let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM room_agent_bindings b
+        let settings: Option<String> = tx
+            .query_row(
+                "SELECT s.body FROM room_agent_bindings b
                  JOIN rooms r ON r.id = b.room_id AND r.closed_at IS NULL
+                 JOIN room_agent_settings s
+                   ON s.room_id = b.room_id AND s.agent_id = b.agent_member_id
               WHERE b.room_id = ?1 AND b.agent_member_id = ?2
-                AND b.status = 'active' AND b.generation = ?3)",
-            params![
-                room.as_str(),
-                agent_member_id,
-                write_u64_text(expected_generation)
-            ],
-            |row| row.get(0),
-        )?;
-        if !live {
+                AND b.status = 'active' AND b.generation = ?3",
+                params![
+                    room.as_str(),
+                    agent_member_id,
+                    write_u64_text(agent.generation)
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current: Option<RoomAgentSettings> = settings
+            .map(|body| {
+                serde_json::from_str(&body)
+                    .map_err(|e| RoomStoreError::Encode(format!("agent settings: {e}")))
+            })
+            .transpose()?;
+        if current.and_then(|settings| settings.schedule).as_ref() != Some(&agent.schedule) {
             return Ok(None);
         }
-        let state = RoomAgentScheduleState {
-            next_due_at,
-            day: day.to_string(),
-            fired_today,
-        };
+        let next_due_text = next_due_at.to_rfc3339();
+        let fired_text = write_u64_text(fired_today);
         tx.execute(
             "INSERT INTO room_agent_schedule_state
                  (room_id, agent_member_id, next_due_at, day, fired_today)
@@ -6684,28 +6724,53 @@ impl SqliteRoomStore {
             params![
                 room.as_str(),
                 agent_member_id,
-                fmt_ts(next_due_at),
+                next_due_text,
                 day,
-                write_u64_text(fired_today),
+                fired_text
             ],
         )?;
         tx.commit()?;
-        Ok(Some(state))
+        Ok(Some(RoomAgentScheduleState {
+            room_id: room.clone(),
+            agent_member_id: agent_member_id.to_string(),
+            next_due_at,
+            day: day.to_string(),
+            fired_today,
+        }))
     }
 
-    /// Forget one scheduled agent's durable position (#501): its next schedule
-    /// starts again from a full cadence.
+    /// Forget one agent's scheduler position (issue #501). Used when the
+    /// binding changed generation under a wake: its schedule starts again from
+    /// a full cadence rather than inheriting the old binding's count.
     pub fn clear_room_agent_schedule_state(
         &mut self,
         room: &RoomKey,
         agent_member_id: &str,
     ) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM room_agent_schedule_state
-              WHERE room_id = ?1 AND agent_member_id = ?2",
+            "DELETE FROM room_agent_schedule_state WHERE room_id = ?1 AND agent_member_id = ?2",
             params![room.as_str(), agent_member_id],
         )?;
         Ok(())
+    }
+
+    /// Drop the scheduler rows no scheduled binding owns (issue #501): an
+    /// agent whose schedule was cleared, whose binding is no longer `active`,
+    /// or whose room closed. Returns how many rows went away.
+    pub fn prune_room_agent_schedule_state(&mut self) -> Result<usize> {
+        let removed = self.conn.execute(
+            "DELETE FROM room_agent_schedule_state
+              WHERE NOT EXISTS(
+                    SELECT 1 FROM room_agent_bindings b
+                    JOIN rooms r ON r.id = b.room_id AND r.closed_at IS NULL
+                    JOIN room_agent_settings s
+                      ON s.room_id = b.room_id AND s.agent_id = b.agent_member_id
+                     WHERE b.room_id = room_agent_schedule_state.room_id
+                       AND b.agent_member_id = room_agent_schedule_state.agent_member_id
+                       AND b.status = 'active')",
+            [],
+        )?;
+        Ok(removed)
     }
 
     /// The room's owner preferences; default when never set (team-platform
@@ -11400,7 +11465,7 @@ mod tests {
         assert_eq!(record.transcript.len(), MAX_TRANSCRIPT_LIMIT);
         assert!(record.transcript_has_more);
         // ...and the listed card is exactly the record's room half.
-        assert_eq!(&listed, &record.room);
+        assert_eq!(listed, &record.room);
         assert_eq!(listed.participants.len(), 2);
         assert_eq!(listed.workspace_root.as_deref(), Some("/tmp/long-root"));
         assert_eq!(listed.trigger_policy, Some(policy));
@@ -16583,6 +16648,317 @@ mod tests {
         assert!(s.parked_room_agent_runs(&key, 8).unwrap().is_empty());
     }
 
+    /// One scheduled, actively bound agent in a local room, the way the
+    /// daemon sets one up: a human owner on the roster who bootstraps the
+    /// agent, then an authorization under a decision id.
+    fn scheduled_agent(s: &mut SqliteRoomStore, key: &RoomKey, schedule: RoomAgentSchedule) -> u64 {
+        s.add_participant(key, human("human-1", "Human One"), now())
+            .unwrap();
+        let package_id = "helper";
+        s.bootstrap_local_room_agent(
+            key,
+            "human-1",
+            RoomParticipant {
+                id: package_id.into(),
+                kind: RoomParticipantKind::Agent,
+                display_name: "Helper".into(),
+            },
+            package_id,
+            "operator-1",
+            now(),
+        )
+        .unwrap();
+        let decision_id = "schedule-authorize".to_string();
+        s.authorize_room_agent(
+            key,
+            AuthorizeAgentInput {
+                agent_member_id: package_id.into(),
+                agent_package_id: package_id.into(),
+                agent_definition_digest: "sha256:def-1".into(),
+                agent_definition_revision: None,
+                display_name: "Helper".into(),
+                owner_member_id: "human-1".into(),
+                authorized_by: "operator-1".into(),
+                activation_policy: ActivationPolicy::Mention,
+                context_policy: ContextPolicy::InvocationOnly,
+                memory_scope: MemoryScope::None,
+                requested_capabilities: Vec::new(),
+                room_capability_grants: Vec::new(),
+                request_digest: format!("fixture:{decision_id}"),
+                decision_id,
+            },
+            now(),
+        )
+        .unwrap();
+        let generation = s
+            .room_agent_binding(key, package_id)
+            .unwrap()
+            .unwrap()
+            .generation;
+        s.put_room_agent_settings(
+            key,
+            package_id,
+            &RoomAgentSettings {
+                schedule: Some(schedule),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        generation
+    }
+
+    #[test]
+    fn schedule_settings_reconcile_deadlines_and_preserve_daily_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let mut s = SqliteRoomStore::open(&path).unwrap();
+        let key = RoomKey::new("schedule-edit");
+        s.create(key.clone(), "schedule-edit", None, now()).unwrap();
+        let _generation = scheduled_agent(
+            &mut s,
+            &key,
+            RoomAgentSchedule {
+                every_minutes: 10080,
+                daily_cap: 24,
+                quiet_hours: None,
+            },
+        );
+        let old_due = Utc::now() + chrono::Duration::weeks(1);
+        s.put_room_agent_schedule_state(
+            &s.scheduled_room_agents().unwrap().remove(0),
+            old_due,
+            "2026-12-03",
+            7,
+        )
+        .unwrap()
+        .unwrap();
+        let mut settings = s.room_agent_settings(&key, "helper").unwrap();
+        settings.instructions = Some("updated".into());
+        s.put_room_agent_settings(&key, "helper", &settings)
+            .unwrap();
+        assert_eq!(
+            s.scheduled_room_agents().unwrap()[0]
+                .state
+                .as_ref()
+                .unwrap()
+                .next_due_at,
+            old_due
+        );
+
+        let before = Utc::now();
+        settings.schedule.as_mut().unwrap().every_minutes = 1;
+        s.put_room_agent_settings(&key, "helper", &settings)
+            .unwrap();
+        let after = Utc::now();
+        drop(s);
+        let mut s = SqliteRoomStore::open(&path).unwrap();
+        let position = s.scheduled_room_agents().unwrap().remove(0).state.unwrap();
+        assert!(position.next_due_at >= before + chrono::Duration::minutes(1));
+        assert!(position.next_due_at <= after + chrono::Duration::minutes(1));
+        assert_eq!(position.fired_today, 7);
+        assert_eq!(position.day, "2026-12-03");
+        // A cap-only change takes effect without postponing a due wake.
+        settings.schedule.as_mut().unwrap().daily_cap = 8;
+        s.put_room_agent_settings(&key, "helper", &settings)
+            .unwrap();
+        assert_eq!(
+            s.scheduled_room_agents().unwrap()[0]
+                .state
+                .as_ref()
+                .unwrap(),
+            &position
+        );
+
+        // Both nonempty replacements and the default/delete path clear old state.
+        for cleared in [
+            RoomAgentSettings {
+                instructions: Some("kept".into()),
+                ..Default::default()
+            },
+            RoomAgentSettings::default(),
+        ] {
+            s.put_room_agent_settings(&key, "helper", &cleared).unwrap();
+            assert!(s.scheduled_room_agents().unwrap().is_empty());
+            s.put_room_agent_settings(&key, "helper", &settings)
+                .unwrap();
+            assert!(s.scheduled_room_agents().unwrap()[0].state.is_none());
+            s.put_room_agent_schedule_state(
+                &s.scheduled_room_agents().unwrap().remove(0),
+                old_due,
+                "2026-12-03",
+                7,
+            )
+            .unwrap()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn schedule_state_round_trips_and_is_refused_for_stale_authority() {
+        let mut s = store();
+        let key = RoomKey::new("sched");
+        s.create(key.clone(), "sched", None, now()).unwrap();
+        let schedule = RoomAgentSchedule {
+            every_minutes: 60,
+            daily_cap: 24,
+            quiet_hours: None,
+        };
+        let generation = scheduled_agent(&mut s, &key, schedule.clone());
+        assert_eq!(generation, 1);
+
+        // A binding with a schedule and no position yet is listed, unplaced,
+        // under its live generation.
+        let scheduled = s.scheduled_room_agents().unwrap();
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].agent_member_id, "helper");
+        assert_eq!(scheduled[0].generation, generation);
+        assert_eq!(scheduled[0].schedule, schedule);
+        assert!(scheduled[0].state.is_none());
+
+        // A position under a generation the binding no longer has is refused.
+        let due = now() + chrono::Duration::hours(1);
+        assert!(s
+            .put_room_agent_schedule_state(
+                &ScheduledRoomAgent {
+                    generation: generation + 1,
+                    ..s.scheduled_room_agents().unwrap().remove(0)
+                },
+                due,
+                "2026-12-03",
+                3
+            )
+            .unwrap()
+            .is_none());
+
+        let position = s
+            .put_room_agent_schedule_state(
+                &s.scheduled_room_agents().unwrap().remove(0),
+                due,
+                "2026-12-03",
+                3,
+            )
+            .unwrap()
+            .expect("live generation is accepted");
+        assert_eq!(position.fired_today, 3);
+        assert_eq!(position.next_due_at, due);
+        assert_eq!(
+            s.scheduled_room_agents().unwrap().remove(0).state,
+            Some(RoomAgentScheduleState {
+                room_id: key.clone(),
+                agent_member_id: "helper".into(),
+                next_due_at: due,
+                day: "2026-12-03".into(),
+                fired_today: 3,
+            })
+        );
+        // The refused write left the stored position untouched.
+        assert!(s
+            .put_room_agent_schedule_state(
+                &ScheduledRoomAgent {
+                    generation: generation + 1,
+                    ..s.scheduled_room_agents().unwrap().remove(0)
+                },
+                due,
+                "2026-12-03",
+                9
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            s.scheduled_room_agents().unwrap()[0]
+                .state
+                .as_ref()
+                .map(|state| state.fired_today),
+            Some(3)
+        );
+
+        // Suspending the binding removes it from the scheduler's view while
+        // its position row waits for the next prune.
+        s.set_room_agent_binding_status(
+            &key,
+            "helper",
+            SetAgentBindingStatusInput {
+                status: AgentBindingStatus::Suspended,
+                actor: "operator-1".into(),
+                decision_id: "schedule-suspend".into(),
+                request_digest: "fixture:suspend".into(),
+            },
+            now(),
+        )
+        .unwrap();
+        assert!(s.scheduled_room_agents().unwrap().is_empty());
+        assert_eq!(s.prune_room_agent_schedule_state().unwrap(), 1);
+        assert_eq!(s.prune_room_agent_schedule_state().unwrap(), 0);
+        s.clear_room_agent_schedule_state(&key, "helper").unwrap();
+
+        // A closed room is never scheduled, even with a live binding.
+        // Revoked is terminal, so returning to active authority needs a fresh
+        // authorization over the same binding.
+        s.authorize_room_agent(
+            &key,
+            AuthorizeAgentInput {
+                agent_member_id: "helper".into(),
+                agent_package_id: "helper".into(),
+                agent_definition_digest: "sha256:def-1".into(),
+                agent_definition_revision: None,
+                display_name: "Helper".into(),
+                owner_member_id: "human-1".into(),
+                authorized_by: "operator-1".into(),
+                activation_policy: ActivationPolicy::Mention,
+                context_policy: ContextPolicy::InvocationOnly,
+                memory_scope: MemoryScope::None,
+                requested_capabilities: Vec::new(),
+                room_capability_grants: Vec::new(),
+                request_digest: "fixture:resume".into(),
+                decision_id: "schedule-resume".into(),
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(s.scheduled_room_agents().unwrap().len(), 1);
+        s.close_with_marker(&key, RoomCloser::Member("human-1"), now())
+            .unwrap();
+        assert!(s.scheduled_room_agents().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reopen_preserves_schedule_state_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rooms.db");
+        let key = RoomKey::new("persist");
+        let due = Utc::now() + chrono::Duration::minutes(30);
+        let schedule = RoomAgentSchedule {
+            every_minutes: 60,
+            daily_cap: 24,
+            quiet_hours: None,
+        };
+        {
+            let mut s = SqliteRoomStore::open(&path).unwrap();
+            s.create(key.clone(), "persist", None, now()).unwrap();
+            let _generation = scheduled_agent(&mut s, &key, schedule.clone());
+            s.put_room_agent_schedule_state(
+                &s.scheduled_room_agents().unwrap().remove(0),
+                due,
+                "2026-12-03",
+                5,
+            )
+            .unwrap()
+            .expect("live generation is accepted");
+        }
+        // A restart is a fresh handle on the same file.
+        let reopened = SqliteRoomStore::open(&path).unwrap();
+        let scheduled = reopened.scheduled_room_agents().unwrap();
+        assert_eq!(scheduled.len(), 1);
+        let state = scheduled[0]
+            .state
+            .as_ref()
+            .expect("position survived the restart");
+        assert_eq!(state.next_due_at, due);
+        assert_eq!(state.fired_today, 5);
+        assert_eq!(state.day, "2026-12-03");
+        assert_eq!(scheduled[0].schedule, schedule);
+    }
+
     #[test]
     fn room_agent_settings_roundtrip_and_clear() {
         let mut s = store();
@@ -16598,6 +16974,7 @@ mod tests {
             schedule: Some(ocean_core::RoomAgentSchedule {
                 every_minutes: 60,
                 daily_cap: 24,
+                quiet_hours: None,
             }),
         };
         s.put_room_agent_settings(&key, "helper", &set).unwrap();
@@ -16621,6 +16998,7 @@ mod tests {
         Some(ocean_core::RoomAgentSchedule {
             every_minutes,
             daily_cap,
+            quiet_hours: None,
         })
     }
 
@@ -16712,7 +17090,12 @@ mod tests {
             .unwrap();
         // A position pins the binding generation it was planned for.
         let planned = s
-            .put_room_agent_schedule_state(&key, "agent-1", 1, due, "2032-01-15", 3)
+            .put_room_agent_schedule_state(
+                &s.scheduled_room_agents().unwrap().remove(0),
+                due,
+                "2032-01-15",
+                3,
+            )
             .unwrap()
             .expect("the active generation is accepted");
         assert_eq!(planned.next_due_at, due);
@@ -16728,7 +17111,15 @@ mod tests {
         );
         // A stale generation is refused and writes nothing.
         assert!(s
-            .put_room_agent_schedule_state(&key, "agent-1", 7, due, "2032-01-15", 9)
+            .put_room_agent_schedule_state(
+                &ScheduledRoomAgent {
+                    generation: 7,
+                    ..s.scheduled_room_agents().unwrap().remove(0)
+                },
+                due,
+                "2032-01-15",
+                9
+            )
             .unwrap()
             .is_none());
         assert_eq!(
@@ -16752,9 +17143,14 @@ mod tests {
         // An explicit clear forgets the position.
         s.put_room_agent_settings(&key, "agent-1", &settings_with(schedule(30, 2)))
             .unwrap();
-        s.put_room_agent_schedule_state(&key, "agent-1", 1, due, "2032-01-15", 1)
-            .unwrap()
-            .unwrap();
+        s.put_room_agent_schedule_state(
+            &s.scheduled_room_agents().unwrap().remove(0),
+            due,
+            "2032-01-15",
+            1,
+        )
+        .unwrap()
+        .unwrap();
         s.clear_room_agent_schedule_state(&key, "agent-1").unwrap();
         let listed = s.scheduled_room_agents().unwrap();
         assert_eq!(listed.len(), 1);

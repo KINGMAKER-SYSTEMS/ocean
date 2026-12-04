@@ -3231,6 +3231,23 @@ pub struct RoomAgentSettings {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<RoomAgentSchedule>,
+}
+
+/// Owner-configured scheduled wake; preserved by the settings panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomAgentSchedule {
+    pub every_minutes: u32,
+    pub daily_cap: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<RoomAgentQuietHours>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomAgentQuietHours {
+    pub start: u32,
+    pub end: u32,
 }
 
 #[derive(Deserialize)]

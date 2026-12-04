@@ -179,6 +179,7 @@ pub(super) struct RoomAgentAdmission {
     pub(super) effective_capabilities: Vec<String>,
     pub(super) room_memory: Option<ocean_agent::AdmittedRoomMemory>,
     pub(super) settings_snapshot: RoomAgentSettings,
+    pub(super) trigger: AdmissionTrigger,
     // Shared turn lifetime; capabilities never retain its execution permit.
     pub(super) operation_cancel: tokio_util::sync::CancellationToken,
 }
@@ -208,9 +209,13 @@ pub(super) enum AdmissionTrigger {
     Explicit,
     Mention,
     ThreadReply,
-    /// A scheduled-tick wake (#501/#502). Admissible only for a binding whose
-    /// per-room settings carry a schedule, so an agent with no schedule is
-    /// never woken by itself.
+    /// The daemon's scheduler woke a binding that carries a schedule
+    /// (issue #501). Admitted regardless of the activation policy: the policy
+    /// says who may *convene* an agent from room traffic, while a schedule is
+    /// a standing instruction from the agent's owner to wake it with nobody
+    /// present. [`Self::permits`] therefore asks only whether the binding has
+    /// a schedule, which [`admit_room_agent`](super::room_agent_authority::admit_room_agent)
+    /// answers from the immutable per-room settings snapshot used by the turn.
     Schedule,
     Unknown,
 }
@@ -227,16 +232,20 @@ impl AdmissionTrigger {
         }
     }
 
-    fn permits(self, policy: ActivationPolicy) -> bool {
-        matches!(
-            (self, policy),
-            (Self::Explicit, _)
-                | (
-                    Self::Mention | Self::Schedule,
-                    ActivationPolicy::Mention | ActivationPolicy::TaskAndThread
-                )
-                | (Self::ThreadReply, ActivationPolicy::TaskAndThread)
-        )
+    /// Whether a binding with this activation policy and this stored schedule
+    /// may be woken by this trigger. A scheduled wake needs a schedule; every
+    /// other trigger ignores the schedule.
+    pub(super) fn permits(self, policy: ActivationPolicy, has_schedule: bool) -> bool {
+        match self {
+            Self::Schedule => has_schedule,
+            Self::Explicit => true,
+            Self::Mention => matches!(
+                policy,
+                ActivationPolicy::Mention | ActivationPolicy::TaskAndThread
+            ),
+            Self::ThreadReply => policy == ActivationPolicy::TaskAndThread,
+            Self::Unknown => false,
+        }
     }
 }
 
@@ -2073,25 +2082,12 @@ pub(super) async fn admit_room_agent(
         cleanup_cancelled(state, cancelled).await;
         return Err(ApiError::conflict("binding_stale"));
     }
-    if !trigger.permits(binding.activation_policy) {
-        append_admission_audit(
-            state,
-            room,
-            &admission_id,
-            &package,
-            agent_member_id,
-            Some(&binding),
-            "refused",
-            "activation_policy_refused",
-        )?;
-        return Err(ApiError::conflict("activation_policy_refused"));
-    }
     let settings_snapshot = with_rooms(state, |store| {
         store.room_agent_settings(room, agent_member_id)
     })
     .map_err(ApiError::from)?;
-    // A scheduled-tick wake needs a schedule on this binding. Without one the
-    // agent is never woken by itself: no schedule, no scheduled turn (#501).
+    // Keep the schedule and the prompt overlay on one immutable snapshot.
+    // A scheduled wake must not inherit permission from traffic activation alone.
     if matches!(trigger, AdmissionTrigger::Schedule) && settings_snapshot.schedule.is_none() {
         append_admission_audit(
             state,
@@ -2104,6 +2100,22 @@ pub(super) async fn admit_room_agent(
             "schedule_not_configured",
         )?;
         return Err(ApiError::conflict("schedule_not_configured"));
+    }
+    if !trigger.permits(
+        binding.activation_policy,
+        settings_snapshot.schedule.is_some(),
+    ) {
+        append_admission_audit(
+            state,
+            room,
+            &admission_id,
+            &package,
+            agent_member_id,
+            Some(&binding),
+            "refused",
+            "activation_policy_refused",
+        )?;
+        return Err(ApiError::conflict("activation_policy_refused"));
     }
     // Phase 2b (manifest §6): a required credential slot that does not resolve
     // on this node refuses the turn. The audit names the slot, never a value.
@@ -2144,6 +2156,7 @@ pub(super) async fn admit_room_agent(
         effective_capabilities,
         room_memory: None,
         settings_snapshot,
+        trigger,
         operation_cancel: tokio_util::sync::CancellationToken::new(),
     };
     if wants_room_memory {
@@ -2627,13 +2640,25 @@ mod tests {
     }
 
     #[test]
+    fn schedule_trigger_requires_an_owner_schedule() {
+        for policy in [
+            ActivationPolicy::ExplicitOnly,
+            ActivationPolicy::Mention,
+            ActivationPolicy::TaskAndThread,
+        ] {
+            assert!(AdmissionTrigger::Schedule.permits(policy, true));
+            assert!(!AdmissionTrigger::Schedule.permits(policy, false));
+        }
+    }
+
+    #[test]
     fn activation_policy_distinguishes_explicit_mention_thread_and_unknown() {
-        assert!(AdmissionTrigger::Explicit.permits(ActivationPolicy::ExplicitOnly));
-        assert!(!AdmissionTrigger::Mention.permits(ActivationPolicy::ExplicitOnly));
-        assert!(AdmissionTrigger::Mention.permits(ActivationPolicy::Mention));
-        assert!(!AdmissionTrigger::ThreadReply.permits(ActivationPolicy::Mention));
-        assert!(AdmissionTrigger::ThreadReply.permits(ActivationPolicy::TaskAndThread));
-        assert!(!AdmissionTrigger::Unknown.permits(ActivationPolicy::TaskAndThread));
+        assert!(AdmissionTrigger::Explicit.permits(ActivationPolicy::ExplicitOnly, false));
+        assert!(!AdmissionTrigger::Mention.permits(ActivationPolicy::ExplicitOnly, false));
+        assert!(AdmissionTrigger::Mention.permits(ActivationPolicy::Mention, false));
+        assert!(!AdmissionTrigger::ThreadReply.permits(ActivationPolicy::Mention, false));
+        assert!(AdmissionTrigger::ThreadReply.permits(ActivationPolicy::TaskAndThread, false));
+        assert!(!AdmissionTrigger::Unknown.permits(ActivationPolicy::TaskAndThread, false));
     }
 
     #[test]

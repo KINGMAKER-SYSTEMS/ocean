@@ -25,6 +25,18 @@ replacement preview. The Island attention row summarizes the request and keeps
 its approval controls on that card. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui permission_actions_require_focused_submitter_authority`.
 
+## Scheduled room-agent settings
+
+`room_overflow.rs` edits instructions/model but preserves the loaded schedule
+(including quiet hours) from the mirrored settings wire model in `rooms.rs`.
+Save stays disabled until settings load successfully for the selected room/agent.
+Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui room_overflow::tests::`.
+
+`room_work_card.rs::run_turns` correlates execution steps using the prompt's
+`Room agent run: <run_id>` line. This distinguishes scheduled ticks sharing one
+transcript anchor; prompts without a run marker retain the legacy mention lookup.
+Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui run_turns`.
+
 ## CI ownership
 
 Automatic monorepo checks are `Build Ocean` and `Build Surface`, owned by the
