@@ -53,6 +53,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `LazyBrowser` (legacy-chromium feature only) startup remains mutex-single-flight: one caller probes/launches while peers wait. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while cancellation/launch timeout must cache nothing partial and leave the slot retryable. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`; never let a default build launch or probe a browser.
 - Tool-using turns must reserve a final synthesis path: do not let repeated tool
   calls consume the entire turn budget without a user-visible assistant reply.
+  Deferred diagnostic notes remain in the transcript after the tool results.
+  Use the preceding round boundary for synthesis and turn-limit reporting.
   A clean failure in that read-only, tool-free final synthesis round may retry
   within the existing bounded round-attempt budget; it must never replay tools,
   retry cancellation, or broaden ordinary-round retry policy.
