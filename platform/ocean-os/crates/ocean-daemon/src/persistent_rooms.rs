@@ -4134,6 +4134,13 @@ pub(super) async fn spawn_room_agent_turn(
             Some(instructions) => super::compose_folder_agent_prompt(instructions, &prompt),
             None => prompt,
         };
+        // #504: this agent's own `skills/*.md`, loaded from the admitted
+        // package snapshot, on top of `instructions.md`. The layer is part of
+        // the approved definition, so it can never change under a binding.
+        prompt_req.prompt = room_agent_authority::compose_skills_layer(
+            &admission.package.skills_layer,
+            &prompt_req.prompt,
+        );
         // Team-platform P4: this room's own overrides for the agent (local only).
         let settings = &admission.settings_snapshot;
         if let Some(instructions) = settings.instructions.as_deref() {
@@ -4206,16 +4213,20 @@ pub(super) async fn spawn_room_agent_turn(
         };
         // Room tools post into this run's thread. Local rooms only: federated
         // threads are not writable yet. A scheduled wake has no thread, so its
-        // one output is the turn's own top-level reply (#502).
+        // one output is the turn's own top-level reply (#502). The grant-only
+        // outbound tools (#504) ride the same handle, each present only when the
+        // room granted it.
         let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
-            let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
+            let binding = crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
                 admission: admission.clone(),
                 session_id,
                 cancel: cancel.clone(),
                 thread_root: thread_root_seq,
                 tracker: tracker.clone(),
-            });
+            };
+            let mut tools = crate::room_tools::room_turn_tools(binding.clone());
+            tools.extend(crate::room_tools::granted_outbound_tools(&binding));
             match state.runtime.admit_room_turn_tools(&admission, tools) {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,
