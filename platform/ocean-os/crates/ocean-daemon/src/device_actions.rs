@@ -810,10 +810,6 @@ fn sync_directory_entry(_directory: &Path) -> std::io::Result<()> {
     ledger_sync_fault("directory")
 }
 
-#[cfg(not(unix))]
-fn sync_directory_entry(_directory: &Path) -> std::io::Result<()> {
-    ledger_sync_fault("directory")
-}
 // Test-only fault injection for the two durability barriers, so a test can
 // prove a sync failure refuses the attempt before ssh, and a count of every
 // directory barrier reached, so a test can prove each new ancestor directory
@@ -838,6 +834,7 @@ fn ledger_sync_fault(barrier: &'static str) -> std::io::Result<()> {
         return Err(std::io::Error::other(format!(
             "injected {barrier} sync failure"
         )));
+    }
     Ok(())
 }
 
@@ -2583,7 +2580,10 @@ mod tests {
         assert_eq!(rows[4]["requester"], "builder", "the binding's member id");
 
         // Two reservations dated today: the cap is now spent, whatever the
-        // clock says about the cooldown.
+        // clock says about the cooldown. The rows are aged again first, so the
+        // fresh `ok` row cannot refuse this attempt for the cooldown instead;
+        // the aged dates stay inside today, so the day's count is unchanged.
+        age_ledger_rows(&ledger, chrono::Duration::minutes(10));
         let _restore = TestEnvRestore::capture(&[
             "OCEAN_CONFIG_DIR",
             "OCEAN_MODEL",
@@ -2611,12 +2611,13 @@ mod tests {
             .map(|mut row| {
                 let ts = row["ts"]
                     .as_str()
-                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).expect("a whole record"))
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .expect("every ledger row carries a whole rfc3339 `ts`")
                     - age;
                 row["ts"] = Value::String(ts.to_rfc3339());
                 row
             })
-            .map(|row| format!("{}\n", Value::String(row.to_string())))
+            .map(|row| format!("{}\n", row.to_string()))
             .collect::<String>();
         std::fs::write(path, aged).expect("age the ledger");
     }
