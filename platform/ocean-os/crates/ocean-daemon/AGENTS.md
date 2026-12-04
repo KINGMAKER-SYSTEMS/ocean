@@ -34,6 +34,11 @@ Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
 
+Device-action quota admission uses bounded per-key snapshots beside the audit
+ledger, with streaming legacy import and durable unfinished-dispatch fences.
+Refused audit traffic does not occupy quota replay space. Validate with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions`.
+
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
