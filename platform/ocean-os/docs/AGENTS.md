@@ -64,6 +64,11 @@ This child contract governs current architecture, operations, cross-repository r
 
 ## Work Guidance
 
+- `specs/2026-12-04-ocean-rooms-phase3-security-and-rollout-checklist.md` is a
+  standalone proposed assurance checklist. Its acceptance/merge enables nothing;
+  implementation needs a separately accepted Phase 3 authority/wire contract and
+  security checklist, with independent review and separate default-off rollout gates.
+
 - `DEVICE_ACTIONS.md` and `devices.toml.example` document default-off Room device
   authority and pending deployment interfaces. Keep the example inert; the
   daemon registry test loads it through the production loader without SSH.

@@ -64,6 +64,7 @@ the document and verify source before using one as a work order.
 Active plans:
 
 - [Rooms Phase 3 remote-resource authority/wire proposal](specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md) — Proposed, awaiting operator acceptance; no remote capability activation. Assurance and implementation planning remain separate proposals, not merge prerequisites for this draft.
+- [Rooms Phase 3 assurance proposal](specs/2026-12-04-ocean-rooms-phase3-security-and-rollout-checklist.md) — proposed audit, threat-test and staged rollout acceptance checklist; awaiting operator acceptance, not authority to implement or enable remote reads.
 
 - [`specs/2026-09-01-ocean-rooms-definition-of-done.md`](specs/2026-09-01-ocean-rooms-definition-of-done.md) — the production-grade finish line for Ocean Rooms across ocean-os, ocean-surface and ocean-bedrock, written 2026-09-01 from three read-only assessments. It records member-visible outcomes, current evidence, owners, and the executable checks or remaining check gaps known for each criterion. It authorizes no implementation by itself.
 - [`specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md`](specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md) — reviewed design for conservative minimization of explicitly tokenized Bash argv in active-run provider requests; live events and durable session history stay raw, while exact recovery artifacts remain pinned for the projection lifetime. Implementation is a separate characterization-first checkpoint.

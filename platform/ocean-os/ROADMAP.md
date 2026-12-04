@@ -23,6 +23,9 @@ approved design or permission to alter public contracts.
       federation metrics, an incomplete room-route table, a red `cargo deny`);
       re-verify each line against this tree before claiming it.
 
+- [ ] Review the proposed [Rooms Phase 3 security and rollout checklist](docs/specs/2026-12-04-ocean-rooms-phase3-security-and-rollout-checklist.md);
+      acceptance still requires a separate authority/wire contract and enables no remote capability.
+
 ## Ocean Observatory
 
 - [x] Gate 0 decisions accepted — see [`docs/specs/2026-07-17-observatory-gate0-decisions.md`](docs/specs/2026-07-17-observatory-gate0-decisions.md), including the operator's 90s-game visual-parity ruling on truthful events with a durable event store.
