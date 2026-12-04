@@ -599,6 +599,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_in_device_example_loads_through_production_registry() {
+        let config = tempfile::tempdir().expect("temporary config directory");
+        std::fs::write(
+            config.path().join(DEVICES_FILE),
+            include_str!("../../../../docs/devices.toml.example"),
+        )
+        .unwrap();
+        let registry = DeviceRegistry::load(config.path()).expect("example registry loads");
+        assert_eq!(registry.devices.len(), 1);
+        let examples = [
+            ("comfyui_restart", vec![], true),
+            ("render_submit", vec![("prompt", "example image")], true),
+            ("render_status", vec![("job", "deadbeef")], false),
+            ("status", vec![], false),
+            ("kill_switch", vec![("state", "on")], true),
+            ("phone_pause", vec![("phone", "1")], true),
+            ("phone_resume", vec![("phone", "1")], true),
+            (
+                "request_post",
+                vec![("request", "deadbeef"), ("force", "false")],
+                true,
+            ),
+        ];
+        assert_eq!(registry.grant_ids().len(), examples.len());
+        for ((name, values, writes), command) in examples.into_iter().zip([
+            "restart",
+            "submit",
+            "render-status",
+            "status",
+            "kill-switch",
+            "phone-pause",
+            "phone-resume",
+            "request-post",
+        ]) {
+            let grant = format!("device:example_device:{name}");
+            let action = registry.action_for_grant(&grant).expect("declared action");
+            let argv = action.build_argv(&args(&values), "agent-example").unwrap();
+            let mut expected = vec![
+                "/nonexistent/ocean-example/device-gate".to_owned(),
+                command.to_owned(),
+                "--requester".to_owned(),
+                "agent-example".to_owned(),
+            ];
+            for (arg, value) in &values {
+                expected.extend([format!("--{arg}"), value.to_string()]);
+            }
+            assert_eq!(argv, expected, "fixed argv for {name}");
+            assert_eq!(action.writes(), writes);
+            assert_eq!(action.reason_required(), writes);
+            if writes {
+                assert!(action.validate_reason(None).is_err());
+                assert_eq!(action.daily_cap(), Some(2));
+                assert_eq!(action.cooldown_minutes(), Some(60));
+            }
+        }
+        let long_prompt = "x".repeat(501);
+        for (name, invalid) in [
+            ("render_submit", vec![("prompt", "")]),
+            ("render_submit", vec![("prompt", long_prompt.as_str())]),
+            ("render_status", vec![("job", "deadbeef0")]),
+            ("render_status", vec![("job", "DEADBEEF")]),
+            ("kill_switch", vec![("state", "unknown")]),
+            ("phone_pause", vec![("phone", "0")]),
+            ("phone_pause", vec![("phone", "5")]),
+            ("phone_resume", vec![("phone", "0")]),
+            ("phone_resume", vec![("phone", "5")]),
+            (
+                "request_post",
+                vec![("request", "invalid"), ("force", "false")],
+            ),
+        ] {
+            let action = registry
+                .action_for_grant(&format!("device:example_device:{name}"))
+                .unwrap();
+            assert!(action.build_argv(&args(&invalid), "agent-example").is_err());
+        }
+        let post = registry
+            .action_for_grant("device:example_device:request_post")
+            .unwrap();
+        assert!(post
+            .build_argv(&args(&[("request", "deadbeef")]), "agent-example")
+            .is_err());
+        assert!(post
+            .build_argv(
+                &args(&[("request", "deadbeef"), ("force", "yes")]),
+                "agent-example"
+            )
+            .is_err());
+    }
+
+    #[test]
     fn command_word_cannot_come_from_a_tool_argument() {
         let registry = r#"
 [devices.studio]

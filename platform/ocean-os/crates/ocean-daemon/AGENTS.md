@@ -10,7 +10,7 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
-## Device action registry validation (#588, #599)
+## Device action registry validation (#588, #599, #597)
 
 `src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
 fixed argv templates and typed arguments. Its crate-visible loader and exact
@@ -27,6 +27,10 @@ projection includes SSH aliases, identity paths or argv. The daemon-generated
 responses to `tests/fixtures/room-wire/`. The populated fixtures show two
 eligible declarations in the preview and one operator-held grant in the binding.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
+The operator reference is `../../docs/DEVICE_ACTIONS.md`; the inert
+`../../docs/devices.toml.example` is loaded by the focused
+`checked_in_device_example_loads_through_production_registry` test, which checks
+all eight action contracts without transport or live device calls.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
 argv fixture also pins no-agent/no-multiplexing and normal host verification.
