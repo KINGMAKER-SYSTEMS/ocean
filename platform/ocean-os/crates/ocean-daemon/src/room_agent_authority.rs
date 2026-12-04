@@ -1313,7 +1313,7 @@ pub(super) fn binding_projection(registry: &DeviceRegistry, binding: &RoomAgentB
         .filter(|capability| capability_is_grantable(capability, registry))
         .cloned()
         .collect::<Vec<_>>();
-    let mut projection = json!({
+    json!({
         "room_id": binding.room_id,
         "agent_member_id": binding.agent_member_id,
         "agent_package_id": binding.agent_package_id,
@@ -1329,15 +1329,11 @@ pub(super) fn binding_projection(registry: &DeviceRegistry, binding: &RoomAgentB
         "room_capability_grants": binding.room_capability_grants,
         "operator_intersection_capabilities": operator_intersection,
         "effective_capabilities": effective_capabilities,
+        "device_action_grants": declared_device_grants(registry, &effective_capabilities),
         "status": binding.status.as_str(),
         "generation": binding.generation.to_string(),
         "revoked_at": binding.revoked_at,
-    });
-    let device_grants = declared_device_grants(registry, &effective_capabilities);
-    if !device_grants.is_empty() {
-        projection["device_action_grants"] = json!(device_grants);
-    }
-    projection
+    })
 }
 
 /// Show the requested capabilities the operator may grant, including reserved
@@ -1369,6 +1365,8 @@ fn package_preview_projection(
         "definition_digest": package.definition_digest,
         "definition_revision": package.definition_revision,
         "requested_capabilities": package.requested_capabilities,
+        // Eligible declarations, not operator-held grants. Held grants live in `binding`.
+        "device_action_grants": declared_device_grants(registry, &package.requested_capabilities),
         "grantable_capabilities": grantable,
         "unavailable_capabilities": unavailable.iter().map(|capability| {
             json!({

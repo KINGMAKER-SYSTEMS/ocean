@@ -198,6 +198,12 @@ pub(super) fn ConsentSheet(rooms: Rooms) -> impl IntoView {
                         }).collect_view()}
                     </div>
                 })}
+                {(!preview.package_preview.device_action_grants.is_empty()).then(|| view! {
+                    <div class="rooms-workspace__consent-caps" aria-label="Eligible device actions">
+                        "Eligible device actions (not grants): "
+                        {preview.package_preview.device_action_grants.join(", ")}
+                    </div>
+                })}
                 <fieldset class="rooms-workspace__consent-activation" disabled=!editable>
                     <legend class="rooms-workspace__consent-activation-legend">"Activation"</legend>
                     {ConsentActivation::ALL.into_iter().map(|activation| view! {
@@ -239,6 +245,11 @@ pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView
         let revocable = status != "revoked";
         Some(view! {
             <span class="rooms-workspace__member-binding">{binding_status_label(&status)}</span>
+            {(!binding.device_action_grants.is_empty()).then(|| view! {
+                <span class="rooms-workspace__member-binding" aria-label="Held device action grants">
+                    {format!("Device grants: {}", binding.device_action_grants.join(", "))}
+                </span>
+            })}
             {crate::host::room_consent_supported().then(|| view! {
             <span class="room-overflow">
                 <button
@@ -398,6 +409,7 @@ mod tests {
         assert_eq!(short_digest("sha256:abc"), "sha256:abc");
         assert_eq!(short_digest("opaque"), "opaque");
         let binding = RoomAgentBinding {
+            device_action_grants: vec![],
             agent_member_id: "agent-x".into(),
             agent_package_id: "scout".into(),
             agent_definition_digest: String::new(),
@@ -482,6 +494,7 @@ mod tests {
         // bound agent is hidden by its binding's package id; a revoked one
         // can be added again.
         let binding = |package: &str, status: &str| RoomAgentBinding {
+            device_action_grants: vec![],
             agent_member_id: format!("agent-{package}-1"),
             agent_package_id: package.into(),
             agent_definition_digest: String::new(),

@@ -893,6 +893,8 @@ pub async fn coding_plan_request(
 /// the page can never supply the digest it authorizes.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct RoomConsentPreview {
+    #[serde(flatten)]
+    pub package_preview: crate::rooms::RoomAgentPackagePreview,
     pub consent_id: String,
     pub room: String,
     pub package_id: String,

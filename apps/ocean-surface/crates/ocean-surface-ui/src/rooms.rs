@@ -4438,9 +4438,18 @@ fn short_time(ts: &str) -> String {
 
 // ---- Room agent bindings, consent and invocation (ocean-private #65) -------
 
+/// Registry-backed device declarations eligible for authorization, not held grants.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RoomAgentPackagePreview {
+    #[serde(default)]
+    pub device_action_grants: Vec<String>,
+}
+
 /// One daemon Room agent binding (`binding_projection`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RoomAgentBinding {
+    #[serde(default)]
+    pub device_action_grants: Vec<String>,
     pub agent_member_id: String,
     pub agent_package_id: String,
     #[serde(default)]
@@ -7248,6 +7257,7 @@ mod tests {
 
     fn binding_projection(status: &str) -> Vec<RoomAgentBinding> {
         vec![RoomAgentBinding {
+            device_action_grants: vec![],
             agent_member_id: "agent-x".into(),
             agent_package_id: "scout".into(),
             agent_definition_digest: String::new(),
@@ -8553,6 +8563,7 @@ mod tests {
             definition_digest: "sha256:00".into(),
             definition_revision: None,
             requested_capabilities: vec![],
+            package_preview: RoomAgentPackagePreview::default(),
             mode: "authorize".into(),
             binding_status: None,
             activation_policy: activation.map(str::to_string),

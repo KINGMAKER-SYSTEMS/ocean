@@ -135,6 +135,7 @@ pub(crate) struct ConsentPreview {
     pub(crate) definition_digest: String,
     pub(crate) definition_revision: Option<String>,
     pub(crate) requested_capabilities: Vec<String>,
+    pub(crate) device_action_grants: Vec<String>,
     pub(crate) mode: ConsentMode,
     pub(crate) binding_status: Option<String>,
     /// The activation the decision will carry unless the page chooses
@@ -200,6 +201,7 @@ pub(crate) struct Frozen {
     digest: String,
     revision: Option<String>,
     requested: Vec<String>,
+    device_action_grants: Vec<String>,
     mode: ConsentMode,
     binding_status: Option<String>,
     decision_id: String,
@@ -284,6 +286,7 @@ impl Frozen {
             definition_digest: self.digest.clone(),
             definition_revision: self.revision.clone(),
             requested_capabilities: self.requested.clone(),
+            device_action_grants: self.device_action_grants.clone(),
             mode: self.mode,
             binding_status: self.binding_status.clone(),
             activation_policy: self.activation_policy,
@@ -618,6 +621,12 @@ fn freeze_preview(
         digest,
         revision,
         requested,
+        device_action_grants: serde_json::from_value(
+            body.get("device_action_grants")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+        .map_err(|_| BAD)?,
         mode: if binding.is_some() {
             ConsentMode::Reauthorize
         } else {
@@ -1273,6 +1282,29 @@ mod tests {
             &format!("http://127.0.0.1:{port}"),
             key.to_path_buf(),
         ))
+    }
+
+    #[test]
+    fn device_action_preview_preserves_eligible_declarations_without_granting() {
+        let mut body: Value = serde_json::from_str(&preview_body(true, None)).unwrap();
+        for grants in [None, Some(json!([])), Some(json!(["device:studio:status"]))] {
+            if let Some(grants) = grants.clone() {
+                body["device_action_grants"] = grants;
+            } else {
+                body.as_object_mut().unwrap().remove("device_action_grants");
+            }
+            let frozen =
+                freeze_preview("room", "scout", body.as_object().unwrap(), fresh_id()).unwrap();
+            let projection = frozen.projection("consent", Duration::from_secs(1));
+            assert_eq!(
+                json!(projection.device_action_grants),
+                grants.unwrap_or_else(|| json!([]))
+            );
+            let Intent::Authorize { body, .. } = frozen.intent() else {
+                panic!("expected authorize")
+            };
+            assert_eq!(body["room_capability_grants"], json!([]));
+        }
     }
 
     #[test]
