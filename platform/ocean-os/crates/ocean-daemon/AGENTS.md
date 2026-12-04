@@ -23,7 +23,9 @@ Binding projections always include `device_action_grants` (empty or effective
 registry-backed operator grants). Package previews publish the same additive list
 as eligible declarations only; the nested binding retains held grants. Neither
 projection includes SSH aliases, identity paths or argv. The daemon-generated
-`room_wire_fixtures` and Surface `wire_fixtures` decoder tests pin both shapes.
+`room_wire_fixtures` test writes empty and populated preview and binding
+responses to `tests/fixtures/room-wire/`. The populated fixtures show two
+eligible declarations in the preview and one operator-held grant in the binding.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact

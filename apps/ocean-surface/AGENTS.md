@@ -31,7 +31,8 @@ its approval controls on that card. Verify with
 fields to empty. The native consent bridge forwards eligible package declarations
 without changing authorization intents; `rooms_workspace/agents.rs` labels these
 as eligible (not grants) and displays held grants on binding rows on every host.
-Daemon-generated populated/empty fixtures are covered by
+The daemon's committed preview and binding fixtures cover empty and populated
+lists, and the decoder tests also cover responses that omit the field. Run
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui wire_fixtures`;
 the bridge has `device_action_preview_preserves_eligible_declarations_without_granting`
 in the standalone Tauri crate.

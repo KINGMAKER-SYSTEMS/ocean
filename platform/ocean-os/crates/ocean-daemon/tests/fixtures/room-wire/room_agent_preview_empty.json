@@ -1,0 +1,32 @@
+{
+  "agent_member_id": null,
+  "binding": null,
+  "definition_digest": "sha256:705854970c5a9f240ac31517913231839c1661e25d1758ae76ff95628c6a9f96",
+  "definition_revision": null,
+  "device_action_grants": [],
+  "display_name": "builder",
+  "grantable_capabilities": [],
+  "ok": true,
+  "owner_eligible": false,
+  "owner_member_id": null,
+  "package_id": "builder",
+  "requested_capabilities": [
+    "device:missing:status",
+    "device:studio:restart",
+    "device:studio:status"
+  ],
+  "unavailable_capabilities": [
+    {
+      "capability": "device:missing:status",
+      "reason": "device_action_unavailable"
+    },
+    {
+      "capability": "device:studio:restart",
+      "reason": "device_action_unavailable"
+    },
+    {
+      "capability": "device:studio:status",
+      "reason": "device_action_unavailable"
+    }
+  ]
+}
