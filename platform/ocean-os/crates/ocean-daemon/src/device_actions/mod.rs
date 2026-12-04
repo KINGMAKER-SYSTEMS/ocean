@@ -11,6 +11,7 @@
 //! reaches this module until the Room integration lands.
 
 pub(super) mod registry;
+pub(super) mod ssh;
 
 /// The surface `room_agent_authority.rs` matches grants against. Nothing else
 /// in the daemon reaches into the registry until the Room tool lands.
