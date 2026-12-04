@@ -904,6 +904,9 @@ pub struct RoomConsentPreview {
     pub definition_revision: Option<String>,
     #[serde(default)]
     pub requested_capabilities: Vec<String>,
+    /// Registry-backed device actions: held on bindings, eligible on previews.
+    #[serde(default)]
+    pub device_action_grants: Vec<String>,
     /// `authorize` | `reauthorize`.
     pub mode: String,
     #[serde(default)]

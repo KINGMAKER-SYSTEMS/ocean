@@ -4454,6 +4454,9 @@ pub struct RoomAgentBinding {
     pub generation: String,
     #[serde(default)]
     pub owner_eligible: bool,
+    /// Registry-backed device actions: held on bindings, eligible on previews.
+    #[serde(default)]
+    pub device_action_grants: Vec<String>,
 }
 
 /// Decode `GET .../agents`. `None` for refusals or malformed payloads so a
@@ -7256,6 +7259,7 @@ mod tests {
             status: status.into(),
             generation: "1".into(),
             owner_eligible: true,
+            device_action_grants: vec![],
         }]
     }
 
@@ -8553,6 +8557,7 @@ mod tests {
             definition_digest: "sha256:00".into(),
             definition_revision: None,
             requested_capabilities: vec![],
+            device_action_grants: vec![],
             mode: "authorize".into(),
             binding_status: None,
             activation_policy: activation.map(str::to_string),

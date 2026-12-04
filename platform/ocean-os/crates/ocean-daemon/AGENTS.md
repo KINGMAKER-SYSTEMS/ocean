@@ -16,7 +16,14 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 fixed argv templates and typed arguments. Its crate-visible loader and exact
 grant lookup support `room_agent_authority.rs`. Room tool execution uses that
 registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
-Binding projections include `device_action_grants` when a grant is effective.
+Room package previews publish `device_action_grants` as registry-backed eligible
+requested declarations; binding projections publish only effective held grants
+from the existing operator decision. Both always include the list, even empty,
+and expose grant names only, never SSH aliases, identity paths or argv.
+`persistent_rooms/tests/wire_fixtures.rs` generates populated/empty preview and
+binding evidence using the production projection. Regenerate with
+`OCEAN_UPDATE_WIRE_FIXTURES=1 cargo test --locked -p ocean-daemon --bin ocean-daemon room_wire_fixtures`;
+verify with the same command without the environment override.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact

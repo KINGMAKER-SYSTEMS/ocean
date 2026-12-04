@@ -198,6 +198,12 @@ pub(super) fn ConsentSheet(rooms: Rooms) -> impl IntoView {
                         }).collect_view()}
                     </div>
                 })}
+                {(!preview.device_action_grants.is_empty()).then(|| view! {
+                    <div class="rooms-workspace__consent-caps" aria-label="Eligible device actions (declarations)">
+                        <span>"Eligible device actions (declarations): "</span>
+                        {preview.device_action_grants.join(", ")}
+                    </div>
+                })}
                 <fieldset class="rooms-workspace__consent-activation" disabled=!editable>
                     <legend class="rooms-workspace__consent-activation-legend">"Activation"</legend>
                     {ConsentActivation::ALL.into_iter().map(|activation| view! {
@@ -239,6 +245,11 @@ pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView
         let revocable = status != "revoked";
         Some(view! {
             <span class="rooms-workspace__member-binding">{binding_status_label(&status)}</span>
+            {(!binding.device_action_grants.is_empty()).then(|| view! {
+                <span class="rooms-workspace__member-binding" aria-label="Held device action grants">
+                    {format!("Device grants: {}", binding.device_action_grants.join(", "))}
+                </span>
+            })}
             {crate::host::room_consent_supported().then(|| view! {
             <span class="room-overflow">
                 <button
@@ -406,6 +417,7 @@ mod tests {
             status: "active".into(),
             generation: "1".into(),
             owner_eligible: true,
+            device_action_grants: vec![],
         };
         let bindings = vec![binding.clone()];
         assert_eq!(binding_for(&bindings, "agent-x"), Some(binding));
@@ -490,6 +502,7 @@ mod tests {
             status: status.into(),
             generation: "1".into(),
             owner_eligible: true,
+            device_action_grants: vec![],
         };
         let present = vec!["agent-scout-1".to_string(), "agent-flux-1".to_string()];
         let names: Vec<String> = addable_agents(

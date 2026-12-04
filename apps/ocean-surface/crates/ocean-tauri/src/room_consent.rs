@@ -135,6 +135,7 @@ pub(crate) struct ConsentPreview {
     pub(crate) definition_digest: String,
     pub(crate) definition_revision: Option<String>,
     pub(crate) requested_capabilities: Vec<String>,
+    pub(crate) device_action_grants: Vec<String>,
     pub(crate) mode: ConsentMode,
     pub(crate) binding_status: Option<String>,
     /// The activation the decision will carry unless the page chooses
@@ -200,6 +201,7 @@ pub(crate) struct Frozen {
     digest: String,
     revision: Option<String>,
     requested: Vec<String>,
+    device_action_grants: Vec<String>,
     mode: ConsentMode,
     binding_status: Option<String>,
     decision_id: String,
@@ -284,6 +286,7 @@ impl Frozen {
             definition_digest: self.digest.clone(),
             definition_revision: self.revision.clone(),
             requested_capabilities: self.requested.clone(),
+            device_action_grants: self.device_action_grants.clone(),
             mode: self.mode,
             binding_status: self.binding_status.clone(),
             activation_policy: self.activation_policy,
@@ -592,6 +595,11 @@ fn freeze_preview(
             .collect::<Result<Vec<_>, _>>()?,
         _ => return Err(BAD),
     };
+    // Display-only declaration list. Never copied into an authorization intent.
+    let device_action_grants = match body.get("device_action_grants") {
+        None => Vec::new(),
+        Some(value) => serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| BAD)?,
+    };
     let binding = match body.get("binding") {
         None | Some(Value::Null) => None,
         Some(Value::Object(binding)) => Some(binding),
@@ -618,6 +626,7 @@ fn freeze_preview(
         digest,
         revision,
         requested,
+        device_action_grants,
         mode: if binding.is_some() {
             ConsentMode::Reauthorize
         } else {
@@ -1273,6 +1282,43 @@ mod tests {
             &format!("http://127.0.0.1:{port}"),
             key.to_path_buf(),
         ))
+    }
+
+    #[test]
+    fn device_action_preview_is_display_only_and_defaults_empty() {
+        let mut body: Value = serde_json::from_str(&preview_body(true, None)).unwrap();
+        let frozen = freeze_preview(
+            "room",
+            "scout",
+            body.as_object().unwrap(),
+            "decision".into(),
+        )
+        .unwrap();
+        assert!(frozen
+            .projection("consent", Duration::from_secs(1))
+            .device_action_grants
+            .is_empty());
+        body["device_action_grants"] = json!(["device:studio:status"]);
+        let frozen = freeze_preview(
+            "room",
+            "scout",
+            body.as_object().unwrap(),
+            "decision".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            frozen
+                .projection("consent", Duration::from_secs(1))
+                .device_action_grants,
+            ["device:studio:status"]
+        );
+        // The declaration list must not silently become an operator grant.
+        let intent = frozen.intent();
+        let Intent::Authorize { body, .. } = intent else {
+            panic!("new authorization expected")
+        };
+        assert!(body.get("device_action_grants").is_none());
+        assert_eq!(body["room_capability_grants"], json!([]));
     }
 
     #[test]

@@ -25,6 +25,20 @@ replacement preview. The Island attention row summarizes the request and keeps
 its approval controls on that card. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui permission_actions_require_focused_submitter_authority`.
 
+## Room device action grant projections (#592)
+
+`rooms.rs` decodes held `device_action_grants` on bindings; `host.rs` decodes
+eligible declarations on the native-frozen consent preview. Older responses
+omitting either list default to empty. The native consent broker carries the
+read-only declaration list without adding it to authorization intents.
+`rooms_workspace/agents.rs` displays eligible declarations separately from held
+grants; mutations remain on the existing Room authorization endpoints.
+Verify daemon-generated populated/empty/legacy payloads with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui wire_fixtures`.
+Verify broker propagation with `cd crates/ocean-tauri && cargo test --locked --lib room_consent`.
+Offline native tests need a frontendDist directory (a disposable HTML test asset
+via `TAURI_CONFIG` suffices; it is not a product bundle build).
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule

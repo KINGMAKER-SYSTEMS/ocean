@@ -67,6 +67,8 @@ const ROOM_FIXTURES: &[&str] = &[
     "owner_identity",
     "room_access",
     "room_agent_bindings",
+    "room_agent_preview",
+    "room_agent_preview_empty",
     "room_agent_settings",
     "room_create",
     "room_events_tail",
@@ -310,6 +312,7 @@ fn agent_bindings_projection_decodes() {
     assert_eq!(binding.display_name, "Researcher");
     assert_eq!(binding.owner_member_id, "john");
     assert_eq!(binding.status, "active");
+    assert_eq!(binding.device_action_grants, ["device:studio:status"]);
     // The daemon serializes the generation as a decimal string.
     assert_eq!(binding.generation, "1");
     assert!(!binding.owner_eligible);
@@ -562,4 +565,42 @@ fn merged_tail_frames_decode_through_the_production_tail_decoder() {
     // A run naming another room is dropped by construction.
     let foreign = serde_json::to_string(&runs[0]["data"]).unwrap();
     assert!(decode_room_tail_frame("room_agent_run", &foreign, "other-room").is_none());
+}
+
+#[test]
+fn device_action_previews_decode_eligible_and_held_grants() {
+    // The native broker adds consent metadata after freezing the daemon preview.
+    // Feed its additive device list through the actual sheet decoder as well as
+    // the binding decoder; no test-only mirror of either grant field.
+    let decode_preview = |mut value: serde_json::Value| {
+        let binding: RoomAgentBinding = serde_json::from_value(value["binding"].clone()).unwrap();
+        value["consent_id"] = serde_json::json!("fixture-consent");
+        value["room"] = serde_json::json!(ROOM);
+        value["agent_member_id"] = serde_json::json!("researcher");
+        value["owner_member_id"] = serde_json::json!("john");
+        value["mode"] = serde_json::json!("reauthorize");
+        let preview: crate::host::RoomConsentPreview = serde_json::from_value(value).unwrap();
+        (preview, binding)
+    };
+    let (preview, binding) = decode_preview(fixture_value("room_agent_preview"));
+    assert_eq!(
+        preview.device_action_grants,
+        ["device:studio:restart", "device:studio:status"]
+    );
+    assert_eq!(binding.device_action_grants, ["device:studio:status"]);
+    let (empty, binding) = decode_preview(fixture_value("room_agent_preview_empty"));
+    assert!(empty.device_action_grants.is_empty());
+    assert!(binding.device_action_grants.is_empty());
+    let mut legacy = fixture_value("room_agent_preview");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("device_action_grants");
+    legacy["binding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("device_action_grants");
+    let (legacy, binding) = decode_preview(legacy);
+    assert!(legacy.device_action_grants.is_empty());
+    assert!(binding.device_action_grants.is_empty());
 }

@@ -8,7 +8,9 @@
 //! rotted. Here every fixture is produced by driving the real `room_routes()`
 //! router over a disposable store: the handler's own `json!` envelopes and
 //! `ocean_core` serializers write the file, never a copy of them typed into a
-//! test. Only two things are normalised after the fact so the files are
+//! test. Package preview fixtures invoke the production projection directly
+//! to avoid resolving operator-installed packages. Only two things are normalised
+//! after the fact so the files are
 //! stable: RFC3339 clock readings under the timestamp keys, and the one
 //! server-minted attachment id (both asserted to have the real shape first).
 //!
@@ -712,6 +714,23 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
         ),
     );
 
+    // Registry data is deliberately private; projections must publish only grant names.
+    std::fs::write(
+        state.runtime.config_dir().join("devices.toml"),
+        r#"
+[devices.studio]
+ssh_alias = "private-studio-ssh"
+identity_file = "/private/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["private-status-command", "--requester", "{requester}"]
+[[devices.studio.actions]]
+name = "restart"
+argv = ["private-restart-command", "--requester", "{requester}"]
+"#,
+    )
+    .unwrap();
+
     // A durable agent binding, authorized at a fixed instant so the
     // projection's `authorized_at` needs no rewriting. This is also the LAST
     // write that bumps the room's `updated_at`, which pins it to the fixed
@@ -731,8 +750,14 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
                 activation_policy: ActivationPolicy::Mention,
                 context_policy: ContextPolicy::RoomRecent,
                 memory_scope: MemoryScope::Room,
-                requested_capabilities: vec!["room.post".into(), "room.read".into()],
-                room_capability_grants: vec!["room.read".into()],
+                requested_capabilities: vec![
+                    "room.post".into(),
+                    "room.read".into(),
+                    "device:studio:status".into(),
+                    "device:studio:restart".into(),
+                    "device:studio:missing".into(),
+                ],
+                room_capability_grants: vec!["room.read".into(), "device:studio:status".into()],
                 decision_id: "decision-wire-1".into(),
                 request_digest: "digest-wire-1".into(),
             },
@@ -750,7 +775,73 @@ async fn room_wire_fixtures_match_the_daemon_serializers() {
         json!(AgentBindingStatus::Active.as_str()),
         "the seeded binding is projected"
     );
+    assert_eq!(
+        bindings["bindings"][0]["device_action_grants"],
+        json!(["device:studio:status"])
+    );
     fixtures.insert("room_agent_bindings", bindings);
+    let binding = with_rooms(&state, |store| store.room_agent_binding(&key, "researcher"))
+        .unwrap()
+        .unwrap();
+    let package = crate::room_agent_authority::ResolvedPackage {
+        package_id: binding.agent_package_id.clone(),
+        display_name: binding.display_name.clone(),
+        definition_digest: binding.agent_definition_digest.clone(),
+        definition_revision: binding.agent_definition_revision.clone(),
+        requested_capabilities: binding.requested_capabilities.clone(),
+        instructions_layer: None,
+        skills_layer: vec![],
+        tool_allowlist: vec![],
+        model: None,
+        root: tmp.path().to_path_buf(),
+        subprocess_capabilities: vec![],
+    };
+    let registry = crate::device_actions::DeviceRegistry::load(state.runtime.config_dir()).unwrap();
+    for (name, registry) in [
+        ("room_agent_preview", registry),
+        (
+            "room_agent_preview_empty",
+            crate::device_actions::DeviceRegistry::default(),
+        ),
+    ] {
+        // Exercise the same production projection the preview route uses, without
+        // resolving a package from the operator's installed agent directories.
+        let preview = crate::room_agent_authority::package_preview_projection(
+            &registry,
+            &package,
+            None,
+            Some(&binding),
+        );
+        let text = preview.to_string();
+        for private in [
+            "private-studio-ssh",
+            "/private/keys/studio",
+            "private-status-command",
+            "private-restart-command",
+            "argv",
+            "identity_file",
+            "ssh_alias",
+        ] {
+            assert!(
+                !text.contains(private),
+                "private registry data leaked: {private}"
+            );
+        }
+        if name.ends_with("empty") {
+            assert_eq!(preview["device_action_grants"], json!([]));
+            assert_eq!(preview["binding"]["device_action_grants"], json!([]));
+        } else {
+            assert_eq!(
+                preview["device_action_grants"],
+                json!(["device:studio:restart", "device:studio:status"])
+            );
+            assert_eq!(
+                preview["binding"]["device_action_grants"],
+                json!(["device:studio:status"])
+            );
+        }
+        fixtures.insert(name, preview);
+    }
 
     // One work card per run state, replayed by the merged tail below.
     let runs = seeded_runs(root_seq, agent_reply_seq);
