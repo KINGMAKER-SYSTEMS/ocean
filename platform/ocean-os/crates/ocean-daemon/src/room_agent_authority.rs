@@ -732,15 +732,49 @@ fn validate_capability_grants(
     package: &ResolvedPackage,
     grants: &[String],
 ) -> Result<(), ApiError> {
+    // The registry is read once per decision. Missing or invalid means no
+    // device grant exists on this daemon, whatever the package requests.
+    let devices = load_device_registry();
+    validate_capability_grants_against(package, grants, devices.as_ref())
+}
+
+fn load_device_registry() -> Option<crate::device_actions::DeviceRegistry> {
+    match crate::device_actions::DeviceRegistry::load(&ocean_agent::config_dir_from_env()) {
+        Ok(registry) => Some(registry),
+        Err(error) => {
+            // Fixed code only: never the file, its content or its path.
+            tracing::warn!(error = ?error, "device registry refused; no device authority is grantable");
+            None
+        }
+    }
+}
+
+fn validate_capability_grants_against(
+    package: &ResolvedPackage,
+    grants: &[String],
+    devices: Option<&crate::device_actions::DeviceRegistry>,
+) -> Result<(), ApiError> {
     for grant in grants {
         if !package.requested_capabilities.contains(grant) {
             return Err(ApiError::bad_request("capability_not_requested"));
         }
-        if !PHASE1_SAFE_CAPABILITIES.contains(&grant.as_str()) {
+        if !capability_is_grantable(grant, devices) {
             return Err(ApiError::conflict("capability_not_grantable"));
         }
     }
     Ok(())
+}
+
+/// A grant is grantable only when the ambient Phase 1 ceiling allows it, or it
+/// is an exact `device:<device>:<action>` the registry declares. Anything else
+/// (payments, account creation, generic publishing, unregistered devices) is
+/// not grantable by any binding.
+fn capability_is_grantable(
+    grant: &str,
+    devices: Option<&crate::device_actions::DeviceRegistry>,
+) -> bool {
+    PHASE1_SAFE_CAPABILITIES.contains(&grant)
+        || devices.is_some_and(|registry| registry.action_for_grant(grant).is_some())
 }
 
 fn parse_activation(raw: &str) -> Result<ActivationPolicy, ApiError> {
@@ -1163,9 +1197,10 @@ pub(super) fn attach_operation_authority(
 
 pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
     let operator_intersection = binding.effective_capabilities();
+    let devices = load_device_registry();
     let effective_capabilities = operator_intersection
         .iter()
-        .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
+        .filter(|capability| capability_is_grantable(capability, devices.as_ref()))
         .cloned()
         .collect::<Vec<_>>();
     json!({
@@ -1190,6 +1225,21 @@ pub(super) fn binding_projection(binding: &RoomAgentBinding) -> Value {
     })
 }
 
+/// What the operator may grant this package: the ambient ceiling the package
+/// asked for, plus every requested `device:<device>:<action>` the registry
+/// backs. Off by default; a grant exists only once an operator decides it.
+fn grantable_capabilities(requested: &[String]) -> Vec<String> {
+    let devices = load_device_registry();
+    let mut grantable: Vec<String> = requested
+        .iter()
+        .filter(|capability| capability_is_grantable(capability, devices.as_ref()))
+        .cloned()
+        .collect();
+    grantable.sort();
+    grantable.dedup();
+    grantable
+}
+
 fn package_preview_projection(
     package: &ResolvedPackage,
     proof: Option<&TargetProof>,
@@ -1201,11 +1251,15 @@ fn package_preview_projection(
         "definition_digest": package.definition_digest,
         "definition_revision": package.definition_revision,
         "requested_capabilities": package.requested_capabilities,
-        "grantable_capabilities": PHASE1_SAFE_CAPABILITIES,
+        "grantable_capabilities": grantable_capabilities(&package.requested_capabilities),
         "unavailable_capabilities": package.requested_capabilities.iter().map(|capability| {
             json!({
                 "capability": capability,
-                "reason": "phase1_resource_confinement_unavailable",
+                "reason": if crate::device_actions::split_grant(capability).is_some() {
+                    "device_action_unavailable"
+                } else {
+                    "phase1_resource_confinement_unavailable"
+                },
             })
         }).collect::<Vec<_>>(),
         "agent_member_id": proof.map(|value| value.agent_member_id.clone()),
@@ -2072,10 +2126,11 @@ pub(super) async fn admit_room_agent(
         return Err(ApiError::conflict("credential_slot_missing"));
     }
     let wants_room_memory = binding.memory_scope == MemoryScope::Room;
+    let devices = load_device_registry();
     let effective_capabilities = binding
         .effective_capabilities()
         .into_iter()
-        .filter(|capability| PHASE1_SAFE_CAPABILITIES.contains(&capability.as_str()))
+        .filter(|capability| capability_is_grantable(capability, devices.as_ref()))
         .collect();
     let mut admission = RoomAgentAdmission {
         admission_id,
@@ -2599,6 +2654,72 @@ mod tests {
             let error =
                 validate_capability_grants(&package, std::slice::from_ref(capability)).unwrap_err();
             assert_eq!(error.code(), "capability_not_grantable");
+        }
+    }
+
+    #[test]
+    fn device_grants_require_registry_and_exact_package_request() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("devices.toml"),
+            r#"[devices.studio]
+ssh_alias = "studio"
+identity_file = "/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["status", "--requester", "{requester}"]
+"#,
+        )
+        .unwrap();
+        let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
+        let mut package = ResolvedPackage {
+            package_id: "builder".into(),
+            display_name: "Builder".into(),
+            definition_digest: "sha256:test".into(),
+            definition_revision: None,
+            requested_capabilities: vec!["device:studio:status".into()],
+            instructions_layer: None,
+            tool_allowlist: Vec::new(),
+            model: None,
+            root: std::path::PathBuf::from("builder"),
+            subprocess_capabilities: Vec::new(),
+        };
+        let grants = vec!["device:studio:status".into()];
+        assert!(validate_capability_grants_against(&package, &grants, Some(&registry)).is_ok());
+        assert_eq!(
+            validate_capability_grants_against(&package, &grants, None)
+                .unwrap_err()
+                .code(),
+            "capability_not_grantable"
+        );
+        package.requested_capabilities.clear();
+        assert_eq!(
+            validate_capability_grants_against(&package, &grants, Some(&registry))
+                .unwrap_err()
+                .code(),
+            "capability_not_requested"
+        );
+        for denied in [
+            "device:studio:missing",
+            "device:other:status",
+            "device:studio:status:extra",
+            "device:studio:*",
+            "payments",
+            "account_creation",
+            "publishing",
+        ] {
+            package.requested_capabilities = vec![denied.into()];
+            assert_eq!(
+                validate_capability_grants_against(
+                    &package,
+                    &package.requested_capabilities,
+                    Some(&registry),
+                )
+                .unwrap_err()
+                .code(),
+                "capability_not_grantable",
+                "{denied}"
+            );
         }
     }
 

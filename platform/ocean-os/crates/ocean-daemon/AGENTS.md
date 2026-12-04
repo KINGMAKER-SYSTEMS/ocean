@@ -10,6 +10,15 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+## Device action registry validation (#588)
+
+`src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
+fixed argv templates and typed arguments. Its crate-visible loader and exact
+grant lookup support `room_agent_authority.rs`; execution remains dormant.
+Missing/invalid registry authority and unrequested or unknown grants fail closed.
+Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
+and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
+
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
