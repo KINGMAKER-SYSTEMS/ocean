@@ -462,6 +462,9 @@ impl ArgSpec {
         if value.chars().any(char::is_control) {
             return Err(ArgError::Control);
         }
+        if value.starts_with('-') {
+            return Err(ArgError::NotAllowed);
+        }
         match self.kind.matches(value) {
             Ok(true) => Ok(()),
             // A pattern that fails to compile here was already refused at
@@ -845,6 +848,43 @@ argv = ["rail", "operator", "phone", "--requester", "{requester}", "pause", "--p
                 .build_argv(&args(&[("prompt", "x"), ("force", "1")]), "rt-ops")
                 .unwrap_err(),
             ArgError::UnknownArg
+        );
+        // Flag-shaped input is denied for every argument type, independently of
+        // the registry's regex/enum contract; quoted SSH argv remains data, but
+        // downstream gate parsers may still interpret a leading dash as an option.
+        for (action, arg_name) in [(render, "prompt"), (status, "job")] {
+            for value in ["--force", "-x"] {
+                assert_eq!(
+                    action
+                        .build_argv(&args(&[(arg_name, value)]), "rt-ops")
+                        .unwrap_err(),
+                    ArgError::NotAllowed,
+                    "{value}"
+                );
+            }
+        }
+        assert_eq!(
+            kill.build_argv(&args(&[("state", "-x")]), "rt-ops")
+                .unwrap_err(),
+            ArgError::NotAllowed
+        );
+        // Normal text, enums and patterns still validate and construct argv.
+        assert_eq!(
+            render
+                .build_argv(&args(&[("prompt", "normal text")]), "rt-ops")
+                .unwrap()[5],
+            "normal text"
+        );
+        assert_eq!(
+            kill.build_argv(&args(&[("state", "on")]), "rt-ops")
+                .unwrap()[5],
+            "on"
+        );
+        assert_eq!(
+            status
+                .build_argv(&args(&[("job", "0f1e2d3c-4b5a")]), "rt-ops")
+                .unwrap()[5],
+            "0f1e2d3c-4b5a"
         );
         // Pattern is a whole match: a valid prefix with trailing junk fails.
         assert_eq!(
