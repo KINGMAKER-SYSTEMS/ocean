@@ -208,8 +208,18 @@ fn reservation_count(requester: &str, grant: &str) -> Arc<Mutex<usize>> {
         .clone()
 }
 
-/// Serialize quota admission per exact key. The compact snapshot is authoritative
-/// after the one-time legacy import; refusals only grow the audit ledger.
+/// Check the day's cap and the cooldown and write the reservation in one
+/// critical section per (requester, grant). The returned guard keeps the
+/// reservation active across SSH without holding the mutex.
+///
+/// A quota snapshot or legacy import that cannot be read refuses: an unknown count proves
+/// no headroom, and an unknown last attempt cannot be shown to have cooled.
+/// The reservation row itself must land durably before ssh runs: a ledger
+/// that cannot be written, or written and not yet on the storage the next
+/// boot will read, proves no future reader a spent cap, so the attempt is
+/// refused rather than run uncounted. Every append is flushed to stable
+/// storage while the write lock is held, and a ledger created by this append
+/// has its directory flushed too, so the new file's name survives as well.
 fn reserve(
     ledger: Option<&Path>,
     action_spec: &DeviceActionSpec,
@@ -219,9 +229,9 @@ fn reserve(
     let grant = record.grant();
     let count = reservation_count(&record.requester, &grant);
     let mut in_flight = count.lock().unwrap_or_else(|poison| poison.into_inner());
-    let now = Utc::now();
+    let path = quota_path(ledger, record);
     let mut quota =
-        quota_load(ledger, record, now.date_naive()).map_err(|_| "ledger_unreadable")?;
+        quota_load(ledger, record, Utc::now().date_naive()).map_err(|_| "ledger_unreadable")?;
     if action_spec.daily_cap().is_some() || action_spec.cooldown_minutes().is_some() {
         let usage = quota.usage;
         if let Some(cap) = action_spec.daily_cap() {
@@ -232,13 +242,16 @@ fn reserve(
         if let Some(minutes) = action_spec.cooldown_minutes() {
             if *in_flight > 0
                 || usage.pending
-                || quota_path(ledger, record).with_extension("fence").exists()
+                || path.with_extension("fence").exists()
                 || usage.last.is_some_and(|last| {
                     Utc::now() < last + chrono::Duration::minutes(minutes as i64)
                 })
             {
                 return Err("cooldown_active");
             }
+            quota_fence(&path).map_err(|_| "ledger_unwritable")?;
+            quota.usage.pending = true;
+            quota.attempt = Some(record.attempt_id.clone());
         }
     }
     // The reservation claims the cap now. It is never shown in the room.
@@ -246,13 +259,7 @@ fn reserve(
     reservation.result = "reserved".into();
     reservation.status = RESERVATION_STATUS.into();
     quota.usage.used = quota.usage.used.checked_add(1).ok_or("ledger_unwritable")?;
-    quota.usage.pending = true;
-    quota.attempt = Some(record.attempt_id.clone());
-    let path = quota_path(ledger, record);
-    // Never dispatch unless both the durable fence and spent counter exist.
-    quota_fence(&path)
-        .and_then(|_| quota_write(&path, &quota))
-        .map_err(|_| "ledger_unwritable")?;
+    quota_write(&path, &quota).map_err(|_| "ledger_unwritable")?;
     append_ledger(ledger, &reservation).map_err(|_| "ledger_unwritable")?;
     *in_flight += 1;
     drop(in_flight);
@@ -478,16 +485,13 @@ impl<R: std::io::BufRead> std::io::Read for LegacyLine<'_, R> {
         }
         let buf = self.0.fill_buf()?;
         let buf = &buf[..buf.len().min(out.len())];
-        let end = buf
+        let n = buf
             .iter()
             .position(|b| *b == b'\n')
             .map_or(buf.len(), |n| n + 1);
-        let n = end.min(out.len());
         out[..n].copy_from_slice(&buf[..n]);
-        // Once the newline is returned, this reader must remain at EOF.
-        let done = n > 0 && buf[n - 1] == b'\n';
+        self.1 = n > 0 && buf[n - 1] == b'\n';
         self.0.consume(n);
-        self.1 = done;
         Ok(n)
     }
 }
@@ -543,16 +547,11 @@ pub(crate) fn usage_from_reader(
     // Deserialize directly from a single-line reader: unknown fields (including
     // arbitrary args/reason payloads) are skipped, never allocated as Values.
     loop {
-        if reader.fill_buf().map_err(|_| LedgerUnreadable)?.is_empty() {
+        let buf = reader.fill_buf().map_err(|_| LedgerUnreadable)?;
+        if buf.is_empty() {
             break;
         }
-        let object = reader
-            .fill_buf()
-            .map_err(|_| LedgerUnreadable)?
-            .iter()
-            .copied()
-            .find(|b| !b.is_ascii_whitespace())
-            == Some(b'{');
+        let object = buf.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
         let mut line = LegacyLine(&mut reader, false);
         let parsed = serde_json::from_reader::<_, LegacyRow>(&mut line);
         std::io::copy(&mut line, &mut std::io::sink()).map_err(|_| LedgerUnreadable)?;
@@ -561,24 +560,21 @@ pub(crate) fn usage_from_reader(
             Err(error) if error.is_io() || object => return Err(LedgerUnreadable),
             Err(_) => continue,
         };
-        let field = |name: &str| match name {
-            "status" => value.status.as_deref(),
-            "requester" => value.requester.as_deref(),
-            "grant" => value.grant.as_deref(),
-            "ts" => value.ts.as_deref(),
-            "attempt_id" => value.attempt_id.as_deref(),
-            _ => None,
-        };
-        let status = field("status");
-        if field("requester") != Some(requester) || field("grant") != Some(grant) {
+        let status = value.status.as_deref();
+        let id = value.attempt_id.as_deref();
+        if value.requester.as_deref() != Some(requester) || value.grant.as_deref() != Some(grant) {
             continue;
         }
-        let Some(ts) = field("ts").and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()) else {
+        let Some(ts) = value
+            .ts
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+        else {
             continue;
         };
         let ts = ts.with_timezone(&Utc);
         if matches!(status, Some("ok" | "failed" | "refused")) {
-            if let Some(id) = field("attempt_id") {
+            if let Some(id) = id {
                 if status != Some("refused") || reserved_ids.contains(id) {
                     completed_ids.insert(id.to_owned());
                 }
@@ -586,7 +582,7 @@ pub(crate) fn usage_from_reader(
         }
         match status {
             Some(RESERVATION_STATUS) => {
-                let fresh = if let Some(id) = field("attempt_id") {
+                let fresh = if let Some(id) = id {
                     reserved_ids.insert(id.to_string())
                 } else {
                     anonymous_pending = true;
@@ -598,7 +594,7 @@ pub(crate) fn usage_from_reader(
             }
             Some("ok") | Some("failed") => {
                 if ts.date_naive() == today {
-                    if let Some(id) = field("attempt_id") {
+                    if let Some(id) = id {
                         settled_today.insert(id.to_string());
                     } else {
                         usage.used += 1;
@@ -1410,16 +1406,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ledger = tmp.path().join(LEDGER_FILE);
         let mut file = std::fs::File::create(&ledger).unwrap();
-        let refused = format!(
-            "{}\n",
-            json!({"status":"refused", "requester":"noise",
-            "grant":"device:adb-rail:kill_switch", "reason":"x".repeat(450)})
-        );
-        for _ in 0..21_000 {
-            file.write_all(refused.as_bytes()).unwrap();
-        }
+        let refused = json!({"status":"refused", "requester":"noise",
+            "grant":"device:adb-rail:kill_switch", "reason":"x".repeat(450)});
+        let noise = format!("{refused}\n").repeat(21_000);
+        file.write_all(noise.as_bytes()).unwrap();
         assert!(file.metadata().unwrap().len() > 8 * 1024 * 1024);
         let today = Utc::now().date_naive();
+        let midnight = today.and_hms_opt(0, 0, 0).unwrap().and_utc();
         let registry = DeviceRegistry::parse(REGISTRY).unwrap();
         let spec = registry
             .action_for_grant("device:adb-rail:kill_switch")
@@ -1429,13 +1422,8 @@ mod tests {
             record.requester = requester.into();
             record.action = action.into();
             // A paired reservation spanning midnight spends yesterday's cap only.
-            for (ts, status) in [
-                (
-                    today.and_hms_opt(0, 0, 0).unwrap().and_utc() - chrono::Duration::seconds(1),
-                    "reserved",
-                ),
-                (today.and_hms_opt(0, 0, 1).unwrap().and_utc(), "ok"),
-            ] {
+            for (seconds, status) in [(-1, "reserved"), (1, "ok")] {
+                let ts = midnight + chrono::Duration::seconds(seconds);
                 writeln!(file, "{}", json!({"ts":ts, "status":status, "attempt_id":"legacy",
                     "requester":requester, "grant":record.grant(), "args":{"large":"z".repeat(10000)}})).unwrap();
             }
@@ -1447,13 +1435,12 @@ mod tests {
             record.status = "ok".into();
             record_ledger(Some(&ledger), &record);
             drop(guard);
-            let reopened = quota_load(&ledger, &record, today).unwrap();
-            assert_eq!(reopened.usage.used, 1);
+            let mut cooled = quota_load(&ledger, &record, today).unwrap();
+            assert_eq!(cooled.usage.used, 1);
             assert!(matches!(
                 reserve(Some(&ledger), spec, &record),
                 Err("cooldown_active")
             ));
-            let mut cooled = reopened;
             cooled.usage.last = Some(Utc::now() - chrono::Duration::minutes(10));
             quota_write(&quota_path(&ledger, &record), &cooled).unwrap();
             record.attempt_id = uuid::Uuid::new_v4().to_string();
@@ -1474,7 +1461,28 @@ mod tests {
         }
         assert!(std::fs::read_to_string(&ledger)
             .unwrap()
-            .starts_with(&refused.repeat(21_000)));
+            .starts_with(&noise));
+    }
+
+    #[test]
+    fn uncooled_actions_admit_overlapping_and_unfinished_reservations() {
+        for (limits, expected) in [("", Ok(())), ("daily_cap = 2", Err("daily_cap_reached"))] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ledger = tmp.path().join(LEDGER_FILE);
+            let config = REGISTRY.replace(
+                "daily_cap = 2\n        cooldown_minutes = 5\n        writes = true",
+                limits,
+            );
+            let registry = DeviceRegistry::parse(&config).unwrap();
+            let action = registry
+                .action_for_grant("device:adb-rail:kill_switch")
+                .unwrap();
+            let reserve_one = || reserve(Some(&ledger), action, &record_of("reserved", "reserved"));
+            let first = reserve_one().expect("first reservation");
+            let second = reserve_one().expect("overlapping reservation");
+            drop((first, second)); // Simulate restart without settling either attempt.
+            assert_eq!(reserve_one().map(drop), expected);
+        }
     }
 
     #[test]
@@ -1487,6 +1495,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let ledger = tmp.path().join(LEDGER_FILE);
             let mut record = record_of("reserved", "reserved");
+            record.requester = "fault-fixture".into();
             quota_load(&ledger, &record, Utc::now().date_naive()).unwrap();
             if failure == "reservation" {
                 let _fault = SyncFaultGuard::arm("quota");
@@ -1495,8 +1504,7 @@ mod tests {
                     Err("ledger_unwritable")
                 ));
             } else {
-                let guard = reserve(Some(&ledger), spec, &record).unwrap();
-                drop(guard);
+                drop(reserve(Some(&ledger), spec, &record).unwrap());
             }
             let target = quota_path(&ledger, &record);
             if !matches!(failure, "unfinished" | "reservation") {
@@ -1612,6 +1620,7 @@ mod tests {
             .action_for_grant("device:adb-rail:kill_switch")
             .unwrap();
         let mut first = record_of("reserved", "reserved");
+        first.requester = "overlap-fixture".into();
         let active = reserve(Some(&ledger), action, &first).expect("first reservation");
 
         // Move the reservation timestamp beyond the cooldown without waiting.
@@ -1620,6 +1629,7 @@ mod tests {
         std::fs::write(&ledger, format!("{}\n", rows[0])).expect("backdate the reservation");
 
         let mut second = record_of("reserved", "reserved");
+        second.requester.clone_from(&first.requester);
         second.room = "another-room".into();
         assert!(matches!(
             reserve(Some(&ledger), action, &second),
