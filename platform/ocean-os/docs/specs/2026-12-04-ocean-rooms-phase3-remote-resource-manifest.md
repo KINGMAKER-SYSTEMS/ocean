@@ -342,17 +342,27 @@ backup, corruption or epoch mismatch quarantines remote service across restart. 
 prove non-regression, or retire old enrollments/resources/bindings and establish fresh non-reusable IDs,
 keys/sessions and explicit operator authority; never recover by resetting counters or clearing tombstones.
 
-**Remaining measurement and operator gate:** No source characterization of a Phase 3 journal/snapshot
-implementation exists here. Before acceptance, record an explicit operator choice and fixture sizing of
-worst-case encoded records, indexes/WAL, atomic-write headroom, 30-day event volume, 24-hour distinct
-requests, authority/tombstone growth and snapshot/pin concurrency. Prove reserve sufficiency and crash/full
-store refusal; numbers alone are not evidence of capacity. Bounded alternatives are audit 128–512 MiB
+**Checked arithmetic and remaining operator gate:** The deterministic
+[capacity fixture/report](../fixtures/phase3-capacity.md) and
+[offline validator](../../xtask/phase3_capacity.py) cover maximal encoded records, assumed indexes/WAL,
+atomic-write reservations, 30-day audit volume, 24-hour replay, authority/tombstone growth and concurrent
+snapshot/pin workspace. Run `python3 xtask/phase3_capacity.py` and
+`python3 -B -m unittest discover -s xtask -p test_phase3_capacity.py` from the component root.
+Under the stated conservative assumptions, audit admits at most 4,698 worst-case requests per 30 days,
+replay 2,375 per 24-hour-plus-skew window, and emergency reserve limits live-or-retired authorities to
+720 with future tombstones reserved. Eight active requests and 256 tickets are reserved concurrently;
+a complete 47-page snapshot and bounded pinned suffix fit together. Byte bounds win before record caps.
+These are bounded arithmetic ceilings, not sustainable production rates or implementation evidence.
+All decisions remain UNRULED. The remaining operator choice is whether this low-load, stop-on-full
+envelope is acceptable, or to choose a reviewed alternative and rerun the fixture. Actual SQLite costs
+and crash/full-store refusal remain later implementation benchmarks, not claims proven by this fixture.
+Bounded alternatives are audit 128–512 MiB
 (with 1/16 reserved), replay 16,384–65,536 entries / 64–256 MiB, protected state 16,384–65,536 records /
 32–128 MiB, and snapshot/workspace 16–64 MiB / 16,384–65,536 records / 64–256 pages. Replay/snapshot
 pages may be lowered to 64 events/records and 64 KiB; retain the 8 KiB per-record ceiling. Choose a
 coherent combination that fits complete snapshots, not independently maximal settings. Retention may be
 longer only with fixed caps and the same stop-on-full rule; any shorter window needs explicit privacy,
-capacity and expired-key refusal review and must still exceed validity + skew. If fixtures cannot meet
+capacity and expired-key refusal review and must still exceed validity + skew. If revised fixtures cannot meet
 these bounds, lower admitted load/authority cardinality or hold acceptance for a reviewed amendment; do
 not fabricate sustainable request rates, silently raise ceilings or activate any service.
 
