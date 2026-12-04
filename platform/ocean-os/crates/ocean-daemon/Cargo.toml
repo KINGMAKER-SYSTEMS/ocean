@@ -82,6 +82,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 semver.workspace = true
+# Device-action registry (#526): whole-match argument patterns from the
+# daemon-owned devices.toml. Already locked through ocean-runtime/ocean-agent.
+regex.workspace = true
 sha2.workspace = true
 fs2.workspace = true
 # Voice phases 2-4: the Realtime client-secret mint POSTs to api.openai.com,
@@ -102,6 +105,11 @@ uuid.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+# `ocean-agent`'s `test-observe` feature compiles `PromptControl::room_reader_tool_names`,
+# the observation the `room_history_policy_turn_keeps_the_admitted_history_path`
+# fixture reads through `capture_room_turn`. Dev-only: the production daemon never
+# enables it, and it adds no dependency.
+ocean-agent = { workspace = true, features = ["test-observe"] }
 # OCEAN-130: the fake-tool block→decide→proceed test scripts a provider stream
 # via `futures::stream::iter`. Test-only; the production daemon never builds one.
 futures = "0.3"

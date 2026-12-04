@@ -380,6 +380,11 @@ pub enum Action {
     ComposerInsert(String),
     /// Open a file in the editor (from the file tree or the graph).
     OpenFile(PathBuf),
+    /// Background Git status poll completed for a workspace generation.
+    GitStatusLoaded {
+        generation: u64,
+        status: crate::shell::git::Status,
+    },
     /// Blocking session discovery for the startup resume picker completed.
     /// The workspace key prevents a late result from replacing a newer root.
     ResumeSessionsLoaded {
@@ -396,6 +401,8 @@ pub enum Action {
     },
     /// A global `/v1/events` envelope (permission requests/decisions ride here).
     OceanEvent(Box<ocean_core::EventEnvelope>),
+    /// Successful `GET /v1/permissions` snapshot, scoped by App before rendering.
+    PendingPermissions(Vec<ocean_core::PermissionStatus>),
     /// Operator decided a pending permission (⌃Y allow / ⌃N deny). The app
     /// replays the turn's decision token on the POST (OCEAN-185).
     PermissionDecided {

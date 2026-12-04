@@ -15,10 +15,10 @@ use chrono::Utc;
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
 use ocean_core::{
     evaluate_trigger_policy, PermissionMode, PromptRequest, PublicAgentDescriptor, RequestState,
-    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentSettings, RoomArtifactKind,
-    RoomArtifactState, RoomKey, RoomMessage, RoomMessageKind, RoomParticipant, RoomParticipantKind,
-    RoomPrefs, RoomReadCursorProjection, RoomReadCursorUpdateRequest, RoomTriggerEvent,
-    RoomTriggerPolicy,
+    RoomAccessProjection, RoomAccessState, RoomAgentRun, RoomAgentSchedule, RoomAgentSettings,
+    RoomArtifactKind, RoomArtifactState, RoomKey, RoomMessage, RoomMessageKind, RoomParticipant,
+    RoomParticipantKind, RoomPrefs, RoomReadCursorProjection, RoomReadCursorUpdateRequest,
+    RoomTriggerEvent, RoomTriggerPolicy,
 };
 #[cfg(test)]
 use ocean_core::{OutboxItemState, RoomOutboxItem};
@@ -385,6 +385,14 @@ pub(super) fn append_authorized_room_agent_reply(
     cancel: &CancellationToken,
 ) -> Result<RoomMessage, ocean_store::RoomStoreError> {
     let session = session_id.to_string();
+    // A scheduled-tick turn has nobody to reply to: its output is a new
+    // top-level post, bounded by the binding's daily cap (#502). A threaded
+    // reply is never capped here.
+    let daily_cap = thread_parent_seq
+        .is_none()
+        .then_some(admission.settings_snapshot.schedule.as_ref())
+        .flatten()
+        .map(|schedule| schedule.daily_cap);
     let append = with_rooms(state, |store| {
         require_current_output_on(store, admission, cancel).map_err(ThreadAppendError::from)?;
         store.append_authorized_agent_reply(
@@ -396,6 +404,7 @@ pub(super) fn append_authorized_room_agent_reply(
             Utc::now(),
             thread_parent_seq,
             &session,
+            daily_cap,
         )
     });
     let (reply, audit) = match append {
@@ -404,6 +413,15 @@ pub(super) fn append_authorized_room_agent_reply(
             tracing::warn!(room = %admission.room, agent = %admission.agent_member_id,
                 parent_seq, reason_code = "stale_thread_parent",
                 "stale thread parent for authorized agent reply; posting top-level");
+            // Degraded to top-level, so the same cap applies as for a
+            // scheduled post; the fallback may itself be refused.
+            let daily_cap = daily_cap.or_else(|| {
+                admission
+                    .settings_snapshot
+                    .schedule
+                    .as_ref()
+                    .map(|schedule| schedule.daily_cap)
+            });
             with_rooms(state, |store| {
                 require_current_output_on(store, admission, cancel)
                     .map_err(ThreadAppendError::from)?;
@@ -416,6 +434,7 @@ pub(super) fn append_authorized_room_agent_reply(
                     Utc::now(),
                     None,
                     &session,
+                    daily_cap,
                 )
             })
             .map_err(ocean_store::RoomStoreError::from)?
@@ -843,6 +862,20 @@ pub(super) fn room_store_error_response(
         // misleading 4xx. Federation corruption is a fail-closed integrity
         // stop and never carries secrets in its message.
         Db(_) | Encode(_) | FederationCorruption(_) | Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        // The binding's daily cap of agent-authored top-level posts is a rate
+        // limit on the agent, not a fault: nothing was written (#502).
+        ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
+        // A mail draft field was empty, too long, or carried control
+        // characters. The store refused it having written nothing, and no
+        // version the caller could re-read would make it well formed (#554).
+        InvalidMailDraft { .. } => StatusCode::BAD_REQUEST,
+        // No mail draft with that id in the room: the caller is working from
+        // an out-of-date view of the room, same as a stale attachment link.
+        UnknownMailDraft { .. } => StatusCode::NOT_FOUND,
+        // The draft reached its version cap. Unlike the per-day post cap this
+        // does not reset on its own, so 409 with the cap in the body is the
+        // whole contract: the agent starts a fresh draft id, not a retry.
+        MailDraftVersionCapReached { .. } => StatusCode::CONFLICT,
     };
     (
         status,
@@ -899,6 +932,11 @@ struct RoomTurnCapture {
         Vec<ocean_agent::agentdir::SubprocessCapability>,
     )>,
     extra_tools: Vec<String>,
+    /// Reserved names on the control that only an opaque admitted handle can
+    /// supply (`room_history` and the two `room_resources` readers). An ambient
+    /// provider can never contribute one: `apply_admitted_room_tools` strips
+    /// them first and appends them back only from the handle.
+    room_reader_tools: Vec<String>,
 }
 
 #[cfg(test)]
@@ -913,6 +951,7 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         model: control.agent_model.clone(),
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
+        room_reader_tools: control.room_reader_tool_names(),
     };
     match ROOM_TURN_CAPTURES.lock() {
         Ok(mut captures) => captures.push(capture),
@@ -1252,14 +1291,11 @@ pub(super) async fn room_close(
     // read the room the close is about anyway.
     let result = with_rooms(&state, |store| {
         if let CloserIdentity::Member(id) = &closer_id {
-            let claimed_kind = store.get(&key)?.and_then(|record| {
-                record
-                    .room
-                    .participants
-                    .iter()
-                    .find(|participant| &participant.id == id)
-                    .map(|participant| participant.kind)
-            });
+            let claimed_kind = store
+                .room_participants(&key)?
+                .into_iter()
+                .find(|participant| &participant.id == id)
+                .map(|participant| participant.kind);
             if matches!(
                 claimed_kind,
                 Some(RoomParticipantKind::Agent) | Some(RoomParticipantKind::System)
@@ -2179,14 +2215,12 @@ pub(super) fn with_client_artifact_author<T>(
     write: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> Result<T, ocean_store::RoomStoreError>,
 ) -> Result<Option<T>, ocean_store::RoomStoreError> {
     with_rooms_handle(rooms, |store| {
-        let daemon_owned = store.get(key)?.is_some_and(|record| {
-            record.room.participants.iter().any(|participant| {
-                participant.id == author_id
-                    && matches!(
-                        participant.kind,
-                        RoomParticipantKind::Agent | RoomParticipantKind::System
-                    )
-            })
+        let daemon_owned = store.room_participants(key)?.iter().any(|participant| {
+            participant.id == author_id
+                && matches!(
+                    participant.kind,
+                    RoomParticipantKind::Agent | RoomParticipantKind::System
+                )
         });
         if daemon_owned {
             return Ok(None);
@@ -2712,7 +2746,11 @@ pub(super) async fn room_post_message(
     // installation can therefore linearize only before or after this commit,
     // never between a Local check and a later append.
     let append = with_rooms(&state, |reg| {
-        if reg.get(&key)?.is_none() {
+        // `is_open` + `room_participants`, never `get`: this route runs on
+        // every human post, and `get` would decode the room's oldest
+        // MAX_TRANSCRIPT_LIMIT rows twice per request (once for the existence
+        // check, once for the roster) only to keep six roster fields.
+        if !reg.is_open(&key)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()).into());
         }
         if reg.room_credential(&key)?.is_some() {
@@ -2724,10 +2762,7 @@ pub(super) async fn room_post_message(
             )
             .into());
         }
-        let roster = reg
-            .get(&key)?
-            .map(|rec| rec.room.participants)
-            .unwrap_or_default();
+        let roster = reg.room_participants(&key)?;
         // G3 author authority: decide who may speak BEFORE anything is
         // written, under the same guard as the append, so a roster change
         // cannot land between the decision and the row. The returned id is the
@@ -3306,7 +3341,7 @@ pub(super) async fn room_register_agents(
     }
     let key = RoomKey::new(key.trim());
     let preflight = with_rooms(&state, |store| {
-        if store.get(&key)?.is_none() {
+        if !store.is_open(&key)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
         }
         let credential = store.room_credential(&key)?;
@@ -3374,7 +3409,7 @@ pub(super) async fn run_federated_trigger_dispatcher(
             },
         };
         let agent_name = match with_rooms(&state, |store| {
-            if store.get(&dispatch.room)?.is_none() {
+            if !store.is_open(&dispatch.room)? {
                 return Ok(None);
             }
             let Some(credential) = store.room_credential(&dispatch.room)? else {
@@ -3449,8 +3484,9 @@ pub(super) async fn run_federated_trigger_dispatcher(
 }
 
 /// Extract `@id` mentions from a message body. A mention is `@` followed by a
-/// run of id-safe characters (alphanumerics, `-`, `_`, `.`). Returns ids without the
-/// leading `@`, de-duplicated in first-seen order.
+/// run of id-safe characters (alphanumerics, `-`, `_`, `.`). Trailing periods are
+/// sentence punctuation. Returns nonempty ids without the leading `@`,
+/// de-duplicated in first-seen order.
 pub(super) fn parse_mentions(body: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let bytes = body.as_bytes();
@@ -3467,11 +3503,9 @@ pub(super) fn parse_mentions(body: &str) -> Vec<String> {
                     break;
                 }
             }
-            if j > start {
-                let id = body[start..j].to_string();
-                if !out.contains(&id) {
-                    out.push(id);
-                }
+            let id = body[start..j].trim_end_matches('.');
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_owned());
             }
             i = j;
         } else {
@@ -3494,8 +3528,12 @@ const AUTHORIZED_ROOM_AGENT_SESSION_NS: Uuid =
 #[cfg(test)]
 const ROOM_AGENT_SESSION_NS: Uuid = Uuid::from_u128(0x0ce1_a111_0000_4780_8000_526f_6f6d_4147);
 
-/// How many recent transcript lines to feed the woken agent as context. Enough
-/// to ground the reply in the conversation without bloating the prompt.
+/// How many recent CONVERSATION rows to feed the woken agent as context, for
+/// the `room_recent` and `room_history` policies. Enough to ground the reply
+/// in the conversation without bloating the prompt. Routine execution audits
+/// never spend a slot (`SqliteRoomStore::room_conversational_tail`), and the
+/// triggering row and its thread parent are always included on top, so the
+/// prompt never loses its `«— mention` row.
 const ROOM_CONTEXT_TAIL: usize = 20;
 
 /// Resolve a mentioned participant id to a runnable AGENT participant. Returns
@@ -3590,20 +3628,27 @@ fn authorized_room_transcript_context(
                 rows
             }
             ContextPolicy::RoomRecent | ContextPolicy::RoomHistory => {
-                let latest = store
-                    .room_latest_durable_seq(&admission.room)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
-                let after = latest.checked_sub(ROOM_CONTEXT_TAIL as u64);
+                // #310: the newest CONVERSATION rows, with the triggering row
+                // (and its thread parent) pinned, the same pair
+                // `InvocationOnly` reads. Taking the newest rows by raw seq
+                // spent this window on the routine audits every convene
+                // writes, and a busy room pushed the mention out of it.
+                let scheduled = triggered_by_seq == SCHEDULED_TURN_SEQ;
                 store
-                    .transcript_page(&admission.room, after, Some(ROOM_CONTEXT_TAIL))
-                    .map(|page| page.messages)
+                    .room_conversational_tail(
+                        &admission.room,
+                        ROOM_CONTEXT_TAIL,
+                        (!scheduled).then_some(triggered_by_seq),
+                    )
                     .unwrap_or_default()
             }
         }
     })
 }
+
+/// The transcript row that convened a turn, or [`SCHEDULED_TURN_SEQ`] when a
+/// scheduled tick woke the agent with no row to reply to (#502).
+pub(super) const SCHEDULED_TURN_SEQ: u64 = 0;
 
 fn build_room_prompt(
     room: &RoomKey,
@@ -3612,19 +3657,32 @@ fn build_room_prompt(
     triggered_by_seq: u64,
 ) -> String {
     let mut out = String::new();
+    // A scheduled turn has nobody to reply to. Its output becomes a NEW
+    // top-level post, so the prompt must not tell the agent to answer a
+    // mention that never happened.
+    let wake = if triggered_by_seq == SCHEDULED_TURN_SEQ {
+        "You were woken by your schedule, not by a mention. Nobody asked you \
+anything: report what you found or did since your last wake, or say plainly \
+that there is nothing to report. Your reply will be posted as a new top-level \
+message in the room for everyone to see, so address the room — do not narrate \
+that you are an agent or that you were woken by a schedule."
+    } else {
+        "You were just @-mentioned. Read the recent transcript below and reply \
+directly to the mention. Your reply will be posted back into the room for \
+everyone to see, so address the room — do not narrate that you are an agent \
+or that you were mentioned."
+    };
     out.push_str(&format!(
         "You are \"{}\" (participant id `{}`), an agent in the Ocean room \"{}\". \
-You were just @-mentioned. Read the recent transcript below and reply directly \
-to the mention. Your reply will be posted back into the room for everyone to \
-see, so address the room — do not narrate that you are an agent or that you \
-were mentioned.\n\n",
+{wake}\n\n",
         agent.display_name,
         agent.id,
         room.as_str(),
     ));
     out.push_str("--- recent room transcript ---\n");
+    let mark_mention = triggered_by_seq != SCHEDULED_TURN_SEQ;
     for m in tail {
-        let marker = if m.seq == triggered_by_seq {
+        let marker = if mark_mention && m.seq == triggered_by_seq {
             "  «— mention"
         } else {
             ""
@@ -3650,9 +3708,9 @@ were mentioned.\n\n",
 /// `room_post_message` refuses to evaluate triggers on agent-authored messages,
 /// so a reply can never re-convene anyone.
 #[derive(Debug, Clone)]
-struct RoomTurnFootprint {
-    payload: serde_json::Value,
-    audit_line: Option<String>,
+pub(super) struct RoomTurnFootprint {
+    pub(super) payload: serde_json::Value,
+    pub(super) audit_line: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3664,7 +3722,7 @@ pub(super) struct QueuedRoomAgentTurn {
 }
 
 #[derive(Debug)]
-enum RoomTurnStartError {
+pub(super) enum RoomTurnStartError {
     Authority(ApiError),
     WorkspaceUnavailable,
     RoomHistoryUnavailable,
@@ -3672,7 +3730,7 @@ enum RoomTurnStartError {
 }
 
 impl RoomTurnStartError {
-    fn code(&self) -> &'static str {
+    pub(super) fn code(&self) -> &'static str {
         match self {
             Self::Authority(error) => error.code(),
             Self::WorkspaceUnavailable => "workspace_unavailable",
@@ -3831,8 +3889,13 @@ async fn watch_room_request(
 /// Register a generation-bound turn before any room context read, write its
 /// durable allow audit, then emit the legacy convene footprint and start the
 /// runtime. Refusals never reach the footprint or request registry.
+///
+/// `triggered_by_seq == SCHEDULED_TURN_SEQ` marks a scheduled-tick wake: it
+/// has no row to reply to, so nothing is read as an invocation, the work card
+/// and the reply attach to no thread, and the reply lands as a new top-level
+/// post (#502).
 #[allow(clippy::too_many_arguments)]
-async fn spawn_room_agent_turn(
+pub(super) async fn spawn_room_agent_turn(
     state: AppState,
     admission: RoomAgentAdmission,
     turn_permit: tokio::sync::OwnedSemaphorePermit,
@@ -4013,12 +4076,20 @@ async fn spawn_room_agent_turn(
     // G3: the card and the reply attach to the ROOT of the line that
     // convened the agent. When the trigger row is itself a thread reply,
     // its own `thread_parent_seq` is the root; a top-level trigger is its
-    // own root.
-    let thread_root = with_rooms(&state, |store| {
-        room_message_at_seq(store, &room, triggered_by_seq)
-    })
-    .and_then(|m| m.thread_parent_seq)
-    .unwrap_or(triggered_by_seq);
+    // own root. A scheduled wake (#502) convened nobody, so there is no
+    // thread: its single output becomes a new top-level post.
+    let scheduled = triggered_by_seq == SCHEDULED_TURN_SEQ;
+    let thread_root = if scheduled {
+        None
+    } else {
+        Some(
+            with_rooms(&state, |store| {
+                room_message_at_seq(store, &room, triggered_by_seq)
+            })
+            .and_then(|m| m.thread_parent_seq)
+            .unwrap_or(triggered_by_seq),
+        )
+    };
     // Team-platform P3: one live work card per agent turn, folded from the
     // turn's own session events. It is durable BEFORE this returns `Ok`: a
     // resumed `room_ask` answer settles its parked run `Done` on that `Ok`, and
@@ -4031,7 +4102,7 @@ async fn spawn_room_agent_turn(
             &agent.id,
             session_id,
             registered_request,
-            triggered_by_seq,
+            (!scheduled).then_some(triggered_by_seq),
             thread_root,
             prompt_req.cwd.clone(),
         )
@@ -4134,14 +4205,15 @@ async fn spawn_room_agent_turn(
             None => control,
         };
         // Room tools post into this run's thread. Local rooms only: federated
-        // threads are not writable yet.
-        let control = if federated_member_id.is_none() {
+        // threads are not writable yet. A scheduled wake has no thread, so its
+        // one output is the turn's own top-level reply (#502).
+        let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
             let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
                 admission: admission.clone(),
                 session_id,
                 cancel: cancel.clone(),
-                thread_root,
+                thread_root: thread_root_seq,
                 tracker: tracker.clone(),
             });
             match state.runtime.admit_room_turn_tools(&admission, tools) {
@@ -4211,6 +4283,7 @@ async fn spawn_room_agent_turn(
         if result.ok {
             let body = clamp_room_message_body(result.stdout.trim());
             let mut reply_seq = None;
+            let mut reply_refused: Option<&'static str> = None;
             // A `room_ask` already posted the question and parked the run.
             if !body.is_empty() && !parked {
                 if let Some(member_id) = federated_member_id.as_deref() {
@@ -4249,11 +4322,27 @@ async fn spawn_room_agent_turn(
                         &state,
                         &admission,
                         body.as_ref(),
-                        Some(thread_root),
+                        thread_root,
                         session_id,
                         &cancel,
                     ) {
                         Ok(message) => reply_seq = Some(message.seq),
+                        Err(ocean_store::RoomStoreError::ScheduledPostCapReached { .. }) => {
+                            // The agent ran, but it already started its daily
+                            // cap of top-level posts today. Nothing is posted;
+                            // the card records why (#502).
+                            if room_agent_authority::append_remote_output_outcome(
+                                &state,
+                                &admission,
+                                "refused",
+                                "scheduled_post_cap_reached",
+                            )
+                            .is_err()
+                            {
+                                tracing::warn!(%request_id, error_code = "room_turn_outcome_audit_failed", "Room output refusal audit unavailable");
+                            }
+                            reply_refused = Some("scheduled_post_cap_reached");
+                        }
                         Err(_) => {
                             if room_agent_authority::append_remote_output_outcome(
                                 &state,
@@ -4269,7 +4358,10 @@ async fn spawn_room_agent_turn(
                     }
                 }
             }
-            with_tracker(&mut |t| t.finish_done(body.as_ref(), reply_seq));
+            match reply_refused {
+                Some(reason) => with_tracker(&mut |t| t.finish_failed(reason)),
+                None => with_tracker(&mut |t| t.finish_done(body.as_ref(), reply_seq)),
+            }
         } else if federated_member_id.is_none() {
             if append_authorized_room_agent_failure(&state, &admission, session_id, &cancel)
                 .is_err()
@@ -4419,7 +4511,10 @@ pub(super) async fn room_transcript(
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
     let result = with_rooms(&state, |reg| {
-        let closed = reg.get(&key)?.is_none();
+        // `is_open`, never `get`: the page below already reads the rows this
+        // response is made of, and `get` would decode the oldest
+        // MAX_TRANSCRIPT_LIMIT of them a second time just to report `closed`.
+        let closed = !reg.is_open(&key)?;
         read_transcript_page(reg, &key, q.after_seq, q.limit).map(|page| (page, closed))
     });
     match result {
@@ -4526,8 +4621,10 @@ pub(super) async fn room_snapshot(
     // to the soft-closed audit view (OCEAN-170). The std mutex guard is dropped
     // inside `with_rooms`; it is never held across an `.await`.
     let result = with_rooms(&state, |reg| {
-        // Room metadata: live first, then audit for a soft-closed room.
-        let closed = reg.get(&key)?.is_none();
+        // Room metadata: live first, then audit for a soft-closed room. The
+        // closed flag is a point lookup; it must not hydrate the open record
+        // only to throw it away when the room turns out to be closed.
+        let closed = !reg.is_open(&key)?;
         let record = reg.get_including_closed(&key)?;
         let Some(record) = record else {
             return Ok(None);
@@ -4933,7 +5030,10 @@ async fn room_tail_still_open(
     last_sent_seq: &mut Option<u64>,
     tx: &mpsc::Sender<RoomMessage>,
 ) -> bool {
-    if with_rooms(state, |store| store.get(room).ok().flatten().is_some()) {
+    // `is_open`, never `get`: this runs after every wake hint for every open
+    // room SSE subscriber, so `get` cost one MAX_TRANSCRIPT_LIMIT-row decode
+    // per connected client per new message.
+    if with_rooms(state, |store| store.is_open(room).unwrap_or(false)) {
         return true;
     }
     if let Err(error) = send_room_catch_up(state, room, last_sent_seq, tx).await {
@@ -5012,7 +5112,7 @@ pub(super) async fn room_events(
     // the moment access becomes Live, without requiring the client to
     // reconnect (see `run_room_read_cursor_tail`).
     let (initial_access, initial_cursor) = match with_rooms(&state, |store| {
-        if store.get(&room)?.is_none() {
+        if !store.is_open(&room)? {
             return Err(ocean_store::RoomStoreError::UnknownRoom(room.clone()));
         }
         let access = store.room_access(&room)?;
@@ -5295,8 +5395,61 @@ pub(super) async fn room_agent_run_permission(
 
 /// Longest per-room instructions overlay (characters).
 const ROOM_AGENT_INSTRUCTIONS_CHARS: usize = 4000;
+/// Queue one scheduled wake (#501/#502) exactly as a mention queues a turn:
+/// same admission, same footprint contract, so a schedule only adds one more
+/// way for an agent's owner to ask it to speak and can never widen what the
+/// agent may do. The scheduler (`room_agent_schedule.rs`) owns *when*;
+/// everything about *how* the turn starts stays in [`spawn_room_agent_turn`].
+///
+/// Nobody posted anything, so there is no row to reply to and no thread: the
+/// turn runs with [`SCHEDULED_TURN_SEQ`], its prompt says it was woken by its
+/// schedule, and its single output lands as a NEW top-level post bounded by the
+/// binding's daily cap. Agent-authored posts never wake other agents, so a
+/// scheduled report cannot start a loop.
+///
+/// Returns the refusal code when the turn never reached the request registry,
+/// so the scheduler retries the wake on a later pass rather than consuming it.
+pub(super) async fn spawn_scheduled_room_agent_turn(
+    state: &AppState,
+    room: &RoomKey,
+    agent_member_id: &str,
+    every_minutes: u32,
+    admission: RoomAgentAdmission,
+    turn_permit: tokio::sync::OwnedSemaphorePermit,
+    agent: RoomParticipant,
+) -> Result<(), &'static str> {
+    spawn_room_agent_turn(
+        state.clone(),
+        admission,
+        turn_permit,
+        agent,
+        SCHEDULED_TURN_SEQ,
+        None,
+        Uuid::new_v4(),
+        None,
+        Some(RoomTurnFootprint {
+            payload: json!({
+                "room": room.as_str(),
+                "target": agent_member_id,
+                "reason": format!("on_schedule: every {every_minutes} minutes"),
+            }),
+            audit_line: Some(format!(
+                "scheduled wake: {agent_member_id} (every {every_minutes} minutes)"
+            )),
+        }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.code())
+}
+
 /// Longest model alias (characters).
 const ROOM_AGENT_MODEL_CHARS: usize = 128;
+/// Shortest and longest cadence, in minutes: one minute to one week. A
+/// cadence the daemon will not honor is refused, never clamped.
+pub(super) const SCHEDULE_EVERY_MINUTES_RANGE: (u32, u32) = (1, 10_080);
+/// Most scheduled top-level posts one agent may have in a UTC day.
+pub(super) const SCHEDULE_DAILY_CAP_RANGE: (u32, u32) = (1, 1_440);
 
 /// Trim, drop empties, and bound a settings body.
 fn normalize_agent_settings(mut s: RoomAgentSettings) -> Result<RoomAgentSettings, &'static str> {
@@ -5318,7 +5471,25 @@ fn normalize_agent_settings(mut s: RoomAgentSettings) -> Result<RoomAgentSetting
             return Err("invalid_model");
         }
     }
+    if let Some(schedule) = &s.schedule {
+        validate_agent_schedule(schedule)?;
+    }
     Ok(s)
+}
+
+/// Validate the schedule an owner asked for (issue #501/#502). Bounds are
+/// refused, never clamped: a stored schedule is one the daemon will honor, and
+/// a cap of `0` would mean an agent that wakes and can never post.
+pub(super) fn validate_agent_schedule(schedule: &RoomAgentSchedule) -> Result<(), &'static str> {
+    let (min, max) = SCHEDULE_EVERY_MINUTES_RANGE;
+    if schedule.every_minutes < min || schedule.every_minutes > max {
+        return Err("invalid_schedule_every_minutes");
+    }
+    let (min, max) = SCHEDULE_DAILY_CAP_RANGE;
+    if schedule.daily_cap < min || schedule.daily_cap > max {
+        return Err("invalid_schedule_daily_cap");
+    }
+    Ok(())
 }
 
 /// The room's agent participant `agent_id`, or a typed error response.
@@ -5327,18 +5498,17 @@ fn room_agent_or_error(
     key: &RoomKey,
     agent_id: &str,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    match with_rooms(state, |store| store.get(key)) {
-        Ok(Some(rec)) => {
-            if resolve_agent_participant(&rec.room.participants, agent_id).is_some() {
-                Ok(())
-            } else {
-                Err((
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "agent_not_in_room" })),
-                ))
-            }
-        }
-        Ok(None) => Err((
+    // Roster only (`room_participants` checks openness itself): this guard
+    // runs on every per-room agent settings read and write, and only ever
+    // looked at the participant list of a record `get` filled with a thousand
+    // transcript rows.
+    match with_rooms(state, |store| store.room_participants(key)) {
+        Ok(roster) if resolve_agent_participant(&roster, agent_id).is_some() => Ok(()),
+        Ok(_) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "agent_not_in_room" })),
+        )),
+        Err(ocean_store::RoomStoreError::UnknownRoom(_)) => Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "room_not_found" })),
         )),
@@ -5408,7 +5578,7 @@ pub(super) async fn room_agent_settings_put(
 
 // ── S2-P1 access projection SSE tail ─────────────────────────────────────────
 
-/// Run an access-projection tail: on every wake hint (or lag), re-read the
+/// Run an access-projection tail: on a same-room wake hint (or lag), re-read the
 /// durable access projection and send it downstream if changed. Selects
 /// `tx.closed()` while idle so client disconnect cleans up.
 async fn run_room_access_tail(
@@ -5427,11 +5597,11 @@ async fn run_room_access_tail(
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
-        if !with_rooms(&state, |store| store.get(&room).ok().flatten().is_some()) {
-            return;
-        }
         if !should_read {
             continue;
+        }
+        if !with_rooms(&state, |store| store.is_open(&room).unwrap_or(false)) {
+            return;
         }
         let proj = match with_rooms(&state, |store| store.room_access(&room)) {
             Ok(p) => p,
@@ -5449,7 +5619,7 @@ async fn run_room_access_tail(
     }
 }
 
-/// Read-cursor tail: on every wake hint (or lag), re-derive the wire-safe
+/// Read-cursor tail: on a same-room wake hint (or lag), re-derive the wire-safe
 /// `RoomReadCursorBody` and send it downstream if changed. `read_seq` is
 /// stringified here (not left as a raw `u64` on the wire) so this event uses
 /// the exact same JS-number-precision-safe schema as the REST
@@ -5499,11 +5669,11 @@ async fn run_room_read_cursor_tail(
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
-        if !with_rooms(&state, |store| store.get(&room).ok().flatten().is_some()) {
-            return;
-        }
         if !should_read {
             continue;
+        }
+        if !with_rooms(&state, |store| store.is_open(&room).unwrap_or(false)) {
+            return;
         }
         let read_seq = match with_rooms(&state, |store| -> Result<_, ocean_store::RoomStoreError> {
             let access = store.room_access(&room)?;
@@ -6339,12 +6509,20 @@ mod tests {
             )?;
 
             // Hidden routine activity must not relight a read local room.
-            store.append_message(
+            store.append_room_agent_admission_audit(
                 &local,
-                "system",
-                RoomParticipantKind::System,
-                RoomMessageKind::System,
-                "[room agent output audit] kobe",
+                ocean_store::RoomAgentAdmissionAuditInput {
+                    admission_id: "admission-1".into(),
+                    agent_member_id: "kobe".into(),
+                    agent_package_id: "kobe".into(),
+                    approved_definition_digest: Some("sha256:def-1".into()),
+                    observed_definition_digest: "sha256:def-1".into(),
+                    generation: Some(1),
+                    operator_principal_id: Some("operator-1".into()),
+                    decision_id: Some("decision-1".into()),
+                    outcome: "admitted".into(),
+                    reason_code: "active_binding".into(),
+                },
                 Utc::now(),
             )?;
             assert_eq!(store.room_latest_durable_seq(&local)?, Some(1));
@@ -7076,6 +7254,48 @@ mod tests {
 
         server.abort();
         state.room_federation.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn room_projection_tails_check_openness_only_on_relevant_wakes() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let key = RoomKey::new("projection-tail-room");
+        let other = RoomKey::new("other-room");
+        create_plain_room(&state, &key);
+
+        let (access_tx, _access_rx) = mpsc::channel(1);
+        let (cursor_tx, _cursor_rx) = mpsc::channel(1);
+        let mut access_tail = std::pin::pin!(run_room_access_tail(
+            state.clone(),
+            key.clone(),
+            None,
+            state.room_access_wakes.subscribe(),
+            access_tx,
+        ));
+        let mut cursor_tail = std::pin::pin!(run_room_read_cursor_tail(
+            state.clone(),
+            key.clone(),
+            None,
+            state.room_read_cursor_wakes.subscribe(),
+            state.room_access_wakes.subscribe(),
+            cursor_tx,
+        ));
+
+        // Stage the close before its own wake so any premature openness check
+        // would finish the tail while processing an unrelated wake.
+        with_rooms(&state, |store| store.close(&key)).unwrap();
+        publish_room_access_wake(&state, &other);
+        assert!(futures::poll!(&mut access_tail).is_pending());
+        assert!(futures::poll!(&mut cursor_tail).is_pending());
+        publish_room_read_cursor_wake(&state, &other);
+        assert!(futures::poll!(&mut cursor_tail).is_pending());
+
+        publish_room_access_wake(&state, &key);
+        assert!(futures::poll!(&mut access_tail).is_ready());
+        assert!(futures::poll!(&mut cursor_tail).is_ready());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10509,8 +10729,8 @@ env = { FIXTURE = "1" }
             "helper",
             AgentSessionId::new_v4(),
             Uuid::new_v4(),
-            1,
-            1,
+            Some(1),
+            Some(1),
             "/repo".into(),
         )
         .expect("durable run");
@@ -10742,6 +10962,7 @@ env = { FIXTURE = "1" }
                 &RoomAgentSettings {
                     model: Some("new-model".into()),
                     instructions: Some("next turn".into()),
+                    schedule: None,
                 },
             )
         })
@@ -10769,8 +10990,8 @@ env = { FIXTURE = "1" }
                 "guarded",
                 session_id,
                 Uuid::new_v4(),
-                trigger,
-                trigger,
+                Some(trigger),
+                Some(trigger),
                 tmp.path().display().to_string(),
             )
             .expect("durable run"),
@@ -10875,6 +11096,7 @@ env = { FIXTURE = "1" }
             Ok(Json(RoomAgentSettings {
                 instructions: Some("  P4-OVERLAY-MARKER  ".into()),
                 model: Some("fake-ok".into()),
+                schedule: None,
             })),
         )
         .await;
@@ -10892,6 +11114,7 @@ env = { FIXTURE = "1" }
             Ok(Json(RoomAgentSettings {
                 instructions: None,
                 model: Some("bad model!".into()),
+                schedule: None,
             })),
         )
         .await;
@@ -11040,8 +11263,8 @@ env = { FIXTURE = "1" }
             "asker",
             authorized_room_agent_session_id(&key, "asker", generation),
             Uuid::new_v4(),
-            root,
-            root,
+            Some(root),
+            Some(root),
             tmp.path().display().to_string(),
         )
         .expect("durable run");
@@ -11186,8 +11409,8 @@ env = { FIXTURE = "1" }
             "asker",
             authorized_room_agent_session_id(&key, "asker", generation),
             Uuid::new_v4(),
-            root,
-            root,
+            Some(root),
+            Some(root),
             tmp.path().display().to_string(),
         )
         .expect("durable run");
@@ -11435,8 +11658,8 @@ env = { FIXTURE = "1" }
                 "asker",
                 session_id,
                 Uuid::new_v4(),
-                root,
-                root,
+                Some(root),
+                Some(root),
                 tmp.path().display().to_string(),
             )
             .unwrap(),
@@ -11709,8 +11932,8 @@ env = { FIXTURE = "1" }
                 "helper",
                 AgentSessionId::new_v4(),
                 Uuid::new_v4(),
-                1,
-                1,
+                Some(1),
+                Some(1),
                 "/repo".into(),
             )
             .expect("durable run"),
@@ -11775,8 +11998,8 @@ env = { FIXTURE = "1" }
                 "helper",
                 AgentSessionId::new_v4(),
                 Uuid::new_v4(),
-                1,
-                1,
+                Some(1),
+                Some(1),
                 "/repo".into(),
             )
             .expect("durable run"),
@@ -11847,8 +12070,8 @@ env = { FIXTURE = "1" }
             "asker",
             AgentSessionId::new_v4(),
             Uuid::new_v4(),
-            1,
-            1,
+            Some(1),
+            Some(1),
             "/repo".into(),
         )
         .expect("durable run");
@@ -12936,9 +13159,10 @@ env = { FIXTURE = "1" }
                 .expect("replace");
         });
 
-        // Overflow capacity-1 bus BEFORE spawning tail.
+        // Overflow the bus with unrelated hints so only Lagged can trigger a read.
+        let other = RoomKey::new("other-room");
         for _ in 0..10 {
-            state.room_access_wakes.publish(&key);
+            state.room_access_wakes.publish(&other);
         }
 
         // Spawn tail with last_access=0 + pre-filled receiver.
@@ -15082,5 +15306,496 @@ env = { FIXTURE = "1" }
             .messages
             .iter()
             .any(|message| message.seq == older.seq && message.body == "older user fact"));
+    }
+
+    /// Issue #557, the "preserve the admitted `room_history` path" half. A
+    /// binding authorized with `context_policy = room_history` and convened
+    /// through the real [`spawn_room_agent_turn`] gets the reserved
+    /// `room_history` tool on its turn (the policy, not a grant, is what opens
+    /// it), and a message seeded BEFORE the turn is readable through the same
+    /// authorized page the tool's backend reads. An operator proving a feed
+    /// "really lands in authorized history" relies on exactly this path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_history_policy_turn_keeps_the_admitted_history_path() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::isolated_room_fixture_state(&tmp);
+        clear_turn_captures();
+        let key = RoomKey::new("history-policy-turn");
+        let total = state.turn_limiter.available_permits();
+
+        // Same fixture as `admitted_execution_fixture`, but authorized with
+        // the `room_history` context policy.
+        let agents = tmp.path().join("agents");
+        write_agent_fixture(&agents, "helper", "", None);
+        std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+        create_mention_room(&state, &key);
+        join_human(&state, &key);
+        with_rooms(&state, |store| {
+            store.add_agent_participant_with_owner(
+                &key,
+                RoomParticipant {
+                    id: "helper".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Helper".into(),
+                },
+                "human",
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        authorize_room_agent_fixture(
+            &state,
+            &key,
+            "helper",
+            ActivationPolicy::Mention,
+            ContextPolicy::RoomHistory,
+        );
+
+        // A seeded row, written as a normal human post, well before the turn.
+        let seeded = append_room_message(
+            &state,
+            &key,
+            "human",
+            RoomParticipantKind::Human,
+            RoomMessageKind::Message,
+            "SMS from +15550100101: is the invoice paid?",
+        )
+        .unwrap();
+
+        let (admission, permit) = room_agent_authority::admit_room_agent(
+            &state,
+            &key,
+            "helper",
+            "helper",
+            AdmissionTrigger::Mention,
+        )
+        .await
+        .expect("a room_history binding is admitted");
+        assert_eq!(admission.context_policy, ContextPolicy::RoomHistory);
+
+        let trigger = append_room_message(
+            &state,
+            &key,
+            "human",
+            RoomParticipantKind::Human,
+            RoomMessageKind::Message,
+            "@helper what did the text say?",
+        )
+        .unwrap();
+        let queued = spawn_room_agent_turn(
+            state.clone(),
+            admission,
+            permit,
+            RoomParticipant {
+                id: "helper".into(),
+                kind: RoomParticipantKind::Agent,
+                display_name: "Helper".into(),
+            },
+            trigger.seq,
+            None,
+            Uuid::new_v4(),
+            None,
+            None,
+        )
+        .await
+        .expect("the room_history turn queues");
+        wait_for_room_terminal(&state, queued.request_id, total).await;
+
+        // 1. The admitted reader reached the turn's control. `room_history` is
+        //    a reserved name (`apply_admitted_room_tools` strips it from every
+        //    ambient provider), so a turn whose control carries it proves the
+        //    opaque admitted handle from `spawn_room_agent_turn` was attached.
+        let capture = wait_for_turn_capture("helper")
+            .await
+            .expect("the convened turn was captured");
+        assert!(
+            capture
+                .room_reader_tools
+                .iter()
+                .any(|tool| tool == "room_history"),
+            "room_history is missing from the admitted turn: {:?}",
+            capture.room_reader_tools
+        );
+
+        // 2. The seeded row is in the authorized history page this turn's
+        //    binding may read, exactly as posted.
+        let page = with_rooms(&state, |store| {
+            store.authorized_room_history_page(&key, "helper", 1, None, 25)
+        })
+        .unwrap();
+        let row = page
+            .messages
+            .iter()
+            .find(|message| message.seq == seeded.seq)
+            .expect("the seeded post is in authorized room history");
+        assert_eq!(row.body, "SMS from +15550100101: is the invoice paid?");
+        assert_eq!(row.author_kind, RoomParticipantKind::Human);
+
+        // 3. A suspended binding loses that same page: authority is checked
+        //    at read time, not only at admission.
+        with_rooms(&state, |store| {
+            store.set_room_agent_binding_status(
+                &key,
+                "helper",
+                ocean_store::SetAgentBindingStatusInput {
+                    status: ocean_store::AgentBindingStatus::Suspended,
+                    actor: "operator:fixture".into(),
+                    decision_id: "history-policy-suspend".into(),
+                    request_digest: "sha256:history-policy-suspend".into(),
+                },
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        assert!(with_rooms(&state, |store| {
+            store.authorized_room_history_page(&key, "helper", 1, None, 25)
+        })
+        .is_err());
+
+        clear_turn_captures();
+        assert_eq!(state.turn_limiter.available_permits(), total);
+    }
+
+    /// Issue #310. A `room_recent`/`room_history` prompt is the newest twenty
+    /// CONVERSATION rows plus the triggering mention (and its thread parent),
+    /// never the newest twenty rows by raw `seq`. One mention-and-reply leaves
+    /// an `auto-convene:` notice, an admission audit and an output audit in the
+    /// log, so the raw window filled with audit lines and, once enough rows
+    /// landed after the mention, lost the `«— mention` row entirely.
+    ///
+    /// The audits are stored as JSON by the store's own writers
+    /// (`append_room_agent_admission_audit`, `append_authorized_agent_reply`);
+    /// the `[room agent … audit]` labels exist only after `room_history_text`
+    /// renders them. So this fixture writes the stored shapes, and the one this
+    /// turn itself writes comes from the real `spawn_room_agent_turn` path:
+    /// its allow audit and its `auto-convene:` notice both land AFTER the
+    /// mention and before the context read.
+    ///
+    /// The binding is authorized BEFORE the exchanges are seeded. Its
+    /// `room.agent.authority` audit is an operator decision, not a routine
+    /// execution audit, so the filter keeps it as conversation on purpose
+    /// (an agent must see that its authority changed); authorized after the
+    /// seeding, it would sit between `answer 11` and the mention as the one
+    /// retained System row in the window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_context_prompt_spends_its_window_on_conversation_not_audits() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::isolated_room_fixture_state(&tmp);
+        clear_turn_captures();
+        let key = RoomKey::new("context-window-audits");
+        let total = state.turn_limiter.available_permits();
+        let agents = tmp.path().join("agents");
+        write_agent_fixture(&agents, "helper", "", None);
+        std::env::set_var("OCEAN_AGENTS_DIR", &agents);
+        create_mention_room(&state, &key);
+        join_human(&state, &key);
+        with_rooms(&state, |store| {
+            store.add_agent_participant_with_owner(
+                &key,
+                RoomParticipant {
+                    id: "helper".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Helper".into(),
+                },
+                "human",
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        // Before the exchanges, so the authority audit lands outside the
+        // window (see the doc comment above).
+        authorize_room_agent_fixture(
+            &state,
+            &key,
+            "helper",
+            ActivationPolicy::Mention,
+            ContextPolicy::RoomRecent,
+        );
+        let authority_audit_seq = with_rooms(&state, |store| store.room_latest_durable_seq(&key))
+            .unwrap()
+            .expect("the authorization persisted its audit");
+
+        let post =
+            |author: &str, kind: RoomParticipantKind, msg_kind: RoomMessageKind, body: &str| {
+                append_room_message(&state, &key, author, kind, msg_kind, body).unwrap()
+            };
+        let audit = |ty: &str, outcome: &str| {
+            format!(
+                r#"{{"type":"{ty}","admission_id":"adm","agent_member_id":"helper","agent_package_id":"helper","generation":"1","outcome":"{outcome}"}}"#
+            )
+        };
+        // Twelve earlier exchanges, stored the way a real mention-and-reply is: a
+        // human mention, the convene notice, the admission allow audit, the
+        // agent's reply and its output audit. Five rows, three of them audit.
+        let mut root = None;
+        for i in 0..12 {
+            let trigger = post(
+                "human",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                &format!("@helper question {i}"),
+            );
+            if i == 0 {
+                root = Some(trigger.seq);
+            }
+            post(
+                "system",
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                &format!("auto-convene: helper (on_mention) {i}"),
+            );
+            post(
+                "system",
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                &audit("room.agent.admission", "admitted"),
+            );
+            post(
+                "helper",
+                RoomParticipantKind::Agent,
+                RoomMessageKind::Message,
+                &format!("answer {i}"),
+            );
+            post(
+                "system",
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                &audit("room.agent.output", "emitted"),
+            );
+        }
+
+        let (admission, permit) = room_agent_authority::admit_room_agent(
+            &state,
+            &key,
+            "helper",
+            "helper",
+            AdmissionTrigger::Mention,
+        )
+        .await
+        .expect("a room_recent binding is admitted");
+
+        // The triggering mention is a reply in the FIRST thread, so the row it
+        // answers is far outside the newest-twenty window and must be pinned
+        // back in beside it, exactly as `InvocationOnly` context does.
+        let root = root.expect("the first exchange is the thread root");
+        assert!(
+            authority_audit_seq < root,
+            "the authority audit precedes every seeded exchange"
+        );
+        let trigger = with_rooms(&state, |store| {
+            store.append_message_threaded(
+                &key,
+                "human",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "@helper and what was question 0 about?",
+                Utc::now(),
+                Some(root),
+                None,
+            )
+        })
+        .expect("the mention is stored as a thread reply");
+        publish_room_wake(&state, &key, &trigger);
+        // The transcript this turn inherits: every seeded exchange plus the
+        // mention itself. The turn under test appends exactly four rows after
+        // it (asserted below), so the post-terminal count proves no other
+        // writer touched the room while the convene ran.
+        let rows_at_trigger = with_rooms(&state, |store| {
+            store.transcript(&key, None).map(|rows| rows.len())
+        })
+        .unwrap();
+
+        let queued = spawn_room_agent_turn(
+            state.clone(),
+            admission,
+            permit,
+            RoomParticipant {
+                id: "helper".into(),
+                kind: RoomParticipantKind::Agent,
+                display_name: "Helper".into(),
+            },
+            trigger.seq,
+            None,
+            Uuid::new_v4(),
+            None,
+            Some(RoomTurnFootprint {
+                payload: json!({
+                    "room": key.as_str(),
+                    "target": "helper",
+                    "reason": "on_mention",
+                    "triggered_by_seq": trigger.seq,
+                }),
+                audit_line: Some("auto-convene: helper (on_mention)".into()),
+            }),
+        )
+        .await
+        .expect("the room_recent turn queues");
+
+        let capture = wait_for_turn_capture("helper")
+            .await
+            .expect("the convened turn was captured");
+        // The prompt was captured at the context read; the fixture waits for
+        // terminal only so the spawned task has released the room store.
+        wait_for_room_terminal(&state, queued.request_id, total).await;
+        clear_turn_captures();
+
+        // A real convene leaves after the mention this turn's admission ALLOW
+        // audit and its `auto-convene:` notice, the former written by the
+        // store's own writer as JSON with sorted keys (`"type"` is NOT its
+        // first key) — the stored shape a label-only filter let through. The
+        // admission audit lands first: registration writes it before the
+        // footprint's notice is appended. Audits are identified by their
+        // parsed `type`, never by a prefix of the stored body.
+        let after_trigger = with_rooms(&state, |store| {
+            store
+                .transcript(&key, None)
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.seq > trigger.seq)
+                .map(|row| (row.seq, row.kind, row.author_id.clone(), row.body))
+                .collect::<Vec<_>>()
+        });
+        let audit_type = |body: &str| {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|value| value["type"].as_str().map(str::to_owned))
+        };
+
+        let (allow_seq, _, _, allow_body) = after_trigger
+            .iter()
+            .find(|(_, _, _, body)| audit_type(body).as_deref() == Some("room.agent.admission"))
+            .unwrap_or_else(|| panic!("no admission audit after the mention: {after_trigger:?}"));
+        let (notice_seq, _, _, _) = after_trigger
+            .iter()
+            .find(|(_, _, _, body)| body == "auto-convene: helper (on_mention)")
+            .expect("this turn's convene notice is stored after the mention");
+        let allow: serde_json::Value = serde_json::from_str(allow_body).unwrap();
+        assert_eq!(allow["outcome"], "admitted", "{allow}");
+        assert_eq!(allow["admission_id"], queued.admission_id, "{allow}");
+        assert_eq!(allow["agent_member_id"], "helper", "{allow}");
+        assert!(
+            *allow_seq > trigger.seq && *notice_seq > trigger.seq,
+            "both audit rows land between the mention and the context read"
+        );
+        // The completed turn also committed its own two rows: the agent's
+        // reply and the output audit the store's reply writer persists beside
+        // it. Nothing else follows the mention, and the rows keep the order
+        // the convene wrote them: admission audit, notice, reply, output audit.
+        assert_eq!(after_trigger.len(), 4, "{after_trigger:?}");
+        assert_eq!(after_trigger[0].3, *allow_body);
+        assert_eq!(
+            after_trigger[0].1,
+            RoomMessageKind::System,
+            "{after_trigger:?}"
+        );
+        assert_eq!(after_trigger[1].3, "auto-convene: helper (on_mention)");
+        assert_eq!(
+            audit_type(&after_trigger[1].3),
+            None,
+            "the notice is a plain system row, not a JSON audit: {after_trigger:?}"
+        );
+        let (reply_seq, reply_kind, reply_author, reply_body) = &after_trigger[2];
+        assert_eq!(*reply_kind, RoomMessageKind::Message, "{after_trigger:?}");
+        assert_eq!(*reply_author, "helper", "{after_trigger:?}");
+        assert_eq!(*reply_body, "OCEAN_FAKE_OK", "{after_trigger:?}");
+        let (output_seq, output_kind, output_author, output_body) = &after_trigger[3];
+        assert_eq!(*output_kind, RoomMessageKind::System, "{after_trigger:?}");
+        assert_eq!(*output_author, "system", "{after_trigger:?}");
+        let output: serde_json::Value = serde_json::from_str(output_body).unwrap();
+        assert_eq!(output["type"], "room.agent.output", "{output}");
+        assert_eq!(output["outcome"], "emitted", "{output}");
+        assert_eq!(output["admission_id"], queued.admission_id, "{output}");
+        assert_eq!(output["message_seq"], reply_seq.to_string(), "{output}");
+        assert!(
+            *allow_seq < *notice_seq
+                && *notice_seq < *reply_seq
+                && *reply_seq < *output_seq,
+            "admission audit, notice, reply, output audit is the convene's write order: {after_trigger:?}"
+        );
+        let rows_after_turn = with_rooms(&state, |store| {
+            store.transcript(&key, None).map(|rows| rows.len())
+        })
+        .unwrap();
+        assert_eq!(
+            rows_after_turn,
+            rows_at_trigger + 4,
+            "the convene appended exactly its notice, admission audit, reply and output audit"
+        );
+
+        let prompt = &capture.prompt;
+        let transcript = prompt
+            .split("--- recent room transcript ---\n")
+            .nth(1)
+            .and_then(|rest| rest.split("--- end transcript ---").next())
+            .expect("the prompt frames a transcript");
+        let lines: Vec<&str> = transcript.lines().collect();
+        assert!(
+            !lines.is_empty() && lines.len() <= ROOM_CONTEXT_TAIL + 2,
+            "the window is the conversation tail plus at most the pinned pair: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| { !line.contains("[room agent") && !line.contains("auto-convene: ") }),
+            "no routine audit spends a context slot: {lines:?}"
+        );
+        let marked: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains("«— mention"))
+            .collect();
+        assert_eq!(
+            marked,
+            [format!(
+                "[#{}] human: @helper and what was question 0 about?  «— mention",
+                trigger.seq
+            )
+            .as_str()],
+            "the triggering mention is always in the window: {lines:?}"
+        );
+        // The raw newest-twenty rows do not reach the first exchange, but the
+        // pinned thread parent is here, at its true position, oldest first.
+        let raw_latest = with_rooms(&state, |store| store.room_latest_durable_seq(&key))
+            .unwrap()
+            .expect("rows");
+        assert!(
+            root < raw_latest - 20,
+            "the thread root is outside the raw window"
+        );
+        assert!(
+            lines[0].contains(&format!("[#{root}] human: @helper question 0")),
+            "{lines:?}"
+        );
+        // The mention is appended AFTER the twelve exchanges, so it is the
+        // room's newest conversation row: the pinned thread root sits first at
+        // its true position, and the mention LAST in this ascending tail, right
+        // after the final earlier answer.
+        assert_eq!(marked.len(), 1, "{lines:?}");
+        assert_eq!(lines.last().copied(), marked.last().copied(), "{lines:?}");
+        assert!(lines[lines.len() - 2].contains("answer 11"), "{lines:?}");
+        // This turn's convene notice and allow audit land after the mention
+        // and used to take the window's newest slots. They are audit, so the
+        // mention itself is the newest conversation row, and the window holds
+        // the full twenty plus the pinned parent.
+        assert_eq!(lines.len(), ROOM_CONTEXT_TAIL + 1, "{lines:?}");
+        assert!(prompt.contains("You were just @-mentioned."), "{prompt}");
     }
 }

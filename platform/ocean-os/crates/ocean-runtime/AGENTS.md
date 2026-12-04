@@ -25,7 +25,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
   encoder has a distinct off shape. Never fold Off into "unset".
-- Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Fresh stores (including daemon restarts) must reject stale and legacy IDs rather than resolve them to new output; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
+- Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Ephemeral fresh stores must reject stale and legacy IDs rather than resolve them to new output; durable stores recover only the exact original session bytes; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
@@ -134,7 +134,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   least-recently-used idle bundles. Any outstanding store handle pins all three
   stores, preserving identity across concurrent turns and registry spill wiring;
   bounds are soft during active use and reclaimed on the next acquisition after
-  release. Evicted sessions start fresh; these stores are not durable history.
+  release. Evicted sessions start with fresh snapshots and no-op guards; artifact-enabled production sessions recover finalized artifacts from their owned config root.
   Snapshots additionally enforce a 64 MiB retained-text ceiling per store.
 - `TodoTool` state is session-scoped in memory for bound sessions so the
   Files-sidebar todo pin and executable tool remain consistent across turns.
@@ -157,6 +157,20 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- Issue #517 / PR #560: recovery preserves durable creation counters and resumes
+  the store sequence from their maximum, keeping oldest-first eviction stable
+  across repeated restarts after retention pressure. Regression:
+  `artifacts::tests::recovery_preserves_creation_order_after_eviction_and_repeated_restarts`.
+  Recovery restores decoded text and byte accounting;
+  expired bodies are reduced to at most 64 empty expiration markers per session
+  (older markers become missing), without blocking retained entries. Encoded
+  artifact pages, including legacy oversized line windows, fit below the 32-KiB
+  transcript boundary with an exact byte continuation. Small line windows keep
+  their existing normalization. Validate with
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
+  `cargo test --locked -p ocean-runtime --lib artifacts::tests`, and
+  `cargo test --locked -p ocean-runtime --lib tools::read::tests`.
+
 - `cargo test --locked -p ocean-runtime --test agent_loop_e2e` and
   `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
@@ -172,6 +186,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `cargo test -p ocean-runtime`
 - `cargo run --release -p ocean-runtime --example history_cost_bench -- --warmup 5 --samples 30 --output <path>`
 - `cargo check --workspace`
+
+- Durable artifact acquisition opportunistically sweeps other sessions' expired
+  finalized files (including sessions never reopened), at most hourly per provider.
+  The metadata-only sweep removes empty directories non-recursively, skips links
+  and unknown files, and isolates per-session I/O failures. Collected URIs report
+  missing; the opening session's recovery retains its bounded expiration markers.
+  Regression: `cargo test --locked -p ocean-runtime --lib artifact_acquisition_collects_abandoned_sessions_and_throttles_sweeps`
+  and `cargo test --locked -p ocean-runtime --lib artifacts::tests`.
 
 ## Child devlog Index
 

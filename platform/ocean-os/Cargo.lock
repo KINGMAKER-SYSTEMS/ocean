@@ -3387,6 +3387,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3542,6 +3543,7 @@ dependencies = [
  "ocean-providers",
  "ocean-runtime",
  "ocean-store",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "semver",
@@ -3633,6 +3635,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2",
  "tempfile",
  "tokio",
@@ -3790,6 +3793,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "glob",

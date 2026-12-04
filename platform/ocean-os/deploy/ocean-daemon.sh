@@ -22,10 +22,12 @@ set -euo pipefail
 
 # Toolchain + common bins on PATH (launchd starts with a minimal PATH). The
 # daemon shells out to tools (git, ripgrep, etc.) for its own tool calls, so a
-# sane PATH matters even though this script doesn't compile anything.
+# sane PATH matters even though this script doesn't compile anything. Only
+# rustup's proxy directory is added; a direct toolchain bin would bypass the
+# platform/ocean-os/rust-toolchain.toml pin for any cargo/rustc it invokes.
 # ${HOME:-} so an unset HOME degrades to a system PATH instead of tripping
 # `set -u` before the clearer NEUTRAL_CWD diagnostics below can run.
-export PATH="${HOME:-}/.rustup/toolchains/stable-aarch64-apple-darwin/bin:${HOME:-}/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export PATH="${HOME:-}/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 # TASK-7: the supervised binary is an IMMUTABLE installed artifact, never the
 # repo's mutable target/release/ output. A cargo build in the checkout (any

@@ -399,7 +399,10 @@ mod tests {
         let fetch = any
             .downcast_ref::<git::OffshoreFetchTool>()
             .expect("the concrete fetch tool");
-        assert_eq!(fetch.ctx.cwd.as_deref(), Some(PathBuf::from("/work/repo").as_path()));
+        assert_eq!(
+            fetch.ctx.cwd.as_deref(),
+            Some(PathBuf::from("/work/repo").as_path())
+        );
 
         // An unbound session (no session_id) must NOT bind the context cwd:
         // default context has an empty cwd, and even a caller-supplied cwd
@@ -425,7 +428,10 @@ mod tests {
         let fetch = any
             .downcast_ref::<git::OffshoreFetchTool>()
             .expect("the concrete fetch tool");
-        assert!(fetch.ctx.cwd.is_none(), "unbound session must not bind a cwd");
+        assert!(
+            fetch.ctx.cwd.is_none(),
+            "unbound session must not bind a cwd"
+        );
 
         // And the empty default cwd is never bound either.
         unbound.cwd = PathBuf::new();

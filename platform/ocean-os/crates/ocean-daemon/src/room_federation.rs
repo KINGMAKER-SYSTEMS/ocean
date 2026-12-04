@@ -1014,7 +1014,7 @@ impl FederationSupervisor {
             .control
             .mutate(|| {
                 with_rooms_handle(&self.inner.rooms, |store| {
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     let credential = store.room_credential(key)?.ok_or_else(|| {
@@ -1102,7 +1102,7 @@ impl FederationSupervisor {
                             agent: agent_member_id.into(),
                         });
                     }
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     let credential = store.room_credential(key)?.ok_or_else(|| {
@@ -1183,22 +1183,23 @@ impl FederationSupervisor {
         recipient_name: Option<String>,
         ttl_minutes: u32,
     ) -> Result<InviteResponse, IntentError> {
-        let open = with_rooms_handle(&self.inner.rooms, |store| {
-            store.get(key).map(|record| record.is_some())
-        })
-        .map_err(|_| IntentError::Store)?;
+        let open = with_rooms_handle(&self.inner.rooms, |store| store.is_open(key))
+            .map_err(|_| IntentError::Store)?;
         if !open {
             return Err(IntentError::NotFound);
         }
         let slot = self.slot_for(key).await;
         let _credential_guard = slot.credential_lock.lock().await;
-        let (room, access, existing) = with_rooms_handle(&self.inner.rooms, |store| {
+        let (room_name, access, existing) = with_rooms_handle(&self.inner.rooms, |store| {
+            // `inspect_room_identity`, never `get`: only the room's name is
+            // needed to title the register request, and `get` would decode the
+            // oldest MAX_TRANSCRIPT_LIMIT transcript rows to carry it.
             let room = store
-                .get(key)?
+                .inspect_room_identity(key)?
                 .ok_or_else(|| ocean_store::RoomStoreError::UnknownRoom(key.clone()))?;
             let access = store.room_access(key)?;
             let credential = store.room_credential(key)?;
-            Ok::<_, ocean_store::RoomStoreError>((room.room, access, credential))
+            Ok::<_, ocean_store::RoomStoreError>((room.name, access, credential))
         })
         .map_err(|error| match error {
             ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
@@ -1234,7 +1235,7 @@ impl FederationSupervisor {
                         .post(url)
                         .timeout(REQUEST_TIMEOUT)
                         .bearer_auth(&owner_token)
-                        .json(&serde_json::json!({"title": room.name})),
+                        .json(&serde_json::json!({"title": room_name})),
                 )
                 .await?;
             match response.status() {
@@ -1262,7 +1263,7 @@ impl FederationSupervisor {
                 local_human_member_id: envelope.owner.member_id,
             };
             with_rooms_handle(&self.inner.rooms, |store| {
-                if store.get(key)?.is_none() {
+                if !store.is_open(key)? {
                     return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                 }
                 match store.room_credential(key)? {
@@ -1359,7 +1360,7 @@ impl FederationSupervisor {
             code: envelope.code,
             expires_at: envelope.invite.expires_at,
             room_key: key.as_str().into(),
-            room_name: room.name,
+            room_name,
         })
     }
 
@@ -1471,14 +1472,20 @@ impl FederationSupervisor {
         let slot = self.slot_for(&key).await;
         let _guard = slot.credential_lock.lock().await;
         with_rooms_handle(&self.inner.rooms, |store| {
-            match (store.get(&key)?, store.get_including_closed(&key)?) {
-                (None, Some(_)) => {
+            // Two existence probes, not two record loads: neither arm reads a
+            // roster or a transcript, and `get` would have decoded the oldest
+            // MAX_TRANSCRIPT_LIMIT rows into each answer.
+            match (
+                store.is_open(&key)?,
+                store.room_exists_including_closed(&key)?,
+            ) {
+                (false, true) => {
                     return Err(ocean_store::RoomStoreError::AlreadyExists(key.clone()))
                 }
-                (None, None) => {
+                (false, false) => {
                     store.create(key.clone(), key.as_str(), None, chrono::Utc::now())?;
                 }
-                (Some(_), _) => {}
+                (true, _) => {}
             }
             if store.room_access(&key)?.state == RoomAccessState::Revoked {
                 return Err(ocean_store::RoomStoreError::FederationCorruption(
@@ -1561,7 +1568,7 @@ impl FederationSupervisor {
             guard = slot.read_cursor_lock.lock() => guard,
         };
         let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if store.get(key)?.is_none() {
+            if !store.is_open(key)? {
                 return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
             }
             Ok::<_, ocean_store::RoomStoreError>((
@@ -1706,7 +1713,7 @@ impl FederationSupervisor {
             guard = slot.read_cursor_lock.lock() => guard,
         };
         let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if store.get(key)?.is_none() {
+            if !store.is_open(key)? {
                 return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
             }
             Ok::<_, ocean_store::RoomStoreError>((
@@ -1834,7 +1841,7 @@ impl FederationSupervisor {
     ) -> Result<RoomAccessProjection, IntentError> {
         let slot = self.slot_for(key).await;
         let (credential, access) = with_rooms_handle(&self.inner.rooms, |store| {
-            if store.get(key)?.is_none() {
+            if !store.is_open(key)? {
                 return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
             }
             Ok::<_, ocean_store::RoomStoreError>((
@@ -1920,7 +1927,7 @@ impl FederationSupervisor {
                     return Err(GuardedMutationError::Generation);
                 }
                 let result = with_rooms_handle(&self.inner.rooms, |store| {
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     for (member, agent) in envelope.members.iter().zip(&agents) {
@@ -1961,7 +1968,7 @@ impl FederationSupervisor {
                     return Err(GuardedMutationError::Generation);
                 }
                 let result = with_rooms_handle(&self.inner.rooms, |store| {
-                    if store.get(key)?.is_none() {
+                    if !store.is_open(key)? {
                         return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
                     }
                     store.update_room_access_safe(key, None, Some(&members), None)
@@ -2114,6 +2121,9 @@ async fn run_room(
     sender_notify: Arc<Notify>,
     cancel: CancellationToken,
 ) {
+    // Counts consecutive epochs that failed before reaching the event loop.
+    // Only those back off: an epoch that reached the loop proves the service
+    // was reachable, so the next disconnect starts again from the first delay.
     let mut attempt = 0u32;
     loop {
         if cancel.is_cancelled() || inner.shutdown.is_cancelled() {
@@ -2134,7 +2144,7 @@ async fn run_room(
         if state == RoomAccessState::Revoked {
             return;
         }
-        let outcome = run_epoch(
+        let report = run_epoch(
             inner.clone(),
             client,
             RoomCredential {
@@ -2147,7 +2157,9 @@ async fn run_room(
             cancel.child_token(),
         )
         .await;
-        match outcome {
+        let mut next_attempt = attempt;
+        let delay = next_reconnect_delay(&mut next_attempt, report.reached_loop, generation);
+        match report.outcome {
             EpochOutcome::Stopped => return,
             EpochOutcome::Revoked => {
                 revoke_epoch_room(&inner, &credential, generation).await;
@@ -2162,8 +2174,7 @@ async fn run_room(
                 }
             }
         }
-        attempt = attempt.saturating_add(1);
-        let delay = reconnect_delay(attempt, generation);
+        attempt = next_attempt;
         tracing::debug!(
             room = %key,
             attempt,
@@ -2186,6 +2197,45 @@ enum EpochOutcome {
     Stopped,
 }
 
+/// How one connection epoch ended. `reached_loop` is true once hello was
+/// accepted, the roster was committed and the event loop was entered, so the
+/// service answered and the credential was good; a later disconnect from
+/// there is not a failed connect and must not lengthen the backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpochReport {
+    outcome: EpochOutcome,
+    reached_loop: bool,
+}
+
+impl EpochReport {
+    /// An epoch that never reached the event loop.
+    const fn before_loop(outcome: EpochOutcome) -> Self {
+        Self {
+            outcome,
+            reached_loop: false,
+        }
+    }
+
+    /// An epoch that ran the event loop, whichever way it ended.
+    const fn after_loop(outcome: EpochOutcome) -> Self {
+        Self {
+            outcome,
+            reached_loop: true,
+        }
+    }
+}
+
+/// Advances the consecutive-failed-connect counter and returns the delay before
+/// the next connection attempt. An epoch that reached the event loop resets the
+/// counter, so only back-to-back failed connects back off.
+fn next_reconnect_delay(attempt: &mut u32, reached_loop: bool, generation: u64) -> Duration {
+    if reached_loop {
+        *attempt = 0;
+    }
+    *attempt = attempt.saturating_add(1);
+    reconnect_delay(*attempt, generation)
+}
+
 async fn run_epoch(
     inner: Arc<SupervisorInner>,
     client: FederationClient,
@@ -2193,19 +2243,19 @@ async fn run_epoch(
     generation: u64,
     sender_notify: Arc<Notify>,
     cancel: CancellationToken,
-) -> EpochOutcome {
+) -> EpochReport {
     let mut live_human_member_ids = HashSet::<String>::new();
     let key = credential.room_id.clone();
     let cursor = match cursor_or_zero(durable_cursor(&inner.rooms, &key)) {
         Ok(cursor) => cursor,
-        Err(_) => return EpochOutcome::Recover,
+        Err(_) => return EpochReport::before_loop(EpochOutcome::Recover),
     };
     let url = match client.room_endpoint(&key, "events") {
         Ok(url) => url,
-        Err(_) => return EpochOutcome::Recover,
+        Err(_) => return EpochReport::before_loop(EpochOutcome::Recover),
     };
     let response = tokio::select! {
-        _ = cancel.cancelled() => return EpochOutcome::Stopped,
+        _ = cancel.cancelled() => return EpochReport::before_loop(EpochOutcome::Stopped),
         response = client.http.get(url)
             .bearer_auth(&credential.bearer_token)
             .header("last-event-id", cursor.to_string())
@@ -2213,12 +2263,14 @@ async fn run_epoch(
     };
     let response = match response {
         Ok(response) => response,
-        Err(_) => return EpochOutcome::Recover,
+        Err(_) => return EpochReport::before_loop(EpochOutcome::Recover),
     };
     match response.status() {
         StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return EpochOutcome::Revoked,
-        _ => return EpochOutcome::Recover,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            return EpochReport::before_loop(EpochOutcome::Revoked);
+        }
+        _ => return EpochReport::before_loop(EpochOutcome::Recover),
     }
 
     let mut raw_bound = RawSseEventBound::new(BODY_LIMIT);
@@ -2228,35 +2280,35 @@ async fn run_epoch(
     });
     let mut stream = bounded_bytes.eventsource();
     let hello = tokio::select! {
-        _ = cancel.cancelled() => return EpochOutcome::Stopped,
+        _ = cancel.cancelled() => return EpochReport::before_loop(EpochOutcome::Stopped),
         event = stream.next() => event,
     };
     let Some(Ok(hello)) = hello else {
-        return EpochOutcome::Recover;
+        return EpochReport::before_loop(EpochOutcome::Recover);
     };
     if hello.event != "hello" {
-        return EpochOutcome::Recover;
+        return EpochReport::before_loop(EpochOutcome::Recover);
     }
     let Ok(hello) = parse_sse_json::<HelloFrame>(&hello.data) else {
-        return EpochOutcome::Recover;
+        return EpochReport::before_loop(EpochOutcome::Recover);
     };
     if hello.room_id != key.as_str() {
-        return EpochOutcome::Recover;
+        return EpochReport::before_loop(EpochOutcome::Recover);
     }
     let Ok(high_water) = parse_canonical_u64(&hello.snapshot_high_water) else {
-        return EpochOutcome::Recover;
+        return EpochReport::before_loop(EpochOutcome::Recover);
     };
 
     // Roster is committed before the first room_event of every connection epoch.
     let members =
         match fetch_roster(&inner, &client, &credential, &live_human_member_ids, true).await {
             Ok(members) => members,
-            Err(EpochOutcome::Revoked) => return EpochOutcome::Revoked,
-            Err(outcome) => return outcome,
+            Err(EpochOutcome::Revoked) => return EpochReport::before_loop(EpochOutcome::Revoked),
+            Err(outcome) => return EpochReport::before_loop(outcome),
         };
     let state = access_state_for_hello(cursor, high_water);
     if !commit_access(&inner, &key, state, Some(&members), None) {
-        return EpochOutcome::Recover;
+        return EpochReport::before_loop(EpochOutcome::Recover);
     }
 
     let sender_cancel = cancel.child_token();
@@ -2467,7 +2519,7 @@ async fn run_epoch(
         fatal_rx,
     )
     .await;
-    outcome
+    EpochReport::after_loop(outcome)
 }
 
 async fn finish_room_epoch(
@@ -5699,6 +5751,156 @@ mod tests {
         }
     }
 
+    /// A disconnect after a healthy connection is an ordinary reconnect, not
+    /// another failed connect: it waits the first-attempt delay again, however
+    /// many healthy epochs came before.
+    #[test]
+    fn reconnect_delay_resets_after_an_epoch_that_reached_the_loop() {
+        let generation = 7;
+        let first = reconnect_delay(1, generation);
+
+        // Six failed connects climb toward the 60 s ceiling...
+        let mut attempt = 0;
+        let mut delays = Vec::new();
+        for _ in 0..6 {
+            delays.push(next_reconnect_delay(&mut attempt, false, generation));
+        }
+        assert_eq!(attempt, 6);
+        assert!(delays.last().unwrap() >= &Duration::from_secs(48));
+        assert!(delays.windows(2).all(|pair| pair[1] > pair[0]));
+
+        // ...then a healthy epoch that ends in an ordinary disconnect resets it.
+        assert_eq!(next_reconnect_delay(&mut attempt, true, generation), first);
+        assert_eq!(attempt, 1);
+        assert_eq!(next_reconnect_delay(&mut attempt, true, generation), first);
+        assert_eq!(attempt, 1);
+
+        // Without a healthy epoch the climb resumes from where it was.
+        assert_eq!(
+            next_reconnect_delay(&mut attempt, false, generation),
+            reconnect_delay(2, generation)
+        );
+        assert_eq!(
+            next_reconnect_delay(&mut attempt, false, generation),
+            reconnect_delay(3, generation)
+        );
+        assert_eq!(attempt, 3);
+    }
+
+    /// The report must separate "never connected" from "connected, then
+    /// dropped", and the loop entry is exactly the dividing line: every exit
+    /// before it is a failed connect, every exit after it is a disconnect.
+    #[test]
+    fn epoch_report_marks_reaching_the_loop_independently_of_the_outcome() {
+        for outcome in [
+            EpochOutcome::Recover,
+            EpochOutcome::Revoked,
+            EpochOutcome::Stopped,
+        ] {
+            assert_eq!(
+                EpochReport::before_loop(outcome),
+                EpochReport {
+                    outcome,
+                    reached_loop: false
+                }
+            );
+            assert_eq!(
+                EpochReport::after_loop(outcome),
+                EpochReport {
+                    outcome,
+                    reached_loop: true
+                }
+            );
+        }
+    }
+
+    /// Drives the real `run_room` loop against the fake Bedrock: a Live epoch,
+    /// then seven drops with a Live epoch after each. Before the fix the eighth
+    /// reconnect waited the 60 s maximum; now every reconnect follows a healthy
+    /// epoch and uses the first-attempt delay.
+    #[tokio::test]
+    async fn live_epochs_that_drop_reconnect_at_the_first_attempt_delay() {
+        let key = RoomKey::new("backoff-reset");
+        let human = "11111111-1111-4111-8111-111111111111";
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        store
+            .create(key.clone(), "Backoff reset", None, chrono::Utc::now())
+            .unwrap();
+        store
+            .install_room_credential(&key, "reset-bearer", human)
+            .unwrap();
+        let rooms = Arc::new(StdMutex::new(store));
+        let fake = FakeBedrock::new(key.as_str(), "reset-bearer");
+        // A fresh room: hello high-water 0 against cursor 0 is immediately Live.
+        fake.snapshot_high_water.store(0, Ordering::Release);
+        *fake.members.lock().await = json!({
+            "members":[{
+                "member_id":human,
+                "actor_type":"user",
+                "role_in_room":"owner",
+                "display_name":"Human",
+                "joined_at":"2026-10-09T19:40:15.041Z"
+            }]
+        });
+        let (base, server) = start_fake_bedrock(fake.clone()).await;
+        let supervisor = FederationSupervisor::for_test(
+            &base,
+            rooms.clone(),
+            RoomWakeBus::default(),
+            RoomAccessWakeBus::default(),
+            RoomReadCursorWakeBus::default(),
+            CancellationToken::new(),
+            Duration::from_millis(20),
+        );
+        supervisor.startup().await;
+
+        // Generation 0 salts the jitter so attempt 1 is exactly 1620 ms and
+        // attempt 7 about 52 s. Each reconnect below follows a healthy epoch,
+        // so every one must use the attempt-1 delay.
+        assert_eq!(reconnect_delay(1, 0), Duration::from_millis(1620));
+        assert!(reconnect_delay(7, 0) >= Duration::from_secs(48));
+
+        // Each round is one complete epoch: connect, go Live, then the server
+        // drops the stream. The room must be back Live within 5 s, inside the
+        // attempt-1 delay, which excludes the pre-fix climb: by the seventh
+        // reconnect the delay is about 52 s for this generation.
+        for round in 0..8 {
+            wait_for_live(&rooms, &key, &fake, round).await;
+            drop(fake.sse_tx.lock().await.take().expect("live lease"));
+        }
+        // Nine leases reached Live; each reconnect followed a healthy epoch.
+        wait_for_live(&rooms, &key, &fake, 8).await;
+        assert_eq!(fake.live_epochs.load(Ordering::Acquire), 9);
+
+        tokio::time::timeout(Duration::from_secs(5), supervisor.shutdown())
+            .await
+            .expect("shutdown");
+        server.abort();
+    }
+
+    /// Waits for the room to reach Live on a fresh server lease. `round` is
+    /// only for the failure message.
+    async fn wait_for_live(
+        rooms: &RoomStoreHandle,
+        key: &RoomKey,
+        fake: &FakeBedrock,
+        round: usize,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let live = with_rooms_handle(rooms, |store| store.room_access(key))
+                    .map(|projection| projection.state == RoomAccessState::Live)
+                    .unwrap_or(false);
+                if live && fake.sse_tx.lock().await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: room did not reach Live"));
+    }
+
     type FakeSseTx = mpsc::Sender<Result<Event, Infallible>>;
     type RequestMeta = (String, Option<String>, Option<String>);
 
@@ -5727,6 +5929,7 @@ mod tests {
         members_status: Arc<AtomicU16>,
         events_status: Arc<AtomicU16>,
         snapshot_high_water: Arc<AtomicU64>,
+        live_epochs: Arc<AtomicUsize>,
         hold_events_response: Arc<AtomicBool>,
         release_events_response: Arc<Notify>,
         oversized_incomplete_event: Arc<AtomicBool>,
@@ -5757,6 +5960,7 @@ mod tests {
                 members_status: Arc::new(AtomicU16::new(200)),
                 events_status: Arc::new(AtomicU16::new(200)),
                 snapshot_high_water: Arc::new(AtomicU64::new(1)),
+                live_epochs: Arc::new(AtomicUsize::new(0)),
                 hold_events_response: Arc::new(AtomicBool::new(false)),
                 release_events_response: Arc::new(Notify::new()),
                 oversized_incomplete_event: Arc::new(AtomicBool::new(false)),
@@ -5820,6 +6024,7 @@ mod tests {
         )))
         .await
         .unwrap();
+        state.live_epochs.fetch_add(1, Ordering::AcqRel);
         *state.sse_tx.lock().await = Some(tx);
         Sse::new(ReceiverStream::new(rx)).into_response()
     }

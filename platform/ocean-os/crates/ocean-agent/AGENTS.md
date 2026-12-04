@@ -13,9 +13,9 @@ transcripts by session id.
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** session persistence, workspace binding, GC, and transcript projection in `src/session/mod.rs`; runtime/history shaping in `src/lib.rs`; system/surface prompt assembly, project instruction discovery, and prompt-memory context in `src/system_prompt.rs`
 - `src/memory_tools.rs` owns the local operator/project/Room memory factory;
-  `src/room_history.rs` and `src/room_resources.rs` own opaque admitted tools and
-  interfaces for daemon-owned authority. They do not own daemon admission,
-  durable Room stores, HTTP routes or credentials.
+  `src/room_history.rs`, `src/room_resources.rs` and `src/room_mail.rs` own
+  opaque admitted tools and interfaces for daemon-owned authority. They do not
+  own daemon admission, durable Room stores, HTTP routes or credentials.
 
 ## Local Contracts
 
@@ -124,7 +124,26 @@ transcripts by session id.
   file and reports write failures. Load old booleans as automatic/skip-all; the
   legacy `yolo_pref` is a best-effort downgrade mirror, while current boolean
   reads derive from the authoritative mode so the two cannot disagree live.
-- Project instruction discovery must respect the repo devlog chain: repo-root `AGENTS.md` is the root contract; `.ocean/AGENTS.md` is only a child doc for `.ocean/` runtime artifacts.
+- `src/project_instruction.rs` resolves project imports from the actual turn
+  cwd. The nearest `.git` marker is the workspace boundary, including for
+  linked worktrees and nested repositories. Outside Git, the turn cwd is the
+  workspace root. Only the exact canonical root in the daemon's
+  `[[project_compatibility]]` allowlist enables named sources. Project records
+  and session metadata confer no import authority. See the
+  [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
+- `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
+  within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
+  When native guidance is absent, one opted-in fallback can supply the
+  directory's instructions. A conflict skips that directory and logs both
+  sources. Read regular files through link-safe paths, retaining at most 64 KiB
+  of content per file and 192 KiB of instruction text per prompt.
+  Diagnostics name the source and path without including file contents.
+- OMP context comes from the context assembler and rules/config discovery
+  mechanisms in the [OMP port map](../../docs/specs/2026-07-03-omp-port-map.md)
+  at audited revision `03c48d073bd4849726cc14750b5aecfa310bdf26`.
+  This slice uses per-directory discovery for plain prompt guidance with
+  explicit Ocean trust. OMP's `@` imports, layered rule delivery, and
+  conditional streaming rules remain outside this contract.
 - `agentdir::resolve_snapshot` parses runtime fields only from the caller's
   immutable relative-path byte map and never reopens the live tree. The caller
   owns confined capture and hashes the same bytes it passes to the parser.
@@ -255,10 +274,29 @@ transcripts by session id.
   with `entry_name_too_long`; never return replacement/truncated names or a
   partial listing on those failures.
 - Apply the immutable capability intersection after all ambient tool providers
-  are assembled. Reserve `room_history`, `room_list` and `room_read` against
-  ambient providers, then append only admitted tools. `without_tools()` wins
-  over every handle. Ordinary controls retain operator memory and existing
-  prompt bytes unless an explicit Room context is attached.
+  are assembled. Reserve `room_history`, `room_list`, `room_read` and the three
+  `room_mail_*` names against ambient providers, then append only admitted
+  tools. `without_tools()` wins over every handle. Ordinary controls retain
+  operator memory and existing prompt bytes unless an explicit Room context is
+  attached.
+- `src/room_mail.rs` owns the opaque read-only mailbox reader (issue #553):
+  three reserved tools — `room_mail_list`, `room_mail_read`, `room_mail_search`
+  — over a daemon-owned `RoomMailSource`. Only `AgentRuntime::admit_room_mail`
+  issues the handle from the same admission evidence as history. The backend
+  receives the fixed Room/agent/generation scope on every call and re-checks
+  current admission itself; no model argument selects a Room, agent, mailbox
+  or credential, and no write, send, reply, forward, delete, mark or move
+  operation exists on the handle or the source. Every listed field is the
+  provider's own value, length-bounded but never rewritten; an empty page is
+  `{"status":"ok","items":[]}`, a refusal is a typed content-free error, and
+  page overflow is computed on the returned slice before truncation. A thread
+  listing carries the provider's newest readable message id as
+  `latest_message_id` (null when the provider's listing has none) so the
+  list-then-read flow works for providers whose thread ids are not message
+  ids. No provider adapter is chosen until the mailbox operator confirms the
+  target and its authentication contract; the daemon owns credential
+  resolution and never puts a secret in package content, prompts, projections
+  or logs.
 - These library interfaces do not activate daemon routes or complete the
   production Rooms migration; dependent admission/client parity remains held.
 - `PromptControl` receives exactly two effective harness-profile booleans from the daemon: `hashline_edits` and `artifact_spill`. Direct/legacy callers default both off; do not add declarative profile fields here until production runtime composition actually consumes them.
@@ -338,6 +376,12 @@ transcripts by session id.
 
 ## Verification
 
+- Production built-ins, both in `AgentRuntime::with_config_dir` and full
+  `build_capability_registry` assembly, bind finalized artifact persistence to
+  the owned config directory. Direct `BuiltinProvider::new()` remains ephemeral;
+  disabled/unbound sessions retain their gates. Offline regression:
+  `cargo test --locked -p ocean-agent production_registry_artifacts_survive_restart`.
+
 - `cargo test -p ocean-agent compact_session --locked` — bounded summary
   requests, pinned model limits/credentials, and failure/no-op persistence.
 - `cargo test -p ocean-agent strict_named_agent --locked` — synthetic real-loop
@@ -363,8 +407,11 @@ transcripts by session id.
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
-- `cargo test -p ocean-agent project_prompt_loads_ocean_agents_md_from_ancestor`
+- `cargo test --locked -p ocean-agent --lib project_instruction`
 - `cargo test -p ocean-agent room_history --locked`
+- `cargo test -p ocean-agent room_mail --locked` — sourced list/read/search
+  data, the readable `latest_message_id` in thread listings, page overflow,
+  empty versus unavailable, scope selection refusal and no write operation.
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes
   raw-name validator proof on every Unix and explicit `EILSEQ` accounting where
   the filesystem refuses synthetic invalid filename creation.

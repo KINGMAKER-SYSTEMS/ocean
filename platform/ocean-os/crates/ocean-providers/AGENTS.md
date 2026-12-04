@@ -29,6 +29,15 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Directory selection performs no I/O; only Agent retains its historical cwd
   fallback. Native Claude uses its captured environment and never borrows a
   different account after an explicit home/config selection.
+  `config_dir_from(ocean, xdg, home, profile)` is the same selection over
+  explicit values: `default_config_dir` is that resolver applied to the live
+  environment, and clients that mirror the daemon's store (`ocean-tui`
+  session discovery) inject values through it in tests instead of mutating
+  process environment variables. Keep both names pointing at one body; a
+  precedence change here moves every consumer. Its tests inject a native
+  absolute HOME (`std::env::temp_dir()`): Windows refuses a rooted-but-not-
+  absolute path there and falls to `USERPROFILE` or no directory, which would
+  fail the shared precedence test on that platform.
 - Grok and Cursor are subscription-native CLI routes with CLI-owned auth and no
   Ocean credential. Discover `grok` / `cursor-agent` on PATH, then selected-home
   `.local/bin`. Readiness may run only bounded, output-capped `grok models` or

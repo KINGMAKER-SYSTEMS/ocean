@@ -16,7 +16,7 @@ use leptos::prelude::*;
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, ModelInfo};
 
 /// A member seated in a council topic (mirrors the daemon's folded
 /// `TopicSnapshot.members`).
@@ -120,17 +120,84 @@ async fn fetch_topics(base: String) -> Vec<TopicSnapshot> {
     }
 }
 
-/// Convene a council. The daemon handler awaits the WHOLE deliberation
-/// (rounds of worker calls — 45s+), so the caller must treat this as
-/// fire-and-forget: the ~1.5s topic poll shows `TopicConvened` long before
-/// this future resolves. Returns `Err(msg)` only for transport/HTTP failure.
-async fn post_convene(base: String, question: String) -> Result<(), String> {
+/// Use the legacy model ids accepted by convene, not provider-qualified route
+/// ids from `Daemon.models` (which prefers the response's `routes` catalog).
+#[derive(Deserialize)]
+struct CouncilModelsResponse {
+    models: Vec<ModelInfo>,
+}
+
+fn ready_council_models(response: CouncilModelsResponse) -> Vec<ModelInfo> {
+    response
+        .models
+        .into_iter()
+        // Longhouse ModelHandle uses openai_compat (Chat Completions) for
+        // every worker. Readiness alone does not imply that transport works.
+        // Fail closed for unknown providers and OpenAI Responses-only models.
+        .filter(|m| {
+            m.ready == Some(true)
+                && (matches!(m.provider.as_str(), "deepseek" | "kimi" | "minimax" | "glm")
+                    || (m.provider == "openai"
+                        && matches!(m.id.as_str(), "gpt-4o" | "gpt-4o-mini")))
+        })
+        .collect()
+}
+
+async fn fetch_council_models(base: String) -> Result<Vec<ModelInfo>, String> {
+    let url = format!("{}/v1/models", base.trim_end_matches('/'));
+    let resp = Request::get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.ok() {
+        return Err(format!("council models failed (status {})", resp.status()));
+    }
+    let response = resp
+        .json::<CouncilModelsResponse>()
+        .await
+        .map_err(|e| e.to_string())?;
+    let models = ready_council_models(response);
+    if models.is_empty() {
+        return Err("No ready council-compatible models available".into());
+    }
+    Ok(models)
+}
+
+fn convene_body(question: &str, models: &[String]) -> Result<serde_json::Value, String> {
+    if models.is_empty() || models.iter().any(|m| m.trim().is_empty()) {
+        return Err("Select at least one ready council model".into());
+    }
+    Ok(serde_json::json!({ "question": question, "models": models }))
+}
+
+#[derive(Deserialize)]
+struct ConveneResponse {
+    ok: bool,
+    error: Option<String>,
+}
+
+fn convene_result(response: ConveneResponse) -> Result<(), String> {
+    if response.ok {
+        Ok(())
+    } else {
+        Err(response
+            .error
+            .unwrap_or_else(|| "Council request was rejected".into()))
+    }
+}
+
+/// The handler awaits the whole deliberation; the topic poll shows progress
+/// while this request runs. HTTP success alone does not mean admission succeeded.
+async fn post_convene(base: String, question: String, models: Vec<String>) -> Result<(), String> {
     let url = format!("{}/v1/longhouse/convene", base.trim_end_matches('/'));
     let req = Request::post(&url)
-        .json(&serde_json::json!({ "question": question }))
+        .json(&convene_body(&question, &models)?)
         .map_err(|e| format!("convene encode error: {e}"))?;
     match req.send().await {
-        Ok(resp) if resp.ok() => Ok(()),
+        Ok(resp) if resp.ok() => {
+            let response = resp
+                .json::<ConveneResponse>()
+                .await
+                .map_err(|e| format!("convene response error: {e}"))?;
+            convene_result(response)
+        }
         Ok(resp) => Err(format!("convene failed (status {})", resp.status())),
         Err(err) => Err(format!("convene request error: {err}")),
     }
@@ -215,6 +282,19 @@ pub fn CouncilStage(daemon: Daemon) -> impl IntoView {
     let question = RwSignal::new(String::new());
     let pending = RwSignal::new(false);
     let convene_err = RwSignal::new(Option::<String>::None);
+    let models = RwSignal::new(Vec::<ModelInfo>::new());
+    let selected = RwSignal::new(Vec::<String>::new());
+    let base = url.get_untracked();
+    spawn_local(async move {
+        match fetch_council_models(base).await {
+            Ok(ready) => {
+                let _ = models.try_set(ready);
+            }
+            Err(err) => {
+                let _ = convene_err.try_set(Some(err));
+            }
+        }
+    });
     // Topic count at submit time: the poll growing past it means the daemon
     // accepted and folded the new topic — re-enable the form then.
     let pending_baseline = RwSignal::new(0usize);
@@ -229,26 +309,59 @@ pub fn CouncilStage(daemon: Daemon) -> impl IntoView {
     let on_convene = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
         let q = question.get_untracked().trim().to_string();
-        if q.is_empty() || pending.get_untracked() {
+        if q.is_empty() || pending.get_untracked() || selected.get_untracked().is_empty() {
             return;
         }
         pending_baseline.set(topics.get_untracked().len());
         pending.set(true);
         convene_err.set(None);
-        question.set(String::new());
+        let roster = selected.get_untracked();
         let base = url.get_untracked();
         spawn_local(async move {
-            let outcome = post_convene(base, q).await;
+            let outcome = post_convene(base, q.clone(), roster).await;
             // Deck may have closed while the council deliberated — try_* only.
             let _ = pending.try_set(false);
-            if let Err(msg) = outcome {
-                let _ = convene_err.try_set(Some(msg));
+            match outcome {
+                Err(msg) => {
+                    let _ = convene_err.try_set(Some(msg));
+                }
+                Ok(()) => {
+                    // Never erase edits made while the council was running.
+                    let _ = question.try_update(|draft| {
+                        if draft.trim() == q {
+                            draft.clear();
+                        }
+                    });
+                }
             }
         });
     };
 
     view! {
         <div class="ocean-council-stage">
+            <fieldset disabled=move || pending.get()>
+                <legend>"Council models"</legend>
+                {move || models.get().into_iter().map(|model| {
+                    let id = model.id;
+                    let checked_id = id.clone();
+                    let label = if model.label.is_empty() { id.clone() } else { model.label };
+                    view! {
+                        <label>
+                            <input type="checkbox"
+                                prop:checked=move || selected.get().contains(&checked_id)
+                                on:change=move |ev| {
+                                    let checked = event_target_checked(&ev);
+                                    selected.update(|roster| {
+                                        roster.retain(|m| m != &id);
+                                        if checked { roster.push(id.clone()); }
+                                    });
+                                }
+                            />
+                            {label}
+                        </label>
+                    }
+                }).collect_view()}
+            </fieldset>
             <form class="ocean-council-convene" on:submit=on_convene>
                 <input
                     class="ocean-council-convene__input"
@@ -261,7 +374,7 @@ pub fn CouncilStage(daemon: Daemon) -> impl IntoView {
                     class="ocean-council-convene__btn"
                     type="submit"
                     disabled=move || {
-                        pending.get() || question.get().trim().is_empty()
+                        pending.get() || question.get().trim().is_empty() || selected.get().is_empty()
                     }
                 >
                     {move || if pending.get() { "convening…" } else { "convene" }}
@@ -480,5 +593,93 @@ fn topic_card(t: TopicSnapshot) -> impl IntoView {
             <div class="ocean-council-members">{member_views}</div>
             {marks_view}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn council_roster_uses_only_ready_model_ids() {
+        let response = serde_json::from_value(serde_json::json!({
+            "models": [
+                {"id": "deepseek-v4-flash", "provider": "deepseek", "ready": false},
+                {"id": "kimi-k2.6", "provider": "kimi", "ready": true},
+                {"id": "unknown-readiness"}
+            ],
+            "routes": [{"id": "kimi/kimi-k2.6", "ready": true}]
+        }))
+        .unwrap();
+        let ready = ready_council_models(response);
+        let roster: Vec<_> = ready.into_iter().map(|m| m.id).collect();
+        assert_eq!(roster, ["kimi-k2.6"]);
+        assert_eq!(
+            convene_body("question", &roster).unwrap(),
+            serde_json::json!({"question": "question", "models": ["kimi-k2.6"]})
+        );
+        assert!(convene_body("question", &[]).is_err());
+        assert!(convene_body("question", &[" ".into()]).is_err());
+    }
+
+    #[test]
+    fn council_roster_excludes_unsupported_transports_even_when_ready() {
+        let decode =
+            |models| serde_json::from_value(serde_json::json!({ "models": models })).unwrap();
+        let unsupported = serde_json::json!([
+            {"id": "claude-sonnet-5-5", "provider": "claude-code", "ready": true},
+            {"id": "claude-opus-5-5", "provider": "anthropic", "ready": true},
+            {"id": "gemini-4-carbon", "provider": "google", "ready": true},
+            {"id": "gpt-6.1-sol", "provider": "openai-codex", "ready": true},
+            {"id": "gpt-6.1-sol", "provider": "openai-chatgpt", "ready": true},
+            {"id": "gpt-6.1-sol", "provider": "openai", "ready": true},
+            {"id": "k3", "provider": "kimi-coding", "ready": true},
+            {"id": "grok-4.7", "provider": "grok", "ready": true},
+            {"id": "auto", "provider": "cursor", "ready": true},
+            {"id": "future-model", "provider": "future-provider", "ready": true},
+            {"id": "missing-provider", "ready": true}
+        ]);
+        assert!(ready_council_models(decode(unsupported.clone())).is_empty());
+
+        let mut mixed = unsupported.as_array().unwrap().clone();
+        for (id, provider) in [
+            ("kimi-k2.6", "kimi"),
+            ("deepseek-v4-pro", "deepseek"),
+            ("MiniMax-M3", "minimax"),
+            ("glm-5.4", "glm"),
+            ("gpt-4o", "openai"),
+            ("gpt-4o-mini", "openai"),
+        ] {
+            mixed.push(serde_json::json!({"id": id, "provider": provider, "ready": true}));
+        }
+        let roster: Vec<_> = ready_council_models(decode(serde_json::json!(mixed)))
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            roster,
+            [
+                "kimi-k2.6",
+                "deepseek-v4-pro",
+                "MiniMax-M3",
+                "glm-5.4",
+                "gpt-4o",
+                "gpt-4o-mini"
+            ]
+        );
+    }
+
+    #[test]
+    fn council_convene_checks_application_errors() {
+        let decode = |value| serde_json::from_value::<ConveneResponse>(value).unwrap();
+        assert_eq!(
+            convene_result(decode(serde_json::json!({
+                "ok": false, "error": "model is no longer ready"
+            }))),
+            Err("model is no longer ready".into())
+        );
+        assert!(convene_result(decode(serde_json::json!({"ok": false}))).is_err());
+        assert!(convene_result(decode(serde_json::json!({"ok": true}))).is_ok());
+        assert!(serde_json::from_value::<ConveneResponse>(serde_json::json!({})).is_err());
     }
 }

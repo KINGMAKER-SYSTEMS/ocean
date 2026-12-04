@@ -11,7 +11,9 @@ DOMAIN="gui/$(id -u)"
 LIBEXEC="$HOME/.local/libexec/ocean-daemon"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 COMMAND_LINK="$HOME/.local/bin/ocean-daemon"
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+# Only rustup's proxy directory: a direct toolchain bin would bypass the
+# platform/ocean-os/rust-toolchain.toml pin.
+export PATH="$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 command -v python3 >/dev/null || { echo "FATAL: python3 is required for metadata validation." >&2; exit 69; }
 
 # Stale refs, local main ahead of origin, and dirty source are not release inputs.

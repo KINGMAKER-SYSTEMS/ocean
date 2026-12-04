@@ -153,6 +153,19 @@ pub struct AgentToolResult {
     /// The agent loop emits these onto the event bus during
     /// `ToolExecutionEnd` handling.
     pub side_effects: Vec<ToolSideEffect>,
+    /// Runtime-owned bounded-output metadata (TH02). `None` for an untouched
+    /// result. The loop folds it into the live `ToolExecutionEnd.details` under
+    /// `meta` and appends its footer to the transcript copy; it is never part
+    /// of the provider-visible content the tool itself authored.
+    pub output: Option<crate::output_meta::OutputMeta>,
+    /// Sealed: a runtime-owned producer already bounded this result, so the
+    /// legacy spill wrapper must not bound it a second time and issue a
+    /// misleading full-output link for a preview that is already partial.
+    /// Not public and not settable through any public constructor — an
+    /// external [`AgentTool`] returns ordinary results and is bounded by the
+    /// wrapper exactly as before. Public only so other crates' struct literals
+    /// may use `..Default::default()`; there is no public way to set it.
+    pub bounded_by_producer: bool,
 }
 
 impl AgentToolResult {
@@ -162,7 +175,21 @@ impl AgentToolResult {
             details: Value::Null,
             terminate: false,
             side_effects: Vec::new(),
+            output: None,
+            bounded_by_producer: false,
         }
+    }
+
+    /// Crate-private: record that a runtime-owned producer already bounded
+    /// this result (see the field docs).
+    pub(crate) fn bounded(mut self) -> Self {
+        self.bounded_by_producer = true;
+        self
+    }
+
+    /// Whether a runtime-owned producer already bounded this result.
+    pub(crate) fn is_bounded_by_producer(&self) -> bool {
+        self.bounded_by_producer
     }
 }
 

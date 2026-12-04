@@ -10,6 +10,15 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+## Device action registry validation (#588)
+
+`src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
+fixed argv templates and typed arguments. Its crate-visible loader and exact
+grant lookup support `room_agent_authority.rs`; execution remains dormant.
+Missing/invalid registry authority and unrequested or unknown grants fail closed.
+Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
+and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
+
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
@@ -61,6 +70,8 @@ adapter helper surviving leader exit. They never launch or attach to a debug
 target.
 
 ## Local Contracts
+
+- Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 
 - `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
@@ -340,9 +351,11 @@ target.
 - Persistent-room Agent joins reject unresolved folder definitions. Executable turns capture one immutable package/profile snapshot and validate persisted generation/owner authority before request visibility or convene footprint; a valid data-only definition remains resolved. Room execution requires a usable canonical cwd and admits only its scoped capabilities. Ordinary named-agent routing stays fail-open; underlying permission-mode, YOLO and decision-token gates are preserved within the new Room admission boundary.
 - Persistent-room detail and snapshot responses expose only the bounded public participant-alias projection `{from,to,retired_at}` (including `[]` when absent) and `aliases_truncated` so clients can distinguish a complete list. `GET /v1/rooms/persistent/{key}/inspect` is a read-only, bounded identity view of room id/name, local owner member id, and aliases with the same completeness flag; it excludes transcript, workspace, and store internals. Store membership writes remain the authority that permanently refuses a retired `from_id`.
 - Persistent-room mention tokens use the canonical participant-id alphabet:
-  alphanumeric, `-`, `_`, and `.`. Keep parser, roster lookup, folder-agent
-  resolution, Surface completion, and federated outbox mention ids aligned.
+  alphanumeric, `-`, `_`, and `.`. The parser trims trailing periods before
+  deduplicating ids and preserves dots within ids. Keep parser, roster lookup,
+  folder-agent resolution, Surface completion, and federated outbox mention ids aligned.
 - `GET /v1/rooms/persistent/{key}/events` is the open, non-call persistent-room merged SSE tail: it bootstraps full `room_access` and JS-safe decimal-string `room_read_cursor` projections without `event.id`, preserves id-bearing `room_message` replay via `Last-Event-ID` (numeric or 400; wins over `after_seq`), then tails three post-commit wake buses (`RoomAccessWakeBus`, `RoomReadCursorWakeBus`, `RoomWakeBus`). Wake hints are payload-free; relevant and lagged hints reread SQLite. Cursor tails use the daemon Local principal or the credential-owned federated human principal, suppress unsupported/transient projections rather than emitting false clears, and deduplicate the unified `{room_id,read_seq}` wire body. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404, `call:` rooms return the typed unsupported rejection, and the stream uses the shared 3-second keepalive plus shutdown wrapper. Every non-call production transcript writer must publish only after its allocating transaction commits. Tail tasks must select downstream `tx.closed()` so disconnected clients release state and wake receivers without a new hint. A tail that observes its room closed runs one final durable catch-up before ending, so a close committing between a page read and the openness check still delivers its marker.
+- Room access and read-cursor tails discard other rooms' hints before locking the store. Same-room wakes and broadcast lag use `is_open` to check room openness without loading the roster or transcript. Closing a room publishes an access wake that reaches both tails.
 - Room wire fixtures: `tests/fixtures/room-wire/*.json` are the daemon's own answers on the room routes the Surface decodes (`GET /v1/me`, create, join, the open response with its transcript page and `has_more`/`next_seq`, the 404 body, both halves of a transcript page pair, both rooms-list pages with `read_states`/`next_cursor`/`muted`, read-cursor GET and PATCH, attachment upload and list, agent settings, agent bindings, invite mint and redeem against the disposable Bedrock, every `RoomAccessState` projection, and the merged `/events` tail grouped by event name with one `room_agent_run` frame per `RoomAgentRunState`). `persistent_rooms::tests::wire_fixtures::room_wire_fixtures_match_the_daemon_serializers` drives the real `room_routes()` router over a disposable store, rewrites only the run's clock readings under the timestamp keys and the one server-minted attachment id, and fails when a committed file differs from the live serialization or nothing generates a committed file any more. Regenerate with `OCEAN_UPDATE_WIRE_FIXTURES=1 cargo test -p ocean-daemon room_wire_fixtures` (never by hand) and land a wire change together with the regenerated files and a green `cargo test -p ocean-surface-ui wire_fixtures` from `apps/ocean-surface`, whose production decoders read these files; a field the Surface never decodes may still change without a Surface change. This replaces the hand-vendored snapshots of legacy ocean-surface#225/#233.
 - Room agent work cards (team-platform P3): `room_agent_runs.rs` owns `RunTracker`, which `spawn_room_agent_turn` starts in `Queued` after admission, the session lease and request registration and before it spawns the turn task, so the card is durable before the start returns `Ok` (a resumed answer settles its parked run `Done` on that `Ok`, and restart recovery reads the card as the successor; a task aborted before it settles fails the card through the turn finalizer), folds the turn's own runtime events from its `PromptControl` event sink into (`TurnStart`/deltas/`ToolExecutionEnd` → `Thinking`, `ToolExecutionStart` → `RunningTool{label}` + tool count + written paths; room turns have no product SSE bridge onto the agent bus), drains that watcher before the terminal write, and ends `Done{summary, reply_seq}`, `Failed{reason}`, or `Cancelled` — the card projects the request's authoritative terminal state, so a request the registry settled `Cancelled` (owner cancel, including a late success the cancel won) while its admission is still current ends `Cancelled`; an admission that lost authority ends `Failed{room_request_authority_changed}`. Each change is an ocean-store `put_room_agent_run_from_turn` followed by a room access wake: the turn's write never rewrites a run another writer already closed (the tracker adopts that row and stops) and always keeps the stored answer claim, so a late progress line or finish from an asking turn cannot reopen a claimed or settled answer; the merged room SSE tail runs a fourth subscriber on `RoomAccessWakeBus` that emits recent runs on connect and every changed run as a `room_agent_run` frame (dedup by full projection). `GET /v1/rooms/persistent/{key}/runs` lists the last 50. `RunTracker::start` stamps the card's `request_id` with the request `spawn_room_agent_turn` registered for the turn (the id the invoke response returns and `POST /v1/requests/{id}/cancel` accepts; auto-convene, thread-reply and federated dispatch turns carry their own registered id) — never a fresh id and never the decision token; both projections carry it, and rows stored before the field decode it as absent. Startup marks every non-terminal run `Failed` (restart interruption). Runs are owner-local and never cross federation; tool args, outputs, and diffs stay in the agent session.
 - Room model selection uses a routable admission-snapshot override, otherwise the admitted package model, then the runtime's existing global fallback. Check overrides with the runtime resolver, not picker membership or provider readiness; explicit per-turn `model_id` keeps priority and no global selection is changed.
@@ -771,8 +784,9 @@ target.
   stage authority, production activation or release of migration hold #22.
 
 - Persistent-room list `read_states.latest_seq` is the latest visible conversation
-  sequence for Local rooms (`room_latest_attention_seq`); routine System execution
-  audits do not relight unread attention. Live/federated summaries retain their
+  sequence for Local rooms (`room_latest_attention_seq`). The room-list fixture
+  uses the store's admission writer to verify routine audits preserve the Local
+  attention frontier. Live/federated summaries retain their
   confirmed global frontier. Transcript pagination/SSE and read cursor PATCH still
   use the full durable sequence. Deploy with Surface's matching attention filter.
 

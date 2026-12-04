@@ -17,6 +17,7 @@ use tracing::{instrument, Instrument};
 
 use crate::context_checkpoint::{self, ContextChange, OpenCheckpoint, CHECKPOINT, REWIND};
 use crate::error::{AgentError, Result};
+use crate::output_meta::OutputMeta;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
     RetryScope, ToolSideEffect,
@@ -1334,6 +1335,7 @@ pub async fn run_agent_with_history(
                         terminate: false,
                         side_effects: Vec::new(),
                         details: Value::Null,
+                        output_meta: None,
                         projection: None,
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
@@ -1690,6 +1692,11 @@ struct Outcome {
     terminate: bool,
     side_effects: Vec<ToolSideEffect>,
     details: Value,
+    /// Runtime-owned bounded-output metadata (TH02). Folded into the live
+    /// `ToolExecutionEnd.details` under `meta`; its footer is appended to the
+    /// transcript copy only, so the model keeps a continuation or recovery
+    /// handle that the transcript cap cannot eat.
+    output_meta: Option<OutputMeta>,
     /// Sealed minimizer M2 provider-only projection, never emitted.
     projection: Option<ProviderProjection>,
 }
@@ -1701,6 +1708,7 @@ fn cancelled_tool_outcome(message: &str) -> Outcome {
         terminate: false,
         side_effects: Vec::new(),
         details: serde_json::json!({ "cancelled": true }),
+        output_meta: None,
         projection: None,
     }
 }
@@ -1746,6 +1754,8 @@ async fn run_one(
                             details,
                             terminate,
                             side_effects,
+                            output,
+                            ..
                         },
                         projection,
                     ) = execution.into_parts();
@@ -1755,6 +1765,7 @@ async fn run_one(
                         terminate,
                         side_effects,
                         details,
+                        output_meta: output,
                         projection,
                     }
                 }
@@ -1764,6 +1775,7 @@ async fn run_one(
                     terminate: false,
                     side_effects: Vec::new(),
                     details: Value::Null,
+                    output_meta: None,
                     projection: None,
                 },
             }
@@ -1774,6 +1786,7 @@ async fn run_one(
             terminate: false,
             side_effects: Vec::new(),
             details: Value::Null,
+            output_meta: None,
             projection: None,
         },
     }
@@ -1795,8 +1808,16 @@ fn emit_outcome_events(
         is_error,
         side_effects,
         details,
+        output_meta,
         ..
     } = outcome;
+    // Live details carry the runtime-owned bounded-output metadata under
+    // `meta`, next to every producer-authored key. Full live content is
+    // unchanged: the metadata describes the bound, it does not apply one here.
+    let live_details = match output_meta {
+        Some(meta) => meta.clone().into_details(details.clone()),
+        None => details.clone(),
+    };
     emit(
         events,
         AgentEvent::ToolExecutionEnd {
@@ -1805,7 +1826,7 @@ fn emit_outcome_events(
             tool_name: name.to_string(),
             is_error: *is_error,
             content: content.clone(),
-            details: details.clone(),
+            details: live_details,
         },
     );
     for effect in side_effects {
@@ -1954,13 +1975,19 @@ fn finalize_outcome(
         content,
         is_error,
         terminate,
+        output_meta,
         projection,
         ..
     } = outcome;
     let tr = ToolResultMessage {
         tool_call_id: id.to_string(),
         tool_name: name.to_string(),
-        content: cap_tool_content(content),
+        // TH02: a bounded result carries its continuation/recovery footer on
+        // the transcript copy (at most `MAX_FOOTER_BYTES`, so it always
+        // survives). The cap stays as the backstop for everything the runtime
+        // did not bound — artifact reads, producers without metadata, and
+        // spill-profile-off turns.
+        content: cap_tool_content(with_output_footer(content, output_meta.as_ref())),
         is_error,
         timestamp: ocean_protocol::now_ms(),
     };
@@ -2093,6 +2120,24 @@ fn cap_tool_content(content: Vec<Content>) -> Vec<Content> {
             other => other,
         })
         .collect()
+}
+
+/// Append a bounded result's model-visible continuation or recovery footer
+/// to the last text block of the transcript copy. The footer is at most
+/// [`crate::output_meta::MAX_FOOTER_BYTES`], far under [`MAX_TOOL_RESULT_BYTES`],
+/// so after [`cap_tool_content`] the handle the model needs is still there. The
+/// provider-only minimizer projection is exempt: its content already carries
+/// the M2 recovery footer and is not an `OutputMeta` carrier.
+fn with_output_footer(content: Vec<Content>, output_meta: Option<&OutputMeta>) -> Vec<Content> {
+    let Some(footer) = output_meta.and_then(OutputMeta::footer) else {
+        return content;
+    };
+    let mut content = content;
+    match content.last_mut() {
+        Some(Content::Text { text }) => text.push_str(&format!("\n\n{footer}")),
+        _ => content.push(Content::text(footer)),
+    }
+    content
 }
 
 /// Rough token estimate for a payload: serialized JSON length / 4. This is the
@@ -3078,6 +3123,7 @@ mod tests {
                     "index": index,
                     "blob": details_blob,
                 }),
+                output_meta: None,
                 projection: None,
             };
             emit_outcome_events(&events, &sid, &call_id, "stress_tool", &outcome);

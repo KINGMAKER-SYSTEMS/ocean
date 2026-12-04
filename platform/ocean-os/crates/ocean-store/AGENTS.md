@@ -65,6 +65,24 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   room). Not a transcript: `put_room_agent_run` upserts (seeding/recovery); the running turn writes through `put_room_agent_run_from_turn`, which in one immediate transaction never rewrites a stored terminal run and keeps the stored `answer_seq`, so turn writes never regress claim state; `room_agent_runs`
   returns the newest N oldest-first, `interrupt_open_room_agent_runs` fails
   every non-terminal run at startup.
+- `room_agent_schedule_state` (#501) keeps one scheduled agent's durable
+  position `{next_due_at, day, fired_today}` by `(room_id, agent_member_id)`;
+  the schedule itself lives in `room_agent_settings`, and a row here without
+  one is inert. `scheduled_room_agents` lists every `active` binding in an open
+  room whose settings carry a schedule (an inner join: no settings row, no
+  listing), with its position when one was ever planned.
+  `put_room_agent_schedule_state` pins `expected_generation` in one IMMEDIATE
+  transaction and returns `None` (writing nothing) for a re-authorized,
+  suspended or revoked binding. Removing the schedule in
+  `put_room_agent_settings`, or `clear_room_agent_schedule_state`, forgets the
+  position so a schedule saved again starts from a full cadence.
+- A scheduled-tick turn has nobody to reply to, so `append_authorized_agent_reply`
+  with `thread_parent_seq == None` writes a NEW top-level `message` attributed to
+  the agent (#502). `daily_cap` bounds exactly that case — top-level `message`
+  rows this agent authored in this room during the current UTC day — and is
+  refused with `ScheduledPostCapReached` having written nothing. A threaded reply
+  (mention, thread reply or invoke turn) is never counted. Agent-authored rows
+  never wake other agents; that loop guard lives in the daemon.
 - `room_prefs` (team-platform P6) keys owner-local `RoomPrefs` JSON by
   `room_id` (cascade with the room); open rooms only, default prefs delete the
   row. Read-side P6 APIs: `search_room_messages` (bounded `LIKE ? ESCAPE '\'`
@@ -91,7 +109,10 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   `room_federation` (bearer credential — PRIVATE), `room_member_bindings`
   (member→agent binding, `registration_key` PRIVATE, agent name unique per
   room), `producer_counters` (next source_sequence per room+member),
-  `federated_events` (dedup + monotonic order index),
+  `federated_events` (dedup + monotonic order index; `local_seq` is a real
+  INTEGER column, and `idx_federated_events_room_local_seq` makes confirmed
+  ingest's `ORDER BY local_seq DESC LIMIT 1` ordering baseline one index seek
+  instead of a scan of the room's whole history),
   `processed_room_triggers` (at-most-once trigger-claim journal), and
   `pending_redemptions` (v1.2 amendment table 7: pre-room `{redemption_id,
   bearer, invite_code}` custody, `invite_code` UNIQUE — bearer AND invite
@@ -100,11 +121,15 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 ### Load-bearing invariants
 
 - `room_latest_attention_seq` is the Local room-list conversation frontier,
-  excluding only routine System convene/bootstrap/admission/output audit rows.
-  Exact case and label/space boundaries matter; human messages, failures and
-  authority changes remain attention. SQL filters before LIMIT without loading
-  a transcript. `room_latest_durable_seq`, cursors and all stored rows retain
-  their full sequence semantics.
+  excluding the exact System `auto-convene: ` prefix and stored System JSON
+  for bootstrap, admitted admissions, and output audits. Human messages,
+  refused admissions, visible failure rows and authority changes still count.
+  SQL filters before LIMIT without loading a transcript.
+  Durable sequence and cursor APIs still include every stored row.
+- `room_conversational_tail` filters routine notices and successful audits
+  before taking the newest conversation rows for an agent prompt. It retains
+  refusal, failure and authority details and pins the trigger and its thread
+  parent in sequence order.
 
 - **u64 as canonical decimal TEXT.** Counters, cursors, and sequences are
   stored via `write_u64_text` and re-read only through
@@ -258,6 +283,8 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 ## Verification
 
 - `cargo test -p ocean-store`
+- `cargo test --locked -p ocean-store --lib room_latest_attention`
+- `cargo test --locked -p ocean-store --lib room_conversational_tail`
 - `cargo clippy -p ocean-store --all-targets -- -D warnings`
 - Workspace impact: `cargo check --workspace` (daemon matches
   `RoomStoreError` exhaustively).

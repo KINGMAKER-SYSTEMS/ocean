@@ -7,6 +7,7 @@
 //! deliberately fail-soft and runs off-thread so Herdr can never block the Elm
 //! loop.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -14,8 +15,9 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent};
+use ocean_core::PermissionId;
 
-use super::action::Action;
+use super::{action::Action, envelope_matches_session};
 
 /// Official Herdr source label. Must match a planner entry in Herdr's
 /// `agent_resume` table (`herdr:ocean` / `ocean`) for native restore.
@@ -53,7 +55,7 @@ pub struct Reporter {
     config: Option<Config>,
     state: Option<State>,
     turn_active: bool,
-    pending_permissions: usize,
+    pending_permissions: HashSet<PermissionId>,
     /// Last session id successfully projected to Herdr.
     reported_session: Option<String>,
     /// True after any session has been bound in this process. Distinguishes the
@@ -106,7 +108,7 @@ impl Reporter {
         match action {
             Action::SubmitPrompt { .. } => {
                 self.turn_active = true;
-                self.pending_permissions = 0;
+                self.pending_permissions.clear();
                 self.set_state(State::Working);
             }
             Action::AgentEvent(event)
@@ -115,30 +117,30 @@ impl Reporter {
                 match event.as_ref() {
                     AgentTurnEvent::TurnStarted { .. } => {
                         self.turn_active = true;
-                        self.pending_permissions = 0;
+                        self.pending_permissions.clear();
                         self.set_state(State::Working);
                     }
                     AgentTurnEvent::TurnFinished { .. } => self.finish_turn(),
                     _ => {}
                 }
             }
+            Action::PendingPermissions(permissions) => {
+                self.pending_permissions = permissions.iter().map(|p| p.permission_id).collect();
+                self.update_permission_state();
+            }
             Action::OceanEvent(envelope) if envelope_matches_session(envelope, bound_session) => {
-                match &envelope.event {
-                    ocean_core::OceanEvent::PermissionRequest { .. } => {
-                        self.pending_permissions = self.pending_permissions.saturating_add(1);
-                        self.set_state(State::Blocked);
-                    }
-                    ocean_core::OceanEvent::PermissionDecision { .. } => {
-                        self.pending_permissions = self.pending_permissions.saturating_sub(1);
-                        if self.pending_permissions == 0 {
-                            self.set_state(if self.turn_active {
-                                State::Working
-                            } else {
-                                State::Idle
-                            });
+                if let Some(id) = envelope.permission_id {
+                    match &envelope.event {
+                        ocean_core::OceanEvent::PermissionRequest { .. } => {
+                            self.pending_permissions.insert(id);
+                            self.update_permission_state();
                         }
+                        ocean_core::OceanEvent::PermissionDecision { .. } => {
+                            self.pending_permissions.remove(&id);
+                            self.update_permission_state();
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             Action::TurnSendFailed { .. } | Action::TurnOutcomeUnknown { .. } => self.finish_turn(),
@@ -153,11 +155,21 @@ impl Reporter {
         }
     }
 
+    fn update_permission_state(&mut self) {
+        self.set_state(if !self.pending_permissions.is_empty() {
+            State::Blocked
+        } else if self.turn_active {
+            State::Working
+        } else {
+            State::Idle
+        });
+    }
+
     /// A resume probe proved that the bound daemon session already owns an
     /// active operation even if this TUI missed its historical TurnStarted.
     pub fn adopt_activity(&mut self) {
         self.turn_active = true;
-        self.pending_permissions = 0;
+        self.pending_permissions.clear();
         self.set_state(State::Working);
     }
 
@@ -237,7 +249,7 @@ impl Reporter {
 
     fn finish_turn(&mut self) {
         self.turn_active = false;
-        self.pending_permissions = 0;
+        self.pending_permissions.clear();
         self.set_state(State::Idle);
     }
 
@@ -285,16 +297,6 @@ impl Reporter {
     pub fn is_ever_bound(&self) -> bool {
         self.ever_bound
     }
-}
-
-fn envelope_matches_session(
-    envelope: &ocean_core::EventEnvelope,
-    bound_session: Option<AgentSessionId>,
-) -> bool {
-    matches!(
-        (envelope.session_id, bound_session),
-        (Some(event_session), Some(bound)) if event_session == bound.0
-    )
 }
 
 #[cfg(not(test))]
@@ -437,7 +439,7 @@ mod tests {
             Some(sid),
         );
         assert_eq!(reporter.state, Some(State::Blocked));
-        assert_eq!(reporter.pending_permissions, 1);
+        assert_eq!(reporter.pending_permissions.len(), 1);
 
         reporter.observe(
             &permission(
@@ -450,11 +452,43 @@ mod tests {
             Some(sid),
         );
         assert_eq!(reporter.state, Some(State::Working));
-        assert_eq!(reporter.pending_permissions, 0);
+        assert!(reporter.pending_permissions.is_empty());
 
         reporter.observe(&finished(sid), Some(sid));
         assert_eq!(reporter.state, Some(State::Idle));
         assert!(!reporter.turn_active);
+    }
+
+    #[test]
+    fn global_permission_snapshot_and_replay_track_one_blocker() {
+        let sid = session(1);
+        let mut reporter = Reporter::default();
+        reporter.observe(&started(sid), Some(sid));
+        let snapshot = ocean_core::PermissionStatus {
+            permission_id: Uuid::from_u128(22),
+            request_id: Uuid::from_u128(21),
+            session_id: Some(sid.0),
+            tool: "bash".into(),
+            reason: "approval required".into(),
+            args: serde_json::json!({}),
+            created_at: Utc::now(),
+        };
+        reporter.observe(&Action::PendingPermissions(vec![snapshot]), Some(sid));
+        assert_eq!(reporter.state, Some(State::Blocked));
+        reporter.observe(
+            &permission(
+                sid,
+                OceanEvent::PermissionRequest {
+                    tool: "bash".into(),
+                    reason: "approval required".into(),
+                    args: serde_json::json!({}),
+                },
+            ),
+            Some(sid),
+        );
+        assert_eq!(reporter.pending_permissions.len(), 1);
+        reporter.observe(&Action::PendingPermissions(vec![]), Some(sid));
+        assert_eq!(reporter.state, Some(State::Working));
     }
 
     #[test]
@@ -477,7 +511,7 @@ mod tests {
         );
 
         assert_eq!(reporter.state, Some(State::Working));
-        assert_eq!(reporter.pending_permissions, 0);
+        assert!(reporter.pending_permissions.is_empty());
     }
 
     #[test]

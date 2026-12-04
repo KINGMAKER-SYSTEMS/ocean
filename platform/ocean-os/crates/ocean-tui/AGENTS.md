@@ -24,6 +24,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   multi-second PTY launch—`--help` exits before terminal setup and proves
   nothing.
 - Keep TUI behavior aligned with daemon API contracts; clients do not own sessions.
+- The global `/v1/events` stream resumes with `Last-Event-ID` and reconciles
+  `GET /v1/permissions` after reconnecting or receiving a subscriber-lag notice.
+  Apply the snapshot and subsequent frames in stream order. App accepts
+  permission requests only when their session id matches a bound session,
+  before tracking them or forwarding them to Chat. Decisions are keyed by
+  daemon request id.
+  Replay keeps one card per permission and preserves request-specific tokens.
+  Decisions made before the submit token is bound wait for the matching
+  request ID from the acknowledgement or scoped turn start. Reconciliation
+  and terminal events discard decisions for permissions that have settled.
 - Model and advisor pickers prefer additive `/v1/models.routes` plus `current.route`; legacy catalogs remain compatible and explicit disconnected entries stay unselectable. Qualified selection ids retain auth identity in session creation, PATCH, config GET, revisioned events and fenced snapshots. Bare catalog aliases normalize to their qualified default route when the daemon advertises qualified choices; legacy catalogs keep bare request ids. Alias-aware authority comparisons retain older acknowledgements without equating different auth routes. Footer presentation uses daemon catalog labels; unknown custom ids remain unchanged. Do not compare a qualified pending pin against a provider-less wire id or discard provider authority during config decoding.
 - `/thinking max` carries the additive shared effort value and renders max in
   the footer. Keyboard cycling includes max after xhigh; provider encoders
@@ -59,6 +69,30 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   the PTY is left alone because it may hold a live shell.
 - The `shell/` workbench is the sole TUI. Do not reintroduce `--legacy`, nested TUI session resume, Track-0 room tabs, the mesh parity subcommand, or room-scoped `AgentTurnRequest` fields.
 - Do not introduce agent/session logic into the TUI; session state lives in the daemon via `ocean-agent`.
+- Session discovery and `--session` resolve (`shell/sessions.rs`) read the
+  daemon's own store: `sessions_dir()` is the daemon config dir
+  (`OCEAN_CONFIG_DIR` → `XDG_CONFIG_HOME/ocean-rs` → HOME, Windows
+  `USERPROFILE` → `./.ocean-rs`, via `ocean_providers::default_config_dir`
+  and its injected-value twin `config_dir_from`) plus `sessions`. Never join
+  `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
+  would report "session not found" or list another profile's sessions, and
+  with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
+  flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
+  desktop-app turns); add a tag there when the taxonomy grows, or rail titles
+  and resumed history leak the raw tag.
+- No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
+  or `USERPROFILE` in the process environment — not even behind a mutex.
+  `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
+  `daemon_boot`, `offshore`) that a set/restore on another thread races under
+  the default multi-threaded runner; a module-local lock cannot exclude them.
+  Config-dir precedence is proved by injecting values instead:
+  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from` and the
+  `_in(base, …)` store readers, and `shell/history.rs` passes overrides to
+  `history_path_with` and builds `PromptHistory` with an explicit path. Keep
+  it that way — add a `*_with`/`*_from` seam rather than a `set_var`. HOME
+  fixtures must be native absolute paths (`std::env::temp_dir()`), because on
+  Windows the shared resolver rejects a rooted-but-not-absolute HOME in
+  favour of `USERPROFILE`, and pin `USERPROFILE` explicitly.
 - Preserve the Kairav Mittal / `aclfe/inertia` attribution and audited donor revision in `src/shell/spatial.rs`; the project-graph implementation reuses its 3D camera/projection mathematics under the elected MIT terms.
 - `/providers` keeps Kimi's two credential products distinct: `kimi-coding`
   configures the K3 coding-plan key (`KIMI_CODING_API_KEY` /
@@ -97,6 +131,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Work Guidance
 
+- Branch status in the footer is polled off-thread at startup and on the
+  file-tree refresh cadence. Keep one poll in flight across project switches,
+  discard results from prior workspace generations, and run Git with
+  `--no-optional-locks` to avoid contending with agent index writes.
 - Sessions, Files, the session-component tray, and Terminal use the shared
   untitled panel frame: keep the slate bed, hairline, inset, footer, focus,
   selection, and content geometry, but do not render redundant pane-name labels.
@@ -429,6 +467,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Verification
 
+- SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
+  frames, preserving UTF-8 characters split across network chunks.
+- Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`
 - `cargo check --workspace` (`--tests` too when shared enums changed)

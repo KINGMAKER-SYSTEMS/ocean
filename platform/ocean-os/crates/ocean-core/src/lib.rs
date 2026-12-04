@@ -887,8 +887,13 @@ pub enum RoomTriggerEvent {
     /// constructs this yet; the variant and its evaluation branch document
     /// the intended semantics for whoever wires a component-event source.
     ComponentEvent { component_id: String },
-    /// A scheduled tick fired (cron-driven). Carries no payload here. No
-    /// scheduler constructs this yet; same status as [`Self::ComponentEvent`].
+    /// A scheduled tick fired (cron-driven). Carries no payload here. The
+    /// daemon's room-agent scheduler (`room_agent_schedule.rs`) is the
+    /// production producer: it wakes each binding whose per-room settings
+    /// carry a [`RoomAgentSchedule`] on that cadence (#501/#502). A schedule
+    /// is one owner's instruction about one agent, so it is admitted by its
+    /// own `AdmissionTrigger::Schedule` and is not evaluated against the
+    /// room-wide [`RoomTriggerPolicy::on_schedule`] flag.
     Schedule,
     /// A workspace build failed. Carries no participant: the policy convenes
     /// the room's agents, not one named target.
@@ -1242,6 +1247,56 @@ pub struct RoomRunPermission {
     pub tool_label: String,
 }
 
+/// A mail approval card projected onto a run (issue #503/#554).
+///
+/// The card is a projection of ONE immutable draft version: a card resolved
+/// against it can never approve a different recipient, subject, or body. A
+/// changed draft is a NEW version with a NEW card; the old card is refused
+/// as stale from then on, including a version approved before dispatch.
+/// Nothing here is a decision token: deciding is the room-operator route's
+/// job, bound to the exact `version_id` the approver saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMailDraftCard {
+    /// Stable id of the draft this version belongs to.
+    pub draft_id: String,
+    /// The exact immutable version the card shows. A decision must name it.
+    pub version_id: String,
+    /// 1-based position of that version in the draft's history.
+    pub version: u64,
+    /// What the draft is: a reply linked to a source thread, or a new email.
+    pub kind: RoomMailDraftKind,
+    /// The exact recipient the approved mail goes to.
+    pub recipient: String,
+    /// The exact subject that will be sent.
+    pub subject: String,
+    /// The full body that will be sent, untruncated.
+    pub body: String,
+}
+
+/// What a [`RoomMailDraftCard`] is a draft of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoomMailDraftKind {
+    /// A reply to an existing mail thread, linked to its source.
+    Reply {
+        /// Opaque id of the source thread in the mailbox connector.
+        source_thread_id: String,
+    },
+    /// A new email to one recipient.
+    Compose,
+}
+
+/// An approver's decision on one mail draft version (issue #503/#554).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomMailDraftDecision {
+    /// Send exactly the approved version. Dispatch is a separate transport
+    /// concern; approval records intent and never sends anything itself.
+    Approve,
+    /// Send nothing. The version stays on record; nothing is deleted.
+    Reject,
+}
+
 /// Per-room overrides for one agent participant (team-platform P4). Local to
 /// the owning daemon; never federated.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1254,6 +1309,28 @@ pub struct RoomAgentSettings {
     /// agent's own model when unresolvable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A scheduled-tick wake for this agent in this room. `None` (the
+    /// default) means the agent is never woken by a schedule and can only be
+    /// convened by a mention, a thread reply or an explicit invoke (#501/#502).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<RoomAgentSchedule>,
+}
+
+/// When a room agent is woken by the scheduler, and how often it may post on
+/// its own. Set by the room owner per (room, agent); off unless configured.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomAgentSchedule {
+    /// Minutes between scheduled wakes. The daemon refuses a value outside
+    /// `1..=10080` (one minute to one week) rather than storing a cadence it
+    /// would not honor.
+    pub every_minutes: u32,
+    /// Most top-level posts this agent may start per UTC day on a schedule.
+    /// A scheduled turn whose single output would exceed the cap is not
+    /// posted, so the room never fills with agent-authored posts. The daemon
+    /// refuses `0` and anything above `1440`: a stored schedule always allows
+    /// at least its first post.
+    pub daily_cap: u32,
 }
 
 /// Per-room viewer preferences on the owning daemon (team-platform P6).
@@ -2315,6 +2392,45 @@ mod tests {
     }
 
     #[test]
+    fn agent_schedule_is_absent_by_default_and_strict_on_the_wire() {
+        // An agent with no schedule never wakes by itself: the field is absent,
+        // not null, so a stored schedule the Surface does not know about cannot
+        // be confused with an explicit "no schedule" (#501/#502).
+        let settings = RoomAgentSettings::default();
+        assert!(settings.schedule.is_none());
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            serde_json::json!({})
+        );
+        let wire = serde_json::json!({
+            "instructions": "Report briefly.",
+            "schedule": { "every_minutes": 60, "daily_cap": 24 }
+        });
+        let settings: RoomAgentSettings = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            settings.schedule,
+            Some(RoomAgentSchedule {
+                every_minutes: 60,
+                daily_cap: 24,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["schedule"],
+            serde_json::json!({ "every_minutes": 60, "daily_cap": 24 }),
+            "the round trip drops nothing"
+        );
+        // The schedule shape is closed: a field the daemon does not understand
+        // is refused rather than silently ignored.
+        for unknown in [
+            serde_json::json!({ "every_minutes": 60, "daily_cap": 24, "cron": "0 9 * * *" }),
+            serde_json::json!({ "every_minutes": 60 }),
+            serde_json::json!({ "daily_cap": 24 }),
+        ] {
+            assert!(serde_json::from_value::<RoomAgentSchedule>(unknown).is_err());
+        }
+    }
+
+    #[test]
     fn trigger_policy_mention_targets_exact_participant_not_a_partial() {
         // Boundary: the decision must target the WHOLE supplied id, never a
         // prefix/substring of it. `@ocean` and `@ocean-ops` are distinct
@@ -3092,6 +3208,91 @@ mod tests {
         assert_eq!(wire["request_id"], "6f1c2a52-6a8e-4f7e-9d43-3d6f0a9b2c11");
         let back: RoomAgentRun = serde_json::from_value(wire).unwrap();
         assert_eq!(back, run);
+    }
+
+    fn mail_card() -> RoomMailDraftCard {
+        RoomMailDraftCard {
+            draft_id: "draft-1".into(),
+            version_id: "ver-1".into(),
+            version: 1,
+            kind: RoomMailDraftKind::Reply {
+                source_thread_id: "thread-77".into(),
+            },
+            recipient: "sam@example.test".into(),
+            subject: "Re: kickoff".into(),
+            body: "Thanks — Thursday works.\n\nSecond line.".into(),
+        }
+    }
+
+    /// A mail card carries the exact fields the approver must see, including
+    /// the full multi-line body, and round-trips both draft kinds.
+    #[test]
+    fn room_mail_draft_card_roundtrips_exact_fields_and_kinds() {
+        let card = mail_card();
+        let wire = serde_json::to_value(&card).unwrap();
+        assert_eq!(wire["draft_id"], "draft-1");
+        assert_eq!(wire["version_id"], "ver-1");
+        assert_eq!(wire["version"], 1);
+        assert_eq!(wire["kind"]["kind"], "reply");
+        assert_eq!(wire["kind"]["source_thread_id"], "thread-77");
+        assert_eq!(wire["recipient"], "sam@example.test");
+        assert_eq!(wire["subject"], "Re: kickoff");
+        assert_eq!(wire["body"], "Thanks — Thursday works.\n\nSecond line.");
+        let back: RoomMailDraftCard = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, card);
+
+        let compose = RoomMailDraftCard {
+            kind: RoomMailDraftKind::Compose,
+            ..card.clone()
+        };
+        let wire = serde_json::to_value(&compose).unwrap();
+        assert_eq!(wire["kind"], serde_json::json!({ "kind": "compose" }));
+        let back: RoomMailDraftCard = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, compose);
+        // A kind with no tag, or a reply with no source thread, is not a kind.
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "kind": "reply" }),
+            serde_json::json!({ "kind": "forward" }),
+        ] {
+            let mut partial = serde_json::to_value(&card).unwrap();
+            partial["kind"] = bad.clone();
+            assert!(
+                serde_json::from_value::<RoomMailDraftCard>(partial).is_err(),
+                "{bad} must not decode as a mail draft kind"
+            );
+        }
+
+        // Every displayed field is required: a card missing one is not a card.
+        for missing in ["recipient", "subject", "body", "version_id"] {
+            let mut partial = serde_json::to_value(&card).unwrap();
+            partial.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<RoomMailDraftCard>(partial).is_err(),
+                "{missing} must be required"
+            );
+        }
+    }
+
+    /// A decision is exactly approve or reject; "allow", "allow_session" and
+    /// any other tool-permission vocabulary do not decode as a mail decision.
+    #[test]
+    fn room_mail_draft_decision_is_closed() {
+        assert_eq!(
+            serde_json::to_value(RoomMailDraftDecision::Approve).unwrap(),
+            "approve"
+        );
+        assert_eq!(
+            serde_json::to_value(RoomMailDraftDecision::Reject).unwrap(),
+            "reject"
+        );
+        for rejected in ["allow", "allow_session", "deny", "send", "Approve", ""] {
+            assert!(
+                serde_json::from_value::<RoomMailDraftDecision>(serde_json::json!(rejected))
+                    .is_err(),
+                "{rejected:?} must not decode as a mail decision"
+            );
+        }
     }
 
     /// The anti-drift pin, and the reason this pair moved into `ocean-core`

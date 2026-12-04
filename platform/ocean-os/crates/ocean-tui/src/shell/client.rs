@@ -20,8 +20,8 @@ use ocean_agent_sdk::{
 };
 use ocean_core::{
     CompactResponse, EventEnvelope, HealthResponse, PermissionDecision, PermissionDecisionRequest,
-    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse, RequestId,
-    SessionSyncResponse,
+    PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
+    PermissionsResponse, RequestId, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -280,13 +280,11 @@ impl DaemonClient {
                     // connected/reconnected success text is rendered.
                     let _ = actions.send(Action::HealthRecovered(HealthSource::Sse));
                     let mut stream = resp.bytes_stream();
-                    let mut buf = String::new();
+                    let mut buf = Vec::new();
                     while let Some(chunk) = stream.next().await {
                         let Ok(bytes) = chunk else { break };
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(idx) = buf.find("\n\n") {
-                            let frame = buf[..idx].to_string();
-                            buf.drain(..idx + 2);
+                        buf.extend_from_slice(&bytes);
+                        while let Some(frame) = take_sse_frame(&mut buf) {
                             if let Some(id) = parse_sse_id(&frame) {
                                 last_event_id = Some(id);
                             }
@@ -433,14 +431,12 @@ impl DaemonClient {
                 };
 
                 let mut stream = response.bytes_stream();
-                let mut buffer = String::new();
+                let mut buffer = Vec::new();
                 let mut rebaseline = false;
                 while let Some(chunk) = stream.next().await {
                     let Ok(bytes) = chunk else { break };
-                    buffer.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(index) = buffer.find("\n\n") {
-                        let frame = buffer[..index].to_string();
-                        buffer.drain(..index + 2);
+                    buffer.extend_from_slice(&bytes);
+                    while let Some(frame) = take_sse_frame(&mut buffer) {
                         let event = match parse_observatory_frame(&frame) {
                             ObservatoryFrame::KeepAlive => continue,
                             ObservatoryFrame::Rebaseline => {
@@ -493,37 +489,86 @@ impl DaemonClient {
     /// decisions ride here, not on the agent stream), forwarding each decoded
     /// `EventEnvelope` onto the action channel. Fire-and-forget task.
     pub fn spawn_global_event_stream(&self, actions: mpsc::UnboundedSender<Action>) {
-        let http = self.http.clone();
-        let url = format!("{}/v1/events", self.base);
+        let client = self.clone();
         tokio::spawn(async move {
-            loop {
-                let req = http
-                    .get(&url)
-                    .timeout(std::time::Duration::from_secs(60 * 60 * 24 * 365));
+            let mut last_event_id = None;
+            let mut reconnecting = false;
+            while !actions.is_closed() {
+                let req = client.global_event_request(last_event_id.as_deref());
                 let resp = match req.send().await.and_then(|r| r.error_for_status()) {
                     Ok(r) => r,
                     Err(_) => {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        reconnecting = true;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                         continue; // self-heal: permissions must keep flowing
                     }
                 };
+                if reconnecting {
+                    // Subscribe first so live events crossing the snapshot seam
+                    // are queued for delivery after the snapshot.
+                    client.reconcile_permissions(&actions).await;
+                }
+                reconnecting = true;
                 let mut stream = resp.bytes_stream();
-                let mut buf = String::new();
-                while let Some(chunk) = stream.next().await {
+                let mut buf = Vec::new();
+                loop {
+                    let chunk = tokio::select! {
+                        _ = actions.closed() => return,
+                        chunk = stream.next() => chunk,
+                    };
+                    let Some(chunk) = chunk else { break };
                     let Ok(bytes) = chunk else { break };
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(idx) = buf.find("\n\n") {
-                        let frame = buf[..idx].to_string();
-                        buf.drain(..idx + 2);
-                        if let Some(env) = parse_sse_data::<EventEnvelope>(&frame) {
-                            let _ = actions.send(Action::OceanEvent(Box::new(env)));
+                    buf.extend_from_slice(&bytes);
+                    while let Some(frame) = take_sse_frame(&mut buf) {
+                        match parse_global_event_frame(&frame, &mut last_event_id) {
+                            GlobalEventFrame::Event(env) => {
+                                if actions.send(Action::OceanEvent(env)).is_err() {
+                                    return;
+                                }
+                            }
+                            GlobalEventFrame::Lagged => {
+                                client.reconcile_permissions(&actions).await
+                            }
+                            GlobalEventFrame::Ignore => {}
                         }
                     }
                 }
                 // Dropped: brief backoff, then resubscribe.
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
+    }
+
+    fn global_event_request(&self, last_event_id: Option<&str>) -> reqwest::RequestBuilder {
+        let req = self
+            .http
+            .get(format!("{}/v1/events", self.base))
+            .timeout(Duration::from_secs(60 * 60 * 24 * 365));
+        match last_event_id {
+            Some(id) => req.header("Last-Event-ID", id),
+            None => req,
+        }
+    }
+
+    async fn reconcile_permissions(&self, actions: &mpsc::UnboundedSender<Action>) {
+        let result = async {
+            self.http
+                .get(format!("{}/v1/permissions", self.base))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<PermissionsResponse>()
+                .await
+        }
+        .await;
+        match result {
+            Ok(response) if response.ok => {
+                let _ = actions.send(Action::PendingPermissions(response.permissions));
+            }
+            Ok(_) => tracing::warn!("daemon rejected pending permission reconciliation"),
+            Err(error) => tracing::warn!(%error, "pending permission reconciliation failed"),
+        }
     }
 
     /// Reload a synchronized, identity-checked session baseline. This is the
@@ -798,6 +843,16 @@ impl DaemonClient {
                 .unwrap_or_else(|| "daemon rejected permission mode save".into()))
         }
     }
+}
+
+/// Remove one complete SSE frame from a byte buffer. Keeping the bytes until
+/// the delimiter arrives prevents arbitrary HTTP chunk boundaries from
+/// splitting a UTF-8 code point before it can be decoded.
+fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
+    let index = buffer.windows(2).position(|window| window == b"\n\n")?;
+    let frame = buffer.drain(..index).collect::<Vec<_>>();
+    buffer.drain(..2);
+    Some(String::from_utf8_lossy(&frame).into_owned())
 }
 
 /// One entry from `GET /v1/models` — the daemon's model registry plus the
@@ -1408,6 +1463,26 @@ fn parse_sse_event(frame: &str) -> Option<&str> {
     })
 }
 
+enum GlobalEventFrame {
+    Event(Box<EventEnvelope>),
+    Lagged,
+    Ignore,
+}
+
+fn parse_global_event_frame(frame: &str, last_event_id: &mut Option<String>) -> GlobalEventFrame {
+    if let Some(id) = parse_sse_id(frame) {
+        *last_event_id = Some(id);
+    }
+    if let Some(env) = parse_sse_data(frame) {
+        GlobalEventFrame::Event(Box::new(env))
+    } else if parse_sse_event(frame) == Some("error") {
+        // The daemon's transport error has no envelope and leaves SSE open.
+        GlobalEventFrame::Lagged
+    } else {
+        GlobalEventFrame::Ignore
+    }
+}
+
 enum ObservatoryFrame {
     KeepAlive,
     Event(Box<ObservatoryEventEnvelope>),
@@ -1468,6 +1543,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn global_permission_stream_resumes_from_last_frame_id() {
+        let client = DaemonClient::new("http://127.0.0.1:4780").expect("client");
+        let initial = client
+            .global_event_request(None)
+            .build()
+            .expect("initial request");
+        assert!(!initial.headers().contains_key("last-event-id"));
+
+        let mut last_event_id = None;
+        let id = uuid::Uuid::from_u128(308);
+        // An id-only frame still advances the SSE cursor.
+        assert!(matches!(
+            parse_global_event_frame(&format!("id: {id}"), &mut last_event_id),
+            GlobalEventFrame::Ignore
+        ));
+        assert!(matches!(
+            parse_global_event_frame(": keep-alive", &mut last_event_id),
+            GlobalEventFrame::Ignore
+        ));
+        let reconnect = client
+            .global_event_request(last_event_id.as_deref())
+            .build()
+            .expect("reconnect request");
+        assert_eq!(
+            reconnect.headers()["last-event-id"].to_str().unwrap(),
+            id.to_string()
+        );
+    }
+
+    #[test]
+    fn global_permission_stream_distinguishes_lag_from_request_error() {
+        let envelope = EventEnvelope::new(ocean_core::OceanEvent::Error {
+            message: "request failed: accès refusé".into(),
+        });
+        let data = serde_json::to_string(&envelope).unwrap();
+        let frames = format!(
+            "id: {}\nevent: error\ndata: {data}\n\nevent: error\ndata: {{\"type\":\"error\",\"message\":\"event stream lagged by 1 events\"}}\n\n",
+            envelope.id
+        );
+        // A network chunk may end inside a UTF-8 character in the envelope.
+        let (first, second) = frames.as_bytes().split_at(frames.find('è').unwrap() + 1);
+        let mut buf = first.to_vec();
+        assert!(take_sse_frame(&mut buf).is_none());
+        buf.extend_from_slice(second);
+
+        let mut last_event_id = None;
+        let event_frame = take_sse_frame(&mut buf).expect("complete request error");
+        assert!(matches!(
+            parse_global_event_frame(&event_frame, &mut last_event_id),
+            GlobalEventFrame::Event(event) if *event == envelope
+        ));
+        let lag_frame = take_sse_frame(&mut buf).expect("complete lag notice");
+        assert!(matches!(
+            parse_global_event_frame(&lag_frame, &mut last_event_id),
+            GlobalEventFrame::Lagged
+        ));
+        assert_eq!(last_event_id, Some(envelope.id.to_string()));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
     fn only_pre_execution_4xx_statuses_are_rejections() {
         assert!(status_proves_turn_rejection(
             reqwest::StatusCode::BAD_REQUEST
@@ -1491,6 +1627,19 @@ mod tests {
         let frame = ": keep-alive\nid: abc-123\ndata: {\"type\":\"turn_started\",\"turn_id\":\"00000000-0000-0000-0000-000000000001\",\"session_id\":\"00000000-0000-0000-0000-000000000002\"}";
         let evt = parse_sse_frame(frame).expect("should decode data payload");
         assert!(matches!(evt, AgentTurnEvent::TurnStarted { .. }));
+    }
+
+    #[test]
+    fn sse_frame_keeps_split_utf8_bytes_until_frame_is_complete() {
+        let mut buffer = b"data: ".to_vec();
+        buffer.extend_from_slice(&[0xe2, 0x80]); // first two bytes of em dash
+        assert!(take_sse_frame(&mut buffer).is_none());
+
+        buffer.extend_from_slice(&[0x94]); // finish em dash
+        buffer.extend_from_slice("┌界".as_bytes());
+        buffer.extend_from_slice(b"\n\nnext");
+        assert_eq!(take_sse_frame(&mut buffer).as_deref(), Some("data: —┌界"));
+        assert_eq!(buffer, b"next");
     }
 
     #[test]

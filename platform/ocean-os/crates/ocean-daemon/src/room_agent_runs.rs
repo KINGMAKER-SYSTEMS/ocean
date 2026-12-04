@@ -140,6 +140,12 @@ impl RunTracker {
     /// registered daemon request that executes this turn — the id the invoke
     /// response returns and `POST /v1/requests/{id}/cancel` accepts — so a
     /// client can tie the card to the request it may cancel.
+    ///
+    /// `trigger_seq` and `thread_root_seq` are `None` for a scheduled-tick
+    /// wake (#502): nobody convened the agent and there is no thread. The wire
+    /// fields stay non-optional `u64` (the Surface decoders and the frozen
+    /// wire fixture read them), so `None` is recorded as `0`, a value no
+    /// transcript row can carry because room seqs start at 1.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         state: AppState,
@@ -147,8 +153,8 @@ impl RunTracker {
         agent_id: &str,
         session_id: AgentSessionId,
         request_id: Uuid,
-        trigger_seq: u64,
-        thread_root_seq: u64,
+        trigger_seq: Option<u64>,
+        thread_root_seq: Option<u64>,
         cwd: String,
     ) -> Result<Self, ocean_store::RoomStoreError> {
         let now = Utc::now();
@@ -159,8 +165,8 @@ impl RunTracker {
                 room_id: room,
                 agent_id: agent_id.to_string(),
                 session_id: session_id.to_string(),
-                trigger_seq,
-                thread_root_seq,
+                trigger_seq: trigger_seq.unwrap_or(0),
+                thread_root_seq: thread_root_seq.unwrap_or(0),
                 state: RoomAgentRunState::Queued,
                 started_at: now,
                 updated_at: now,

@@ -38,6 +38,18 @@ mod workflow_graph;
 
 use app::App;
 use client::DaemonClient;
+use ocean_agent_sdk::AgentSessionId;
+use ocean_core::EventEnvelope;
+
+fn envelope_matches_session(
+    envelope: &EventEnvelope,
+    bound_session: Option<AgentSessionId>,
+) -> bool {
+    matches!(
+        (envelope.session_id, bound_session),
+        (Some(event_session), Some(bound)) if event_session == bound.0
+    )
+}
 
 /// Entry point for the new shell. Blocks on a tokio runtime, runs the app loop,
 /// and always restores the terminal on the way out.

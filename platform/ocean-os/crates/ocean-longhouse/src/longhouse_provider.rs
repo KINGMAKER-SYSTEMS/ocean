@@ -204,12 +204,13 @@ impl AgentTool for ConveneTool {
                 },
                 "models": {
                     "type": "array",
+                    "minItems": 1,
                     "items": { "type": "string" },
-                    "description": "Optional model aliases; one worker per alias. \
-                                    Defaults to a mixed deepseek + kimi council."
+                    "description": "Required model ids; one worker per id. \
+                                    Choose ready models from GET /v1/models."
                 }
             },
-            "required": ["question"],
+            "required": ["question", "models"],
             "additionalProperties": false
         })
     }
@@ -228,16 +229,10 @@ impl AgentTool for ConveneTool {
 
         let federation = parse_federation(args.get("federation").and_then(|v| v.as_str()));
 
-        let mut req = ConveneRequest::new(question, federation);
-        if let Some(models) = args.get("models").and_then(|v| v.as_array()) {
-            let parsed: Vec<String> = models
-                .iter()
-                .filter_map(|m| m.as_str().map(|s| s.to_string()))
-                .collect();
-            if !parsed.is_empty() {
-                req.models = parsed;
-            }
-        }
+        let models: Vec<String> =
+            serde_json::from_value(args.get("models").cloned().unwrap_or_else(|| json!([])))
+                .map_err(|_| "`models` must be an array of model ids".to_string())?;
+        let req = ConveneRequest::new(question, federation, models)?;
 
         // Run the council, teeing every emitted event into the shared registry —
         // exactly as the daemon's `longhouse_convene` HTTP handler does, minus
@@ -457,6 +452,22 @@ mod tests {
             .await
             .expect("unknown id is a soft miss, not a hard error");
         assert!(result_text(&missing).contains("no longhouse topic"));
+    }
+
+    #[tokio::test]
+    async fn convene_requires_models_before_starting_a_council() {
+        let reg: LonghouseRegistryHandle = Arc::new(Mutex::new(LonghouseRegistry::new()));
+        let tool = ConveneTool {
+            registry: reg.clone(),
+        };
+        for args in [
+            json!({"question": "question"}),
+            json!({"question": "question", "models": []}),
+        ] {
+            let error = tool.execute("c1", args).await.unwrap_err();
+            assert!(error.contains("requires explicit model ids"));
+        }
+        assert_eq!(reg.lock().unwrap().len(), 0);
     }
 
     /// convene with an unresolvable model aborts cleanly (no credential, no LLM

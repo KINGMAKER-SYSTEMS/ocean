@@ -2559,6 +2559,20 @@ fn config_dir_with(
         .or_else(|| home_dir_with(home, profile).map(|path| path.join(".config/ocean-rs")))
 }
 
+/// [`default_config_dir`](fn@default_config_dir) over explicit values instead
+/// of the process environment, in the same precedence order. Clients that
+/// mirror the daemon's store in tests inject values through this rather than
+/// mutating environment variables, which races unrelated readers in the same
+/// test binary.
+pub fn config_dir_from(
+    ocean: Option<&std::ffi::OsStr>,
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    profile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    config_dir_with(ocean, xdg, home, profile)
+}
+
 pub(crate) fn home_dir_with(
     home: Option<&std::ffi::OsStr>,
     profile: Option<&std::ffi::OsStr>,
@@ -4543,6 +4557,65 @@ mod tests {
 mod profile_path_tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// The public injected-value entry point is the same resolver as
+    /// `default_config_dir`, so a client that mirrors the daemon's store
+    /// (TUI session discovery) cannot drift from the daemon's precedence.
+    #[test]
+    fn config_dir_from_matches_the_daemon_selection_order() {
+        let ocean = OsStr::new("explicit-ocean");
+        let xdg = OsStr::new("explicit-xdg");
+        // Native absolute HOME: on Windows `home_dir_with` accepts only a
+        // `Path::is_absolute()` HOME (drive prefix + root), so a rooted
+        // `/users/fixture` literal would be rejected and, with no profile
+        // supplied, the last selection would be `None`. `temp_dir()` is
+        // absolute on every platform. No I/O: the directory is never created.
+        let home = std::env::temp_dir().join("ocean-providers-config-home");
+        let home: &OsStr = home.as_os_str();
+        assert_eq!(
+            config_dir_from(Some(ocean), Some(xdg), Some(home), None),
+            Some(PathBuf::from(ocean)),
+            "OCEAN_CONFIG_DIR wins"
+        );
+        assert_eq!(
+            config_dir_from(None, Some(xdg), Some(home), None),
+            Some(PathBuf::from(xdg).join("ocean-rs")),
+            "XDG_CONFIG_HOME is next"
+        );
+        assert_eq!(
+            config_dir_from(None, None, Some(home), None),
+            Some(PathBuf::from(home).join(".config/ocean-rs")),
+            "HOME keeps the historical default"
+        );
+        assert_eq!(config_dir_from(None, None, None, None), None);
+    }
+
+    /// Windows selects only an absolute implicit home, so the HOME fixture
+    /// in `config_dir_from_matches_the_daemon_selection_order` must be native
+    /// absolute for the shared precedence test to hold here. A rooted
+    /// `/users/fixture` is refused and yields to the absolute profile.
+    #[cfg(windows)]
+    #[test]
+    fn windows_config_dir_from_refuses_a_rooted_home_for_the_profile() {
+        let profile = std::env::temp_dir()
+            .join("ocean-providers-config-profile")
+            .into_os_string();
+        assert_eq!(
+            config_dir_from(
+                None,
+                None,
+                Some(OsStr::new("/users/fixture")),
+                Some(&profile)
+            ),
+            Some(PathBuf::from(&profile).join(".config/ocean-rs")),
+            "a rooted-but-not-absolute HOME yields to USERPROFILE"
+        );
+        assert_eq!(
+            config_dir_from(None, None, Some(OsStr::new("/users/fixture")), None),
+            None,
+            "without a profile there is no implicit home"
+        );
+    }
 
     #[test]
     fn profile_config_overrides_keep_their_existing_precedence() {

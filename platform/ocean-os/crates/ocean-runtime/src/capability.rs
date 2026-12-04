@@ -22,6 +22,7 @@ use ocean_protocol::Content;
 use serde_json::Value;
 
 use crate::artifacts::{ArtifactStore, PinBudget, SharedArtifacts};
+use crate::output_meta::{OutputMeta, Recovery, RecoveryUnavailable, Truncation};
 use crate::tools::default_tools;
 use crate::types::{AgentTool, AgentToolResult, ToolExecutionResult};
 
@@ -89,14 +90,21 @@ struct SessionStoreBundle {
 }
 
 impl SessionStoreBundle {
-    fn new(artifact_ids: Arc<std::sync::atomic::AtomicU64>) -> Self {
+    fn new(
+        artifact_ids: Arc<std::sync::atomic::AtomicU64>,
+        artifact_state: Option<&std::path::Path>,
+        session_id: &str,
+    ) -> Self {
         Self {
             snapshots: Arc::new(std::sync::Mutex::new(
                 ocean_hashline::SnapshotStore::default(),
             )),
-            artifacts: Arc::new(std::sync::Mutex::new(ArtifactStore::with_id_counter(
-                artifact_ids,
-            ))),
+            artifacts: Arc::new(std::sync::Mutex::new(match artifact_state {
+                Some(root) => {
+                    ArtifactStore::with_id_counter(artifact_ids).with_durable(root, session_id)
+                }
+                None => ArtifactStore::with_id_counter(artifact_ids),
+            })),
             noop_guard: Arc::new(std::sync::Mutex::new(
                 ocean_hashline::NoopLoopGuard::default(),
             )),
@@ -137,6 +145,10 @@ struct SessionStores {
     max_sessions: usize,
     max_bytes: usize,
     artifact_ids: Arc<std::sync::atomic::AtomicU64>,
+    /// Private runtime-owned root for durable session artifacts. `None` keeps
+    /// every store ephemeral (direct callers, artifact-disabled profiles).
+    artifact_state: Option<PathBuf>,
+    last_artifact_sweep: Option<std::time::Instant>,
 }
 
 impl Default for SessionStores {
@@ -147,6 +159,8 @@ impl Default for SessionStores {
             max_sessions: MAX_SESSION_STORES,
             max_bytes: MAX_SESSION_STORE_BYTES,
             artifact_ids: Arc::default(),
+            artifact_state: None,
+            last_artifact_sweep: None,
         }
     }
 }
@@ -177,7 +191,11 @@ impl SessionStores {
         if !self.entries.contains_key(session_id) {
             self.entries.insert(
                 session_id.to_owned(),
-                SessionStoreBundle::new(self.artifact_ids.clone()),
+                SessionStoreBundle::new(
+                    self.artifact_ids.clone(),
+                    self.artifact_state.as_deref(),
+                    session_id,
+                ),
             );
             self.recency.push_back(session_id.to_owned());
         }
@@ -357,6 +375,22 @@ impl BuiltinProvider {
         }
     }
 
+    /// Built-ins whose artifact-enabled bound sessions recover their exact
+    /// spilled bytes from private durable state under `artifact_state` across
+    /// runtime restarts. Direct callers of [`new`](Self::new) keep ephemeral
+    /// stores; an artifact-disabled profile never touches the root.
+    pub fn with_artifact_state(artifact_state: impl Into<PathBuf>) -> Self {
+        let stores = SessionStores {
+            artifact_state: Some(artifact_state.into()),
+            ..SessionStores::default()
+        };
+        Self {
+            tools: default_tools(),
+            session_stores: std::sync::Mutex::new(stores),
+            todos: std::sync::Mutex::new(SessionTodos::default()),
+        }
+    }
+
     /// Get-or-create the snapshot store for a session (W1 hashline).
     fn snapshots_for(&self, session_id: &str) -> crate::tools::read::SharedSnapshots {
         self.stores_for(session_id).snapshots
@@ -364,7 +398,28 @@ impl BuiltinProvider {
 
     /// Get-or-create the artifact spill store for a session (W3).
     fn artifacts_for(&self, session_id: &str) -> SharedArtifacts {
-        self.stores_for(session_id).artifacts
+        let mut stores = self.session_stores.lock().expect("session stores poisoned");
+        if let Some(root) = &stores.artifact_state {
+            if stores
+                .last_artifact_sweep
+                .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60 * 60))
+            {
+                if let Err(error) = crate::artifacts::sweep_expired_artifacts(root, session_id) {
+                    tracing::warn!(%error, "artifact retention sweep failed");
+                }
+                stores.last_artifact_sweep = Some(std::time::Instant::now());
+            }
+        }
+        stores.get_or_insert(session_id).artifacts
+    }
+
+    /// The private durable artifact root, when this provider has one.
+    fn artifact_state(&self) -> Option<PathBuf> {
+        self.session_stores
+            .lock()
+            .expect("session stores poisoned")
+            .artifact_state
+            .clone()
     }
 
     /// Get-or-create the no-op loop guard for a session.
@@ -469,9 +524,20 @@ impl CapabilityProvider for BuiltinProvider {
                         // Artifact-spill profile: bind the session store so
                         // `read artifact://<id>` resolves spilled outputs. Same
                         // store the spill decorator writes into. Independent of
-                        // the hashline flag.
+                        // the hashline flag. With a durable root the binding
+                        // also recovers the session's retained bytes after a
+                        // restart.
                         if ctx.artifacts {
-                            read = read.with_artifacts(self.artifacts_for(session_id));
+                            read = match self.artifact_state() {
+                                Some(root) => read.with_resources(
+                                    crate::tools::artifact_resource::registry_with_recovery(
+                                        self.artifacts_for(session_id),
+                                        &root,
+                                        session_id,
+                                    ),
+                                ),
+                                None => read.with_artifacts(self.artifacts_for(session_id)),
+                            };
                         }
                         *tool = Arc::new(read);
                     }
@@ -641,7 +707,9 @@ fn is_builtin_argv_bash(tool: &SharedTool) -> bool {
 pub const SPILL_THRESHOLD_BYTES: usize = 24_000;
 
 /// Bytes of the HEAD kept in-context when a text block is spilled (W3). The cut
-/// is backed up to the last line boundary so the model never sees a half-line.
+/// is backed up to the last line boundary so the model never sees a half-line;
+/// when the first line alone is over budget nothing is shown and the
+/// continuation stays at line 1.
 pub const SPILL_HEAD_BYTES: usize = 16_000;
 
 /// A [`SharedTool`] decorator that spills oversized text output to a session
@@ -696,29 +764,71 @@ impl SpillingTool {
 
     /// Spill one oversized text block: `put` the full text and return the HEAD +
     /// notice. `tool` names the producing tool (recorded on the artifact).
-    fn spill_text(&self, tool: &str, text: String) -> String {
-        // Cut the HEAD at a char boundary at or before the byte budget, then back
-        // up to the last newline so we never show a partial line.
+    ///
+    /// Returns the model-visible text and the [`OutputMeta`] describing it. The
+    /// HEAD cut is a *head* window: lines 1..=N of the source are shown (1-based,
+    /// [`str::lines`]), the end is omitted, and `next_offset` is the first line
+    /// not shown. When the store is unavailable the model still gets the bounded
+    /// HEAD, the metadata says recovery is unavailable and why, and the footer
+    /// says so instead of promising an artifact that does not exist.
+    ///
+    /// The window keeps only whole lines, so every line it counts as shown is
+    /// really on screen. A first line longer than the byte budget is never
+    /// split into a misleading prefix: nothing is shown, `next_offset` is 1 and
+    /// the notice says the first line alone is over budget.
+    fn spill_text(&self, tool: &str, text: String) -> (String, OutputMeta) {
+        // Whole lines that fit the byte budget, ending before the first one
+        // that does not. Backing the byte cut up to the previous newline keeps
+        // the cut on a char boundary too, because every `\n` is one byte.
         let mut head_end = SPILL_HEAD_BYTES.min(text.len());
         while head_end > 0 && !text.is_char_boundary(head_end) {
             head_end -= 1;
         }
         if let Some(nl) = text[..head_end].rfind('\n') {
             head_end = nl + 1; // keep the newline so the head ends cleanly
+        } else if text.contains('\n') || text.len() > SPILL_HEAD_BYTES {
+            // No whole line fits: the first line alone is over budget.
+            head_end = 0;
         }
-        let head = &text[..head_end];
+        let head = text[..head_end].to_string();
         let shown_lines = head.lines().count();
         let total_lines = text.lines().count();
+        let total_bytes = text.len();
+        let first_line_over_budget = head_end == 0 && !text.is_empty();
 
-        let id = match self.store.lock() {
-            Ok(mut store) => store.put(tool, text.clone()),
-            // Store poisoned: fall back to the raw text rather than losing it.
-            Err(_) => return text,
+        let recovery = match self.store.lock() {
+            Ok(mut store) => Recovery::Artifact {
+                id: store.put(tool, text),
+            },
+            // Store poisoned: bound the preview anyway, but say plainly that
+            // the full output was not kept.
+            Err(_) => Recovery::Unavailable {
+                reason: RecoveryUnavailable::StoreUnavailable,
+            },
         };
-
-        format!(
-            "{head}\n[output truncated: showing lines 1-{shown_lines} of {total_lines} · \
-             full output: read artifact://{id}]"
+        let meta = OutputMeta::truncated(Truncation::head(
+            shown_lines,
+            total_lines,
+            total_bytes,
+            recovery.clone(),
+        ));
+        let recovery_text = match &recovery {
+            Recovery::Artifact { id } => format!("full output: read artifact://{id}"),
+            Recovery::Unavailable { reason } => {
+                format!("full output unavailable ({})", reason.as_str())
+            }
+        };
+        let shown_text = if first_line_over_budget {
+            "nothing".to_string()
+        } else {
+            format!("lines 1-{shown_lines}")
+        };
+        (
+            format!(
+                "{head}\n[output truncated: showing {shown_text} of {total_lines} · \
+                 {recovery_text}]"
+            ),
+            meta,
         )
     }
 }
@@ -788,6 +898,14 @@ impl AgentTool for SpillingTool {
         if is_artifact_read {
             return Ok(ToolExecutionResult::plain(result));
         }
+        // A runtime-owned producer that already bounded its result has said
+        // exactly what it kept and how to recover the rest. Bounding it again
+        // would nest a second notice and, when the producer's copy is itself
+        // partial, mint an artifact of a preview and hand the model a
+        // "full output" link to something that is not the full output.
+        if result.is_bounded_by_producer() {
+            return Ok(ToolExecutionResult::plain(result));
+        }
         let oversized = result
             .content
             .iter()
@@ -803,22 +921,90 @@ impl AgentTool for SpillingTool {
             return Ok(ToolExecutionResult::plain(result));
         }
         let tool = self.inner.name().to_string();
+        let mut spill_meta: Option<OutputMeta> = None;
         result.content = result
             .content
             .into_iter()
             .map(|c| match c {
-                Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES => Content::Text {
-                    text: self.spill_text(&tool, text),
-                },
+                Content::Text { text } if text.len() > SPILL_THRESHOLD_BYTES => {
+                    let (text, meta) = self.spill_text(&tool, text);
+                    // Several oversized blocks in one result: the footer is
+                    // attached once below; keep the first block's metadata as
+                    // the record of what was bounded.
+                    spill_meta.get_or_insert(meta);
+                    Content::Text { text }
+                }
                 other => other,
             })
             .collect();
+        if let Some(meta) = spill_meta {
+            result = result.with_output_meta(meta);
+        }
         Ok(ToolExecutionResult::plain(result))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artifact_acquisition_collects_abandoned_sessions_and_throttles_sweeps() {
+        use crate::artifacts::{DurableArtifacts, DEFAULT_DURABLE_RETENTION_SECS};
+        let state = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(DEFAULT_DURABLE_RETENTION_SECS + 60);
+        let abandoned = DurableArtifacts::new(state.path(), "abandoned").unwrap();
+        let expired = {
+            let mut store = ArtifactStore::default().with_durable(state.path(), "abandoned");
+            store.put("fixture", "abandoned body")
+        };
+        let expired_path = abandoned.session_dir().join(format!("{expired}.artifact"));
+        std::fs::File::options()
+            .write(true)
+            .open(&expired_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut live = ArtifactStore::default().with_durable(state.path(), "live");
+        let retained = live.put("fixture", "retained body");
+        drop(live);
+        let provider = BuiltinProvider::with_artifact_state(state.path());
+        drop(provider.artifacts_for("new-session"));
+        assert!(!abandoned.session_dir().exists());
+        assert_eq!(
+            crate::artifacts::read_durable_artifact(state.path(), "abandoned", &expired),
+            Err(crate::artifacts::DurableReadError::NotFound)
+        );
+        assert_eq!(
+            crate::artifacts::read_durable_artifact(state.path(), "foreign", &retained),
+            Err(crate::artifacts::DurableReadError::NotFound)
+        );
+        assert_eq!(
+            crate::artifacts::read_durable_artifact(state.path(), "live", &retained)
+                .unwrap()
+                .1,
+            b"retained body"
+        );
+        let retained_path = DurableArtifacts::new(state.path(), "live")
+            .unwrap()
+            .session_dir()
+            .join(format!("{retained}.artifact"));
+        std::fs::File::options()
+            .write(true)
+            .open(&retained_path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        drop(provider.artifacts_for("another-session"));
+        assert!(retained_path.exists(), "sweeps must be throttled");
+        provider.session_stores.lock().unwrap().last_artifact_sweep =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60 * 60 + 1));
+        drop(provider.artifacts_for("another-session"));
+        assert!(
+            !retained_path.exists(),
+            "sweep must run again in a long-lived provider"
+        );
+    }
+
     use super::*;
     use crate::types::AgentToolResult;
     use serde_json::{json, Value};
