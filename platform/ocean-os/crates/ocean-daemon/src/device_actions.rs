@@ -579,16 +579,57 @@ pub(crate) struct LedgerUsage {
 }
 
 /// Where the ledger lives: `$XDG_STATE_HOME/ocean`, else `~/.local/state/ocean`.
+/// The home is the one the config resolver selects: on Windows an absolute
+/// `USERPROFILE` stands in when `HOME` is absent or not absolute. `None` is no
+/// home at all: there is then nowhere a reservation could be written, so a
+/// capped or cooled action refuses rather than run uncounted.
 pub(crate) fn ledger_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+    ledger_path_with(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+/// [`ledger_path`](fn@ledger_path) over explicit values, in the same precedence
+/// order, so tests inject values instead of racing the process environment.
+fn ledger_path_with(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    profile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("ocean").join(LEDGER_FILE));
     }
-    std::env::var_os("HOME").map(|home| {
+    ledger_home_with(home, profile).map(|home| {
         PathBuf::from(home)
             .join(".local/state")
             .join("ocean")
             .join(LEDGER_FILE)
     })
+}
+
+/// The ledger's home directory, selected as `ocean_providers` selects the
+/// config home: a non-empty `HOME`, and on Windows the first absolute of `HOME`
+/// and `USERPROFILE`. An empty value is unset.
+fn ledger_home_with(
+    home: Option<&std::ffi::OsStr>,
+    profile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        [home, profile]
+            .into_iter()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .find(|path| path.is_absolute())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = profile;
+        home.filter(|v| !v.is_empty()).map(PathBuf::from)
+    }
 }
 
 /// The per-(requester, grant) lock that serializes the cap/cooldown check and
@@ -611,12 +652,16 @@ fn reservation_lock(requester: &str, grant: &str) -> Arc<Mutex<()>> {
 ///
 /// A ledger that cannot be read to its end refuses: an unknown count proves
 /// no headroom, and an unknown last attempt cannot be shown to have cooled.
+/// So does a ledger with nowhere to live: when no state directory resolves
+/// there is no file whose count could be trusted and nowhere the reservation
+/// could land, so the action would run every time and never spend its cap.
 /// The reservation row itself must land durably before ssh runs: a ledger
 /// that cannot be written, or written and not yet on the storage the next
 /// boot will read, proves no future reader a spent cap, so the attempt is
 /// refused rather than run uncounted. Every append is flushed to stable
 /// storage while the write lock is held, and a ledger created by this append
-/// has its directory flushed too, so the new file's name survives as well.
+/// has every new directory of its path flushed too, so the new file's name,
+/// and each new directory's name, survive as well.
 fn reserve(
     ledger: Option<&Path>,
     action_spec: &DeviceActionSpec,
@@ -627,9 +672,15 @@ fn reserve(
     let lock = reservation_lock(requester, grant);
     let _serialized = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let today = Utc::now().date_naive();
-    let usage = ledger_usage(ledger, today, requester, grant);
     if action_spec.daily_cap.is_some() || action_spec.cooldown_minutes.is_some() {
-        let used = usage.map_err(|_| "ledger_unreadable")?.unwrap_or_default();
+        // No resolved path is no ledger: there is no count to trust and no
+        // reservation to write, so nothing reaches the device.
+        let Some(ledger) = ledger else {
+            return Err("ledger_unwritable");
+        };
+        let used = ledger_usage(Some(ledger), today, requester, grant)
+            .map_err(|_| "ledger_unreadable")?
+            .unwrap_or_default();
         if let Some(cap) = action_spec.daily_cap {
             if used.used >= u64::from(cap) {
                 return Err("daily_cap_reached");
@@ -658,20 +709,27 @@ fn reserve(
 static LEDGER_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Append one attempt to the ledger, whole, in order and on stable storage.
-/// Returns `Err` when the record could not be written or could not be made
-/// durable; `reserve` turns that into a refusal before anything reaches the
-/// device, and every other caller treats the outcome already decided as final
-/// and logs the miss. The record and its newline are one buffer under one
-/// lock, written with one `write_all`, so two concurrent attempts can never
-/// interleave into a line that no reader can parse. `sync_all` then forces the
-/// appended bytes to the device, and when this append created the ledger its
-/// parent directory is synced too, so a host that loses power right after ssh
-/// performs the action still reboots into a ledger that shows the cap spent.
-/// A sync failure is reported: an unconfirmed reservation is no reservation.
+/// `None` is nowhere to write: it is `Err`, because a caller that reports a
+/// record it never wrote proves a later reader nothing. `reserve` turns that
+/// into a refusal before anything reaches the device, and every other caller
+/// treats the outcome already decided as final and logs the miss. The record
+/// and its newline are one buffer under one lock, written with one
+/// `write_all`, so two concurrent attempts can never interleave into a line
+/// that no reader can parse. `sync_all` then forces the appended bytes to the
+/// device, and when this append created the ledger, every directory this
+/// append created on its way down is synced too, deepest first: syncing the
+/// ledger's own parent makes the new file's name durable, and syncing each
+/// new directory's parent makes that directory's name durable in turn. A
+/// chain that stopped one link short would lose the whole new directory, and
+/// with it the reservation, after a power loss right after ssh performed the
+/// action. A sync failure is reported: an unconfirmed reservation is no
+/// reservation.
 fn append_ledger(path: Option<&Path>, record: &DeviceActionRecord) -> std::io::Result<()> {
     use std::io::Write as _;
     let Some(path) = path else {
-        return Ok(());
+        return Err(std::io::Error::other(
+            "no state directory resolves, so there is no device action ledger",
+        ));
     };
     let mut line = record.line().to_string().into_bytes();
     line.push(b'\n');
@@ -679,8 +737,8 @@ fn append_ledger(path: Option<&Path>, record: &DeviceActionRecord) -> std::io::R
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let parent = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let created = !path.exists();
+    let new_directories = create_ledger_dir_all(parent)?;
+    let created = !new_directories.is_empty() || !path.exists();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -689,36 +747,83 @@ fn append_ledger(path: Option<&Path>, record: &DeviceActionRecord) -> std::io::R
     ledger_sync_fault("file")?;
     file.sync_all()?;
     if created {
-        sync_parent_directory(parent)?;
+        // The ledger's name inside its parent first, then each new
+        // directory's name inside its own parent, deepest first.
+        sync_directory_entry(parent)?;
+        sync_new_directories(&new_directories)?;
+    }
+    Ok(())
+}
+
+/// Create `directory` and every missing ancestor. Returns the directories
+/// that did not exist before, deepest first, so the caller can make each new
+/// name durable; an empty list means the path was already entirely in place.
+fn create_ledger_dir_all(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    for ancestor in directory.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.exists() {
+            break;
+        }
+        missing.push(ancestor.to_path_buf());
+    }
+    if missing.is_empty() {
+        return Ok(missing);
+    }
+    std::fs::create_dir_all(directory)?;
+    Ok(missing)
+}
+
+/// Make every directory in `created` durable, deepest first. A directory's own
+/// name lives in its parent, so a new directory is durable once its parent is
+/// synced: syncing each created directory's parent in order, deepest first,
+/// persists the whole new chain down from the first ancestor that already
+/// existed. (Syncing the ledger's own parent, which the caller does first,
+/// persists the ledger's name inside the deepest new directory.) Stopping one
+/// link short would leave a new directory name unconfirmed, and with it the
+/// reservation, after a power loss right after ssh performed the action.
+fn sync_new_directories(created: &[PathBuf]) -> std::io::Result<()> {
+    for directory in created {
+        let Some(parent) = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
+            continue;
+        };
+        sync_directory_entry(parent)?;
     }
     Ok(())
 }
 
 /// Flush a directory entry to stable storage. On Unix, opening the directory
-/// read-only and calling `sync_all` makes the new ledger's name durable; on
+/// read-only and calling `sync_all` makes the new entry's name durable; on
 /// platforms without that guarantee the entry is already as durable as the
 /// platform makes it.
 #[cfg(unix)]
-fn sync_parent_directory(directory: &Path) -> std::io::Result<()> {
+fn sync_directory_entry(directory: &Path) -> std::io::Result<()> {
     ledger_sync_fault("directory");
     std::fs::File::open(directory)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_parent_directory(_directory: &Path) -> std::io::Result<()> {
-    Ok(())
+fn sync_directory_entry(_directory: &Path) -> std::io::Result<()> {
+    ledger_sync_fault("directory")
 }
-
-/// Test-only fault injection for the two durability barriers, so a test can
-/// prove a sync failure refuses the attempt before ssh. A no-op in production.
+// Test-only fault injection for the two durability barriers, so a test can
+// prove a sync failure refuses the attempt before ssh, and a count of every
+// directory barrier reached, so a test can prove each new ancestor directory
+// was made durable. Both are no-ops in production.
 #[cfg(test)]
 thread_local! {
     static LEDGER_SYNC_FAULT: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    static LEDGER_DIRECTORY_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn ledger_sync_fault(barrier: &'static str) -> std::io::Result<()> {
+    if barrier == "directory" {
+        LEDGER_DIRECTORY_SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+    }
     let armed = LEDGER_SYNC_FAULT.with(|fault| fault.get().is_some_and(|armed| armed == barrier));
     if armed {
         LEDGER_SYNC_FAULT.with(|fault| fault.set(None));
@@ -1968,6 +2073,11 @@ mod tests {
             });
             Self(barrier)
         }
+
+        /// Directory barriers reached since the last read, then reset.
+        fn directory_syncs() -> u32 {
+            LEDGER_DIRECTORY_SYNCS.with(|syncs| syncs.replace(0))
+        }
     }
 
     impl Drop for SyncFaultGuard {
@@ -2007,11 +2117,104 @@ mod tests {
         let path = ledger.as_path();
         // Nothing of the ledger or its directory exists yet.
         assert!(!ledger.exists());
+        assert_eq!(SyncFaultGuard::directory_syncs(), 0);
         append_ledger(Some(path), &record_of("reserved", "reserved")).expect("created");
+        // Two new directories (`state`, then `ocean`) and the new ledger: the
+        // ledger's name inside `ocean`, `ocean`'s inside `state`, and
+        // `state`'s inside the tempdir, so the whole chain survives a power
+        // loss right after a capped action.
+        assert_eq!(SyncFaultGuard::directory_syncs(), 3);
         append_ledger(Some(path), &record_of("ok", "allowed")).expect("appended");
+        // An existing ledger syncs its bytes only: no directory is new.
+        assert_eq!(SyncFaultGuard::directory_syncs(), 0);
         let rows = ledger_lines(&ledger);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["status"], "ok");
+    }
+
+    #[test]
+    fn create_ledger_dir_all_reports_each_missing_ancestor_deepest_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let deep = tmp.path().join("a/b/c");
+        assert!(create_ledger_dir_all(&deep).expect("created").is_empty() == false);
+        assert_eq!(
+            create_ledger_dir_all(&deep).expect("existing"),
+            Vec::<PathBuf>::new(),
+            "an existing path creates nothing"
+        );
+        // Only the missing tail is reported, deepest first.
+        let tail = deep.join("d/e");
+        let created = create_ledger_dir_all(&tail).expect("created");
+        assert_eq!(
+            created,
+            [tail.clone(), tail.parent().unwrap().to_path_buf()]
+        );
+        assert!(tail.is_dir());
+    }
+
+    #[test]
+    fn no_ledger_path_is_an_error_not_a_silent_success() {
+        // Nothing resolves: no record is written, and the caller is told so.
+        let error = append_ledger(None, &record_of("reserved", "reserved"))
+            .expect_err("nowhere to write is not an appended record");
+        assert!(error.to_string().contains("no state directory"), "{error}");
+    }
+
+    #[test]
+    fn ledger_path_follows_the_config_resolver_precedence() {
+        use std::ffi::OsStr;
+        let xdg = PathBuf::from("/xdg").join("ocean").join(LEDGER_FILE);
+        assert_eq!(
+            ledger_path_with(Some(OsStr::new("/xdg")), Some(OsStr::new("/home")), None),
+            Some(xdg.clone())
+        );
+        // An empty XDG value is unset.
+        assert_eq!(
+            ledger_path_with(Some(OsStr::new("")), Some(OsStr::new("/home")), None),
+            Some(PathBuf::from("/home/.local/state/ocean").join(LEDGER_FILE))
+        );
+        // Neither set: no ledger.
+        assert_eq!(ledger_path_with(None, None, None), None);
+        assert_eq!(ledger_path_with(Some(OsStr::new("")), None, None), None);
+        // An empty HOME is unset, on every platform.
+        assert_eq!(ledger_path_with(None, Some(OsStr::new("")), None), None);
+        // A non-absolute HOME: on Windows an absolute USERPROFILE stands in,
+        // as the config resolver does; on Unix HOME is taken as given, as it
+        // always has been.
+        let profile = ledger_path_with(
+            None,
+            Some(OsStr::new("relative")),
+            Some(OsStr::new("/users/me")),
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                profile,
+                Some(PathBuf::from("/users/me/.local/state/ocean").join(LEDGER_FILE))
+            );
+            // Windows: HOME wins when absolute, USERPROFILE when HOME is absent.
+            assert_eq!(
+                ledger_path_with(
+                    Some(OsStr::new("")),
+                    Some(OsStr::new("/home")),
+                    Some(OsStr::new("/users/me"))
+                ),
+                Some(PathBuf::from("/home/.local/state/ocean").join(LEDGER_FILE))
+            );
+            assert_eq!(
+                ledger_path_with(None, None, Some(OsStr::new("/users/me"))),
+                Some(PathBuf::from("/users/me/.local/state/ocean").join(LEDGER_FILE))
+            );
+        } else {
+            // Unix: USERPROFILE is not a selection input at all.
+            assert_eq!(
+                profile,
+                Some(PathBuf::from("relative/.local/state/ocean").join(LEDGER_FILE))
+            );
+            assert_eq!(
+                ledger_path_with(None, None, Some(OsStr::new("/users/me"))),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2077,13 +2280,13 @@ mod tests {
     }
 
     /// The device-action audit lines a room's transcript holds.
+    /// The device-action audit lines a room's transcript holds.
     fn recorded_device_lines(state: &AppState, room: &RoomKey) -> Vec<String> {
-        // `append_message_threaded` is inherent on the store and `transcript`
-        // is its `RoomStore` trait method, so the store is taken as `&mut`
-        // here and the trait is what resolves the call.
+        // `transcript` is the `RoomStore` trait method, so the trait is in
+        // scope here and is what resolves the call.
         crate::persistent_rooms::with_rooms(state, |store| {
             use ocean_store::RoomStore as _;
-            Ok::<_, ocean_store::RoomStoreError>(store.transcript(room, None))
+            store.transcript(room, None)
         })
         .expect("transcript")
         .into_iter()
