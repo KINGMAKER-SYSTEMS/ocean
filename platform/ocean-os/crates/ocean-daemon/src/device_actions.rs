@@ -43,8 +43,11 @@ pub(crate) const DEVICE_ACTION_TOOL: &str = "device_action";
 pub(crate) const LEDGER_FILE: &str = "device-actions.jsonl";
 /// stdout and stderr kept for the model. Output is never persisted.
 const MAX_OUTPUT_CHARS: usize = 4000;
-/// Maximum string argument length retained in the ledger.
-const MAX_LOGGED_ARG_CHARS: usize = 201;
+/// Summary ceiling, including JSON quotes, commas and field names: at most
+/// 16 * (64 slug bytes + 2 quotes + 1 comma) + 64 fixed bytes. Slugs need
+/// no JSON escaping. Argument values are never inspected or copied.
+const MAX_AUDIT_ARGS_BYTES: usize = 16 * 67 + 64;
+const MAX_AUDIT_NAMES: usize = 16;
 /// Upper bound of the reason the model gives.
 const MAX_REASON_CHARS: usize = 500;
 /// A ledger past either bound cannot be scanned to its end: it proves no
@@ -107,6 +110,52 @@ impl Label {
     }
 }
 
+/// Fixed-shape, value-free audit payload, constructed before any decision.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct AuditArgs {
+    kind: &'static str,
+    names: Vec<String>,
+    /// Some top-level names (or a non-object input) were not represented.
+    omitted: bool,
+}
+
+impl AuditArgs {
+    fn summarize(args: &Value) -> Self {
+        let kind = match args {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        let mut summary = Self {
+            kind,
+            names: Vec::new(),
+            omitted: !args.is_object(),
+        };
+        if let Value::Object(map) = args {
+            summary.omitted = map.len() > MAX_AUDIT_NAMES;
+            // Inspect only bounded top-level keys, never their values. Check
+            // byte length before scanning a name; do not truncate invalid names.
+            for name in map.keys().take(MAX_AUDIT_NAMES) {
+                if is_slug(name) {
+                    summary.names.push(name.clone());
+                } else {
+                    summary.omitted = true;
+                }
+            }
+        }
+        summary
+    }
+
+    fn json(&self) -> Value {
+        let value = json!(self);
+        debug_assert!(value.to_string().len() <= MAX_AUDIT_ARGS_BYTES);
+        value
+    }
+}
+
 /// One attempt: what the ledger and the room line record.
 #[derive(Debug, Clone)]
 pub(crate) struct DeviceActionRecord {
@@ -117,7 +166,7 @@ pub(crate) struct DeviceActionRecord {
     pub(crate) room: String,
     pub(crate) device: String,
     pub(crate) action: String,
-    pub(crate) args: Value,
+    pub(crate) args: AuditArgs,
     pub(crate) reason: String,
     /// `allowed`, `device_failed`, `transport_failed`, or a refusal code.
     pub(crate) result: String,
@@ -147,26 +196,28 @@ impl DeviceActionRecord {
             "device": self.device,
             "action": self.action,
             "grant": self.grant(),
-            "args": self.args,
-            "reason": self.reason,
+            "args": self.args.json(),
+            "reason": if matches!(self.status.as_str(), "ok" | "failed") {
+                self.reason.as_str()
+            } else { "" },
             "result": self.result,
             "status": self.status,
             "duration_ms": self.duration_ms,
         })
     }
 
-    /// The room history line. Fixed codes and the validated argv only: no
-    /// device output and no free text reach the durable room row.
-    fn room_line(&self, argv: Option<&[String]>) -> String {
-        let mut line = format!(
-            "device action {} {} {} ({}) {}",
-            self.device, self.action, self.status, self.requester, self.result
-        );
-        if let Some(argv) = argv.filter(|_| self.status != "refused") {
-            line.push_str(": ");
-            line.push_str(&argv.join(" "));
-        }
-        line
+    /// Value-free summary only: neither argv, reason nor device output is
+    /// durable room content, even for successful attempts.
+    fn room_line(&self) -> String {
+        format!(
+            "device action {} {} {} ({}) {}: {}",
+            self.device,
+            self.action,
+            self.status,
+            self.requester,
+            self.result,
+            self.args.json()
+        )
     }
 }
 
@@ -671,7 +722,7 @@ impl DeviceToolBinding {
             room: self.admission.room.as_str().to_string(),
             device: DeviceActionRecord::checked(device.clone()),
             action: DeviceActionRecord::checked(action.clone()),
-            args: self.bounded_args(args),
+            args: AuditArgs::summarize(args),
             reason: String::new(),
             result: String::new(),
             status: String::new(),
@@ -714,32 +765,10 @@ impl DeviceToolBinding {
             Ok(run) => run,
             Err(outcome) => (outcome, None, None),
         };
-        guard.settle(outcome, argv.as_deref());
+        guard.settle(outcome);
         match outcome {
             Outcome::Refused(_) => Err(outcome),
             _ => Ok((outcome, output, argv)),
-        }
-    }
-
-    /// The ledger keeps arguments, bounded, but never a reason that did not
-    /// pass validation: free text that was refused is not worth keeping.
-    fn bounded_args(&self, args: &Value) -> Value {
-        match args {
-            Value::Object(map) => Value::Object(
-                map.iter()
-                    .take(16)
-                    .map(|(k, v)| {
-                        let bounded = match v {
-                            Value::String(s) => {
-                                Value::String(s.chars().take(MAX_LOGGED_ARG_CHARS).collect())
-                            }
-                            other => other.clone(),
-                        };
-                        (k.clone(), bounded)
-                    })
-                    .collect(),
-            ),
-            other => other.clone(),
         }
     }
 
@@ -747,9 +776,9 @@ impl DeviceToolBinding {
     /// decision was already made, and a closed room must not turn it into an
     /// error. The wake is published only after `with_rooms` has returned, so
     /// the allocating transaction has committed and the store guard is released.
-    fn record(&self, record: &DeviceActionRecord, argv: Option<&[String]>) {
+    fn record(&self, record: &DeviceActionRecord) {
         record_ledger(self.ledger.as_deref(), record);
-        let line = record.room_line(argv);
+        let line = record.room_line();
         let room = self.admission.room.clone();
         let committed = crate::persistent_rooms::with_rooms(&self.state, |store| {
             store.append_message_threaded(
@@ -785,14 +814,14 @@ struct AttemptGuard<'a> {
 }
 
 impl AttemptGuard<'_> {
-    fn settle(&mut self, outcome: Outcome, argv: Option<&[String]>) {
+    fn settle(&mut self, outcome: Outcome) {
         let Some(mut record) = self.record.take() else {
             return;
         };
         record.duration_ms = self.started.elapsed().as_millis() as u64;
         record.result = outcome.as_str().to_string();
         record.status = outcome.status().to_string();
-        self.binding.record(&record, argv);
+        self.binding.record(&record);
     }
 }
 
@@ -812,7 +841,7 @@ impl Drop for AttemptGuard<'_> {
             record.result = Outcome::Interrupted.as_str().into();
             record.status = Outcome::Interrupted.status().into();
         }
-        self.binding.record(&record, None);
+        self.binding.record(&record);
     }
 }
 
@@ -871,8 +900,11 @@ impl AgentTool for DeviceActionTool {
         let device = text("device").unwrap_or_default();
         let action = text("action").unwrap_or_default();
         let reason = text("reason").unwrap_or_default();
-        let args = args.get("args").cloned().unwrap_or(Value::Null);
-        let outcome = self.binding.attempt(&device, &action, &args, &reason).await;
+        let action_args = args.get("args").unwrap_or(&Value::Null);
+        let outcome = self
+            .binding
+            .attempt(&device, &action, action_args, &reason)
+            .await;
         match outcome {
             Ok((outcome, output, _)) => Ok(AgentToolResult::text(format!(
                 "{}\n{}",
@@ -970,12 +1002,13 @@ async fn do_run(
             "invalid_reason"
         })
     })?;
-    record.reason = reason.to_string();
     let argv = build_argv(action_spec, args, &record.requester)?;
     *reservation =
         Some(reserve(binding.ledger.as_deref(), action_spec, record).map_err(Outcome::Refused)?);
     // A revocation during validation must not slip through.
     binding.authorize(&record.grant())?;
+    // Attach validated reason only when dispatching, never to a reservation.
+    record.reason = reason.to_string();
     let run = binding
         .runner
         .run(
@@ -1280,11 +1313,94 @@ mod tests {
             room: "rt-hq".into(),
             device: "adb-rail".into(),
             action: "kill_switch".into(),
-            args: json!({ "state": "on" }),
+            args: AuditArgs::summarize(&json!({ "state": "on" })),
             reason: "drill".into(),
             result: result.into(),
             status: status.into(),
             duration_ms: 0,
+        }
+    }
+
+    #[test]
+    fn audit_summary_is_bounded_and_value_free() {
+        let secret = "PAYLOAD_SENTINEL\"\n\\".repeat(10_000);
+        let mut deep = json!(secret);
+        for _ in 0..256 {
+            deep = json!([deep]);
+        }
+        let cases = [
+            (json!({}), "object", false, 0),
+            (json!({"state": secret}), "object", false, 1),
+            (json!({"state": {"nested": [secret]}}), "object", false, 1),
+            (json!({"state": deep}), "object", false, 1),
+            (json!({"x".repeat(100_000): secret}), "object", true, 0),
+            (
+                json!({"bad\"\n\\": secret, "é": secret, "": secret}),
+                "object",
+                true,
+                0,
+            ),
+            (json!(secret), "string", true, 0),
+            (json!([secret, {"nested": secret}]), "array", true, 0),
+            (json!(true), "boolean", true, 0),
+            (json!(123456789), "number", true, 0),
+            (Value::Null, "null", true, 0),
+        ];
+        for (input, kind, omitted, count) in cases {
+            let summary = AuditArgs::summarize(&input);
+            let encoded = summary.json().to_string();
+            assert_eq!(summary.kind, kind);
+            assert_eq!(summary.omitted, omitted);
+            assert_eq!(summary.names.len(), count);
+            assert!(encoded.len() <= MAX_AUDIT_ARGS_BYTES);
+            for (status, result) in [
+                ("refused", "invalid_argument"),
+                ("refused", "invalid_reason"),
+                ("refused", "reason_too_long"),
+                ("refused", "ledger_unwritable"),
+                ("refused", "device_grant_required"),
+                ("reserved", "reserved"),
+                ("ok", "allowed"),
+                ("failed", "interrupted"),
+            ] {
+                let mut record = record_of(status, result);
+                record.args = summary.clone();
+                record.reason = "REASON_SENTINEL".into();
+                let ledger = record.line();
+                let room = record.room_line();
+                assert_eq!(ledger["args"], summary.json());
+                assert!(room.ends_with(&encoded));
+                assert!(!ledger.to_string().contains("PAYLOAD_SENTINEL"));
+                assert!(!room.contains("PAYLOAD_SENTINEL"));
+                assert!(!room.contains("REASON_SENTINEL"));
+                assert_eq!(
+                    ledger["reason"],
+                    if matches!(status, "ok" | "failed") {
+                        "REASON_SENTINEL"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        // Max-length legal names do not escape; invalid keys are omitted,
+        // never shortened into a legal name. Count includes invalid keys.
+        for count in [16, 17, 1000] {
+            let input = Value::Object(
+                (0..count)
+                    .map(|i| (format!("{i:064}"), Value::Null))
+                    .collect(),
+            );
+            let summary = AuditArgs::summarize(&input);
+            assert_eq!(summary.names.len(), 16);
+            assert_eq!(summary.omitted, count > 16);
+            assert!(summary
+                .names
+                .iter()
+                .all(|name| name.len() == 64 && is_slug(name)));
+            let encoded = serde_json::to_vec(&summary).unwrap();
+            assert!(encoded.len() <= MAX_AUDIT_ARGS_BYTES);
+            assert_eq!(encoded.len(), 16 * 67 + if count == 16 { 43 } else { 42 });
         }
     }
 
@@ -1576,6 +1692,14 @@ mod tests {
         assert_eq!(rows.len(), 2, "the reservation, then the refusal");
         assert_eq!(rows[1]["status"], "refused");
         assert_eq!(rows[1]["result"], "ledger_unwritable");
+        for row in &rows {
+            assert_eq!(row["reason"], "", "no reason before dispatch or on refusal");
+            assert_eq!(
+                row["args"],
+                json!({"kind": "object", "names": ["state"], "omitted": false})
+            );
+        }
+        assert!(room_rows.iter().all(|line| !line.contains("drill")));
         assert!(room_rows
             .iter()
             .any(|line| line.contains("ledger_unwritable")));
