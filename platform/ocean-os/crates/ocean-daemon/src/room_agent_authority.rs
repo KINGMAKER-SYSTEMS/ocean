@@ -2658,6 +2658,72 @@ mod tests {
     }
 
     #[test]
+    fn device_grants_require_registry_and_exact_package_request() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("devices.toml"),
+            r#"[devices.studio]
+ssh_alias = "studio"
+identity_file = "/keys/studio"
+[[devices.studio.actions]]
+name = "status"
+argv = ["status", "--requester", "{requester}"]
+"#,
+        )
+        .unwrap();
+        let registry = crate::device_actions::DeviceRegistry::load(config.path()).unwrap();
+        let mut package = ResolvedPackage {
+            package_id: "builder".into(),
+            display_name: "Builder".into(),
+            definition_digest: "sha256:test".into(),
+            definition_revision: None,
+            requested_capabilities: vec!["device:studio:status".into()],
+            instructions_layer: None,
+            tool_allowlist: Vec::new(),
+            model: None,
+            root: std::path::PathBuf::from("builder"),
+            subprocess_capabilities: Vec::new(),
+        };
+        let grants = vec!["device:studio:status".into()];
+        assert!(validate_capability_grants_against(&package, &grants, Some(&registry)).is_ok());
+        assert_eq!(
+            validate_capability_grants_against(&package, &grants, None)
+                .unwrap_err()
+                .code(),
+            "capability_not_grantable"
+        );
+        package.requested_capabilities.clear();
+        assert_eq!(
+            validate_capability_grants_against(&package, &grants, Some(&registry))
+                .unwrap_err()
+                .code(),
+            "capability_not_requested"
+        );
+        for denied in [
+            "device:studio:missing",
+            "device:other:status",
+            "device:studio:status:extra",
+            "device:studio:*",
+            "payments",
+            "account_creation",
+            "publishing",
+        ] {
+            package.requested_capabilities = vec![denied.into()];
+            assert_eq!(
+                validate_capability_grants_against(
+                    &package,
+                    &package.requested_capabilities,
+                    Some(&registry),
+                )
+                .unwrap_err()
+                .code(),
+                "capability_not_grantable",
+                "{denied}"
+            );
+        }
+    }
+
+    #[test]
     fn missing_operator_header_maps_to_service_unavailable() {
         let error = ApiError::from(OperatorAuthError::Missing);
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);

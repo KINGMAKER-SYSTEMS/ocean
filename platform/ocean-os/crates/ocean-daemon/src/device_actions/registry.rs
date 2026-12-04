@@ -38,7 +38,7 @@ pub(super) const DEVICE_GRANT_PREFIX: &str = "device:";
 
 /// One validated entry of the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DeviceActionSpec {
+pub(crate) struct DeviceActionSpec {
     device: String,
     action: String,
     /// Fixed words and typed slots in argv order. Exactly one `--requester`
@@ -75,7 +75,7 @@ enum ArgKind {
 
 impl ArgKind {
     fn compile(source: &str) -> Result<Self, RegistryError> {
-        regex::Regex::new(&bounded_pattern(source)).map_err(|_| RegistryError::Invalid)?;
+        regex::Regex::new(&bounded_pattern(source)?).map_err(|_| RegistryError::Invalid)?;
         Ok(Self::Pattern {
             source: source.to_string(),
         })
@@ -84,10 +84,10 @@ impl ArgKind {
     fn matches(&self, value: &str) -> Result<bool, RegistryError> {
         match self {
             Self::Text => Ok(true),
-            Self::Pattern { source } => regex::Regex::new(&bounded_pattern(source))
+            Self::Pattern { source } => regex::Regex::new(&bounded_pattern(source)?)
                 .map(|pattern| pattern.is_match(value))
                 .map_err(|_| RegistryError::Invalid),
-            Self::Enum(values) => Ok(values.contains(value)),
+            Self::Enum(values) => Ok(values.iter().any(|allowed| allowed == value)),
             Self::Int { min, max } => Ok(value
                 .parse::<i64>()
                 .is_ok_and(|parsed| parsed >= *min && parsed <= *max)),
@@ -118,7 +118,7 @@ pub(crate) struct DeviceRegistry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RegistryError {
+pub(crate) enum RegistryError {
     /// The file is absent: an empty registry, not a misconfiguration.
     Missing,
     /// Present, but not a valid registry. Nothing is loaded.
@@ -137,7 +137,7 @@ pub(super) enum ArgError {
 
 impl DeviceRegistry {
     /// Load `devices.toml` from the daemon's config directory.
-    pub(super) fn load(config_dir: &Path) -> Result<Self, RegistryError> {
+    pub(crate) fn load(config_dir: &Path) -> Result<Self, RegistryError> {
         let path = config_dir.join(DEVICES_FILE);
         let bytes = match std::fs::metadata(&path) {
             Ok(meta) => meta,
@@ -154,7 +154,7 @@ impl DeviceRegistry {
     /// a registry is one operator-authored unit, and a half-loaded one would
     /// silently grant less than the operator wrote or more than they checked.
     pub(super) fn parse(raw: &str) -> Result<Self, RegistryError> {
-        if raw.len() > MAX_FILE_BYTES {
+        if raw.len() as u64 > MAX_FILE_BYTES {
             return Err(RegistryError::Invalid);
         }
         let file: RegistryFile = toml::from_str(raw).map_err(|_| RegistryError::Invalid)?;
@@ -212,7 +212,7 @@ impl DeviceRegistry {
 
     /// The action a `device:<device>:<action>` grant names, if the registry
     /// declares exactly it.
-    pub(super) fn action_for_grant(&self, grant: &str) -> Option<&DeviceActionSpec> {
+    pub(crate) fn action_for_grant(&self, grant: &str) -> Option<&DeviceActionSpec> {
         let (device, action) = split_grant(grant)?;
         self.devices.get(device)?.action(action)
     }
@@ -254,8 +254,8 @@ impl DeviceActionSpec {
                         return Err(RegistryError::Invalid);
                     }
                     let mut seen_values = BTreeSet::new();
-                    for value in values {
-                        let value = valid_enum_value(&value).ok_or(RegistryError::Invalid)?;
+                    for value in &values {
+                        let value = valid_enum_value(value).ok_or(RegistryError::Invalid)?;
                         if !seen_values.insert(value.clone()) {
                             return Err(RegistryError::Invalid);
                         }
@@ -594,6 +594,7 @@ cooldown_minutes = 5
     [[devices.rt-studio.actions.arg]]
     name = "prompt"
     max_chars = 2000
+    pattern = ".+"
 
 [[devices.rt-studio.actions]]
 name = "render_status"
@@ -603,7 +604,7 @@ argv = ["scripts/agent_render.py", "status", "--requester", "{requester}", "--jo
     name = "job"
     pattern = "[a-f0-9]{8}-[a-f0-9]{4}"
 
-[[devices.adb-rail]]
+[devices.adb-rail]
 ssh_alias = "adb-rail"
 identity_file = "/Users/john/.ssh/ocean_adb-rail"
 
@@ -612,6 +613,8 @@ name = "kill_switch"
 argv = ["ocean-gate.sh", "kill-switch", "--requester", "{requester}", "--state", "{state}"]
 reason_required = true
 writes = true
+daily_cap = 20
+cooldown_minutes = 5
 
     [[devices.adb-rail.actions.arg]]
     name = "state"
@@ -654,8 +657,8 @@ argv = ["rail", "operator", "phone", "--requester", "{requester}", "pause", "--p
             vec![
                 "device:adb-rail:kill_switch",
                 "device:adb-rail:phone_pause",
-                "device:rt-studio:render_status",
                 "device:rt-studio:render_submit",
+                "device:rt-studio:render_status",
             ]
         );
     }
@@ -992,8 +995,8 @@ argv = ["rail", "operator", "phone", "--requester", "{requester}", "pause", "--p
             ("uppercase action", "[devices.x]\nssh_alias = \"x\"\nidentity_file = \"/k\"\n[[devices.x.actions]]\nname = \"DoIt\"\nargv = [\"c\", \"--requester\", \"{requester}\"]\n"),
             ("action with colon", "[devices.x]\nssh_alias = \"x\"\nidentity_file = \"/k\"\n[[devices.x.actions]]\nname = \"a:b\"\nargv = [\"c\", \"--requester\", \"{requester}\"]\n"),
             ("fixed word with control character", "[devices.x]\nssh_alias = \"x\"\nidentity_file = \"/k\"\n[[devices.x.actions]]\nname = \"a\"\nargv = [\"c\\n\", \"--requester\", \"{requester}\"]\n"),
-            ("negative daily cap", REGISTRY.replace("daily_cap = 20", "daily_cap = -1")),
-            ("fractional cooldown", REGISTRY.replace("cooldown_minutes = 5", "cooldown_minutes = 1.5")),
+            ("negative daily cap", REGISTRY.replace("daily_cap = 20", "daily_cap = -1").as_str()),
+            ("fractional cooldown", REGISTRY.replace("cooldown_minutes = 5", "cooldown_minutes = 1.5").as_str()),
             ("array root", "[[devices]]\n"),
         ] {
             assert_eq!(DeviceRegistry::parse(raw).unwrap_err(), RegistryError::Invalid, "{name}");
