@@ -118,6 +118,16 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   bearer, invite_code}` custody, `invite_code` UNIQUE — bearer AND invite
   code are PRIVATE).
 
+### Scheduled settings reconciliation
+
+`put_room_agent_settings` atomically replans an existing deadline from acceptance
+when cadence changes, retaining the UTC daily usage count. Non-cadence edits
+retain the deadline; removal clears its state so re-enabling starts fresh.
+Verify with `cargo test --locked -p ocean-store schedule_`.
+Scheduler position writes compare the enumerated binding generation and complete
+schedule, refusing stale snapshots. Removal and settings replacement share one
+transaction; top-level scheduled output still enforces the daily post cap.
+
 ### Load-bearing invariants
 
 - `room_latest_attention_seq` is the Local room-list conversation frontier,

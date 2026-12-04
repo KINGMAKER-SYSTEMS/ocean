@@ -290,6 +290,7 @@ fn agent_settings_envelope_decodes() {
         RoomAgentSettings {
             instructions: Some("Keep answers short.".into()),
             model: Some("fake-ok".into()),
+            schedule: None,
         }
     );
 }

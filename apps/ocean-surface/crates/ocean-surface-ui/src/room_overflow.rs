@@ -37,11 +37,16 @@ fn room_muted(rooms: Rooms) -> bool {
 }
 
 /// Settings body from the two fields; blanks clear.
-pub(crate) fn settings_from_fields(instructions: &str, model: &str) -> RoomAgentSettings {
+pub(crate) fn settings_from_fields(
+    instructions: &str,
+    model: &str,
+    loaded: &RoomAgentSettings,
+) -> RoomAgentSettings {
     let clean = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
     RoomAgentSettings {
         instructions: clean(instructions),
         model: clean(model),
+        schedule: loaded.schedule.clone(),
     }
 }
 
@@ -212,24 +217,30 @@ fn RoomAgentSettingsPanel(rooms: Rooms, open: RwSignal<bool>) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
     let saved = RwSignal::new(false);
+    let loaded = RwSignal::new(None::<RoomAgentSettings>);
 
     Effect::new(move |_| {
         let Some(agent) = selected.get() else { return };
-        let Some(key) = rooms.open_key.get_untracked() else {
+        let Some(key) = rooms.open_key.get() else {
+            loaded.set(None);
             return;
         };
         let base = rooms.url.get_untracked();
+        loaded.set(None);
         instructions.set(String::new());
         model.set(String::new());
         error.set(None);
         saved.set(false);
         spawn_local(async move {
             let result = fetch_agent_settings(&base, &key, &agent).await;
-            if selected.get_untracked().as_deref() != Some(agent.as_str()) {
+            if selected.get_untracked().as_deref() != Some(agent.as_str())
+                || rooms.open_key.get_untracked().as_ref() != Some(&key)
+            {
                 return;
             }
             match result {
                 Ok(settings) => {
+                    loaded.set(Some(settings.clone()));
                     instructions.set(settings.instructions.unwrap_or_default());
                     model.set(settings.model.unwrap_or_default());
                 }
@@ -247,7 +258,14 @@ fn RoomAgentSettingsPanel(rooms: Rooms, open: RwSignal<bool>) -> impl IntoView {
             return;
         };
         let base = rooms.url.get_untracked();
-        let body = settings_from_fields(&instructions.get_untracked(), &model.get_untracked());
+        let Some(loaded) = loaded.get_untracked() else {
+            return;
+        };
+        let body = settings_from_fields(
+            &instructions.get_untracked(),
+            &model.get_untracked(),
+            &loaded,
+        );
         saving.set(true);
         error.set(None);
         spawn_local(async move {
@@ -324,7 +342,7 @@ fn RoomAgentSettingsPanel(rooms: Rooms, open: RwSignal<bool>) -> impl IntoView {
                 <button
                     class="room-agent-settings__save"
                     type="button"
-                    disabled=move || saving.get()
+                    disabled=move || saving.get() || loaded.get().is_none()
                     on:click=save
                 >
                     {move || if saved.get() { "Saved" } else { "Save" }}
@@ -339,14 +357,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_save_preserves_schedule_from_wire() {
+        let wire = r#"{"instructions":"old","schedule":{"every_minutes":60,"daily_cap":24,"quiet_hours":{"start":22,"end":6}}}"#;
+        let loaded: RoomAgentSettings = serde_json::from_str(wire).unwrap();
+        let edited = settings_from_fields("new", "fake-ok", &loaded);
+        assert_eq!(edited.schedule, loaded.schedule);
+        let saved: RoomAgentSettings =
+            serde_json::from_value(serde_json::to_value(&edited).unwrap()).unwrap();
+        assert_eq!(saved, edited);
+        assert_eq!(saved.instructions.as_deref(), Some("new"));
+    }
+
+    #[test]
     fn settings_from_fields_trims_and_clears_blanks() {
         assert_eq!(
-            settings_from_fields("  be brief ", " glm-5.3 "),
+            settings_from_fields("  be brief ", " glm-5.3 ", &RoomAgentSettings::default()),
             RoomAgentSettings {
                 instructions: Some("be brief".into()),
                 model: Some("glm-5.3".into()),
+                schedule: None,
             }
         );
-        assert_eq!(settings_from_fields("  ", ""), RoomAgentSettings::default());
+        assert_eq!(
+            settings_from_fields("  ", "", &RoomAgentSettings::default()),
+            RoomAgentSettings::default()
+        );
     }
 }

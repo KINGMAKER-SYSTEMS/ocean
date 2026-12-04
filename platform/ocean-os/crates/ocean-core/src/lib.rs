@@ -1316,21 +1316,45 @@ pub struct RoomAgentSettings {
     pub schedule: Option<RoomAgentSchedule>,
 }
 
-/// When a room agent is woken by the scheduler, and how often it may post on
-/// its own. Set by the room owner per (room, agent); off unless configured.
+/// How often a bound room agent wakes on its own (issue #501). Off by default:
+/// a binding with no schedule is never woken without a person, and a schedule
+/// is set only by the agent's owner through the operator-gated settings route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomAgentSchedule {
-    /// Minutes between scheduled wakes. The daemon refuses a value outside
-    /// `1..=10080` (one minute to one week) rather than storing a cadence it
-    /// would not honor.
+    /// Minutes between wakes. Bounded to `1..=10080` (a week) by the daemon.
     pub every_minutes: u32,
-    /// Most top-level posts this agent may start per UTC day on a schedule.
-    /// A scheduled turn whose single output would exceed the cap is not
-    /// posted, so the room never fills with agent-authored posts. The daemon
-    /// refuses `0` and anything above `1440`: a stored schedule always allows
-    /// at least its first post.
+    /// Most scheduled wakes and agent-authored top-level posts in one UTC day.
+    /// Bounded to `1..=1440` by the daemon; threaded replies do not count
+    /// against the post cap, and output above it is not posted.
     pub daily_cap: u32,
+    /// UTC hours in which no new wake starts, as `start..=end` clock hours
+    /// (`0..=23`). Wraps midnight: `22..=6` is quiet from 22:00 to 06:59.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<RoomAgentQuietHours>,
+}
+
+/// A daily window of UTC clock hours with no scheduled wakes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomAgentQuietHours {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl RoomAgentQuietHours {
+    /// Whether `hour` (a UTC clock hour, `0..=23`) falls inside the window.
+    /// The window wraps midnight when `start > end`.
+    pub fn contains(self, hour: u32) -> bool {
+        if hour > 23 {
+            return false;
+        }
+        if self.start <= self.end {
+            self.start <= hour && hour <= self.end
+        } else {
+            hour >= self.start || hour <= self.end
+        }
+    }
 }
 
 /// Per-room viewer preferences on the owning daemon (team-platform P6).
@@ -2412,6 +2436,7 @@ mod tests {
             Some(RoomAgentSchedule {
                 every_minutes: 60,
                 daily_cap: 24,
+                quiet_hours: None,
             })
         );
         assert_eq!(
@@ -2428,6 +2453,29 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<RoomAgentSchedule>(unknown).is_err());
         }
+    }
+
+    #[test]
+    fn agent_schedule_quiet_hours_round_trip_and_include_wrapped_endpoints() {
+        let wire = serde_json::json!({
+            "every_minutes": 60,
+            "daily_cap": 24,
+            "quiet_hours": { "start": 22, "end": 6 }
+        });
+        let schedule: RoomAgentSchedule = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&schedule).unwrap(), wire);
+        let quiet = schedule.quiet_hours.unwrap();
+        for hour in [22, 23, 0, 6] {
+            assert!(quiet.contains(hour));
+        }
+        for hour in [7, 21, 24] {
+            assert!(!quiet.contains(hour));
+        }
+        let daytime = RoomAgentQuietHours { start: 9, end: 17 };
+        assert!(daytime.contains(9));
+        assert!(daytime.contains(17));
+        assert!(!daytime.contains(8));
+        assert!(!daytime.contains(18));
     }
 
     #[test]

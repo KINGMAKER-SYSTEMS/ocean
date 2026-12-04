@@ -1,0 +1,448 @@
+//! Scheduled wakes for bound room agents (issue #501).
+//!
+//! A room agent used to wake only when a person @-mentioned it. An owner can
+//! now attach a `RoomAgentSchedule` to an agent's per-room settings, and this
+//! module is the daemon's scheduler: it wakes each scheduled binding on its
+//! cadence, keeps each agent inside its daily cap and quiet hours, never
+//! interrupts an agent that is mid-turn, and resumes from durable state after
+//! a restart.
+//!
+//! Division of labor, kept exact on purpose:
+//!
+//! - **`ocean-core`** owns the `RoomAgentSchedule` shape and nothing else.
+//! - **`ocean-store`** owns durability: the schedule lives in
+//!   `room_agent_settings`, and `room_agent_schedule_state` holds when each
+//!   agent is next due and how many wakes it has had today.
+//! - **This module** decides *when* and *whether*, and hands a due binding to
+//!   [`persistent_rooms::spawn_room_agent_turn`] exactly as a mention would.
+//!   The turn is admitted by the ordinary binding gate, so a schedule can
+//!   never widen what an agent may do; it only adds one more way for its
+//!   owner to ask it to speak.
+//!
+//! Nothing here constructs a `RoomTriggerEvent::Schedule` for the room's
+//! trigger policy: that policy belongs to the room and convenes whoever it
+//! names, whereas a schedule is one owner's instruction about one agent.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Timelike, Utc};
+use ocean_core::RoomKey;
+use ocean_store::ScheduledRoomAgent;
+
+use super::persistent_rooms;
+use super::room_agent_authority::{self, AdmissionTrigger};
+use super::AppState;
+
+/// How often the scheduler looks for a due wake. Shorter than the shortest
+/// cadence, so a one-minute schedule wakes within one poll of being due.
+pub(super) const SCHEDULER_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Why a scheduled binding did not wake on a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TickSkip {
+    /// Not due yet at the pass's clock.
+    NotDue,
+    /// The agent already has a live turn in this room.
+    AgentBusy,
+    /// The agent has used every wake allowed for the current UTC day.
+    DailyCapReached,
+    /// The pass's clock is inside the schedule's quiet hours.
+    QuietHours,
+}
+
+/// What one scheduler pass decided about one scheduled binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TickOutcome {
+    /// The binding should wake: its turn is queued by [`fire`].
+    Woken,
+    /// Left for a later pass. Once initialized, its stored position is unchanged,
+    /// so a deferred wake is never silently dropped.
+    Skipped(TickSkip),
+}
+
+/// Where a binding's schedule stands: when it is next due, and how many wakes
+/// it has had on one UTC calendar day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SchedulePosition {
+    pub(super) next_due_at: DateTime<Utc>,
+    /// UTC calendar day `fired_today` counts wakes for, `YYYY-MM-DD`.
+    pub(super) day: String,
+    pub(super) fired_today: u64,
+}
+
+/// The cadence as a `chrono` duration. The daemon refuses a schedule outside
+/// `1..=10080` minutes on write, so this never overflows.
+fn cadence(schedule: &ocean_core::RoomAgentSchedule) -> chrono::Duration {
+    chrono::Duration::minutes(i64::from(schedule.every_minutes))
+}
+
+/// The UTC calendar day of `at`, `YYYY-MM-DD`.
+fn utc_day(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d").to_string()
+}
+
+/// Load a binding's position, durably placing a new schedule one full cadence
+/// after `now` before the first NotDue skip. Later passes (including after a
+/// restart) must reuse that deadline, not move it forward with the clock.
+/// Refused authority or a failed write must not evaluate an unpersisted position.
+fn position_at(
+    store: &mut ocean_store::SqliteRoomStore,
+    agent: &ScheduledRoomAgent,
+    now: DateTime<Utc>,
+) -> Result<Option<SchedulePosition>, ocean_store::RoomStoreError> {
+    let stored = match agent.state.as_ref() {
+        Some(stored) => stored.clone(),
+        None => {
+            let Some(stored) = store.put_room_agent_schedule_state(
+                agent,
+                now + cadence(&agent.schedule),
+                &utc_day(now),
+                0,
+            )?
+            else {
+                return Ok(None);
+            };
+            stored
+        }
+    };
+    Ok(Some(SchedulePosition {
+        next_due_at: stored.next_due_at,
+        day: stored.day,
+        fired_today: stored.fired_today,
+    }))
+}
+
+/// Whether a scheduled binding should wake at `now`. Pure: no I/O. `busy` is
+/// supplied by the caller, which alone can see the live request registry.
+///
+/// A new UTC day restores the daily cap before it is consulted, so
+/// yesterday's wakes never count against today's.
+pub(super) fn evaluate_tick(
+    schedule: &ocean_core::RoomAgentSchedule,
+    position: &SchedulePosition,
+    now: DateTime<Utc>,
+    busy: bool,
+) -> TickOutcome {
+    let skip = |reason| TickOutcome::Skipped(reason);
+    if now < position.next_due_at {
+        return skip(TickSkip::NotDue);
+    }
+    if busy {
+        return skip(TickSkip::AgentBusy);
+    }
+    let fired_today = if position.day == utc_day(now) {
+        position.fired_today
+    } else {
+        0
+    };
+    if fired_today >= u64::from(schedule.daily_cap) {
+        return skip(TickSkip::DailyCapReached);
+    }
+    if schedule
+        .quiet_hours
+        .is_some_and(|quiet| quiet.contains(u32::from(now.hour())))
+    {
+        return skip(TickSkip::QuietHours);
+    }
+    TickOutcome::Woken
+}
+
+/// The position after a wake fired at `now`: due again one cadence later,
+/// today's count including this wake.
+pub(super) fn position_after_wake(
+    schedule: &ocean_core::RoomAgentSchedule,
+    now: DateTime<Utc>,
+    previous: &SchedulePosition,
+) -> SchedulePosition {
+    let same_day = previous.day == utc_day(now);
+    SchedulePosition {
+        next_due_at: now + cadence(schedule),
+        day: utc_day(now),
+        fired_today: if same_day { previous.fired_today } else { 0 } + 1,
+    }
+}
+
+/// Whether `agent_member_id` has a live (non-terminal) turn registered in
+/// `room`. A scheduled wake never interrupts one that is already running.
+pub(super) async fn agent_is_busy(state: &AppState, room: &RoomKey, agent_member_id: &str) -> bool {
+    state.requests.read().await.values().any(|control| {
+        control
+            .room_agent_authority
+            .as_ref()
+            .is_some_and(|authority| {
+                &authority.room == room
+                    && authority.agent_member_id == agent_member_id
+                    && !control.status.state.is_terminal()
+            })
+    })
+}
+
+/// One scheduler pass: read every scheduled binding, decide each one, queue a
+/// turn for each due wake and persist its next position.
+///
+/// New positions are persisted before evaluation; existing positions advance
+/// only after the turn was handed off, so a wake the
+/// binding gate refuses (suspended, stale, missing package) is retried on the
+/// next pass rather than consumed, and the daily cap counts wakes that ran.
+pub(super) async fn run_pass(
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> Vec<(RoomKey, String, TickOutcome)> {
+    let scheduled = match persistent_rooms::with_rooms(state, |store| store.scheduled_room_agents())
+    {
+        Ok(scheduled) => scheduled,
+        Err(error) => {
+            tracing::warn!(error = %error, "room agent scheduler could not read schedules");
+            return Vec::new();
+        }
+    };
+    let mut outcomes = Vec::with_capacity(scheduled.len());
+    for agent in scheduled {
+        let position =
+            match persistent_rooms::with_rooms(state, |store| position_at(store, &agent, now)) {
+                Ok(Some(position)) => position,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(room = %agent.room_id, agent = %agent.agent_member_id,
+                    error = %error, "room agent scheduler could not initialize position");
+                    continue;
+                }
+            };
+        let busy = agent_is_busy(state, &agent.room_id, &agent.agent_member_id).await;
+        let outcome = evaluate_tick(&agent.schedule, &position, now, busy);
+        let decided = match outcome {
+            TickOutcome::Woken => wake(state, &agent, &position, now).await,
+            skipped => skipped,
+        };
+        outcomes.push((agent.room_id, agent.agent_member_id, decided));
+    }
+    outcomes
+}
+
+/// Queue one scheduled turn and, once it is handed off, persist the schedule's
+/// next position. Every refusal is reported as the skip the caller can act on.
+async fn wake(
+    state: &AppState,
+    agent: &ScheduledRoomAgent,
+    position: &SchedulePosition,
+    now: DateTime<Utc>,
+) -> TickOutcome {
+    let Some(roster_agent) = resolve_roster_agent(state, &agent.room_id, &agent.agent_member_id)
+    else {
+        return TickOutcome::Skipped(TickSkip::AgentBusy);
+    };
+    let (admission, turn_permit) = match room_agent_authority::admit_room_agent(
+        state,
+        &agent.room_id,
+        &agent.agent_member_id,
+        &agent.agent_member_id,
+        AdmissionTrigger::Schedule,
+    )
+    .await
+    {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            tracing::info!(room = %agent.room_id, agent = %agent.agent_member_id,
+                reason = error.code(), "scheduled room-agent admission refused");
+            return TickOutcome::Skipped(TickSkip::AgentBusy);
+        }
+    };
+    if admission.settings_snapshot.schedule.as_ref() != Some(&agent.schedule) {
+        return TickOutcome::Skipped(TickSkip::NotDue);
+    }
+    if let Err(code) = persistent_rooms::spawn_scheduled_room_agent_turn(
+        state,
+        &agent.room_id,
+        &agent.agent_member_id,
+        agent.schedule.every_minutes,
+        admission,
+        turn_permit,
+        roster_agent,
+    )
+    .await
+    {
+        tracing::info!(room = %agent.room_id, agent = %agent.agent_member_id, reason = code,
+            "scheduled room-agent turn refused before runtime dispatch");
+        return TickOutcome::Skipped(TickSkip::AgentBusy);
+    }
+    let after = position_after_wake(&agent.schedule, now, position);
+    let persisted = persistent_rooms::with_rooms(state, |store| {
+        store.put_room_agent_schedule_state(agent, after.next_due_at, &after.day, after.fired_today)
+    });
+    match persisted {
+        Ok(Some(_)) => {}
+        // A changed schedule/binding owns its new deadline. Never erase or
+        // overwrite it using the snapshot from the turn we just queued.
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(room = %agent.room_id, agent = %agent.agent_member_id, error = %error,
+                "room agent scheduler could not persist the next wake");
+        }
+    }
+    TickOutcome::Woken
+}
+
+/// The room roster's `Agent` participant for a bound agent, which is the shape
+/// `spawn_room_agent_turn` names in the room. `None` when the room is gone or
+/// the agent is no longer on its roster.
+fn resolve_roster_agent(
+    state: &AppState,
+    room: &RoomKey,
+    agent_member_id: &str,
+) -> Option<ocean_core::RoomParticipant> {
+    persistent_rooms::with_rooms(state, |store| store.room_participants(room))
+        .ok()?
+        .into_iter()
+        .find(|participant| {
+            participant.id == agent_member_id
+                && matches!(participant.kind, ocean_core::RoomParticipantKind::Agent)
+        })
+}
+
+/// The scheduler loop until `shutdown`: one pass on each poll, each pass in
+/// its own task so a panic ends that pass and never the loop.
+pub(super) async fn run_scheduler(state: AppState, shutdown: tokio_util::sync::CancellationToken) {
+    let mut ticker = tokio::time::interval(SCHEDULER_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The first tick completes immediately; a restart resumes from durable
+    // positions, so an overdue binding wakes at once rather than a poll later.
+    loop {
+        ticker.tick().await;
+        let pass_state = state.clone();
+        let pass = tokio::spawn(async move { run_pass(&pass_state, Utc::now()).await });
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            outcome = pass => outcome,
+        };
+        if outcome.is_err() {
+            tracing::warn!("room agent scheduler pass panicked; next pass continues");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocean_core::{RoomAgentSchedule, RoomAgentSettings, RoomParticipant, RoomParticipantKind};
+    use ocean_store::{
+        ActivationPolicy, AuthorizeAgentInput, ContextPolicy, MemoryScope, RoomStore,
+        SqliteRoomStore,
+    };
+
+    fn seed_schedule(store: &mut SqliteRoomStore, now: DateTime<Utc>) -> ScheduledRoomAgent {
+        let room = RoomKey::new("scheduled");
+        store.create(room.clone(), "Scheduled", None, now).unwrap();
+        store
+            .add_participant(
+                &room,
+                RoomParticipant {
+                    id: "owner".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Owner".into(),
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .bootstrap_local_room_agent(
+                &room,
+                "owner",
+                RoomParticipant {
+                    id: "helper".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Helper".into(),
+                },
+                "helper",
+                "operator",
+                now,
+            )
+            .unwrap();
+        store
+            .authorize_room_agent(
+                &room,
+                AuthorizeAgentInput {
+                    agent_member_id: "helper".into(),
+                    agent_package_id: "helper".into(),
+                    agent_definition_digest: "sha256:fixture".into(),
+                    agent_definition_revision: None,
+                    display_name: "Helper".into(),
+                    owner_member_id: "owner".into(),
+                    authorized_by: "operator".into(),
+                    activation_policy: ActivationPolicy::Mention,
+                    context_policy: ContextPolicy::InvocationOnly,
+                    memory_scope: MemoryScope::None,
+                    requested_capabilities: Vec::new(),
+                    room_capability_grants: Vec::new(),
+                    request_digest: "fixture".into(),
+                    decision_id: uuid::Uuid::new_v4().to_string(),
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .put_room_agent_settings(
+                &room,
+                "helper",
+                &RoomAgentSettings {
+                    schedule: Some(RoomAgentSchedule {
+                        every_minutes: 60,
+                        daily_cap: 24,
+                        quiet_hours: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.scheduled_room_agents().unwrap().remove(0)
+    }
+
+    #[test]
+    fn initial_position_survives_polls_and_restart_until_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let now = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        let agent = seed_schedule(&mut store, now);
+        assert!(agent.state.is_none());
+        let initial = position_at(&mut store, &agent, now).unwrap().unwrap();
+        assert_eq!(initial.next_due_at, now + chrono::Duration::hours(1));
+        assert_eq!(initial.fired_today, 0);
+        assert_eq!(initial.day, utc_day(now));
+        assert_eq!(
+            evaluate_tick(&agent.schedule, &initial, now, false),
+            TickOutcome::Skipped(TickSkip::NotDue)
+        );
+        for seconds in [15, 30, 3599] {
+            let agent = store.scheduled_room_agents().unwrap().remove(0);
+            let at = now + chrono::Duration::seconds(seconds);
+            let position = position_at(&mut store, &agent, at).unwrap().unwrap();
+            assert_eq!(position, initial);
+            assert_eq!(
+                evaluate_tick(&agent.schedule, &position, at, false),
+                TickOutcome::Skipped(TickSkip::NotDue)
+            );
+        }
+        drop(store);
+        let mut store = SqliteRoomStore::open(&path).unwrap();
+        let agent = store.scheduled_room_agents().unwrap().remove(0);
+        let position = position_at(&mut store, &agent, initial.next_due_at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(position, initial);
+        assert_eq!(
+            evaluate_tick(&agent.schedule, &position, initial.next_due_at, false),
+            TickOutcome::Woken
+        );
+    }
+
+    #[test]
+    fn initial_position_refuses_stale_generation() {
+        let mut store = SqliteRoomStore::open_in_memory().unwrap();
+        let now = "2026-12-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut agent = seed_schedule(&mut store, now);
+        agent.generation += 1;
+        assert!(position_at(&mut store, &agent, now).unwrap().is_none());
+        assert!(store.scheduled_room_agents().unwrap()[0].state.is_none());
+    }
+}
