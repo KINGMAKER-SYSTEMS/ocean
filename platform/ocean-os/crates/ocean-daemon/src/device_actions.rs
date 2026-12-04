@@ -285,6 +285,16 @@ fn reserve(
             }
         }
     }
+    // An unfinished dispatch has no durable completion time. Never infer that
+    // its cooldown expired from the older reservation timestamp, even after
+    // a restart or a settlement write that failed without changing latest.
+    if action_spec.cooldown_minutes().is_some()
+        && quota
+            .has_pending_settlement()
+            .map_err(|_| "ledger_unreadable")?
+    {
+        return Err("ledger_unreadable");
+    }
     // A crash or audit error may spend quota without a dispatch. Charge the
     // quota first so every reservation in the audit is already counted.
     append_durable(&quota.day(today), &[1]).map_err(|_| "ledger_unwritable")?;
@@ -295,6 +305,10 @@ fn reserve(
     reservation.result = "reserved".into();
     reservation.status = RESERVATION_STATUS.into();
     append_ledger(ledger, &reservation, now).map_err(|_| "ledger_unwritable")?;
+    // Persist the fence before dispatch; only a durable settlement clears it.
+    if action_spec.cooldown_minutes().is_some() {
+        quota.begin_dispatch().map_err(|_| "ledger_unwritable")?;
+    }
     *in_flight += 1;
     drop(in_flight);
     Ok(InFlightReservation(count))
@@ -351,6 +365,34 @@ impl QuotaFiles {
         DateTime::from_timestamp(i64::from_be_bytes(seconds), u32::from_be_bytes(nanos))
             .map(Some)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid quota timestamp"))
+    }
+
+    fn has_pending_settlement(&self) -> io::Result<bool> {
+        open_optional(&self.0.join("pending")).map(|file| file.is_some())
+    }
+
+    fn finish_settlement(&self, ts: DateTime<Utc>) -> io::Result<()> {
+        let last = self.latest()?;
+        self.advance_latest(ts.max(last.unwrap_or(ts)))?;
+        self.clear_pending()
+    }
+
+    fn begin_dispatch(&self) -> io::Result<()> {
+        if let Err(error) = append_durable(&self.0.join("pending"), &[]) {
+            // No dispatch is possible on this path. Do not strand a visible
+            // fence left behind by a failed durability barrier.
+            let _ = self.clear_pending();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn clear_pending(&self) -> io::Result<()> {
+        match fs::remove_file(self.0.join("pending")) {
+            Ok(()) => sync_parent_directory(&self.0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn advance_latest(&self, ts: DateTime<Utc>) -> io::Result<()> {
@@ -476,10 +518,7 @@ fn record_ledger(path: Option<&Path>, record: &DeviceActionRecord) {
         let count = reservation_count(&record.requester, &grant);
         let _in_flight = count.lock().unwrap_or_else(|poison| poison.into_inner());
         let quota = QuotaFiles::new(path, &record.requester, &grant);
-        if let Err(error) = quota
-            .latest()
-            .and_then(|last| quota.advance_latest(ts.max(last.unwrap_or(ts))))
-        {
+        if let Err(error) = quota.finish_settlement(ts) {
             tracing::warn!(%error, "device action quota settlement failed");
         }
     }
@@ -1053,8 +1092,19 @@ async fn do_run(
     let argv = build_argv(action_spec, args, &record.requester)?;
     *reservation =
         Some(reserve(binding.ledger.as_deref(), action_spec, record).map_err(Outcome::Refused)?);
-    // A revocation during validation must not slip through.
-    binding.authorize(&record.grant())?;
+    // A revocation during validation must not slip through. This is still
+    // before dispatch, so the pending completion fence is no longer needed.
+    if let Err(outcome) = binding.authorize(&record.grant()) {
+        if let Some(ledger) = binding.ledger.as_deref() {
+            let grant = record.grant();
+            let count = reservation_count(&record.requester, &grant);
+            let _locked = count.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Err(error) = QuotaFiles::new(ledger, &record.requester, &grant).clear_pending() {
+                tracing::warn!(%error, "device action pre-dispatch fence cleanup failed");
+            }
+        }
+        return Err(outcome);
+    }
     record.reason = reason.to_string();
     let run = binding
         .runner
@@ -1567,6 +1617,144 @@ mod tests {
     }
 
     #[test]
+    fn failed_settlement_keeps_a_durable_fence_after_writes_recover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join(LEDGER_FILE);
+        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let mut first = record_of("reserved", "reserved");
+        // Unique key so this fixture cannot share live counts with other tests.
+        first.requester = uuid::Uuid::new_v4().to_string();
+        let grant = first.grant();
+        let action = registry.action_for_grant(&grant).unwrap();
+        let active = reserve(Some(&ledger), action, &first).unwrap();
+        let quota = QuotaFiles::new(&ledger, &first.requester, &grant);
+        let latest = quota.0.join("latest");
+        fs::remove_file(&latest).unwrap();
+        let earlier = Utc::now() - chrono::Duration::minutes(10);
+        quota.advance_latest(earlier).unwrap();
+
+        // Deterministic write failure, including under privileged test users:
+        // preserve the old contents while making the latest path unwritable.
+        let saved = quota.0.join("saved-latest");
+        fs::rename(&latest, &saved).unwrap();
+        fs::create_dir(&latest).unwrap();
+        first.status = "ok".into();
+        first.result = "allowed".into();
+        record_ledger(Some(&ledger), &first);
+        drop(active);
+        assert_eq!(ledger_lines(&ledger).last().unwrap()["status"], "ok");
+        fs::remove_dir(&latest).unwrap();
+        fs::rename(&saved, &latest).unwrap();
+
+        // Reopening uses only durable files, not a live failed-settlement flag.
+        let reopened = QuotaFiles::new(&ledger, &first.requester, &grant);
+        assert_eq!(reopened.latest().unwrap(), Some(earlier));
+        assert!(reopened.has_pending_settlement().unwrap());
+        assert!(matches!(
+            reserve(Some(&ledger), action, &first),
+            Err("ledger_unreadable")
+        ));
+        let mut unrelated = first.clone();
+        unrelated.requester = uuid::Uuid::new_v4().to_string();
+        assert!(reserve(Some(&ledger), action, &unrelated).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settlement_sync_failure_keeps_fence_until_completion_is_durable() {
+        for barrier in ["file", "directory"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let quota = QuotaFiles::new(&tmp.path().join(LEDGER_FILE), "agent", "grant");
+            append_durable(&quota.0.join("pending"), &[]).unwrap();
+            let completed = Utc::now();
+            let fault = SyncFaultGuard::arm(barrier);
+            assert!(quota.finish_settlement(completed).is_err());
+            drop(fault);
+            assert!(quota.has_pending_settlement().unwrap());
+            // Recovery must durably establish the completion timestamp, not
+            // simply erase the fence or retry the device action.
+            quota.finish_settlement(completed).unwrap();
+            assert!(!quota.has_pending_settlement().unwrap());
+            assert_eq!(quota.latest().unwrap(), Some(completed));
+        }
+    }
+
+    #[test]
+    fn actions_without_cooldown_do_not_require_settlement_before_readmission() {
+        for cap in ["daily_cap = 2", ""] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ledger = tmp.path().join(LEDGER_FILE);
+            let registry = DeviceRegistry::parse(
+                &REGISTRY
+                    .replace("writes = true", "writes = false")
+                    .replace("cooldown_minutes = 5", "")
+                    .replace("daily_cap = 2", cap),
+            )
+            .unwrap();
+            let mut record = record_of("reserved", "reserved");
+            record.requester = uuid::Uuid::new_v4().to_string();
+            let grant = record.grant();
+            let action = registry.action_for_grant(&grant).unwrap();
+            let first = reserve(Some(&ledger), action, &record).unwrap();
+            let reopened = QuotaFiles::new(&ledger, &record.requester, &grant);
+            assert!(!reopened.has_pending_settlement().unwrap());
+            // No cooldown means overlap is allowed, and a crash without a
+            // settlement must not introduce a permanent fence either.
+            drop(reserve(Some(&ledger), action, &record).unwrap());
+            drop(first);
+            if cap.is_empty() {
+                assert!(reserve(Some(&ledger), action, &record).is_ok());
+            } else {
+                assert!(matches!(
+                    reserve(Some(&ledger), action, &record),
+                    Err("daily_cap_reached")
+                ));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_dispatch_exits_clear_the_fence_without_refunding_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let quota = QuotaFiles::new(&tmp.path().join(LEDGER_FILE), "agent", "grant");
+        let today = Utc::now().date_naive();
+        append_durable(&quota.day(today), &[1]).unwrap();
+        for barrier in ["file", "directory"] {
+            let fault = SyncFaultGuard::arm(barrier);
+            assert!(quota.begin_dispatch().is_err());
+            drop(fault);
+            assert!(!quota.has_pending_settlement().unwrap());
+        }
+        quota.begin_dispatch().unwrap();
+        // Authority recheck refused, so no command could have run.
+        quota.clear_pending().unwrap();
+        assert!(!quota.has_pending_settlement().unwrap());
+        assert_eq!(quota.used(today).unwrap(), 1);
+    }
+
+    #[test]
+    fn unfinished_dispatch_stays_fenced_after_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = tmp.path().join(LEDGER_FILE);
+        let registry = DeviceRegistry::parse(REGISTRY).unwrap();
+        let mut record = record_of("reserved", "reserved");
+        record.requester = uuid::Uuid::new_v4().to_string();
+        let grant = record.grant();
+        let action = registry.action_for_grant(&grant).unwrap();
+        drop(reserve(Some(&ledger), action, &record).unwrap());
+        let reopened = QuotaFiles::new(&ledger, &record.requester, &grant);
+        fs::remove_file(reopened.0.join("latest")).unwrap();
+        reopened
+            .advance_latest(Utc::now() - chrono::Duration::minutes(10))
+            .unwrap();
+        assert!(matches!(
+            reserve(Some(&ledger), action, &record),
+            Err("ledger_unreadable")
+        ));
+    }
+
+    #[test]
     fn cooled_action_refuses_another_room_until_the_live_attempt_settles() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let ledger = tmp.path().join(LEDGER_FILE);
@@ -1596,6 +1784,7 @@ mod tests {
         first.result = "allowed".into();
         record_ledger(Some(&ledger), &first);
         drop(active);
+        assert!(!quota.has_pending_settlement().unwrap());
         assert!(matches!(
             reserve(Some(&ledger), action, &second),
             Err("cooldown_active")

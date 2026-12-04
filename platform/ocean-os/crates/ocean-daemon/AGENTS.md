@@ -526,11 +526,29 @@ target.
   registered routes, matching banner/operator reference, required AppState and
   request fixtures, and meaningful original Room fixtures. No ordinary provider,
   session, prompt or authentication implementation is replaced.
-- `device_actions.rs` reserves each attempt in the durable ledger before SSH.
-  The ledger falls back to the daemon's persistent config directory when no
-  absolute Ocean state path can be resolved. Cooldown checks use both the live
-  reservation for the requester and grant across Rooms and the recorded
-  settlement time. Verify with
+- `device_actions.rs` splits append-only audit evidence from authoritative quota
+  state under the Ocean state directory (persistent config-directory fallback).
+  `device-actions-v2.jsonl` records reservations, settlements and refusals with
+  bounded argument shape/name summaries; refused calls never persist reasons.
+  `device-action-quota/<sha256(requester-length, requester, grant)>/` isolates
+  each requester/grant across Rooms. UTC-date files contain one byte per
+  reservation; `latest` is an append-only binary high-water timestamp journal
+  (8-byte big-endian seconds plus 4-byte nanoseconds). Replay reads today's
+  count and the final timestamp, not the v2 audit. Read-only legacy
+  `device-actions.jsonl` still contributes cap usage and settlement timestamps;
+  malformed legacy quota evidence fails closed.
+  Before SSH, quota and audit reservation writes are synced; actions with a
+  cooldown also sync an empty `pending` fence. Settlement appends/syncs the completion timestamp before removing
+  the fence and syncing its directory. Known pre-dispatch failures (including
+  the final authority recheck) clear the fence without refunding quota.
+  Failed settlement writes retain the
+  fence even after the live reservation drops or the daemon restarts; an
+  unfinished dispatch cannot reuse an expired reservation timestamp. Recovery
+  must establish and durably record completion before clearing that key's
+  fence; it is never automatically expired or redispatched. Torn timestamp
+  entries fail closed for their key. Refusal volume never grows quota files.
+  Cooldown checks retain both live overlap protection and recorded completion
+  time, including across midnight. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions:: -- --test-threads=1`.
 - Verification: original operator/package/admission, registration linearization
   and audit rollback, activation/owner-kind/cross-Room/digest/slot refusal,
