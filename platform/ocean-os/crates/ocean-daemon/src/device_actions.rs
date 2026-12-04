@@ -1855,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_row_dates_the_attempt_even_when_it_adds_no_count() {
+    fn settled_row_dates_the_attempt_and_only_its_own_reservation_is_free() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 3).expect("date");
         // An action that ran longer than its cooldown: the settled row, not
         // the reservation, is the latest attempt, or it could start again the
@@ -1886,8 +1886,12 @@ mod tests {
             usage.last.map(|t| t.to_rfc3339()),
             Some("2026-12-03T10:00:04+00:00".to_string())
         );
-        // Out-of-order rows still take the latest time, and never count a
-        // reserved attempt twice.
+        // Out-of-order rows still take the latest time. The count is
+        // order-dependent on purpose, and only ever errs toward spending the
+        // cap: a settled row written before its reservation is read counts on
+        // its own (a ledger from before attempt ids existed reads the same
+        // way), and the reservation behind it counts again. One attempt, two
+        // units: the safe side to be wrong on. It is dated once.
         let usage = usage_of_rows(
             &[
                 ("2026-12-03T10:00:04Z", "a", "ok"),
@@ -1895,10 +1899,26 @@ mod tests {
             ],
             today,
         );
-        assert_eq!(usage.used, 0, "the settled row found no reservation yet");
+        assert_eq!(usage.used, 2, "an orphaned settled row counts on its own");
         assert_eq!(
             usage.last.map(|t| t.to_rfc3339()),
             Some("2026-12-03T10:00:04+00:00".to_string())
+        );
+        // The same two rows in the order the ledger is written: once.
+        let usage = usage_of_rows(
+            &[
+                ("2026-12-03T10:00:00Z", "a", "reserved"),
+                ("2026-12-03T10:00:04Z", "a", "ok"),
+            ],
+            today,
+        );
+        assert_eq!(
+            usage.used, 1,
+            "a settled row adds nothing to its reservation"
+        );
+        assert_eq!(
+            usage.last,
+            usage_of_rows(&[("2026-12-03T10:00:04Z", "a", "ok")], today).last
         );
         // A reservation before midnight whose settled row lands after it: the
         // cap resets with the UTC day and the attempt is not counted twice,
@@ -1915,7 +1935,8 @@ mod tests {
             usage.last.map(|t| t.to_rfc3339()),
             Some("2026-12-03T00:00:03+00:00".to_string())
         );
-        // A refusal touches neither the count nor the timestamp.
+        // A refusal touches neither the count nor the timestamp; only the
+        // `ok` row before it is counted.
         let usage = usage_of_rows(
             &[
                 ("2026-12-03T10:00:04Z", "a", "ok"),
@@ -1923,7 +1944,10 @@ mod tests {
             ],
             today,
         );
-        assert_eq!(usage.used, 0);
+        assert_eq!(
+            usage.used, 1,
+            "the unreserved ok row counts; the refusal does not"
+        );
         assert_eq!(
             usage.last.map(|t| t.to_rfc3339()),
             Some("2026-12-03T10:00:04+00:00".to_string())
@@ -2035,7 +2059,10 @@ mod tests {
     }
 
     /// One admitted device tool over a real bound agent, with `grants` held by
-    /// the binding and its ledger at `ledger`.
+    /// the binding and its ledger at `ledger`. Returns the executed result, the
+    /// recording runner and the room's device-action lines as they stand once
+    /// the execution has settled: read after `execute` returns, so the audit
+    /// row this attempt appends is in them.
     async fn admitted_tool(
         tmp: &tempfile::TempDir,
         grants: &[&str],
@@ -2044,6 +2071,39 @@ mod tests {
         Result<ocean_runtime::AgentToolResult, String>,
         Arc<RecordingRunner>,
         Vec<String>,
+    ) {
+        let (result, runner, state, room) = admitted_tool_executed(tmp, grants, ledger).await;
+        (result, runner, recorded_device_lines(&state, &room))
+    }
+
+    /// The device-action audit lines a room's transcript holds.
+    fn recorded_device_lines(state: &AppState, room: &RoomKey) -> Vec<String> {
+        // `append_message_threaded` is inherent on the store and `transcript`
+        // is its `RoomStore` trait method, so the store is taken as `&mut`
+        // here and the trait is what resolves the call.
+        crate::persistent_rooms::with_rooms(state, |store| {
+            use ocean_store::RoomStore as _;
+            Ok::<_, ocean_store::RoomStoreError>(store.transcript(room, None))
+        })
+        .expect("transcript")
+        .into_iter()
+        .filter(|row| row.body.starts_with("device action "))
+        .map(|row| row.body)
+        .collect()
+    }
+
+    /// [`admitted_tool`] without the transcript read, handing back the room's
+    /// state and key so a caller can read the audit lines itself or run more
+    /// than one attempt against the same room.
+    async fn admitted_tool_executed(
+        tmp: &tempfile::TempDir,
+        grants: &[&str],
+        ledger: &Path,
+    ) -> (
+        Result<ocean_runtime::AgentToolResult, String>,
+        Arc<RecordingRunner>,
+        AppState,
+        RoomKey,
     ) {
         let state = crate::tests::isolated_room_fixture_state(tmp);
         let agents = tmp.path().join("agents");
@@ -2167,7 +2227,10 @@ mod tests {
             runs: std::sync::Mutex::new(Vec::new()),
         });
         let tool = device_tool(DeviceToolBinding {
-            state,
+            // The tool takes a clone; the fixture hands the original back so
+            // the caller can read the room's audit lines once the attempt has
+            // settled.
+            state: state.clone(),
             admission: Arc::new(admission),
             registry: Arc::new(registry()),
             grants: grants.iter().map(|grant| grant.to_string()).collect(),
@@ -2175,10 +2238,6 @@ mod tests {
             runner: runner.clone(),
         })
         .expect("the binding holds a device grant, so the tool exists");
-        let room_rows = crate::persistent_rooms::with_rooms(&state, |store| {
-            Ok::<_, ocean_store::RoomStoreError>(store.transcript(&room, None))
-        })
-        .expect("transcript");
         let result = tool
             .execute(
                 "call-1",
@@ -2190,13 +2249,7 @@ mod tests {
                 }),
             )
             .await;
-        // Nothing of this test is left in the bound room.
-        let recorded: Vec<String> = room_rows
-            .iter()
-            .filter(|row| row.body.starts_with("device action "))
-            .map(|row| row.body.clone())
-            .collect();
-        (result, runner, recorded)
+        (result, runner, state, room)
     }
 
     #[tokio::test]
@@ -2226,13 +2279,18 @@ mod tests {
         assert_eq!(rows.len(), 2, "the reservation, then the refusal");
         assert_eq!(rows[1]["status"], "refused");
         assert_eq!(rows[1]["result"], "ledger_unwritable");
-        assert!(room_rows
-            .iter()
-            .any(|line| line.contains("ledger_unwritable")));
+        // The refusal this attempt appended reached the bound room too: no
+        // argv on a refused line, only the fixed code.
+        assert_eq!(
+            room_rows,
+            ["device action adb-rail kill_switch refused (builder) ledger_unwritable"],
+            "the room's audit line for this attempt"
+        );
         drop(_fault);
 
         // The failed sync left a written reservation behind: the next attempt
         // sees the cap already spent by it, which is the safe side to err on.
+        // `daily_cap = 2`, so one unit is left, and this run spends it.
         let _restore = TestEnvRestore::capture(&[
             "OCEAN_CONFIG_DIR",
             "OCEAN_MODEL",
@@ -2242,12 +2300,22 @@ mod tests {
             "OCEAN_CODEX_AUTH_FILE",
         ]);
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (result, runner, _) = admitted_tool(&tmp, &grants, &ledger).await;
+        let (result, runner, room_rows) = admitted_tool(&tmp, &grants, &ledger).await;
         assert!(result.is_ok(), "the retry with a healthy ledger runs");
         assert_eq!(runner.runs.lock().unwrap().len(), 1);
         assert_eq!(
             runner.runs.lock().unwrap()[0],
             ["rail", "operator", "kill-switch", "on"]
         );
+        assert_eq!(
+            room_rows,
+            ["device action adb-rail kill_switch ok (builder) allowed: rail operator kill-switch on"],
+            "the allowed run is recorded with the argv it sent"
+        );
+        let rows = ledger_lines(&ledger);
+        assert_eq!(rows.len(), 4, "reservation, refusal, reservation, ok");
+        assert_eq!(rows[3]["status"], "ok");
+        assert_eq!(rows[3]["result"], "allowed");
+        assert_eq!(rows[3]["requester"], "builder", "the binding's member id");
     }
 }
