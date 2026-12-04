@@ -59,6 +59,10 @@ This child contract governs current architecture, operations, cross-repository r
 
 ## Work Guidance
 
+- `DEVICE_ACTIONS.md` and `devices.toml.example` document default-off Room device
+  authority and pending deployment interfaces. Keep the example inert; the
+  daemon registry test loads it through the production loader without SSH.
+
 - Prefer concise present-tense contracts over dated overlays and append-only handoffs.
 - Name source anchors and executable validation for behavioral claims.
 - Put open product work in `../ROADMAP.md`; daemon-refactor progress stays in `DAEMON_REFACTOR_MISSION.md`; chronology belongs in the canonical monorepo-root `events.md`.
