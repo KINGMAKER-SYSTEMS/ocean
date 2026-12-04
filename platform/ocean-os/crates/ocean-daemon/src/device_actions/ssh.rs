@@ -81,6 +81,16 @@ async fn run_with_program(
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
+        .arg("PubkeyAuthentication=yes")
+        .arg("-o")
+        .arg("PasswordAuthentication=no")
+        .arg("-o")
+        .arg("KbdInteractiveAuthentication=no")
+        .arg("-o")
+        .arg("GSSAPIAuthentication=no")
+        .arg("-o")
+        .arg("HostbasedAuthentication=no")
+        .arg("-o")
         .arg("IdentitiesOnly=yes")
         .arg("-o")
         .arg("IdentityAgent=none")
@@ -229,7 +239,7 @@ mod tests {
         assert!(output.status.success());
         let actual = output
             .stdout
-            .strip_suffix(&[0])
+            .strip_suffix(b"\0")
             .expect("NUL-terminated words")
             .split(|b| *b == 0)
             .map(|v| String::from_utf8_lossy(v).into_owned())
@@ -270,12 +280,44 @@ mod tests {
         assert_eq!(result.json, Some(serde_json::json!({"ok": true})));
         assert!(result.stderr.is_empty());
         let args = std::fs::read_to_string(capture).unwrap();
-        assert!(args.contains("BatchMode=yes"));
-        assert!(args.contains("IdentitiesOnly=yes"));
-        assert!(args.contains("IdentityAgent=none"));
-        assert!(args.contains("ControlPath=none"));
-        assert!(args.contains(identity.to_str().unwrap()));
-        assert!(args.contains("'a b'"));
+        // Pin the entire argv, including the absence of StrictHostKeyChecking
+        // or known-hosts overrides: normal OpenSSH host verification must apply.
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            vec![
+                "-F",
+                "none",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "PubkeyAuthentication=yes",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "-o",
+                "GSSAPIAuthentication=no",
+                "-o",
+                "HostbasedAuthentication=no",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "IdentityAgent=none",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "ControlPersist=no",
+                "-o",
+                "ForwardAgent=no",
+                "-i",
+                identity.to_str().unwrap(),
+                "--",
+                "device-1",
+                "'echo' 'a b'",
+            ]
+        );
     }
 
     #[tokio::test]

@@ -18,6 +18,10 @@ grant lookup support `room_agent_authority.rs`. Room tool execution uses that
 registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
 Binding projections include `device_action_grants` when a grant is effective.
 Missing/invalid registry authority and unrequested or unknown grants fail closed.
+The SSH transport explicitly enables public-key authentication and disables
+password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
+argv fixture also pins no-agent/no-multiplexing and normal host verification.
+Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
 
