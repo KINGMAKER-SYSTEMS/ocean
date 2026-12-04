@@ -797,11 +797,17 @@ fn sync_new_directories(created: &[PathBuf]) -> std::io::Result<()> {
 /// Flush a directory entry to stable storage. On Unix, opening the directory
 /// read-only and calling `sync_all` makes the new entry's name durable; on
 /// platforms without that guarantee the entry is already as durable as the
-/// platform makes it.
+/// platform makes it. The fault hook is consulted on every platform, so the
+/// two barriers stay testable where the directory sync itself is a no-op.
 #[cfg(unix)]
 fn sync_directory_entry(directory: &Path) -> std::io::Result<()> {
-    ledger_sync_fault("directory");
+    ledger_sync_fault("directory")?;
     std::fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory_entry(_directory: &Path) -> std::io::Result<()> {
+    ledger_sync_fault("directory")
 }
 
 #[cfg(not(unix))]
@@ -811,7 +817,9 @@ fn sync_directory_entry(_directory: &Path) -> std::io::Result<()> {
 // Test-only fault injection for the two durability barriers, so a test can
 // prove a sync failure refuses the attempt before ssh, and a count of every
 // directory barrier reached, so a test can prove each new ancestor directory
-// was made durable. Both are no-ops in production.
+// was made durable. Both are no-ops in production. The cell is thread-local
+// on purpose: the hooks run on whichever thread is inside `append_ledger`,
+// which in the daemon is the caller's thread, since nothing here spawns.
 #[cfg(test)]
 thread_local! {
     static LEDGER_SYNC_FAULT: std::cell::Cell<Option<&'static str>> =
@@ -830,7 +838,6 @@ fn ledger_sync_fault(barrier: &'static str) -> std::io::Result<()> {
         return Err(std::io::Error::other(format!(
             "injected {barrier} sync failure"
         )));
-    }
     Ok(())
 }
 
@@ -2280,7 +2287,6 @@ mod tests {
     }
 
     /// The device-action audit lines a room's transcript holds.
-    /// The device-action audit lines a room's transcript holds.
     fn recorded_device_lines(state: &AppState, room: &RoomKey) -> Vec<String> {
         // `transcript` is the `RoomStore` trait method, so the trait is in
         // scope here and is what resolves the call.
@@ -2491,9 +2497,60 @@ mod tests {
         );
         drop(_fault);
 
-        // The failed sync left a written reservation behind: the next attempt
-        // sees the cap already spent by it, which is the safe side to err on.
-        // `daily_cap = 2`, so one unit is left, and this run spends it.
+        // The refusal this attempt appended reached the ledger the usual way:
+        // the one-shot fault is spent, so this write is durable.
+        assert_eq!(ledger_lines(&ledger).len(), 2, "still reservation, refusal");
+
+        // The failed sync left the reservation row in the ledger. It was
+        // written and flushed before its directory sync was refused, so the
+        // next reader sees a spent unit of the cap and a cooldown that has
+        // only just begun. `daily_cap = 2`, so one unit is left, but the
+        // fixture's `cooldown_minutes = 5` is still running from that
+        // reservation: the retry is refused for the cooldown, before ssh, and
+        // appends its own refusal.
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (result, runner, room_rows) = admitted_tool(&tmp, &grants, &ledger).await;
+        let refused = result.expect_err("a reservation still inside its cooldown refuses");
+        assert!(
+            refused.starts_with("cooldown_active:"),
+            "wrong refusal: {refused}"
+        );
+        assert!(runner.runs.lock().unwrap().is_empty(), "ssh never ran");
+        assert_eq!(
+            room_rows,
+            ["device action adb-rail kill_switch refused (builder) cooldown_active"],
+            "the room's audit line for the refused retry"
+        );
+        let rows = ledger_lines(&ledger);
+        assert_eq!(rows.len(), 3, "reservation, refusal, refusal");
+        assert_eq!(rows[2]["status"], "refused");
+        assert_eq!(rows[2]["result"], "cooldown_active");
+        assert_eq!(
+            rows[2]["requester"], "builder",
+            "the refusal is logged under the binding's member id"
+        );
+        // A refusal that never reached ssh writes no reservation of its own,
+        // so the cap still shows one unit spent by the interrupted attempt.
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["status"] == RESERVATION_STATUS)
+                .count(),
+            1,
+            "only the first attempt reserved"
+        );
+
+        // With the retained reservation aged past the cooldown, the healthy
+        // ledger admits the retry: the same requester and grant, one unit of
+        // the cap left, and this run spends it.
+        age_ledger_rows(&ledger, chrono::Duration::minutes(10));
         let _restore = TestEnvRestore::capture(&[
             "OCEAN_CONFIG_DIR",
             "OCEAN_MODEL",
@@ -2516,9 +2573,51 @@ mod tests {
             "the allowed run is recorded with the argv it sent"
         );
         let rows = ledger_lines(&ledger);
-        assert_eq!(rows.len(), 4, "reservation, refusal, reservation, ok");
-        assert_eq!(rows[3]["status"], "ok");
-        assert_eq!(rows[3]["result"], "allowed");
-        assert_eq!(rows[3]["requester"], "builder", "the binding's member id");
+        assert_eq!(
+            rows.len(),
+            5,
+            "reservation, refusal, refusal, reservation, ok"
+        );
+        assert_eq!(rows[4]["status"], "ok");
+        assert_eq!(rows[4]["result"], "allowed");
+        assert_eq!(rows[4]["requester"], "builder", "the binding's member id");
+
+        // Two reservations dated today: the cap is now spent, whatever the
+        // clock says about the cooldown.
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (result, runner, _room_rows) = admitted_tool(&tmp, &grants, &ledger).await;
+        let refused = result.expect_err("the cap is spent");
+        assert!(
+            refused.starts_with("daily_cap_reached:"),
+            "wrong refusal: {refused}"
+        );
+        assert!(runner.runs.lock().unwrap().is_empty(), "ssh never ran");
+    }
+
+    /// Move every `ts` in the ledger back by `age`, in place. The daemon has
+    /// no injectable clock: the ledger is the only time the cooldown reads,
+    /// so a test ages the rows it wrote instead of waiting out the cooldown.
+    fn age_ledger_rows(path: &Path, age: chrono::Duration) {
+        let aged = ledger_lines(path)
+            .into_iter()
+            .map(|mut row| {
+                let ts = row["ts"]
+                    .as_str()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).expect("a whole record"))
+                    - age;
+                row["ts"] = Value::String(ts.to_rfc3339());
+                row
+            })
+            .map(|row| format!("{}\n", Value::String(row.to_string())))
+            .collect::<String>();
+        std::fs::write(path, aged).expect("age the ledger");
     }
 }
