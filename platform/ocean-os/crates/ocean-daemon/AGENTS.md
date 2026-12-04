@@ -34,6 +34,12 @@ Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
 
+Device attempt audit payloads (#601) contain only input kind, up to 16
+checked ASCII argument-name slugs, and an omission flag (1136 serialized bytes
+maximum); values and argv never reach ledger or Room audit content. Reasons
+are attached only at dispatch and serialized only for settled non-refusals.
+Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions`.
+
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
