@@ -1,0 +1,93 @@
+# INERT SCHEMA FIXTURE — not deployment configuration. See DEVICE_ACTIONS.md.
+# No shipped gate implements these illustrative interfaces. Do not install as-is.
+# Reserved/nonexistent placeholders: no hosts, users, keys or secrets are supplied.
+[devices.example_device]
+ssh_alias = "example-unconfigured-device"
+identity_file = "/nonexistent/ocean-example/identity"
+
+[[devices.example_device.actions]]
+name = "comfyui_restart"
+argv = ["/nonexistent/ocean-example/device-gate", "restart", "--requester", "{requester}"]
+reason_required = true
+writes = true
+daily_cap = 2
+cooldown_minutes = 60
+
+[[devices.example_device.actions]]
+name = "render_submit"
+argv = ["/nonexistent/ocean-example/device-gate", "submit", "--requester", "{requester}", "--prompt", "{prompt}"]
+reason_required = true
+writes = true
+daily_cap = 2
+cooldown_minutes = 60
+
+[[devices.example_device.actions.arg]]
+name = "prompt"
+pattern = ".+"
+max_chars = 500
+
+[[devices.example_device.actions]]
+name = "render_status"
+argv = ["/nonexistent/ocean-example/device-gate", "render-status", "--requester", "{requester}", "--job", "{job}"]
+
+[[devices.example_device.actions.arg]]
+name = "job"
+pattern = "[a-f0-9]{8}"
+
+[[devices.example_device.actions]]
+name = "status"
+argv = ["/nonexistent/ocean-example/device-gate", "status", "--requester", "{requester}"]
+
+[[devices.example_device.actions]]
+name = "kill_switch"
+argv = ["/nonexistent/ocean-example/device-gate", "kill-switch", "--requester", "{requester}", "--state", "{state}"]
+reason_required = true
+writes = true
+daily_cap = 2
+cooldown_minutes = 60
+
+[[devices.example_device.actions.arg]]
+name = "state"
+one_of = ["on", "off"]
+
+[[devices.example_device.actions]]
+name = "phone_pause"
+argv = ["/nonexistent/ocean-example/device-gate", "phone-pause", "--requester", "{requester}", "--phone", "{phone}"]
+reason_required = true
+writes = true
+daily_cap = 2
+cooldown_minutes = 60
+
+[[devices.example_device.actions.arg]]
+name = "phone"
+min = 1
+max = 4
+
+[[devices.example_device.actions]]
+name = "phone_resume"
+argv = ["/nonexistent/ocean-example/device-gate", "phone-resume", "--requester", "{requester}", "--phone", "{phone}"]
+reason_required = true
+writes = true
+daily_cap = 2
+cooldown_minutes = 60
+
+[[devices.example_device.actions.arg]]
+name = "phone"
+min = 1
+max = 4
+
+[[devices.example_device.actions]]
+name = "request_post"
+argv = ["/nonexistent/ocean-example/device-gate", "request-post", "--requester", "{requester}", "--request", "{request}", "--force", "{force}"]
+reason_required = true
+writes = true
+daily_cap = 2
+cooldown_minutes = 60
+
+[[devices.example_device.actions.arg]]
+name = "request"
+pattern = "[a-f0-9]{8}"
+
+[[devices.example_device.actions.arg]]
+name = "force"
+one_of = ["false", "true"]
