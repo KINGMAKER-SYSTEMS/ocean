@@ -9,6 +9,10 @@ approved design or permission to alter public contracts.
 
 ## Near-term integration gaps
 
+- [ ] Obtain operator rulings on the
+      [proposed Rooms Phase 3 remote-resource manifest](docs/specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md).
+      Node identity and read-only remote resources remain gated on acceptance
+      plus later implementation PRs; #500 factory status/control remain deferred.
 - [ ] Keep cross-repository session, voice, component, and room contracts under
       executable drift checks rather than prose-only synchronization.
 - [ ] Reach the production-grade finish line in

@@ -49,6 +49,11 @@ This child contract governs current architecture, operations, cross-repository r
   executable acceptance criteria and remaining ownership across Ocean OS,
   Surface, and Bedrock; it authorizes no implementation by itself.
 
+- `specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md` is
+  **Proposed — awaiting operator acceptance**. It defines the remote-resource
+  authority, transport, audit and #500 boundaries for review only; no capability
+  set or remote call is enabled before acceptance plus later implementation PRs.
+
 ## Proposed A3b amendment boundary
 
 - This documentation-only proposal describes the public A3a registry writer and unresolved A3b decisions. Record explicit operator rulings in the canonical public proposal or a linked public decision record before implementation; private history is not public acceptance evidence. Allowed changes are `../AGENTS.md`, this file, `README.md`, `specs/2026-10-03-ocean-extension-a3b-contract-amendment.md`, and an entry in the canonical monorepo-root `events.md`.
