@@ -60,7 +60,7 @@ This child contract governs current architecture, operations, cross-repository r
 ## Rooms Phase 3 proposal boundary
 
 - [Remote-resource authority/wire manifest](specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md) is Proposed — awaiting operator acceptance. Its merge does not ratify policy, widen existing local grants, or enable remote calls; later implementation PRs and explicit activation authority remain required.
-- Manifest §4.1 proposes UNRULED numeric audit/replay/snapshot caps and recovery watermarks; explicit operator choices and fixture sizing remain acceptance gates, not runtime authority.
+- Manifest §4.1 proposes UNRULED numeric audit/replay/snapshot caps and recovery watermarks; the [checked sizing fixture](fixtures/phase3-capacity.md) supplies arithmetic evidence, while explicit operator choices remain acceptance gates, not runtime authority. Run `python3 xtask/phase3_capacity.py` and its focused `test_phase3_capacity.py` unittest from the component root; real storage/crash benchmarks remain implementation gates.
 - Assurance and implementation planning are separate proposals, not prerequisites for merging this inert authority draft; do not claim overall Phase 3 completion.
 
 ## Work Guidance
