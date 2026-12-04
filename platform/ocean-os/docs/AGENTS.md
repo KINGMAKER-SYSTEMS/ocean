@@ -57,6 +57,11 @@ This child contract governs current architecture, operations, cross-repository r
 - No source/Cargo/HTTP/CLI implementation, activation, installation, schedule/account/protection changes, Git acquisition, Crew/integration work, or migration-hold release belongs to this proposal.
 - Verify Markdown targets, `cargo xtask docs-check`, `git diff --check`, exact independent review, and unchanged accepted-manifest bytes. Automatic CI remains only Build Ocean / Build Surface.
 
+## Rooms Phase 3 proposal boundary
+
+- [Remote-resource authority/wire manifest](specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md) is Proposed — awaiting operator acceptance. Its merge does not ratify policy, widen existing local grants, or enable remote calls; later implementation PRs and explicit activation authority remain required.
+- Assurance and implementation planning are separate proposals, not prerequisites for merging this inert authority draft; do not claim overall Phase 3 completion.
+
 ## Work Guidance
 
 - `DEVICE_ACTIONS.md` and `devices.toml.example` document default-off Room device
