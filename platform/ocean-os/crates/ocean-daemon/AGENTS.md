@@ -40,6 +40,9 @@ maximum); values and argv never reach ledger or Room audit content. Reasons
 are attached only at dispatch and serialized only for settled non-refusals.
 Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions`.
 
+Quota admission (#602) uses bounded durable per-key snapshots beside the audit
+ledger; streamed legacy migration retains usage and unfinished-dispatch fences.
+
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
