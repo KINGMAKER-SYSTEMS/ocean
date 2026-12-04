@@ -635,6 +635,111 @@ async fn final_round_after_tool_result_disables_tools_and_forces_reply() {
     );
 }
 
+const DIAGNOSTIC_NOTE: &str = "Deferred diagnostics for example.rs";
+
+fn diagnostic_write_config(
+    cwd: &std::path::Path,
+    max_turns: u32,
+    followup: Option<Turn>,
+) -> (AgentConfig, Arc<MockProvider>) {
+    use ocean_runtime::tools::write::WriteTool;
+    use ocean_runtime::types::{MutationSink, ToolSideEffect};
+
+    #[derive(Default)]
+    struct DiagnosticSink(AtomicBool);
+
+    #[async_trait]
+    impl MutationSink for DiagnosticSink {
+        fn record(&self, _mutation: &ToolSideEffect) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        async fn drain(&self) -> Option<String> {
+            self.0
+                .swap(false, Ordering::SeqCst)
+                .then(|| DIAGNOSTIC_NOTE.to_string())
+        }
+    }
+
+    let write_round = vec![done(
+        vec![tool_call(
+            "write-1",
+            "write",
+            serde_json::json!({ "path": "example.rs", "content": "fn main() {}" }),
+        )],
+        StopReason::ToolUse,
+    )];
+    let provider = Arc::new(MockProvider::new(
+        std::iter::once(write_round).chain(followup).collect(),
+    ));
+    let sink = Arc::new(DiagnosticSink::default());
+    let (permission, _) = ScriptedPolicy::new(PermissionDecision::Allow);
+    let config = base_config(provider.clone())
+        .with_max_turns(max_turns)
+        .with_permission(permission)
+        .with_tools(vec![Arc::new(
+            WriteTool::for_cwd(cwd.to_path_buf()).with_mutation_sink(sink.clone()),
+        )])
+        .with_mutation_sink(sink);
+    (config, provider)
+}
+
+#[tokio::test]
+async fn deferred_diagnostics_preserve_the_reserved_synthesis_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, provider) = diagnostic_write_config(
+        dir.path(),
+        2,
+        Some(vec![done(
+            vec![Content::text("wrote the file")],
+            StopReason::Stop,
+        )]),
+    );
+    let run = ocean_runtime::run_agent(&config, user("write the file"), None)
+        .await
+        .unwrap();
+
+    let contexts = provider.contexts();
+    assert!(contexts[1].tools.is_empty());
+    assert!(matches!(
+        contexts[1].messages.as_slice(),
+        [.., Message::ToolResult(result), Message::User { content, .. }]
+            if result.tool_call_id == "write-1"
+                && content.iter().filter_map(Content::as_text).eq([DIAGNOSTIC_NOTE])
+    ));
+    assert_eq!(run.stop_reason, "max_turns");
+    assert!(!run.stopped_at_turn_limit);
+    let Some(Message::Assistant(reply)) = run.messages.last() else {
+        panic!("expected a final assistant reply");
+    };
+    let text: String = reply.content.iter().filter_map(Content::as_text).collect();
+    assert_eq!(
+        text,
+        "wrote the file\n\nI reached the step limit for this turn."
+    );
+}
+
+#[tokio::test]
+async fn deferred_diagnostics_preserve_the_capped_tool_result_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _) = diagnostic_write_config(dir.path(), 1, None);
+    let run = ocean_runtime::run_agent(&config, user("write the file"), None)
+        .await
+        .unwrap();
+
+    assert_eq!(run.stop_reason, "max_turns");
+    assert!(run.stopped_at_turn_limit);
+    assert!(matches!(
+        run.messages.as_slice(),
+        [.., Message::ToolResult(result), Message::User { content, .. }, Message::Assistant(reply)]
+            if result.tool_call_id == "write-1"
+                && content.iter().filter_map(Content::as_text).eq([DIAGNOSTIC_NOTE])
+                && reply.content.iter().filter_map(Content::as_text).eq([
+                    "I reached the step limit for this turn. Latest tool result from `write`:\nwrote 12 bytes to example.rs"
+                ])
+    ));
+}
+
 #[tokio::test]
 async fn clean_final_synthesis_error_retries_without_replaying_tools() {
     let ran = Arc::new(AtomicUsize::new(0));

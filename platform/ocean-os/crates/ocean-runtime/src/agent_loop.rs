@@ -578,6 +578,9 @@ pub async fn run_agent_with_history(
     // delta since the previous valid boundary, avoiding a full-history clone on
     // every browser/tool round while preserving provider ordering.
     let mut checkpointed_messages = messages.len();
+    // Budget decisions use the transcript boundary before any deferred
+    // diagnostic note. Delivered operator steering still takes precedence.
+    let mut round_message_end = messages.len();
     // Minimizer M2 provider-only projections for this run (empty unless the
     // default-off gate produced one). Dropped — releasing every artifact pin —
     // on every return path.
@@ -599,6 +602,7 @@ pub async fn run_agent_with_history(
         // a pre-stream failover re-runs this loop from the original history,
         // so a message drained into the failed attempt would be lost.
         if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
+            round_message_end = messages.len();
             emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
         }
 
@@ -623,8 +627,11 @@ pub async fn run_agent_with_history(
         // return no user-visible reply. On the last round we hide tools and make
         // the instruction explicit so the provider must answer from the results
         // it already has.
-        let final_answer_round =
-            turn == config.max_turns && matches!(messages.last(), Some(Message::ToolResult(_)));
+        let final_answer_round = turn == config.max_turns
+            && matches!(
+                messages[..round_message_end].last(),
+                Some(Message::ToolResult(_))
+            );
         let can_discover = turn < config.max_turns.saturating_sub(1);
         let system_prompt = if final_answer_round {
             format!(
@@ -1098,6 +1105,7 @@ pub async fn run_agent_with_history(
             for (id, name, _args) in &tool_calls {
                 messages.push(truncated_tool_use_result(id, name));
             }
+            round_message_end = messages.len();
             emit(
                 &events,
                 AgentEvent::TurnEnd {
@@ -1516,6 +1524,7 @@ pub async fn run_agent_with_history(
         if let Some(ContextChange::Rewound(rewind)) = &context_change {
             context_history.record_rewind(rewind.clone());
         }
+        round_message_end = messages.len();
         if drain_mutations(
             config,
             &events,
@@ -1573,10 +1582,11 @@ pub async fn run_agent_with_history(
         }
     }
 
+    let last_round_message = messages[..round_message_end].last();
     let stopped_at_turn_limit =
-        stop_reason.is_none() && matches!(messages.last(), Some(Message::ToolResult(_)));
+        stop_reason.is_none() && matches!(last_round_message, Some(Message::ToolResult(_)));
     if stop_reason.is_none() {
-        let reply = tool_limit_fallback_reply(messages.last());
+        let reply = tool_limit_fallback_reply(last_round_message);
         emit(
             &events,
             AgentEvent::TextDelta {
