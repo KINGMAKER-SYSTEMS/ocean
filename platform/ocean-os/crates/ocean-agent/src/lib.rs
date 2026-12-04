@@ -2917,6 +2917,9 @@ impl AgentRuntime {
             // `PromptControl`/harness-profile field feeds this gate until the
             // separately reviewed M2c profile wiring lands.
             command_output_minimization: false,
+            // IDE01: deferred LSP diagnostics are not yet bound to a daemon
+            // turn; `None` keeps every code tool's result byte-identical.
+            mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
         let local_memory = if matches!(memory, PromptMemory::Operator) && !tools_disabled {
