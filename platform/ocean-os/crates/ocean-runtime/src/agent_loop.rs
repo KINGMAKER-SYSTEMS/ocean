@@ -579,6 +579,9 @@ pub async fn run_agent_with_history(
     // delta since the previous valid boundary, avoiding a full-history clone on
     // every browser/tool round while preserving provider ordering.
     let mut checkpointed_messages = messages.len();
+    // Budget decisions use the transcript boundary before any deferred
+    // diagnostic note. Delivered operator steering still takes precedence.
+    let mut round_message_end = messages.len();
     // Minimizer M2 provider-only projections for this run (empty unless the
     // default-off gate produced one). Dropped — releasing every artifact pin —
     // on every return path.
@@ -600,6 +603,7 @@ pub async fn run_agent_with_history(
         // a pre-stream failover re-runs this loop from the original history,
         // so a message drained into the failed attempt would be lost.
         if turn > 0 && deliver_steering(config, &events, &sid, &mut messages) {
+            round_message_end = messages.len();
             emit_turn_checkpoint(&events, &sid, &messages, &mut checkpointed_messages, None);
         }
 
@@ -624,8 +628,11 @@ pub async fn run_agent_with_history(
         // return no user-visible reply. On the last round we hide tools and make
         // the instruction explicit so the provider must answer from the results
         // it already has.
-        let final_answer_round =
-            turn == config.max_turns && matches!(messages.last(), Some(Message::ToolResult(_)));
+        let final_answer_round = turn == config.max_turns
+            && matches!(
+                messages[..round_message_end].last(),
+                Some(Message::ToolResult(_))
+            );
         let can_discover = turn < config.max_turns.saturating_sub(1);
         let system_prompt = if final_answer_round {
             format!(
@@ -1099,6 +1106,7 @@ pub async fn run_agent_with_history(
             for (id, name, _args) in &tool_calls {
                 messages.push(truncated_tool_use_result(id, name));
             }
+            round_message_end = messages.len();
             emit(
                 &events,
                 AgentEvent::TurnEnd {
@@ -1331,6 +1339,7 @@ pub async fn run_agent_with_history(
                         projection: None,
                     };
                     emit_outcome_events(&events, &sid, id, name, &outcome);
+                    record_mutations(config, &outcome);
                     finalize_outcome(&mut messages, &mut provider_overrides, id, name, outcome);
                     i += 1;
                     continue;
@@ -1416,6 +1425,10 @@ pub async fn run_agent_with_history(
                     unreachable!("segment holds only Run entries");
                 };
                 emit_outcome_events(&events, &sid, id, name, &outcome);
+                // IDE01: a committed write is reported to the turn's mutation
+                // sink the moment its tool finishes (completion order), before
+                // its transcript row exists.
+                record_mutations(config, &outcome);
                 outcomes[k] = Some(outcome);
             }
             drop(in_flight);
@@ -1502,15 +1515,46 @@ pub async fn run_agent_with_history(
                 return Err(AgentError::Cancelled);
             }
         }
+        // IDE01: the batch's ordered results are all in the transcript — the
+        // "next yield" point. Let the mutation sink settle its deferred work
+        // and append any note for the model, before this round is checkpointed.
+        // The batch itself is already persisted; cancellation during the drain
+        // unwinds here rather than waiting on the sink. A completed rewind is
+        // part of this batch, so it rides the pre-drain checkpoint: its result
+        // row is in that delta, and a drain note appended afterwards must not
+        // be the only row a consumer sees for the round.
+        if let Some(ContextChange::Rewound(rewind)) = &context_change {
+            context_history.record_rewind(rewind.clone());
+        }
+        round_message_end = messages.len();
+        if drain_mutations(
+            config,
+            &events,
+            &sid,
+            &mut messages,
+            &mut checkpointed_messages,
+            context_change.clone(),
+        )
+        .await
+        {
+            emit(
+                &events,
+                AgentEvent::TurnEnd {
+                    session_id: sid.clone(),
+                },
+            );
+            return Err(AgentError::Cancelled);
+        }
         emit(
             &events,
             AgentEvent::TurnEnd {
                 session_id: sid.clone(),
             },
         );
-        if let Some(ContextChange::Rewound(rewind)) = &context_change {
-            context_history.record_rewind(rewind.clone());
-        }
+        // Without a bound sink the pre-drain checkpoint never ran, so this call
+        // is the one that publishes the batch (with its context change). With a
+        // sink it finds no new rows unless the drain appended a note, which the
+        // drain already checkpointed on its own.
         emit_turn_checkpoint(
             &events,
             &sid,
@@ -1540,10 +1584,11 @@ pub async fn run_agent_with_history(
         }
     }
 
+    let last_round_message = messages[..round_message_end].last();
     let stopped_at_turn_limit =
-        stop_reason.is_none() && matches!(messages.last(), Some(Message::ToolResult(_)));
+        stop_reason.is_none() && matches!(last_round_message, Some(Message::ToolResult(_)));
     if stop_reason.is_none() {
-        let reply = tool_limit_fallback_reply(messages.last());
+        let reply = tool_limit_fallback_reply(last_round_message);
         emit(
             &events,
             AgentEvent::TextDelta {
@@ -1847,8 +1892,68 @@ fn emit_outcome_events(
                     },
                 );
             }
+            // A committed code-tool write never reaches the live event bus
+            // (IDE01). It is handed to the turn's mutation sink at the
+            // batch boundary by `record_mutations`, so one place fences
+            // deferred work and appends any note.
+            ToolSideEffect::FileMutation { .. } => {}
         }
     }
+}
+
+/// Hand every committed code-tool mutation in `outcome` to the turn's
+/// [`MutationSink`](crate::types::MutationSink), in tool completion order.
+/// No-op without a sink.
+fn record_mutations(config: &AgentConfig, outcome: &Outcome) {
+    let Some(sink) = config.mutation_sink.as_ref() else {
+        return;
+    };
+    crate::types::forward_mutations(Some(sink), &outcome.side_effects);
+}
+
+/// Drain the turn's mutation sink once a batch's results are in the
+/// transcript, and append its deferred note (if any) as a user message after
+/// them — the "next yield" point — so the model reads it on the next round.
+/// The note is checkpointed right away, like a delivered steering message.
+/// No-op without a sink or when the sink has nothing to say.
+///
+/// Returns `true` when cancellation interrupted the drain: the caller must
+/// unwind the turn as cancelled. The batch is checkpointed BEFORE the deferred
+/// work runs, so an outer timeout that drops the turn mid-drain cannot lose
+/// the transcript rows of writes that already completed, and cancellation
+/// never waits on the sink's own timeout.
+///
+/// `context_change` is the batch's completed `checkpoint`/`rewind` outcome.
+/// It belongs to these rows: this is the checkpoint that publishes them, so a
+/// later call with the same change would find no new rows and emit nothing.
+/// A drain note appended afterwards is checkpointed on its own, without it.
+async fn drain_mutations(
+    config: &AgentConfig,
+    events: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    sid: &Option<String>,
+    messages: &mut Vec<Message>,
+    checkpointed_messages: &mut usize,
+    context_change: Option<ContextChange>,
+) -> bool {
+    let Some(sink) = config.mutation_sink.as_ref() else {
+        return false;
+    };
+    // The ordered batch is complete: persist it before any deferred work.
+    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, context_change);
+    // Deferred work runs on the loop's critical path, so it races the cancel
+    // token pre-yield like every other blocking await boundary (biased:
+    // cancellation wins). A sink must still bound its own waits.
+    let note = tokio::select! {
+        biased;
+        () = cancelled(config) => return true,
+        note = sink.drain() => note,
+    };
+    let Some(note) = note else {
+        return false;
+    };
+    messages.push(Message::user_text(note));
+    emit_turn_checkpoint(events, sid, messages, checkpointed_messages, None);
+    false
 }
 
 /// Transcript half of outcome handling, run in ORIGINAL call order after the

@@ -6,10 +6,13 @@ use tokio::fs;
 
 use crate::tools::path::resolve_against_cwd;
 use crate::tools::resource_uri::refuse_mutation;
-use crate::types::{AgentTool, AgentToolResult};
+use crate::types::{mutation_effect, AgentTool, AgentToolResult, SharedMutationSink};
 
 pub struct EditTool {
     cwd: Option<PathBuf>,
+    /// Deferred consumer of committed writes (IDE01). `None` (the default and
+    /// every direct construction) emits no mutation effect.
+    mutation_sink: Option<SharedMutationSink>,
 }
 
 impl Default for EditTool {
@@ -20,11 +23,33 @@ impl Default for EditTool {
 
 impl EditTool {
     pub fn new() -> Self {
-        Self { cwd: None }
+        Self {
+            cwd: None,
+            mutation_sink: None,
+        }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
-        Self { cwd: Some(cwd) }
+        Self {
+            cwd: Some(cwd),
+            mutation_sink: None,
+        }
+    }
+
+    /// Report each committed edit to `sink` (IDE01). A refused edit (no match,
+    /// ambiguous match, identical strings) or a failed write never produces an
+    /// effect.
+    pub fn with_mutation_sink(mut self, sink: SharedMutationSink) -> Self {
+        self.mutation_sink = Some(sink);
+        self
+    }
+
+    /// [`Self::with_mutation_sink`] for an optional sink: `None` leaves the
+    /// tool unbound, so a session without a deferred consumer keeps its
+    /// byte-identical legacy results.
+    pub fn with_opt_mutation_sink(mut self, sink: Option<SharedMutationSink>) -> Self {
+        self.mutation_sink = sink;
+        self
     }
 }
 
@@ -108,8 +133,146 @@ impl AgentTool for EditTool {
             .await
             .map_err(|e| format!("write {display_path}: {e}"))?;
         let n = if replace_all { count } else { 1 };
-        Ok(AgentToolResult::text(format!(
-            "edited {display_path}: {n} replacement(s)"
-        )))
+        let mut result =
+            AgentToolResult::text(format!("edited {display_path}: {n} replacement(s)"));
+        result
+            .side_effects
+            .extend(mutation_effect(self.mutation_sink.as_ref(), &path));
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{forward_mutations, MutationSink, ToolSideEffect};
+    use std::sync::{Arc, Mutex};
+
+    /// Every mutation a recording sink observed.
+    #[derive(Default)]
+    struct Recording {
+        seen: Mutex<Vec<(PathBuf, u64)>>,
+        drains: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl MutationSink for Recording {
+        fn record(&self, mutation: &ToolSideEffect) {
+            let ToolSideEffect::FileMutation { path, mutation_id } = mutation else {
+                panic!("only file mutations are recorded");
+            };
+            self.seen.lock().unwrap().push((path.clone(), *mutation_id));
+        }
+        async fn drain(&self) -> Option<String> {
+            *self.drains.lock().unwrap() += 1;
+            None
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ocean-edit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn execute(tool: &EditTool, args: Value) -> Result<AgentToolResult, String> {
+        tool.execute("call-1", args).await
+    }
+
+    /// A committed edit reports exactly one mutation for the resolved path;
+    /// each refusal reports none, so a refused edit never looks like a write.
+    #[tokio::test]
+    async fn only_a_committed_edit_reports_a_mutation() {
+        let dir = scratch("committed");
+        let path = dir.join("lib.rs");
+        fs::write(
+            &path,
+            "fn a() {}
+fn b() {}
+",
+        )
+        .await
+        .unwrap();
+
+        let sink = Arc::new(Recording::default());
+        let tool = EditTool::for_cwd(dir.clone()).with_mutation_sink(sink.clone());
+
+        let ok = execute(
+            &tool,
+            json!({"path": "lib.rs", "old_string": "fn a", "new_string": "fn z"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ok.side_effects.len(),
+            1,
+            "a committed edit carries one effect"
+        );
+        // Only the agent loop hands a result's effects to the sink (in
+        // `record_mutations`); a direct `execute` must not. Forward them the
+        // way the loop does before asserting what the sink observed.
+        assert!(
+            sink.seen.lock().unwrap().is_empty(),
+            "a direct execute never reports to the sink itself"
+        );
+        forward_mutations(Some(&sink), &ok.side_effects);
+        assert_eq!(
+            sink.seen.lock().unwrap().as_slice(),
+            [(path.clone(), next_mutation_id_of(&ok.side_effects[0]))]
+        );
+
+        for refused in [
+            json!({"path": "lib.rs", "old_string": "absent", "new_string": "x"}),
+            json!({"path": "lib.rs", "old_string": "fn ", "new_string": "x"}),
+            json!({"path": "lib.rs", "old_string": "fn a", "new_string": "fn a"}),
+            json!({"path": "missing.rs", "old_string": "a", "new_string": "b"}),
+        ] {
+            let error = execute(&tool, refused)
+                .await
+                .expect_err("the edit is refused");
+            assert!(!error.is_empty());
+        }
+        assert_eq!(
+            sink.seen.lock().unwrap().len(),
+            1,
+            "refused edits report no mutation"
+        );
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    /// Without a bound sink the tool's result is byte-identical to the legacy
+    /// one: no effect, and no id minted.
+    #[tokio::test]
+    async fn without_a_sink_no_effect_is_emitted() {
+        let dir = scratch("unbound");
+        fs::write(
+            dir.join("lib.rs"),
+            "abc
+",
+        )
+        .await
+        .unwrap();
+        let tool = EditTool::for_cwd(dir.clone());
+        let ok = execute(
+            &tool,
+            json!({"path": "lib.rs", "old_string": "abc", "new_string": "xyz"}),
+        )
+        .await
+        .unwrap();
+        assert!(ok.side_effects.is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.join("lib.rs")).await.unwrap(),
+            "xyz
+"
+        );
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    fn next_mutation_id_of(effect: &ToolSideEffect) -> u64 {
+        let ToolSideEffect::FileMutation { mutation_id, .. } = effect else {
+            panic!("expected a file mutation");
+        };
+        *mutation_id
     }
 }
