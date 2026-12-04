@@ -211,9 +211,13 @@ New modules are proposals, not claims that files or tests already exist.
 | Audit projection | Authenticated room readers see redacted status and bounded recent lifecycle facts, not a new unauthenticated audit feed | Operator-only audit view; any broader reader scope needs explicit privacy review |
 | Rollout and holds | Ordered stages above, all three gates off, independent review at each hold; GitHub stays closed after folder acceptance | Defer GitHub entirely or split stages more finely; no bundled enablement or inferred live pilot |
 
-Before acceptance, record numeric storage/page caps and watermark/recovery details
-in the separately accepted authority/wire contract; retention must never undercut
-maximum request validity plus skew or erase revoke/replay protection.
+Before acceptance, explicitly rule on the numeric storage/page caps and watermark/recovery details
+proposed in [authority/wire manifest §4.1](2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md#41-unruled-audit-replay-and-recovery-envelope),
+including its remaining fixture measurement gate. That section traces §3's journal caps, reserves,
+retention floors, protected tombstones/generations, stream/snapshot watermarks and gap/crash/restore
+requirements to UNRULED defaults or bounded alternatives. It is not a separately accepted contract yet;
+no checklist item is checked by this amendment. Retention must never undercut maximum request validity
+plus skew or erase revoke/replay protection.
 
 ## 8. Validation of this proposal only
 
