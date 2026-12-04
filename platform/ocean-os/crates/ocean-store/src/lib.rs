@@ -8165,6 +8165,71 @@ impl SqliteRoomStore {
             .map_err(Into::into)
     }
 
+    /// The routine execution audits that stay in the durable transcript but are
+    /// not conversation. Two stored shapes carry them, and both are matched:
+    ///
+    /// - the plain-text notices: the `auto-convene:` line the daemon writes for
+    ///   a convene, and the three allow-side audit LABELS (optionally followed
+    ///   by the roster-public agent id). `kind` and `author_kind` are both
+    ///   checked so a chat line that merely quotes a label still counts;
+    /// - the structured JSON audits, which is what the store's own writers
+    ///   persist: `append_room_agent_admission_audit` and
+    ///   `append_authorized_agent_reply`. The `[room agent … audit]` labels
+    ///   exist only after the daemon's `room_history_text` projection, so a
+    ///   label-only filter let the real rows through.
+    ///
+    /// The JSON match is exact: a JSON object whose `type` is
+    /// `room.agent.admission`, `room.agent.output` or `room.agent.bootstrap`
+    /// AND whose `outcome` is the allow-side value each writer emits
+    /// (`admitted`, `emitted`, `enqueued_remote`, `established`). A refusal
+    /// (`refused`), a failed turn (`failed`), a digest/status change
+    /// (`room.agent.authority`), a non-object, malformed JSON, and any
+    /// unlisted type or outcome remain in the prompt. A new outcome counts
+    /// as conversation until it is added here. SQLite's JSON functions RAISE on
+    /// malformed text, so `json_valid` must stay the first JSON conjunct:
+    /// `AND` is not short-circuiting. The cheap leading-`{` test in front of
+    /// it keeps ordinary prose from paying for a JSON parse at all.
+    ///
+    /// This predicate must never evaluate to NULL. `json_type` returns NULL
+    /// for a missing path (`{}`, `{"type":"room.agent.output"}`), and a chain
+    /// of `AND`s then propagates it, so the whole predicate is NULL and
+    /// `WHERE ... AND NOT <predicate>` silently drops the row. Such an
+    /// incomplete object is not a recognized allow-side audit and must stay
+    /// in conversational context. Each `json_type` path check uses
+    /// `IS 'text'`, which evaluates to false for NULL.
+    const ROUTINE_AUDIT_SQL: &str = "(kind = 'system' AND author_kind = 'system' AND (
+        instr(body, 'auto-convene: ') = 1
+        OR body IN (
+            '[room agent bootstrap audit]',
+            '[room agent admission audit]',
+            '[room agent output audit]'
+        )
+        OR substr(body, 1, length('[room agent bootstrap audit]') + 1)
+            = '[room agent bootstrap audit]' || ' '
+        OR substr(body, 1, length('[room agent admission audit]') + 1)
+            = '[room agent admission audit]' || ' '
+        OR substr(body, 1, length('[room agent output audit]') + 1)
+            = '[room agent output audit]' || ' '
+        OR (
+            substr(ltrim(body), 1, 1) = '{'
+            AND json_valid(body)
+            AND json_type(body, '$') = 'object'
+            AND json_type(body, '$.type') IS 'text'
+            AND json_type(body, '$.outcome') IS 'text'
+            AND json_extract(body, '$.type') IN (
+                'room.agent.admission',
+                'room.agent.output',
+                'room.agent.bootstrap'
+            )
+            AND json_extract(body, '$.outcome') IN (
+                'admitted',
+                'emitted',
+                'enqueued_remote',
+                'established'
+            )
+        )
+    ))";
+
     /// Latest conversation entry for room-list attention. Routine execution
     /// audits remain in the durable transcript but do not request attention.
     /// Match the stored audit JSON and guard extraction for plain-text rows.
@@ -8192,6 +8257,112 @@ impl SqliteRoomStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// The newest `limit` conversation rows of an open room, ascending by
+    /// `seq`, with `pin` and its thread parent always included (#310).
+    ///
+    /// A `room_recent`/`room_history` agent's prompt used to take the last N
+    /// rows by raw `seq`. Every convene writes several routine System rows
+    /// into that same log (the `auto-convene:` notice, the admission and output
+    /// audits), so one mention-and-reply spent about five of twenty slots and a
+    /// busy room could push the triggering mention clean out of the window,
+    /// leaving the agent a prompt with no `«— mention` row. This read filters
+    /// routine audits before applying the window's limit.
+    ///
+    /// Refusals, failures and authority changes still count. `pin` (the
+    /// triggering row) and its `thread_parent_seq` are added by `seq` even
+    /// outside the newest-`limit` window, so the result has at most
+    /// `limit + 2` rows. An unstorable `pin` adds nothing. The result is
+    /// deduplicated and ascending. Reads use the store's one connection.
+    ///
+    /// A closed or absent room is [`RoomStoreError::UnknownRoom`], matching
+    /// [`RoomStore::transcript_page`].
+    pub fn room_conversational_tail(
+        &self,
+        key: &RoomKey,
+        limit: usize,
+        pin: Option<u64>,
+    ) -> Result<Vec<RoomMessage>> {
+        if !self.room_is_open(key)? {
+            return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+        // `&self` exposes no transaction handle here, so the three reads run
+        // back to back on one connection. Every caller reaches this through the
+        // daemon's room-store mutex, which no local writer holds concurrently
+        // for a partial write, so the rows describe one committed state.
+        let conn = &self.conn;
+        let mut rows = Self::conversational_rows_on(conn, key, "seq DESC", Some(limit))?;
+        rows.reverse();
+        if let Some(pin) = pin.and_then(|seq| i64::try_from(seq).ok()) {
+            let parent: Option<i64> = conn
+                .query_row(
+                    "SELECT thread_parent_seq FROM messages WHERE room_id = ?1 AND seq = ?2",
+                    params![key.as_str(), pin],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            // Parent first so the pair reads oldest-first even when both fall
+            // outside the window.
+            for seq in parent.into_iter().chain([pin]) {
+                if rows
+                    .iter()
+                    .any(|row| i64::try_from(row.seq).is_ok_and(|stored| stored == seq))
+                {
+                    continue;
+                }
+                let Some(row) = Self::message_row_on(conn, key, seq)? else {
+                    continue;
+                };
+                let index = rows
+                    .iter()
+                    .position(|row| i64::try_from(row.seq).is_ok_and(|stored| stored > seq))
+                    .unwrap_or(rows.len());
+                rows.insert(index, row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The newest (or oldest, by `order`) conversation rows on a connection.
+    fn conversational_rows_on(
+        conn: &Connection,
+        key: &RoomKey,
+        order: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<RoomMessage>> {
+        let limit = match limit {
+            Some(limit) => {
+                let stored = i64::try_from(limit)
+                    .map_err(|_| RoomStoreError::Encode("tail limit out of range".into()))?;
+                format!(" LIMIT {stored}")
+            }
+            None => String::new(),
+        };
+        let mut statement = conn.prepare(&format!(
+            "SELECT {MESSAGE_ROW_COLUMNS} FROM messages
+             WHERE room_id = ?1 AND NOT {} ORDER BY {order}{limit}",
+            Self::ROUTINE_AUDIT_SQL
+        ))?;
+        let rows = statement.query_map(params![key.as_str()], RawMessageRow::read)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?.decode()?);
+        }
+        Ok(out)
+    }
+
+    /// One exact message row, or `None` when that `seq` is not stored here.
+    fn message_row_on(conn: &Connection, key: &RoomKey, seq: i64) -> Result<Option<RoomMessage>> {
+        conn.query_row(
+            &format!("SELECT {MESSAGE_ROW_COLUMNS} FROM messages WHERE room_id = ?1 AND seq = ?2"),
+            params![key.as_str(), seq],
+            RawMessageRow::read,
+        )
+        .optional()?
+        .map(RawMessageRow::decode)
+        .transpose()
     }
 
     /// Count unread Local transcript rows without loading any message body.
@@ -11400,7 +11571,7 @@ mod tests {
         assert_eq!(record.transcript.len(), MAX_TRANSCRIPT_LIMIT);
         assert!(record.transcript_has_more);
         // ...and the listed card is exactly the record's room half.
-        assert_eq!(&listed, &record.room);
+        assert_eq!(listed, &record.room);
         assert_eq!(listed.participants.len(), 2);
         assert_eq!(listed.workspace_root.as_deref(), Some("/tmp/long-root"));
         assert_eq!(listed.trigger_policy, Some(policy));
@@ -11410,10 +11581,7 @@ mod tests {
         let short_record = s.get(&short).unwrap().expect("open room");
         assert!(short_record.transcript.is_empty());
         assert_eq!(
-            page.rooms
-                .iter()
-                .find(|room| room.id == short)
-                .map(|room| room.clone()),
+            page.rooms.iter().find(|room| room.id == short).cloned(),
             Some(short_record.room)
         );
     }
@@ -15257,6 +15425,694 @@ mod tests {
         }
         assert!(matches!(
             s.room_latest_attention_seq(&RoomKey::new("absent")),
+            Err(RoomStoreError::UnknownRoom(_))
+        ));
+    }
+
+    fn append_row(
+        s: &mut SqliteRoomStore,
+        key: &RoomKey,
+        author_id: &str,
+        author_kind: RoomParticipantKind,
+        body: &str,
+    ) -> RoomMessage {
+        s.append_message(
+            key,
+            author_id,
+            author_kind,
+            RoomMessageKind::Message,
+            body,
+            now(),
+        )
+        .unwrap()
+    }
+
+    /// Position of `seq` in a `tail`, which is ascending.
+    fn tag(tail: &[RoomMessage], seq: u64) -> usize {
+        tail.iter()
+            .position(|row| row.seq == seq)
+            .expect("row in tail")
+    }
+
+    /// The room's newest durable seq, for fixtures that assert a row sits
+    /// outside a raw window.
+    fn newest_seq(s: &SqliteRoomStore, key: &RoomKey) -> u64 {
+        s.room_latest_durable_seq(key).unwrap().expect("rows")
+    }
+
+    /// Issue #310. A woken agent's prompt takes its transcript from this read,
+    /// so the window must be the newest CONVERSATION rows, never the newest rows
+    /// by raw seq: one mention-and-reply writes the `auto-convene:` notice, the
+    /// admission audit and the output audit into the same log, and those used to
+    /// spend the window and could push the triggering mention out of it.
+    #[test]
+    fn room_conversational_tail_skips_routine_audits_and_pins_the_trigger() {
+        let mut s = store();
+        let key = RoomKey::new("prompt-tail");
+        s.create(key.clone(), "Prompt Tail", None, now()).unwrap();
+
+        // An empty room has an empty tail and still accepts a pin that is not
+        // stored yet.
+        assert!(s
+            .room_conversational_tail(&key, 20, None)
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .room_conversational_tail(&key, 20, Some(900))
+            .unwrap()
+            .is_empty());
+
+        // The trigger lands EARLY, then more conversation arrives after it than
+        // the window holds, so by raw seq it is far outside the newest twenty.
+        let trigger = append_row(
+            &mut s,
+            &key,
+            "human",
+            RoomParticipantKind::Human,
+            "@helper what was question 0 about?",
+        );
+        for i in 0..30 {
+            append_row(
+                &mut s,
+                &key,
+                "human",
+                RoomParticipantKind::Human,
+                &format!("line {i}"),
+            );
+        }
+        // Then the rows one real convene leaves behind: the notice, the
+        // admission allow audit and the output audit, written exactly as the
+        // daemon and the store's own writers write them — as JSON, not as the
+        // labels a later projection renders.
+        s.append_message(
+            &key,
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
+            "auto-convene: helper (on_mention)",
+            now(),
+        )
+        .unwrap();
+        s.append_message(
+            &key,
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
+            r#"{"type":"room.agent.admission","room_id":"prompt-tail","admission_id":"adm-1","agent_member_id":"helper","agent_package_id":"helper","approved_definition_digest":null,"observed_definition_digest":"sha256:x","generation":"1","operator_principal_id":null,"decision_id":null,"outcome":"admitted","reason_code":"active_binding"}"#,
+            now(),
+        )
+        .unwrap();
+        s.append_message(
+            &key,
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
+            r#"{"type":"room.agent.output","room_id":"prompt-tail","admission_id":"adm-1","agent_member_id":"helper","agent_package_id":"helper","generation":"1","message_seq":"31","session_id":"s","outcome":"emitted"}"#,
+            now(),
+        )
+        .unwrap();
+        let newest = newest_seq(&s, &key);
+        assert!(
+            trigger.seq < newest - 20,
+            "the trigger must start outside the raw window"
+        );
+
+        // The raw newest twenty rows are mostly audit. The conversational tail
+        // is the newest twenty human lines, oldest first, and nothing else.
+        let raw = s
+            .transcript_page(&key, Some(newest - 20), Some(20))
+            .unwrap();
+        assert_eq!(raw.messages.len(), 20);
+        assert_eq!(
+            raw.messages
+                .iter()
+                .filter(|row| row.kind == RoomMessageKind::System)
+                .count(),
+            3
+        );
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        let bodies: Vec<&str> = tail.iter().map(|row| row.body.as_str()).collect();
+        let expected: Vec<String> = (10..30).map(|i| format!("line {i}")).collect();
+        assert_eq!(bodies, expected);
+        assert!(tail.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+
+        // A pin that already sits in the window is not duplicated: the window
+        // still holds exactly the newest twenty, with the pin in it once.
+        let inside = tail[3].seq;
+        let with_inside_pin = s.room_conversational_tail(&key, 20, Some(inside)).unwrap();
+        assert_eq!(with_inside_pin.len(), 20);
+        assert_eq!(with_inside_pin, tail);
+        assert_eq!(
+            with_inside_pin
+                .iter()
+                .filter(|row| row.seq == inside)
+                .count(),
+            1
+        );
+
+        // The real failure: enough rows landed after the mention that the raw
+        // window no longer reaches it. The mention is pinned back in at its
+        // true position, in front of the full newest-twenty window.
+        let pinned = s
+            .room_conversational_tail(&key, 20, Some(trigger.seq))
+            .unwrap();
+        assert_eq!(pinned.len(), 21);
+        assert_eq!(pinned[0].seq, trigger.seq);
+        assert_eq!(pinned[0].body, "@helper what was question 0 about?");
+        assert_eq!(
+            pinned[1..]
+                .iter()
+                .map(|row| row.body.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(pinned.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+
+        // The pin is the only conversation row when the window is exhausted.
+        let only = s
+            .room_conversational_tail(&key, 1, Some(trigger.seq))
+            .unwrap();
+        assert_eq!(only.len(), 2);
+        assert_eq!(only[0].seq, trigger.seq);
+        assert_eq!(only[1].seq, tail.last().unwrap().seq);
+        assert_eq!(
+            s.room_conversational_tail(&key, 0, Some(trigger.seq))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // An unstorable seq adds nothing and fails nothing.
+        assert_eq!(
+            s.room_conversational_tail(&key, 5, Some(u64::MAX))
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+
+    /// The pin brings its thread parent along, as `InvocationOnly` context
+    /// already does, so a reply to a thread is read next to the row it answers.
+    #[test]
+    fn room_conversational_tail_pins_the_trigger_with_its_thread_parent() {
+        let mut s = store();
+        let key = RoomKey::new("prompt-tail-thread");
+        s.create(key.clone(), "Prompt Tail Thread", None, now())
+            .unwrap();
+        let root = append_row(
+            &mut s,
+            &key,
+            "human",
+            RoomParticipantKind::Human,
+            "thread root",
+        );
+        for i in 0..25 {
+            append_row(
+                &mut s,
+                &key,
+                "cy",
+                RoomParticipantKind::Human,
+                &format!("later {i}"),
+            );
+        }
+        let reply = s
+            .append_message_threaded(
+                &key,
+                "human",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "@helper and what about this one?",
+                now(),
+                Some(root.seq),
+                None,
+            )
+            .unwrap();
+        // A routine audit lands after the mention, the way a convene writes it.
+        s.append_message(
+            &key,
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
+            "[room agent output audit] helper",
+            now(),
+        )
+        .unwrap();
+
+        let tail = s
+            .room_conversational_tail(&key, 5, Some(reply.seq))
+            .unwrap();
+        let bodies: Vec<&str> = tail.iter().map(|row| row.body.as_str()).collect();
+        // The reply is the newest conversation row, so it closes the window;
+        // its parent is the oldest row in the room and is pinned in front.
+        assert_eq!(
+            bodies,
+            [
+                "thread root",
+                "later 21",
+                "later 22",
+                "later 23",
+                "later 24",
+                "@helper and what about this one?",
+            ]
+        );
+        assert_eq!(tail[0].thread_parent_seq, None);
+        assert_eq!(tail.last().unwrap().thread_parent_seq, Some(root.seq));
+
+        // Without a pin the parent is not special: only the newest five, and
+        // the reply is one of them.
+        assert_eq!(
+            s.room_conversational_tail(&key, 5, None)
+                .unwrap()
+                .iter()
+                .map(|row| row.body.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "later 21",
+                "later 22",
+                "later 23",
+                "later 24",
+                "@helper and what about this one?"
+            ]
+        );
+    }
+
+    /// What stays in the window: everything that is not a routine allow-side
+    /// audit. A refusal, a failure, an authority change and a chat line that
+    /// merely quotes a label are conversation to a woken agent.
+    #[test]
+    fn room_conversational_tail_keeps_failures_refusals_and_quoted_labels() {
+        let mut s = store();
+        let key = RoomKey::new("prompt-tail-visible");
+        s.create(key.clone(), "Prompt Tail Visible", None, now())
+            .unwrap();
+        let kept = [
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                "[room agent admission refused: suspended] helper",
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                "[room agent authority audit] helper",
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                "auto-convene failed for helper: turn_failed",
+            ),
+            (
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "[room agent output audit]",
+            ),
+            (
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "auto-convene: quoted",
+            ),
+            (
+                RoomParticipantKind::System,
+                RoomMessageKind::Message,
+                "[room agent output audit]",
+            ),
+        ];
+        for (author_kind, kind, body) in kept {
+            s.append_message(&key, "system", author_kind, kind, body, now())
+                .unwrap();
+        }
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        assert_eq!(tail.len(), kept.len());
+        for (row, (_, _, body)) in tail.iter().zip(kept) {
+            assert_eq!(row.body, body);
+        }
+
+        // Match labels with exact case and a space before any suffix.
+        for body in [
+            "[ROOM AGENT OUTPUT AUDIT]",
+            "[room agent output audit]unexpected",
+        ] {
+            s.append_message(
+                &key,
+                "system",
+                RoomParticipantKind::System,
+                RoomMessageKind::System,
+                body,
+                now(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.room_conversational_tail(&key, 20, None).unwrap().len(),
+            kept.len() + 2
+        );
+    }
+
+    /// The rows the store's OWN writers persist are the JSON audits, not the
+    /// `[room agent … audit]` labels a later projection renders. A label-only
+    /// filter let the real rows spend the window. Each writer's allow-side row
+    /// is routine; its refusal/failure sibling, which shares the `type`, stays.
+    #[test]
+    fn room_conversational_tail_skips_the_audits_the_store_writers_persist() {
+        let (mut s, key) = room_with_agent("agent-1");
+        let attention = |s: &SqliteRoomStore| s.room_latest_attention_seq(&key).unwrap();
+
+        let before = newest_seq(&s, &key);
+        // `authorize_room_agent` (via `room_with_agent`) wrote its authority
+        // audit: a status decision, not routine.
+        assert_eq!(attention(&s), Some(before));
+
+        // The allow audit `append_admission_allow` writes for every convened
+        // turn, in the daemon's exact field set.
+        s.append_room_agent_admission_audit(
+            &key,
+            RoomAgentAdmissionAuditInput {
+                admission_id: "adm-1".into(),
+                agent_member_id: "agent-1".into(),
+                agent_package_id: "pkg.builder".into(),
+                approved_definition_digest: Some("sha256:def-1".into()),
+                observed_definition_digest: "sha256:def-1".into(),
+                generation: Some(1),
+                operator_principal_id: Some("operator-1".into()),
+                decision_id: Some("dec-1".into()),
+                outcome: "admitted".into(),
+                reason_code: "active_binding".into(),
+            },
+            now(),
+        )
+        .unwrap();
+        assert_eq!(attention(&s), Some(before), "allow audit is not attention");
+        assert_eq!(
+            s.room_conversational_tail(&key, 20, None).unwrap().len(),
+            s.transcript(&key, None).unwrap().len() - 1
+        );
+
+        // The reply and its `emitted` output audit commit together: one new
+        // conversation row, not two.
+        let (reply, _) = s
+            .append_authorized_agent_reply(
+                &key,
+                "agent-1",
+                1,
+                "adm-1",
+                "done",
+                now(),
+                None,
+                "session-generation-1",
+                None,
+            )
+            .unwrap();
+        assert_eq!(attention(&s), Some(reply.seq));
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        assert_eq!(tail.last().unwrap().seq, reply.seq);
+        assert_eq!(
+            tail.iter().filter(|row| row.body == "done").count(),
+            1,
+            "the reply is conversation once; its output audit is not"
+        );
+
+        // A refused admission is the same `type` with another outcome: it stays.
+        s.append_room_agent_admission_audit(
+            &key,
+            RoomAgentAdmissionAuditInput {
+                admission_id: "adm-2".into(),
+                agent_member_id: "agent-1".into(),
+                agent_package_id: "pkg.builder".into(),
+                approved_definition_digest: None,
+                observed_definition_digest: "sha256:other".into(),
+                generation: None,
+                operator_principal_id: None,
+                decision_id: None,
+                outcome: "refused".into(),
+                reason_code: "digest_mismatch".into(),
+            },
+            now(),
+        )
+        .unwrap();
+        let refused = newest_seq(&s, &key);
+        assert_eq!(attention(&s), Some(refused));
+        assert_eq!(
+            s.room_conversational_tail(&key, 20, None)
+                .unwrap()
+                .last()
+                .unwrap()
+                .seq,
+            refused
+        );
+
+        // A failed turn writes a human-facing failure line AND a
+        // `room.agent.output` audit with outcome `failed`. The prompt keeps
+        // both rows, and room-list attention points to the visible failure.
+        let (failure, failure_audit) = s
+            .append_authorized_agent_failure(
+                &key,
+                "agent-1",
+                1,
+                "adm-3",
+                now(),
+                "session-generation-1",
+            )
+            .unwrap();
+        assert_eq!(attention(&s), Some(failure.seq));
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        assert_eq!(tail.last().unwrap().seq, failure_audit.seq);
+        assert_eq!(tail[tag(&tail, failure.seq)].body, failure.body);
+
+        // A federated reply allocates its outbox row with an
+        // `enqueued_remote` audit: routine, like the local `emitted` one.
+        s.allocate_authorized_agent_outbox(
+            &key,
+            "agent-1",
+            1,
+            "adm-4",
+            "client-event-1",
+            "remote answer",
+            vec![],
+            now(),
+        )
+        .unwrap();
+        assert_eq!(attention(&s), Some(failure.seq));
+        assert_eq!(
+            s.room_conversational_tail(&key, 20, None).unwrap().len(),
+            tail.len()
+        );
+
+        // A status change is an authority decision, never routine.
+        let (_, _, audit) = s
+            .set_room_agent_binding_status(
+                &key,
+                "agent-1",
+                status_input(AgentBindingStatus::Suspended, "dec-2", "suspend-2"),
+                now(),
+            )
+            .unwrap();
+        let audit = audit.expect("a status change writes an authority audit");
+        assert_eq!(attention(&s), Some(audit.seq));
+        assert_eq!(
+            s.room_conversational_tail(&key, 20, None)
+                .unwrap()
+                .last()
+                .unwrap()
+                .seq,
+            audit.seq
+        );
+    }
+
+    /// The bootstrap audit is the one `established` row a Local room's agent
+    /// setup writes; it is routine for attention and for the prompt alike.
+    #[test]
+    fn room_conversational_tail_and_attention_skip_the_bootstrap_audit() {
+        let mut s = store();
+        let key = RoomKey::new("bootstrap-tail");
+        s.create(key.clone(), "Bootstrap Tail", None, now())
+            .unwrap();
+        s.add_participant(&key, human("human-1", "Human One"), now())
+            .unwrap();
+        let joined = newest_seq(&s, &key);
+        let bootstrap = s
+            .bootstrap_local_room_agent(
+                &key,
+                "human-1",
+                RoomParticipant {
+                    id: "builder".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Builder".into(),
+                },
+                "builder",
+                "operator-1",
+                now(),
+            )
+            .unwrap();
+        let audit = bootstrap.audit_message.expect("a fresh bootstrap audits");
+        let body: serde_json::Value = serde_json::from_str(&audit.body).unwrap();
+        assert_eq!(body["type"], "room.agent.bootstrap");
+        assert_eq!(body["outcome"], "established");
+        // The bootstrap adds exactly two rows: the agent's join marker, then
+        // the audit. The marker is attention and conversation; the audit is
+        // neither, though it is the room's newest durable row.
+        let joined_agent = bootstrap
+            .participant_message
+            .expect("a fresh bootstrap joins the agent");
+        assert_eq!(audit.seq, joined_agent.seq + 1);
+        assert!(joined_agent.seq > joined);
+        assert_eq!(newest_seq(&s, &key), audit.seq);
+        assert_eq!(
+            s.room_latest_attention_seq(&key).unwrap(),
+            Some(joined_agent.seq)
+        );
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        assert_eq!(tail.last().unwrap().seq, joined_agent.seq);
+        assert!(tail.iter().all(|row| row.seq != audit.seq));
+
+        // A chat line that only QUOTES the label is still the room's words.
+        s.append_message(
+            &key,
+            "human-1",
+            RoomParticipantKind::Human,
+            RoomMessageKind::Message,
+            "[room agent bootstrap audit] builder",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(
+            s.room_conversational_tail(&key, 20, None)
+                .unwrap()
+                .last()
+                .unwrap()
+                .body,
+            "[room agent bootstrap audit] builder"
+        );
+    }
+
+    /// The JSON match is exact. Anything that merely resembles a routine
+    /// audit — a refused or failed outcome, another outcome or type, a non
+    /// object, malformed JSON, a different case, or a quoted copy posted as
+    /// chat — stays in the prompt.
+    #[test]
+    fn room_conversational_tail_keeps_everything_but_the_exact_json_audits() {
+        let mut s = store();
+        let key = RoomKey::new("prompt-tail-json");
+        s.create(key.clone(), "Prompt Tail JSON", None, now())
+            .unwrap();
+        let system = RoomParticipantKind::System;
+        let kind = RoomMessageKind::System;
+        let routine = [
+            r#"{"type":"room.agent.admission","outcome":"admitted"}"#,
+            r#"{"outcome":"emitted","type":"room.agent.output"}"#,
+            r#" { "type" : "room.agent.output" , "outcome" : "enqueued_remote" } "#,
+            r#"{"type":"room.agent.bootstrap","outcome":"established"}"#,
+            r#"{"type":"room.agent.output","agent_member_id":"helper","outcome":"emitted","extra":{"a":[1,2]}}"#,
+            r#"{"type":"room.agent.output","agent_member_id":"[click](x)","outcome":"emitted"}"#,
+        ];
+        let kept = [
+            // Refusals and failures keep their type; only the outcome differs.
+            r#"{"type":"room.agent.admission","outcome":"refused","reason_code":"suspended"}"#,
+            r#"{"type":"room.agent.output","outcome":"failed","reason_code":"turn_failed"}"#,
+            r#"{"type":"room.agent.admission","outcome":"refused"}"#,
+            // Authority decisions are never routine.
+            r#"{"type":"room.agent.authority","outcome":"active"}"#,
+            // An unlisted outcome or type is conversation until listed on purpose.
+            r#"{"type":"room.agent.admission","outcome":"allowed"}"#,
+            r#"{"type":"room.agent.output","outcome":"EMITTED"}"#,
+            r#"{"type":"room.agent.output.other","outcome":"emitted"}"#,
+            r#"{"type":"Room.Agent.Output","outcome":"emitted"}"#,
+            r#"{"type":"room.agent.output","outcome":true}"#,
+            r#"{"type":["room.agent.output"],"outcome":"emitted"}"#,
+            // Not a JSON object.
+            r#"[{"type":"room.agent.output","outcome":"emitted"}]"#,
+            r#"{"type":"room.agent.output","outcome":"emitted"} trailing"#,
+            "not json at all",
+            // A missing JSON path is NULL, not FALSE. `json_type` returns NULL
+            // for an absent `type` or `outcome`, and an `AND` chain propagates
+            // it, so `NOT (routine)` used to be NULL too and these rows fell
+            // out of conversational context entirely. They are
+            // not allow-side audits, so they stay conversation.
+            "{}",
+            r#"{"type":"room.agent.output"}"#,
+            r#"{"outcome":"admitted"}"#,
+            r#"{"type":"room.agent.output","outcome":null}"#,
+            r#"{"type":"room.agent.admission","admission_id":"adm","outcome":null}"#,
+            // A listed type whose outcome is present but of another JSON type.
+            r#"{"type":"room.agent.bootstrap","outcome":1}"#,
+        ];
+        for body in routine {
+            s.append_message(&key, "system", system, kind, body, now())
+                .unwrap();
+        }
+        let routine_rows = newest_seq(&s, &key) + 1;
+        assert_eq!(routine_rows as usize, routine.len());
+        assert!(s
+            .room_conversational_tail(&key, 20, None)
+            .unwrap()
+            .is_empty());
+        for body in kept {
+            s.append_message(&key, "system", system, kind, body, now())
+                .unwrap();
+        }
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        assert_eq!(
+            tail.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(),
+            kept
+        );
+        // A structured allow audit posted as CHAT is the human's own words, and
+        // so is one under either System kind alone.
+        for (author_kind, kind) in [
+            (RoomParticipantKind::Human, RoomMessageKind::Message),
+            (system, RoomMessageKind::Message),
+            (RoomParticipantKind::Human, kind),
+        ] {
+            s.append_message(
+                &key,
+                "human",
+                author_kind,
+                kind,
+                r#"{"type":"room.agent.output","outcome":"emitted"}"#,
+                now(),
+            )
+            .unwrap();
+        }
+        // Six routine and 22 conversational rows are stored. A limit well
+        // above the row count keeps exactly the conversation and drops exactly
+        // the audits.
+        let mut expected = kept.to_vec();
+        expected.extend(std::iter::repeat_n(
+            r#"{"type":"room.agent.output","outcome":"emitted"}"#,
+            3,
+        ));
+        assert_eq!(
+            s.room_conversational_tail(&key, 1_000, None)
+                .unwrap()
+                .iter()
+                .map(|row| row.body.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // The limit is applied AFTER the filter: the window is the newest 20
+        // conversational rows, so the two oldest kept rows fall out and no
+        // routine audit takes their place.
+        let tail = s.room_conversational_tail(&key, 20, None).unwrap();
+        assert_eq!(tail.len(), 20);
+        assert_eq!(
+            tail.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(),
+            &expected[expected.len() - 20..]
+        );
+        assert!(tail.iter().all(|row| !routine.contains(&row.body.as_str())));
+    }
+
+    #[test]
+    fn room_conversational_tail_refuses_closed_and_absent_rooms() {
+        let mut s = store();
+        let key = RoomKey::new("prompt-tail-closed");
+        s.create(key.clone(), "Prompt Tail Closed", None, now())
+            .unwrap();
+        append_row(&mut s, &key, "human", RoomParticipantKind::Human, "hello");
+        s.close(&key).unwrap();
+        assert!(matches!(
+            s.room_conversational_tail(&key, 20, None),
+            Err(RoomStoreError::UnknownRoom(_))
+        ));
+        assert!(matches!(
+            s.room_conversational_tail(&RoomKey::new("absent"), 20, None),
             Err(RoomStoreError::UnknownRoom(_))
         ));
     }

@@ -126,6 +126,10 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   refused admissions, visible failure rows and authority changes still count.
   SQL filters before LIMIT without loading a transcript.
   Durable sequence and cursor APIs still include every stored row.
+- `room_conversational_tail` filters routine notices and successful audits
+  before taking the newest conversation rows for an agent prompt. It retains
+  refusal, failure and authority details and pins the trigger and its thread
+  parent in sequence order.
 
 - **u64 as canonical decimal TEXT.** Counters, cursors, and sequences are
   stored via `write_u64_text` and re-read only through
@@ -280,6 +284,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 
 - `cargo test -p ocean-store`
 - `cargo test --locked -p ocean-store --lib room_latest_attention`
+- `cargo test --locked -p ocean-store --lib room_conversational_tail`
 - `cargo clippy -p ocean-store --all-targets -- -D warnings`
 - Workspace impact: `cargo check --workspace` (daemon matches
   `RoomStoreError` exhaustively).
