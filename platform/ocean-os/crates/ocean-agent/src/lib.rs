@@ -3797,8 +3797,10 @@ fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool 
 
 /// Apply final Room authority after every ambient provider has been assembled.
 ///
-/// `room_history` and the three `room_mail_*` names are reserved tool names: an
-/// ambient provider can never impersonate an opaque admitted reader. Room-owned
+/// `room_history`, the `room_list`/`room_read` resource tools and the three
+/// `room_mail_*` names are reserved tool names: an ambient provider can never
+/// impersonate an opaque admitted reader, just as [`ROOM_TURN_TOOL_NAMES`] can
+/// never be impersonated by a same-named ambient provider. Room-owned
 /// memory/history/mail tools are appended after the ambient intersection so an
 /// empty Phase 1 ceiling can coexist with these narrow read authorities.
 /// `tools_disabled` is stronger than every admitted handle.
@@ -3817,15 +3819,15 @@ fn apply_admitted_room_tools(
     }
     let reserved = [
         "room_history",
-        "room_post_update",
-        "room_ask",
         room_resources::ROOM_LIST_TOOL,
         room_resources::ROOM_READ_TOOL,
         room_mail::MAIL_LIST_TOOL,
         room_mail::MAIL_READ_TOOL,
         room_mail::MAIL_SEARCH_TOOL,
     ];
-    tools.retain(|tool| !reserved.contains(&tool.name()));
+    tools.retain(|tool| {
+        !reserved.contains(&tool.name()) && !ROOM_TURN_TOOL_NAMES.contains(&tool.name())
+    });
     if !matches!(memory, PromptMemory::Operator) {
         tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
     }
@@ -3849,10 +3851,25 @@ fn apply_admitted_room_tools(
 
 /// Daemon-admitted room voice tools. Names are reserved, while each concrete
 /// implementation owns generation/session/cancellation validation at its write.
+///
+/// The first two are every Local turn's own thread voice (`room_post_update`,
+/// `room_ask`). The rest are the grant-only outbound tools (#504): each is
+/// admitted only when the room's binding grants its capability, and the daemon
+/// owns that grant check before the tool is ever built.
 #[derive(Clone)]
 pub struct AdmittedRoomTurnTools {
     tools: Vec<SharedTool>,
 }
+
+/// Reserved room-turn tool names, in admission order. A name here is stripped
+/// from every ambient provider so nothing can impersonate an admitted handle.
+pub const ROOM_TURN_TOOL_NAMES: [&str; 5] = [
+    "room_post_update",
+    "room_ask",
+    "file_issue",
+    "room_post",
+    "web_fetch",
+];
 
 impl AdmittedRoomTurnTools {
     fn from_admission(
@@ -3868,11 +3885,10 @@ impl AdmittedRoomTurnTools {
         let mut names = std::collections::HashSet::new();
         anyhow::ensure!(
             !tools.is_empty()
-                && tools.len() <= 2
-                && tools.iter().all(
-                    |tool| matches!(tool.name(), "room_post_update" | "room_ask")
-                        && names.insert(tool.name())
-                ),
+                && tools.len() <= ROOM_TURN_TOOL_NAMES.len()
+                && tools.iter().all(|tool| {
+                    ROOM_TURN_TOOL_NAMES.contains(&tool.name()) && names.insert(tool.name())
+                }),
             "invalid room turn tools"
         );
         Ok(Self { tools })
@@ -5833,6 +5849,85 @@ mod tests {
             tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
             vec!["room_post_update", "room_ask"]
         );
+    }
+
+    /// #504: the grant-only outbound tools ride the same opaque handle. Their
+    /// names are reserved, so an ambient provider offering `web_fetch` or
+    /// `file_issue` is stripped and only the daemon-admitted tool survives.
+    #[test]
+    fn grant_only_room_tools_share_the_opaque_handle_and_reserve_their_names() {
+        let outbound = AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool("room_ask"),
+                tool("file_issue"),
+                tool("room_post"),
+                tool("web_fetch"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            outbound.tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            vec![
+                "room_post_update",
+                "room_ask",
+                "file_issue",
+                "room_post",
+                "web_fetch"
+            ]
+        );
+        // The ceiling grows with the reserved set, and still refuses a
+        // duplicate or a foreign name.
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![
+                tool("room_post_update"),
+                tool("room_ask"),
+                tool("file_issue"),
+                tool("room_post"),
+                tool("web_fetch"),
+                tool("room_ask"),
+            ]
+        )
+        .is_err());
+        assert!(AdmittedRoomTurnTools::from_admission(
+            &TestRoomHistoryAdmission,
+            vec![tool("file_issue"), tool("write")]
+        )
+        .is_err());
+        // An ambient provider offering a reserved name never survives the
+        // intersection; the admitted handle is the only source of that tool.
+        let tools = apply_admitted_room_tools(
+            vec![tool("web_fetch"), tool("file_issue"), tool("read")],
+            None,
+            &PromptMemory::Operator,
+            None,
+            None,
+            Some(&outbound),
+            false,
+        );
+        let names = tools.iter().map(|t| t.name()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "read",
+                "room_post_update",
+                "room_ask",
+                "file_issue",
+                "room_post",
+                "web_fetch"
+            ]
+        );
+        assert_eq!(names.iter().filter(|n| **n == "web_fetch").count(), 1);
+    }
+
+    #[test]
+    fn room_turn_tool_names_is_the_reserved_set() {
+        assert_eq!(ROOM_TURN_TOOL_NAMES.len(), 5);
+        assert!(ROOM_TURN_TOOL_NAMES.contains(&"file_issue"));
+        assert!(ROOM_TURN_TOOL_NAMES.contains(&"room_post"));
+        assert!(ROOM_TURN_TOOL_NAMES.contains(&"web_fetch"));
         assert!(apply_admitted_room_tools(
             vec![tool("write")],
             Some(&[]),

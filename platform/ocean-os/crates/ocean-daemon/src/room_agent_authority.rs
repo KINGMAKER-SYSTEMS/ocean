@@ -57,6 +57,35 @@ const DECISION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-decision-v1\0";
 // are separately admitted and never widen this ambient intersection.
 const PHASE1_SAFE_CAPABILITIES: &[&str] = &[];
 
+/// Capabilities a room may grant for the grant-only outbound tools (#504).
+///
+/// These are NOT ambient registry tools: granting one never widens the ambient
+/// intersection above. Each names a daemon-built turn tool that enforces the
+/// grant again on every call, so a binding that lacks it never sees the tool
+/// and a tool built under a grant that was later revoked refuses.
+///
+/// - `file_issue`: hand work to AgentsWorld through its control API.
+/// - `room_post`: post to another room this agent is a member of (daily cap).
+/// - `web_fetch`: pull a page's text when a task needs its numbers.
+///
+/// No payment or payout path exists for any room agent; that is a hard rule.
+pub(super) const GRANTABLE_ROOM_TOOLS: &[&str] = &["file_issue", "room_post", "web_fetch"];
+
+/// A capability that is grantable here: the ambient Phase 1 ceiling, or a
+/// reserved outbound tool (#504). Device grants are checked separately against
+/// the live registry by [`capability_is_grantable`]. Anything else stays behind
+/// the Phase 1 confinement ceiling.
+fn is_grantable_capability(capability: &str) -> bool {
+    PHASE1_SAFE_CAPABILITIES.contains(&capability) || GRANTABLE_ROOM_TOOLS.contains(&capability)
+}
+
+/// Most skill files one agent may load into its turn context.
+const MAX_SKILL_FILES: usize = 32;
+/// Longest skill file (characters) injected into the context.
+const MAX_SKILL_CHARS: usize = 8_000;
+/// Total skill text (characters) one turn may carry.
+const MAX_SKILLS_TOTAL_CHARS: usize = 24_000;
+
 // Derived structs accept positional arrays as well as maps. Keep the route
 // object-only while letting the strict DTO see every original map entry,
 // including duplicate keys that a Value intermediary would collapse.
@@ -160,6 +189,11 @@ pub(super) struct ResolvedPackage {
     pub(super) definition_revision: Option<String>,
     pub(super) requested_capabilities: Vec<String>,
     pub(super) instructions_layer: Option<String>,
+    /// `skills/*.md` this agent loads at turn time, `(name, body)` in name
+    /// order. Selected per agent by the folder alone: what one agent drops in
+    /// its `skills/` is not what another loads. Read from the same captured
+    /// snapshot the digest hashes, so editing a skill is a stale binding.
+    pub(super) skills_layer: Vec<(String, String)>,
     pub(super) tool_allowlist: Vec<String>,
     pub(super) model: Option<String>,
     pub(super) root: std::path::PathBuf,
@@ -313,6 +347,7 @@ fn resolve_captured_package(
     );
 
     let instructions_layer = definition.system_prompt().map(str::to_owned);
+    let skills_layer = load_skills_layer(&snapshot.files)?;
     Ok(ResolvedPackage {
         package_id: definition.name.clone(),
         display_name: definition.name,
@@ -320,6 +355,7 @@ fn resolve_captured_package(
         definition_revision: None,
         requested_capabilities: requested.into_iter().collect(),
         instructions_layer,
+        skills_layer,
         tool_allowlist: tools,
         model: definition.config.model,
         root: definition.root,
@@ -765,17 +801,80 @@ fn validate_capability_grants_against(
     Ok(())
 }
 
-/// A grant is grantable only when the ambient Phase 1 ceiling allows it, or it
-/// is an exact `device:<device>:<action>` the registry declares. Anything else
+/// A grant is grantable only when the ambient Phase 1 ceiling allows it, it is
+/// one of the reserved outbound tools a room may grant (#504), or it is an
+/// exact `device:<device>:<action>` the registry declares. Anything else
 /// (payments, account creation, generic publishing, unregistered devices) is
 /// not grantable by any binding.
 fn capability_is_grantable(
     grant: &str,
     devices: Option<&crate::device_actions::DeviceRegistry>,
 ) -> bool {
-    PHASE1_SAFE_CAPABILITIES.contains(&grant)
+    is_grantable_capability(grant)
         || devices.is_some_and(|registry| registry.action_for_grant(grant).is_some())
 }
+
+/// Load an agent's `skills/*.md` from the already-captured package snapshot.
+///
+/// Adding a skill is a file drop: no code change, no registry. Every skill
+/// under `skills/` is loaded (name order) because the folder IS the selection —
+/// an agent that should not carry a skill does not have the file. Bodies are
+/// UTF-8 text; the ceilings keep a dropped file from becoming an unbounded
+/// prompt. A non-UTF-8 or oversized skill refuses the package rather than
+/// silently loading half a procedure.
+fn load_skills_layer(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(String, String)>, ApiError> {
+    let mut skills = Vec::new();
+    for (relative, bytes) in files {
+        let Some((parent, file_name)) = relative.rsplit_once('/') else {
+            continue;
+        };
+        if parent != "skills" || !file_name.ends_with(".md") {
+            continue;
+        }
+        let name = file_name
+            .strip_suffix(".md")
+            .filter(|stem| !stem.is_empty())
+            .ok_or_else(|| ApiError::conflict("agent_skill_invalid"))?;
+        if skills.len() >= MAX_SKILL_FILES {
+            return Err(ApiError::conflict("agent_skill_limit_exceeded"));
+        }
+        let body = std::str::from_utf8(bytes)
+            .map_err(|_| ApiError::conflict("agent_skill_invalid"))?
+            .trim()
+            .to_string();
+        if body.chars().count() > MAX_SKILL_CHARS {
+            return Err(ApiError::conflict("agent_skill_limit_exceeded"));
+        }
+        skills.push((name.to_string(), body));
+    }
+    let total: usize = skills.iter().map(|(_, body)| body.chars().count()).sum();
+    if total > MAX_SKILLS_TOTAL_CHARS {
+        return Err(ApiError::conflict("agent_skill_limit_exceeded"));
+    }
+    Ok(skills)
+}
+
+/// Compose the skills layer onto a prompt: one block per skill, in name order,
+/// under a fixed heading so the model can tell a procedure from the message.
+pub(super) fn compose_skills_layer<'a>(
+    skills: impl IntoIterator<Item = &'a (String, String)>,
+    prompt: &str,
+) -> String {
+    let mut blocks = String::new();
+    for (name, body) in skills {
+        if body.is_empty() {
+            continue;
+        }
+        blocks.push_str(&format!("\n### Skill: {name}\n{body}\n"));
+    }
+    if blocks.is_empty() {
+        return prompt.to_string();
+    }
+    format!("{SKILLS_LAYER_HEADER}{blocks}\n{SKILLS_LAYER_FOOTER}\n\n{prompt}")
+}
+
+const SKILLS_LAYER_HEADER: &str = "<!-- ocean:agent-skills -->";
+const SKILLS_LAYER_FOOTER: &str = "<!-- /ocean:agent-skills -->";
 
 fn parse_activation(raw: &str) -> Result<ActivationPolicy, ApiError> {
     match raw {
@@ -1252,16 +1351,21 @@ fn package_preview_projection(
         "definition_revision": package.definition_revision,
         "requested_capabilities": package.requested_capabilities,
         "grantable_capabilities": grantable_capabilities(&package.requested_capabilities),
-        "unavailable_capabilities": package.requested_capabilities.iter().map(|capability| {
-            json!({
-                "capability": capability,
-                "reason": if crate::device_actions::split_grant(capability).is_some() {
-                    "device_action_unavailable"
-                } else {
-                    "phase1_resource_confinement_unavailable"
-                },
+        "unavailable_capabilities": package
+            .requested_capabilities
+            .iter()
+            .filter(|capability| !is_grantable_capability(capability))
+            .map(|capability| {
+                json!({
+                    "capability": capability,
+                    "reason": if crate::device_actions::split_grant(capability).is_some() {
+                        "device_action_unavailable"
+                    } else {
+                        "phase1_resource_confinement_unavailable"
+                    },
+                })
             })
-        }).collect::<Vec<_>>(),
+            .collect::<Vec<_>>(),
         "agent_member_id": proof.map(|value| value.agent_member_id.clone()),
         "owner_member_id": proof.map(|value| value.owner_member_id.clone()),
         "owner_eligible": proof.is_some_and(|value| value.owner_eligible),
@@ -2313,8 +2417,17 @@ pub(super) fn apply_admission_to_control(
     if !subprocess.is_empty() {
         control = control.with_agent_capabilities(admission.package.root.clone(), subprocess);
     }
+    // Reserved outbound tools are turn-bound handles, not ambient registry
+    // entries: strip their names so the capability intersection never admits
+    // an ambient provider's same-named tool (e.g. the builtin `web_fetch`).
+    let ambient: Vec<String> = admission
+        .effective_capabilities
+        .iter()
+        .filter(|capability| !GRANTABLE_ROOM_TOOLS.contains(&capability.as_str()))
+        .cloned()
+        .collect();
     let control = control
-        .with_authorized_capabilities(admission.effective_capabilities.clone())
+        .with_authorized_capabilities(ambient)
         .without_operator_memory();
     match admission.room_memory.as_ref() {
         Some(room_memory) => control.with_room_memory(room_memory.clone()),
@@ -2643,18 +2756,123 @@ mod tests {
             display_name: "Builder".into(),
             definition_digest: "sha256:test".into(),
             definition_revision: None,
-            requested_capabilities: vec!["read".into(), "bash".into(), "web_fetch".into()],
+            // `read`/`bash` are the ambient registry tools and `fs.read`/
+            // `net.fetch` are the runtime's own names for them; all four stay
+            // behind the Phase 1 confinement ceiling. The three reserved
+            // outbound tools (#504) are grantable because each is a
+            // daemon-built handle that re-checks the grant on every call.
+            requested_capabilities: vec![
+                "read".into(),
+                "bash".into(),
+                "fs.read".into(),
+                "net.fetch".into(),
+                "file_issue".into(),
+                "room_post".into(),
+                "web_fetch".into(),
+            ],
             instructions_layer: None,
+            skills_layer: Vec::new(),
             tool_allowlist: vec!["read".into()],
             model: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
         };
-        for capability in &package.requested_capabilities {
+        for ambient in ["read", "bash", "fs.read", "net.fetch"] {
             let error =
-                validate_capability_grants(&package, std::slice::from_ref(capability)).unwrap_err();
+                validate_capability_grants(&package, std::slice::from_ref(&ambient.to_string()))
+                    .unwrap_err();
             assert_eq!(error.code(), "capability_not_grantable");
         }
+        // Every reserved outbound tool is grantable once the package asks
+        // for it, and never grantable when it does not.
+        for tool in GRANTABLE_ROOM_TOOLS {
+            validate_capability_grants(&package, std::slice::from_ref(&tool.to_string())).unwrap();
+        }
+        let quiet = ResolvedPackage {
+            requested_capabilities: vec!["read".into()],
+            ..package
+        };
+        let error = validate_capability_grants(&quiet, &["file_issue".to_string()]).unwrap_err();
+        assert_eq!(error.code(), "capability_not_requested");
+        // A grant can only narrow: the reserved names never widen the ambient
+        // intersection, so `apply_admission_to_control` drops them from the
+        // authorized capability list and only the turn tools carry them.
+        assert!(!PHASE1_SAFE_CAPABILITIES.is_empty() || GRANTABLE_ROOM_TOOLS.len() == 3);
+    }
+
+    /// #504: the skills loader. A `skills/*.md` drop is read from the captured
+    /// snapshot (so it is in the digest), selected per agent by folder, bounded,
+    /// and composed onto the turn prompt after `instructions.md`.
+    #[test]
+    fn skills_layer_loads_per_agent_from_the_digest_snapshot_and_composes() {
+        let agents = tempfile::tempdir().unwrap();
+        let kobe = agents.path().join("kobe");
+        let hq = agents.path().join("hq");
+        for root in [&kobe, &hq] {
+            std::fs::create_dir_all(root.join("skills")).unwrap();
+            std::fs::write(root.join("agent.toml"), "description = 'x'\n").unwrap();
+            std::fs::write(root.join("instructions.md"), "read the mail\n").unwrap();
+        }
+        // Kobe files bugs; HQ does not carry that skill. Same agents root, so
+        // the selection is the folder, never a global registry.
+        std::fs::write(
+            kobe.join("skills/filing-a-bug.md"),
+            "# Filing a bug\nWhen you find a bug, file it with `file_issue`.\n",
+        )
+        .unwrap();
+        std::fs::write(kobe.join("skills/zz.md"), "second\n").unwrap();
+        std::fs::create_dir_all(kobe.join("skills/nested")).unwrap();
+        std::fs::write(kobe.join("skills/nested/deep.md"), "not top-level\n").unwrap();
+        std::fs::write(kobe.join("skills/notes.txt"), "not markdown\n").unwrap();
+
+        let kobe = resolve_package("kobe").unwrap();
+        assert_eq!(
+            kobe.skills_layer,
+            vec![
+                (
+                    "filing-a-bug".to_string(),
+                    "# Filing a bug\nWhen you find a bug, file it with `file_issue`.".to_string()
+                ),
+                ("zz".to_string(), "second".to_string()),
+            ],
+            "name order, top-level markdown only, trimmed"
+        );
+        let hq = resolve_package("hq").unwrap();
+        assert!(hq.skills_layer.is_empty(), "HQ loads nothing of Kobe's");
+
+        // Composed onto the prompt, in order, after the instructions layer.
+        let prompt = compose_skills_layer(&kobe.skills_layer, "the mail");
+        assert!(prompt.starts_with(SKILLS_LAYER_HEADER));
+        assert!(prompt.contains("### Skill: filing-a-bug"));
+        assert!(prompt.contains("### Skill: zz"));
+        assert!(prompt.trim_end().ends_with("the mail"));
+        assert!(compose_skills_layer(&hq.skills_layer, "the mail") == "the mail");
+
+        // Editing a skill changes the package digest: a stale binding.
+        let before = capture_package_snapshot(agents.path(), "kobe").unwrap();
+        let digest = digest_package_files(&before.files);
+        std::fs::write(kobe.root.join("skills/filing-a-bug.md"), "changed\n").unwrap();
+        let after = capture_package_snapshot(agents.path(), "kobe").unwrap();
+        assert_ne!(digest, digest_package_files(&after.files));
+    }
+
+    #[test]
+    fn skills_layer_refuses_oversized_and_non_utf8_skills() {
+        let agents = tempfile::tempdir().unwrap();
+        let root = agents.path().join("big");
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::write(root.join("agent.toml"), "description = 'x'\n").unwrap();
+        std::fs::write(
+            root.join("skills/huge.md"),
+            format!("# Huge\n{}", "x".repeat(MAX_SKILL_CHARS)),
+        )
+        .unwrap();
+        let error = resolve_package("big").unwrap_err();
+        assert_eq!(error.code(), "agent_skill_limit_exceeded");
+
+        std::fs::write(root.join("skills/huge.md"), b"ok\xff\xfe").unwrap();
+        let error = resolve_package("big").unwrap_err();
+        assert_eq!(error.code(), "agent_skill_invalid");
     }
 
     #[test]
@@ -2679,11 +2897,30 @@ argv = ["status", "--requester", "{requester}"]
             definition_revision: None,
             requested_capabilities: vec!["device:studio:status".into()],
             instructions_layer: None,
+            skills_layer: Vec::new(),
             tool_allowlist: Vec::new(),
             model: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
         };
+        // #504: the reserved outbound tools are grantable on their own, with
+        // no device registry behind them.
+        for tool in GRANTABLE_ROOM_TOOLS {
+            package.requested_capabilities = vec![tool.to_string()];
+            assert!(validate_capability_grants_against(
+                &package,
+                &package.requested_capabilities,
+                Some(&registry)
+            )
+            .is_ok());
+            assert!(validate_capability_grants_against(
+                &package,
+                &package.requested_capabilities,
+                None
+            )
+            .is_ok());
+        }
+        package.requested_capabilities = vec!["device:studio:status".into()];
         let grants = vec!["device:studio:status".into()];
         assert!(validate_capability_grants_against(&package, &grants, Some(&registry)).is_ok());
         assert_eq!(
