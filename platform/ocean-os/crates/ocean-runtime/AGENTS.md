@@ -161,15 +161,21 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   the store sequence from their maximum, keeping oldest-first eviction stable
   across repeated restarts after retention pressure. Regression:
   `artifacts::tests::recovery_preserves_creation_order_after_eviction_and_repeated_restarts`.
-  Recovery restores decoded text and byte accounting;
-  expired bodies are reduced to at most 64 empty expiration markers per session
+  Recovery retains arbitrary bytes, including non-UTF-8 bodies. The canonical
+  payload is stored once; text callers borrow its UTF-8 view, and eviction,
+  pinning and session LRU accounting charge payload bytes once. Both registered
+  artifact resolver paths and the durable fallback preserve exact bytes; invalid
+  UTF-8 requires byte-range reads instead of returning empty text.
+  Recovery restores byte accounting, and expired bodies are reduced to at most 64 empty expiration markers per session
   (older markers become missing), without blocking retained entries. Encoded
   artifact pages, including legacy oversized line windows, fit below the 32-KiB
   transcript boundary with an exact byte continuation. Small line windows keep
   their existing normalization. Validate with
   `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
-  `cargo test --locked -p ocean-runtime --lib artifacts::tests`, and
-  `cargo test --locked -p ocean-runtime --lib tools::read::tests`.
+  `cargo test --locked -p ocean-runtime --lib artifacts::tests`,
+  `cargo test --locked -p ocean-runtime --lib tools::artifact_resource::tests`,
+  `cargo test --locked -p ocean-runtime --lib tools::read::tests`, and
+  `cargo test --locked -p ocean-runtime --lib capability::session_store_tests`.
 
 - `cargo test --locked -p ocean-runtime --test agent_loop_e2e` and
   `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,

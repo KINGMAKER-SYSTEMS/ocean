@@ -15,6 +15,19 @@ use super::resource_uri::{
 };
 use crate::artifacts::DurableReadError;
 
+/// Use the exact bytes for every resolution path. Valid UTF-8 can be moved
+/// into the text field without copying; only binary bodies need `bytes`.
+fn resolve_bytes(uri: &ResourceUri, bytes: Vec<u8>) -> ResolvedResource {
+    match String::from_utf8(bytes) {
+        Ok(text) => ResolvedResource::text(uri.clone(), text),
+        Err(error) => ResolvedResource {
+            uri: uri.clone(),
+            content: String::new(),
+            bytes: Some(error.into_bytes()),
+        },
+    }
+}
+
 /// Resolves `artifact://<id>` against the session artifact store. Read-only:
 /// artifacts are spilled tool outputs, never a write target.
 pub struct ArtifactResolver {
@@ -53,7 +66,7 @@ impl ResourceResolver for ArtifactResolver {
             .lock()
             .map_err(|_| ResolveError::Unavailable("artifact store poisoned".into()))?;
         let artifact = guard.get(&uri.id).ok_or(ResolveError::NotFound)?;
-        Ok(ResolvedResource::text(uri.clone(), artifact.text.clone()))
+        Ok(resolve_bytes(uri, artifact.bytes.clone()))
     }
 }
 
@@ -92,14 +105,7 @@ impl ResourceResolver for DurableArtifactResolver {
             return Err(ResolveError::NotFound);
         }
         match crate::artifacts::read_durable_artifact(&self.root, &self.session_id, &uri.id) {
-            Ok((_tool, bytes)) => {
-                let content = String::from_utf8(bytes.to_vec()).unwrap_or_default();
-                Ok(ResolvedResource {
-                    uri: uri.clone(),
-                    content,
-                    bytes: Some(bytes),
-                })
-            }
+            Ok((_tool, bytes)) => Ok(resolve_bytes(uri, bytes)),
             Err(DurableReadError::NotFound) => Err(ResolveError::NotFound),
             Err(DurableReadError::Expired) => Err(ResolveError::Expired),
             Err(DurableReadError::Unavailable(reason)) => Err(ResolveError::Unavailable(reason)),
@@ -153,7 +159,7 @@ impl ResourceResolver for RecoveringArtifactResolver {
             .lock()
             .map_err(|_| ResolveError::Unavailable("artifact store poisoned".into()))?;
         match store.get(&uri.id) {
-            Some(artifact) => Ok(ResolvedResource::text(uri.clone(), artifact.text.clone())),
+            Some(artifact) => Ok(resolve_bytes(uri, artifact.bytes.clone())),
             None => self.durable.resolve(uri),
         }
     }
@@ -183,12 +189,37 @@ mod tests {
 
         let resolved = resolver.resolve(&uri(&format!("artifact://{id}"))).unwrap();
         assert_eq!(resolved.content, "full output\n".repeat(10));
+        assert_eq!(resolved.exact_bytes(), resolved.content.as_bytes());
         assert_eq!(resolved.uri.id, id);
 
         assert_eq!(
             resolver.resolve(&uri("artifact://a1")),
             Err(ResolveError::NotFound)
         );
+    }
+
+    #[test]
+    fn durable_fallback_resolves_exact_text_and_binary() {
+        let state = tempfile::tempdir().unwrap();
+        let (text_id, binary_id) = {
+            let mut store =
+                crate::artifacts::ArtifactStore::default().with_durable(state.path(), "session");
+            (
+                store.put("text", "a\r\n"),
+                store.put_bytes("binary", vec![0, 0xff, b'\n']),
+            )
+        };
+        let durable = DurableArtifactResolver::new(state.path(), "session");
+        let text = durable
+            .resolve(&uri(&format!("artifact://{text_id}")))
+            .unwrap();
+        assert_eq!(text.content, "a\r\n");
+        assert_eq!(text.exact_bytes(), b"a\r\n");
+        let binary = durable
+            .resolve(&uri(&format!("artifact://{binary_id}")))
+            .unwrap();
+        assert_eq!(binary.exact_bytes(), &[0, 0xff, b'\n']);
+        assert!(binary.content.is_empty());
     }
 
     #[test]

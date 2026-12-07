@@ -1594,7 +1594,11 @@ mod session_store_tests {
         a.snapshots.lock().unwrap().record("a.rs", "aaaa", []);
         drop(a);
         let b = cache.get_or_insert("b");
-        b.artifacts.lock().unwrap().put("tool", "bbbbb");
+        {
+            let mut artifacts = b.artifacts.lock().unwrap();
+            artifacts.put("tool", "é");
+            artifacts.put_bytes("tool", vec![0, 0xff, b'\n']);
+        }
         drop(b);
         // A hit, not only a new session, must run byte-pressure maintenance.
         let b = cache.get_or_insert("b");

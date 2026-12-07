@@ -604,7 +604,14 @@ async fn positive_programs(h: &Harness) {
             provider.contains(&format!("[exit {code}]")),
             "exit evidence is preserved"
         );
-        let artifact = store.lock().unwrap().get(&id).unwrap().text.clone();
+        let artifact = store
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .text()
+            .unwrap()
+            .to_owned();
         assert_eq!(artifact, raw, "one exact pinned artifact");
         assert_eq!(store_len(&store), 1);
         assert_eq!(pinned(&store), 1);

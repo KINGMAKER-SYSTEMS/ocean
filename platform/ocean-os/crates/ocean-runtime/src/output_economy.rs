@@ -320,7 +320,7 @@ mod tests {
         {
             let s = store.lock().unwrap();
             assert_eq!(
-                s.get(&id).unwrap().text,
+                s.get(&id).unwrap().text().unwrap(),
                 raw,
                 "artifact is the exact raw text"
             );

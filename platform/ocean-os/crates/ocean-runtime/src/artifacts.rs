@@ -80,10 +80,15 @@ pub struct Artifact {
     pub tool: String,
     /// Monotonic creation counter (NOT wall-clock) — the eviction/order key.
     pub created_seq: u64,
-    /// The full, untruncated output text (empty for non-UTF-8 artifacts).
-    pub text: String,
-    /// Exact artifact payload. `text` remains populated for valid UTF-8 callers.
+    /// Exact artifact payload, the sole retained allocation for the body.
     pub bytes: Vec<u8>,
+}
+
+impl Artifact {
+    /// Borrow the full, untruncated output as text when it is valid UTF-8.
+    pub fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes).ok()
+    }
 }
 
 /// Session-scoped, bounded, in-memory store of spilled outputs.
@@ -99,7 +104,7 @@ pub struct ArtifactStore {
     seq: u64,
     /// Provider-wide IDs survive session cache eviction without retaining bodies.
     id_counter: Option<Arc<AtomicU64>>,
-    /// Running sum of `text.len()` across live entries.
+    /// Running sum of `bytes.len()` across live entries.
     total_bytes: usize,
     max_total_bytes: usize,
     max_entries: usize,
@@ -178,15 +183,9 @@ impl ArtifactStore {
                 return;
             }
         };
-        for (mut artifact, bytes) in entries {
-            // Keep arbitrary durable bytes; valid UTF-8 callers retain the
-            // historical text projection while binary entries remain byte-only.
+        for artifact in entries {
             self.seq = self.seq.max(artifact.created_seq);
-            let text = String::from_utf8(bytes.clone()).unwrap_or_default();
-            let byte_len = bytes.len();
-            artifact.text = text;
-            artifact.bytes = bytes;
-            self.total_bytes += byte_len;
+            self.total_bytes += artifact.bytes.len();
             self.order.push_back(artifact.id.clone());
             self.entries.insert(artifact.id.clone(), artifact);
         }
@@ -216,13 +215,11 @@ impl ArtifactStore {
             counter.fetch_add(1, Ordering::Relaxed) + 1
         });
         let id = format!("a{}-{id_seq}", self.nonce.simple());
-        let text = String::from_utf8(bytes.clone()).unwrap_or_default();
         let byte_len = bytes.len();
         let artifact = Artifact {
             id: id.clone(),
             tool,
             created_seq: self.seq,
-            text,
             bytes,
         };
         self.total_bytes += byte_len;
@@ -468,7 +465,7 @@ fn encode_record(artifact: &Artifact) -> Vec<u8> {
 
 /// Parse one durable frame. Returns `None` for anything truncated, oversized
 /// or not produced by this writer; the caller then refuses the entry.
-fn decode_record(bytes: &[u8]) -> Option<(Artifact, Vec<u8>)> {
+fn decode_record(bytes: &[u8]) -> Option<Artifact> {
     if bytes.len() < RECORD_MAGIC.len() + 4 || bytes[..RECORD_MAGIC.len()] != *RECORD_MAGIC {
         return None;
     }
@@ -490,18 +487,12 @@ fn decode_record(bytes: &[u8]) -> Option<(Artifact, Vec<u8>)> {
     if !DurableArtifacts::accepts(&header.id) {
         return None;
     }
-    let body = bytes[header_end..].to_vec();
-    let text = String::from_utf8(body.clone()).unwrap_or_default();
-    Some((
-        Artifact {
-            id: header.id,
-            tool: header.tool,
-            created_seq: header.created_seq,
-            text,
-            bytes: body.clone(),
-        },
-        body,
-    ))
+    Some(Artifact {
+        id: header.id,
+        tool: header.tool,
+        created_seq: header.created_seq,
+        bytes: bytes[header_end..].to_vec(),
+    })
 }
 
 impl DurableArtifacts {
@@ -611,8 +602,8 @@ impl DurableArtifacts {
     /// single entries are skipped with a warning rather than failing the whole
     /// recovery. Expired bodies become empty, expired files (bounded to
     /// MAX_ENTRIES markers) so direct reads still report `Expired` after restart.
-    pub fn load(&self) -> std::io::Result<Vec<(Artifact, Vec<u8>)>> {
-        let mut entries: Vec<(Artifact, Vec<u8>)> = Vec::new();
+    pub fn load(&self) -> std::io::Result<Vec<Artifact>> {
+        let mut entries = Vec::new();
         let mut expired = Vec::new();
         let read_dir = std::fs::read_dir(&self.session_dir)?;
         for entry in read_dir {
@@ -668,11 +659,11 @@ impl DurableArtifacts {
                     continue;
                 }
             };
-            let Some((artifact, body)) = decode_record(&bytes) else {
+            let Some(artifact) = decode_record(&bytes) else {
                 tracing::warn!(id, "artifact recovery refused a malformed durable entry");
                 continue;
             };
-            if body.len() > MAX_DURABLE_ENTRY_BYTES {
+            if artifact.bytes.len() > MAX_DURABLE_ENTRY_BYTES {
                 tracing::warn!(id, "artifact recovery refused an oversized durable entry");
                 continue;
             }
@@ -680,7 +671,7 @@ impl DurableArtifacts {
                 // A body must belong to the file it is stored under.
                 continue;
             }
-            entries.push((artifact, body));
+            entries.push(artifact);
         }
         expired.sort_by_key(|(modified, _)| *modified);
         for (_, id) in expired
@@ -689,7 +680,7 @@ impl DurableArtifacts {
         {
             let _ = self.remove(id);
         }
-        entries.sort_by_key(|(artifact, _)| artifact.created_seq);
+        entries.sort_by_key(|artifact| artifact.created_seq);
         Ok(entries)
     }
 }
@@ -801,7 +792,7 @@ pub fn read_durable_artifact(
     }
     let bytes =
         std::fs::read(&path).map_err(|error| DurableReadError::Unavailable(error.to_string()))?;
-    let Some((artifact, body)) = decode_record(&bytes) else {
+    let Some(artifact) = decode_record(&bytes) else {
         return Err(DurableReadError::Unavailable(
             "durable entry is malformed".into(),
         ));
@@ -809,12 +800,12 @@ pub fn read_durable_artifact(
     if artifact.id != id {
         return Err(DurableReadError::NotFound);
     }
-    if body.len() > MAX_DURABLE_ENTRY_BYTES {
+    if artifact.bytes.len() > MAX_DURABLE_ENTRY_BYTES {
         return Err(DurableReadError::Unavailable(
             "durable entry exceeds bound".into(),
         ));
     }
-    Ok((artifact.tool, body))
+    Ok((artifact.tool, artifact.bytes))
 }
 
 /// Shared, session-scoped handle to an [`ArtifactStore`]. The spill decorator
@@ -1000,7 +991,6 @@ mod tests {
                 id: format!("a{}-{seq}", uuid::Uuid::new_v4().simple()),
                 tool: "expired".into(),
                 created_seq: seq as u64,
-                text: "expired body".into(),
                 bytes: b"expired body".to_vec(),
             };
             durable.write(&artifact).unwrap();
@@ -1016,13 +1006,13 @@ mod tests {
             id: format!("a{}-999", uuid::Uuid::new_v4().simple()),
             tool: "retained".into(),
             created_seq: 999,
-            text: "body\r\nwith trailing lines\n\n".into(),
+            bytes: b"body\r\nwith trailing lines\n\n".to_vec(),
         };
         durable.write(&retained).unwrap();
         for _ in 0..2 {
             let recovered = ArtifactStore::default().with_durable(state.path(), "recovery-fixture");
-            assert_eq!(recovered.get(&retained.id).unwrap().text, retained.text);
-            assert_eq!(recovered.total_bytes(), retained.text.len());
+            assert_eq!(recovered.get(&retained.id).unwrap().bytes, retained.bytes);
+            assert_eq!(recovered.total_bytes(), retained.bytes.len());
             let files: Vec<_> = std::fs::read_dir(durable.session_dir())
                 .unwrap()
                 .map(Result::unwrap)
@@ -1090,7 +1080,7 @@ mod tests {
         for (id, seq) in ids {
             let artifact = store.get(&id).expect("newest outputs survive recovery");
             assert_eq!(artifact.created_seq, seq);
-            assert_eq!(artifact.text, format!("output {seq}"));
+            assert_eq!(artifact.text().unwrap(), format!("output {seq}"));
         }
     }
 
@@ -1101,9 +1091,46 @@ mod tests {
         assert_eq!(id, format!("a{}-1", s.nonce.simple()));
         let a = s.get(&id).expect("present");
         assert_eq!(a.tool, "bash");
-        assert_eq!(a.text, "hello world");
+        assert_eq!(a.text(), Some("hello world"));
         assert_eq!(a.created_seq, 1);
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn mixed_payloads_share_text_storage_and_account_exact_bytes_after_recovery() {
+        let state = tempfile::tempdir().unwrap();
+        let session = "mixed-payloads";
+        let text = "aé\n";
+        let binary = b"\0\xff\r\n\n";
+        let (text_id, binary_id) = {
+            let mut store = ArtifactStore::new(9, MAX_ENTRIES).with_durable(state.path(), session);
+            let text_id = store.put("text", text);
+            let binary_id = store.put_bytes("binary", binary.to_vec());
+            assert_eq!(store.total_bytes(), text.len() + binary.len());
+            let artifact = store.get(&text_id).unwrap();
+            let borrowed = artifact.text().unwrap();
+            assert_eq!(borrowed, text);
+            assert_eq!(borrowed.as_ptr(), artifact.bytes.as_ptr());
+            assert!(store.get(&binary_id).unwrap().text().is_none());
+            (text_id, binary_id)
+        };
+
+        let mut recovered = ArtifactStore::new(9, MAX_ENTRIES).with_durable(state.path(), session);
+        assert_eq!(recovered.total_bytes(), text.len() + binary.len());
+        let artifact = recovered.get(&text_id).unwrap();
+        assert_eq!(artifact.text(), Some(text));
+        assert_eq!(artifact.text().unwrap().as_ptr(), artifact.bytes.as_ptr());
+        assert_eq!(recovered.get(&binary_id).unwrap().bytes, binary);
+        assert!(recovered.get(&binary_id).unwrap().text().is_none());
+        let newest = recovered.put_bytes("binary", vec![0xff; 4]);
+        assert_eq!(recovered.total_bytes(), 9);
+        assert!(recovered.get(&text_id).is_none());
+        assert_eq!(
+            read_durable_artifact(state.path(), session, &text_id),
+            Err(DurableReadError::NotFound)
+        );
+        assert!(recovered.get(&binary_id).is_some());
+        assert!(recovered.get(&newest).is_some());
     }
 
     #[test]

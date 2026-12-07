@@ -71,40 +71,6 @@ impl CapabilityProvider for EchoProvider {
     }
 }
 
-/// A provider whose tool returns a text block from raw bytes, so a body that is
-/// not valid UTF-8 can be driven through the spill decorator the way a lossy
-/// decoder in a real tool would produce it.
-struct RawProvider {
-    payload: Vec<u8>,
-}
-#[async_trait]
-impl CapabilityProvider for RawProvider {
-    fn id(&self) -> &str {
-        "raw"
-    }
-    async fn tools(&self, _ctx: &SessionContext) -> Vec<Arc<dyn AgentTool>> {
-        struct Raw(Vec<u8>);
-        #[async_trait]
-        impl AgentTool for Raw {
-            fn name(&self) -> &str {
-                "raw"
-            }
-            fn description(&self) -> &str {
-                "raw"
-            }
-            fn parameters(&self) -> Value {
-                json!({ "type": "object" })
-            }
-            async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
-                Ok(AgentToolResult::text(
-                    String::from_utf8_lossy(&self.0).to_string(),
-                ))
-            }
-        }
-        vec![Arc::new(Raw(self.payload.clone()))]
-    }
-}
-
 fn spill_ctx(session: &str) -> SessionContext {
     SessionContext {
         cwd: std::env::temp_dir(),
@@ -727,93 +693,107 @@ async fn expired_and_missing_bodies_are_explicit() {
     assert_eq!(error, format!("artifact not found: {missing}"));
 }
 
+/// Exercise the actual registered read (including the spill decorator), not
+/// just the durable codec or a separate resolver.
+async fn assert_binary_reads(read: &Arc<dyn AgentTool>, path: &str, raw: &[u8]) {
+    assert_eq!(read_bytes(read, path).await, raw);
+
+    // Adjacent ranges split the actual Euro sign (e2 82 ac) at byte 5.
+    let mut joined = Vec::new();
+    for (start, limit) in [(0, 5), (5, 7)] {
+        let shown = body(
+            &read
+                .execute(
+                    "split",
+                    json!({ "path": path, "byte_offset": start, "byte_limit": limit }),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(shown.contains("content_encoding: base64"), "{shown}");
+        let (offset, decoded) = decode_range(&shown);
+        assert_eq!(offset, start);
+        assert_eq!(decoded, raw[start..start + limit]);
+        joined.extend_from_slice(&decoded);
+    }
+    assert_eq!(joined, raw[..12]);
+
+    // The binary body cannot masquerade as empty text.
+    for args in [
+        json!({ "path": path }),
+        json!({ "path": path, "offset": 1 }),
+    ] {
+        let error = read.execute("line", args).await.unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
+    }
+
+    let shown = body(
+        &read
+            .execute(
+                "bounded",
+                json!({ "path": path, "byte_offset": 0, "byte_limit": u64::MAX }),
+            )
+            .await
+            .unwrap(),
+    );
+    let (start, decoded) = decode_range(&shown);
+    assert_eq!(start, 0);
+    assert_eq!(decoded, raw[..MAX_ARTIFACT_READ_BYTES]);
+    assert!(shown.len() < 32 * 1024);
+    assert!(shown.contains("[continue with byte_offset="));
+    assert!(!shown.contains("full output: read artifact://"));
+}
+
 #[tokio::test]
 async fn binary_bytes_and_adjacent_ranges_reconstruct_exactly() {
     let state = tempfile::tempdir().unwrap();
     let root = state.path().join("state");
-    // Binary bytes, including NUL and a split multibyte UTF-8 char, padded over
-    // the threshold so the decorator spills it.
-    let mut raw_bytes: Vec<u8> = vec![0x00, 0xff, 0xfe, b'\n', 0xe2, 0x82, 0xac]; // €
-    raw_bytes.extend(std::iter::repeat_n(b'b', SPILL_THRESHOLD_BYTES + 100));
-    raw_bytes.extend_from_slice(b"\r\n\x7f");
-    let ctx = durable_ctx("s-binary");
+    let mut raw = vec![0x00, 0xff, 0xfe, b'\n', 0xe2, 0x82, 0xac]; // €
+    raw.extend(std::iter::repeat_n(b'b', MAX_ARTIFACT_READ_BYTES + 100));
+    raw.extend_from_slice(b"\r\n\x7f\n");
+    let ctx = spill_ctx("s-binary");
 
-    let path = {
-        let registry = CapabilityRegistry::new(vec![
-            Arc::new(BuiltinProvider::with_artifact_state(&root)),
-            Arc::new(RawProvider {
-                payload: raw_bytes.clone(),
-            }),
-        ]);
-        let raw = tool_named(&registry, &ctx, "raw").await;
-        let shown = body(&raw.execute("1", json!({})).await.unwrap());
-        spill_path(&shown)
-    };
-    // The spill is the lossy text a real tool would have produced: the € is
-    // intact, the invalid bytes became U+FFFD. That text is what must round-trip.
-    let spilled = String::from_utf8_lossy(&raw_bytes).to_string();
+    // First exercise the registered resolver without a durable fallback.
+    {
+        let provider = Arc::new(BuiltinProvider::new());
+        let registry = CapabilityRegistry::new(vec![provider.clone()]);
+        let store = provider.artifacts_store("s-binary").unwrap();
+        let id = store.lock().unwrap().put_bytes("fixture", raw.clone());
+        let read = tool_named(&registry, &ctx, "read").await;
+        assert_binary_reads(&read, &format!("artifact://{id}"), &raw).await;
+    }
 
-    let registry = durable_registry(&root, "x");
+    // Insert directly into the durable session store. Inserting lossy text
+    // through the decorator would not test arbitrary-byte insertion at all.
+    let id = {
+        let provider = Arc::new(BuiltinProvider::with_artifact_state(&root));
+        let registry = CapabilityRegistry::new(vec![provider.clone()]);
+        let store = provider.artifacts_store("s-binary").unwrap();
+        let id = store.lock().unwrap().put_bytes("fixture", raw.clone());
+        let read = tool_named(&registry, &ctx, "read").await;
+        assert_binary_reads(&read, &format!("artifact://{id}"), &raw).await;
+        id
+    }; // All provider, registry, store and tool handles are gone.
+
+    let provider = Arc::new(BuiltinProvider::with_artifact_state(&root));
+    let registry = CapabilityRegistry::new(vec![provider.clone()]);
+    {
+        let store = provider.artifacts_store("s-binary").unwrap();
+        let store = store.lock().unwrap();
+        // Prove recovery really loaded binary entries, not just a disk fallback.
+        assert_eq!(store.get(&id).unwrap().bytes, raw);
+        assert_eq!(store.total_bytes(), raw.len());
+    }
+    let path = format!("artifact://{id}");
     let read = tool_named(&registry, &ctx, "read").await;
-    assert_eq!(read_bytes(&read, &path).await, spilled.as_bytes());
+    assert_binary_reads(&read, &path, &raw).await;
 
-    // Adjacent byte ranges reconstruct the whole body with no gap or overlap,
-    // and a range splitting the multibyte character comes back base64-encoded
-    // and reversible.
-    let (a, b) = (7usize, 11usize);
-    let first = decode_range(&body(
-        &read
-            .execute(
-                "2",
-                json!({ "path": &path, "byte_offset": 4, "byte_limit": a }),
-            )
-            .await
-            .unwrap(),
-    ));
-    let second = decode_range(&body(
-        &read
-            .execute(
-                "3",
-                json!({ "path": &path, "byte_offset": 4 + a as u64, "byte_limit": b }),
-            )
-            .await
-            .unwrap(),
-    ));
-    let mut joined = first.1.clone();
-    joined.extend_from_slice(&second.1);
-    assert_eq!(&spilled.as_bytes()[4..4 + a + b], &joined[..]);
-    assert_eq!(first.0, 4);
-    assert_eq!(second.0, 4 + a);
-
-    // The split-character range is base64 and decodes to the exact bytes.
-    let shown = body(
-        &read
-            .execute(
-                "4",
-                json!({ "path": &path, "byte_offset": 4, "byte_limit": 2 }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert!(shown.contains("content_encoding: base64"), "{shown}");
-    let (_, bytes) = decode_range(&shown);
-    assert_eq!(&bytes, &spilled.as_bytes()[4..6]);
-
-    // An artifact read is never re-spilled, and a range read of this large
-    // artifact does not mint a nested artifact either.
-    let registry = durable_registry(&root, "x");
-    let read = tool_named(&registry, &ctx, "read").await;
-    let shown = body(
-        &read
-            .execute(
-                "5",
-                json!({ "path": &path, "byte_offset": 0, "byte_limit": 1000 }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert!(
-        !shown.contains("full output: read artifact://"),
-        "a range read is never re-spilled"
-    );
+    let other = tool_named(&registry, &spill_ctx("other-session"), "read").await;
+    for args in [
+        json!({ "path": &path }),
+        json!({ "path": &path, "byte_offset": 0, "byte_limit": 5 }),
+    ] {
+        let error = other.execute("foreign", args).await.unwrap_err();
+        assert_eq!(error, format!("artifact not found: {path}"));
+    }
 }

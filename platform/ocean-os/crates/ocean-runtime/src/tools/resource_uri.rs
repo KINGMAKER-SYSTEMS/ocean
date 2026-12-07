@@ -357,7 +357,7 @@ pub struct ResolvedResource {
     /// Resolved text.
     pub content: String,
     /// Exact original bytes when they differ from `content` (an artifact
-    /// recovered from durable state may hold bytes that are not valid UTF-8).
+    /// may hold bytes that are not valid UTF-8).
     /// `None` means `content` is byte-identical to the stored resource.
     pub bytes: Option<Vec<u8>>,
 }
