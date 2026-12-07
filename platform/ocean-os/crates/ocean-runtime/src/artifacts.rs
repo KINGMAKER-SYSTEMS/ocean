@@ -80,8 +80,10 @@ pub struct Artifact {
     pub tool: String,
     /// Monotonic creation counter (NOT wall-clock) — the eviction/order key.
     pub created_seq: u64,
-    /// The full, untruncated output text.
+    /// The full, untruncated output text (empty for non-UTF-8 artifacts).
     pub text: String,
+    /// Exact artifact payload. `text` remains populated for valid UTF-8 callers.
+    pub bytes: Vec<u8>,
 }
 
 /// Session-scoped, bounded, in-memory store of spilled outputs.
@@ -177,17 +179,14 @@ impl ArtifactStore {
             }
         };
         for (mut artifact, bytes) in entries {
-            // A durable body is exact bytes; only valid UTF-8 can re-enter a
-            // text artifact. Anything else is refused rather than corrupted.
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            // Keep the durable eviction key unchanged across recoveries.
-            // New writes must sort after every retained artifact on disk.
+            // Keep arbitrary durable bytes; valid UTF-8 callers retain the
+            // historical text projection while binary entries remain byte-only.
             self.seq = self.seq.max(artifact.created_seq);
-            let bytes = text.len();
+            let text = String::from_utf8(bytes.clone()).unwrap_or_default();
+            let byte_len = bytes.len();
             artifact.text = text;
-            self.total_bytes += bytes;
+            artifact.bytes = bytes;
+            self.total_bytes += byte_len;
             self.order.push_back(artifact.id.clone());
             self.entries.insert(artifact.id.clone(), artifact);
         }
@@ -201,20 +200,32 @@ impl ArtifactStore {
         self.insert(tool.into(), text.into(), false)
     }
 
+    /// Store arbitrary bytes losslessly under the same session identity,
+    /// retention, and byte/count bounds as text artifacts.
+    pub fn put_bytes(&mut self, tool: impl Into<String>, bytes: impl Into<Vec<u8>>) -> String {
+        self.insert_bytes(tool.into(), bytes.into(), false)
+    }
+
     fn insert(&mut self, tool: String, text: String, pin: bool) -> String {
+        self.insert_bytes(tool, text.into_bytes(), pin)
+    }
+
+    fn insert_bytes(&mut self, tool: String, bytes: Vec<u8>, pin: bool) -> String {
         self.seq += 1;
         let id_seq = self.id_counter.as_ref().map_or(self.seq, |counter| {
             counter.fetch_add(1, Ordering::Relaxed) + 1
         });
         let id = format!("a{}-{id_seq}", self.nonce.simple());
-        let bytes = text.len();
+        let text = String::from_utf8(bytes.clone()).unwrap_or_default();
+        let byte_len = bytes.len();
         let artifact = Artifact {
             id: id.clone(),
             tool,
             created_seq: self.seq,
             text,
+            bytes,
         };
-        self.total_bytes += bytes;
+        self.total_bytes += byte_len;
         self.entries.insert(id.clone(), artifact);
         self.order.push_back(id.clone());
         if pin {
@@ -331,7 +342,7 @@ impl ArtifactStore {
             }
             let id = self.order.remove(index).expect("index is in bounds");
             if let Some(a) = self.entries.remove(&id) {
-                self.total_bytes = self.total_bytes.saturating_sub(a.text.len());
+                self.total_bytes = self.total_bytes.saturating_sub(a.bytes.len());
                 // Retention: an evicted artifact is gone everywhere, so a stale
                 // reference reports missing instead of outliving its session.
                 if let Some(durable) = self.durable.clone() {
@@ -446,11 +457,12 @@ fn encode_record(artifact: &Artifact) -> Vec<u8> {
         created_seq: artifact.created_seq,
     })
     .expect("artifact header serializes");
-    let mut bytes = Vec::with_capacity(RECORD_MAGIC.len() + 4 + header.len() + artifact.text.len());
+    let mut bytes =
+        Vec::with_capacity(RECORD_MAGIC.len() + 4 + header.len() + artifact.bytes.len());
     bytes.extend_from_slice(RECORD_MAGIC);
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(artifact.text.as_bytes());
+    bytes.extend_from_slice(&artifact.bytes);
     bytes
 }
 
@@ -478,14 +490,17 @@ fn decode_record(bytes: &[u8]) -> Option<(Artifact, Vec<u8>)> {
     if !DurableArtifacts::accepts(&header.id) {
         return None;
     }
+    let body = bytes[header_end..].to_vec();
+    let text = String::from_utf8(body.clone()).unwrap_or_default();
     Some((
         Artifact {
             id: header.id,
             tool: header.tool,
             created_seq: header.created_seq,
-            text: String::new(),
+            text,
+            bytes: body.clone(),
         },
-        bytes[header_end..].to_vec(),
+        body,
     ))
 }
 
@@ -545,7 +560,7 @@ impl DurableArtifacts {
                 "artifact id is not a valid opaque token",
             ));
         }
-        if artifact.text.len() > MAX_DURABLE_ENTRY_BYTES {
+        if artifact.bytes.len() > MAX_DURABLE_ENTRY_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "artifact exceeds the durable entry size bound",
@@ -986,6 +1001,7 @@ mod tests {
                 tool: "expired".into(),
                 created_seq: seq as u64,
                 text: "expired body".into(),
+                bytes: b"expired body".to_vec(),
             };
             durable.write(&artifact).unwrap();
             let path = durable.session_dir().join(artifact_id_file(&artifact.id));
