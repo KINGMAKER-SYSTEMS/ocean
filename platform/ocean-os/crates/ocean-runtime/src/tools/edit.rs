@@ -216,7 +216,10 @@ fn b() {}
             sink.seen.lock().unwrap().is_empty(),
             "a direct execute never reports to the sink itself"
         );
-        forward_mutations(Some(&sink), &ok.side_effects);
+        forward_mutations(
+            Some(&(sink.clone() as Arc<dyn MutationSink>)),
+            &ok.side_effects,
+        );
         assert_eq!(
             sink.seen.lock().unwrap().as_slice(),
             [(path.clone(), next_mutation_id_of(&ok.side_effects[0]))]

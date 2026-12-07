@@ -252,7 +252,11 @@ async fn spill_threshold_boundary_and_exact_artifact_round_trip() {
         "{shown:.80}"
     );
     assert_eq!(
-        store.lock().unwrap().get(&id).map(|a| a.text.clone()),
+        store
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|a| a.text().unwrap().to_owned()),
         Some(over),
         "artifact holds the exact raw text"
     );

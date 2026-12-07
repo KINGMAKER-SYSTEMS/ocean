@@ -817,3 +817,78 @@ async fn binary_bytes_and_adjacent_ranges_reconstruct_exactly() {
         "a range read is never re-spilled"
     );
 }
+
+#[tokio::test]
+async fn direct_binary_artifacts_survive_registry_and_store_recovery() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = spill_ctx("direct-binary");
+    let mut bytes = b"\0\xff\xe2\x82\xac\r\n".to_vec();
+    bytes.extend(std::iter::repeat_n(b'p', SPILL_THRESHOLD_BYTES + 100));
+    bytes.push(b'\n');
+    for durable in [false, true] {
+        let path = {
+            let provider = Arc::new(if durable {
+                BuiltinProvider::with_artifact_state(state.path())
+            } else {
+                BuiltinProvider::default()
+            });
+            let store = provider.artifacts_store("direct-binary").unwrap();
+            let id = store.lock().unwrap().put_bytes("fixture", bytes.clone());
+            let path = format!("artifact://{id}");
+            let registry = CapabilityRegistry::new(vec![provider]);
+            let read = tool_named(&registry, &ctx, "read").await;
+            assert_eq!(read_bytes(&read, &path).await, bytes);
+            let mut joined = Vec::new();
+            for (offset, limit) in [(2, 1), (3, 2)] {
+                let shown = body(
+                    &read
+                        .execute(
+                            "split",
+                            json!({
+                                "path": path, "byte_offset": offset, "byte_limit": limit
+                            }),
+                        )
+                        .await
+                        .unwrap(),
+                );
+                assert!(shown.contains("content_encoding: base64"));
+                let (start, slice) = decode_range(&shown);
+                assert_eq!(start, offset);
+                joined.extend(slice);
+            }
+            assert_eq!(joined, bytes[2..5]);
+            for window in [json!({}), json!({"offset": 1, "limit": 2})] {
+                let mut args = window;
+                args["path"] = json!(path);
+                assert!(read
+                    .execute("line", args)
+                    .await
+                    .unwrap_err()
+                    .contains("not valid UTF-8"));
+            }
+            let foreign = tool_named(&registry, &spill_ctx("foreign-binary"), "read").await;
+            for window in [json!({}), json!({"byte_offset": 0, "byte_limit": 8})] {
+                let mut args = window;
+                args["path"] = json!(path);
+                assert_eq!(
+                    foreign.execute("foreign", args).await.unwrap_err(),
+                    format!("artifact not found: {path}")
+                );
+            }
+            path
+        }; // Every provider, store, registry and read handle is dropped here.
+        if durable {
+            let provider = Arc::new(BuiltinProvider::with_artifact_state(state.path()));
+            let store = provider.artifacts_store("direct-binary").unwrap();
+            let id = path.strip_prefix("artifact://").unwrap();
+            {
+                let store = store.lock().unwrap();
+                assert_eq!(store.get(id).unwrap().bytes, bytes);
+                assert_eq!(store.total_bytes(), bytes.len());
+            }
+            let registry = CapabilityRegistry::new(vec![provider]);
+            let read = tool_named(&registry, &ctx, "read").await;
+            assert_eq!(read_bytes(&read, &path).await, bytes);
+        }
+    }
+}

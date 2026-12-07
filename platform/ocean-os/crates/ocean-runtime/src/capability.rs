@@ -1591,10 +1591,13 @@ mod session_store_tests {
     fn session_stores_byte_cap_observes_growth_on_cache_hits() {
         let mut cache = cache(10, 8);
         let a = cache.get_or_insert("a");
-        a.snapshots.lock().unwrap().record("a.rs", "aaaa", []);
+        a.artifacts.lock().unwrap().put("text", "€x");
         drop(a);
         let b = cache.get_or_insert("b");
-        b.artifacts.lock().unwrap().put("tool", "bbbbb");
+        b.artifacts
+            .lock()
+            .unwrap()
+            .put_bytes("binary", vec![0, 255, 226, 130, 172]);
         drop(b);
         // A hit, not only a new session, must run byte-pressure maintenance.
         let b = cache.get_or_insert("b");

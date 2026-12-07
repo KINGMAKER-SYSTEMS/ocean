@@ -53,7 +53,10 @@ impl ResourceResolver for ArtifactResolver {
             .lock()
             .map_err(|_| ResolveError::Unavailable("artifact store poisoned".into()))?;
         let artifact = guard.get(&uri.id).ok_or(ResolveError::NotFound)?;
-        Ok(ResolvedResource::text(uri.clone(), artifact.text.clone()))
+        Ok(ResolvedResource::from_bytes(
+            uri.clone(),
+            artifact.bytes.clone(),
+        ))
     }
 }
 
@@ -92,14 +95,7 @@ impl ResourceResolver for DurableArtifactResolver {
             return Err(ResolveError::NotFound);
         }
         match crate::artifacts::read_durable_artifact(&self.root, &self.session_id, &uri.id) {
-            Ok((_tool, bytes)) => {
-                let content = String::from_utf8(bytes.to_vec()).unwrap_or_default();
-                Ok(ResolvedResource {
-                    uri: uri.clone(),
-                    content,
-                    bytes: Some(bytes),
-                })
-            }
+            Ok((_tool, bytes)) => Ok(ResolvedResource::from_bytes(uri.clone(), bytes)),
             Err(DurableReadError::NotFound) => Err(ResolveError::NotFound),
             Err(DurableReadError::Expired) => Err(ResolveError::Expired),
             Err(DurableReadError::Unavailable(reason)) => Err(ResolveError::Unavailable(reason)),
@@ -153,7 +149,10 @@ impl ResourceResolver for RecoveringArtifactResolver {
             .lock()
             .map_err(|_| ResolveError::Unavailable("artifact store poisoned".into()))?;
         match store.get(&uri.id) {
-            Some(artifact) => Ok(ResolvedResource::text(uri.clone(), artifact.text.clone())),
+            Some(artifact) => Ok(ResolvedResource::from_bytes(
+                uri.clone(),
+                artifact.bytes.clone(),
+            )),
             None => self.durable.resolve(uri),
         }
     }
@@ -169,6 +168,35 @@ mod tests {
         match classify(raw) {
             Reference::Resource(uri) => uri,
             other => panic!("{raw} → {other:?}"),
+        }
+    }
+
+    #[test]
+    fn durable_fallback_preserves_binary_and_text() {
+        let state = tempfile::tempdir().unwrap();
+        let mut store =
+            crate::artifacts::ArtifactStore::default().with_durable(state.path(), "owner");
+        for bytes in [b"text\r\n".to_vec(), vec![0, 255, 226, 130, 172]] {
+            let id = store.put_bytes("fixture", bytes.clone());
+            let uri = uri(&format!("artifact://{id}"));
+            let direct = DurableArtifactResolver::new(state.path(), "owner");
+            let fallback = registry_with_recovery(new_shared(), state.path(), "owner");
+            let resolved = direct.resolve(&uri).unwrap();
+            assert_eq!(resolved.exact_bytes(), bytes);
+            assert_eq!(
+                resolved.bytes.is_none(),
+                std::str::from_utf8(&bytes).is_ok()
+            );
+            assert_eq!(
+                fallback
+                    .resolve(&uri, super::super::resource_uri::ResourceOp::Read)
+                    .unwrap(),
+                resolved
+            );
+            assert_eq!(
+                DurableArtifactResolver::new(state.path(), "foreign").resolve(&uri),
+                Err(ResolveError::NotFound)
+            );
         }
     }
 

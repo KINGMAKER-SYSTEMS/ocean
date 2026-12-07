@@ -26,6 +26,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `StreamOptions::reasoning`, because several models think by default and each
   encoder has a distinct off shape. Never fold Off into "unset".
 - Spilled artifact IDs include a random per-store namespace plus the provider-wide counter (or local sequence for standalone stores). Store-local creation order remains independent of the provider counter. Ephemeral fresh stores must reject stale and legacy IDs rather than resolve them to new output; durable stores recover only the exact original session bytes; regression coverage lives in `artifacts::tests` and `tests/artifact_spill_wiring.rs`.
+- Artifact bodies retain one exact `Vec<u8>`; `Artifact::text()` is a borrowed
+  optional UTF-8 view. `put` and text pins delegate to byte insertion, charging
+  body lengths once. Recovery uses the unchanged `OCEANART1` frame for text and
+  binary; resolvers return valid UTF-8 as text and other bodies as exact bytes.
+  `read` retains bounded reversible byte paging and refuses binary line reads.
+  Regressions: `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
+  and `--lib` filters `artifacts::tests`, `tools::artifact_resource::tests`,
+  `tools::read::tests`, `capability::session_store_tests`, `output_economy::tests`;
+  text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative

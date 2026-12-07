@@ -320,7 +320,7 @@ mod tests {
         {
             let s = store.lock().unwrap();
             assert_eq!(
-                s.get(&id).unwrap().text,
+                s.get(&id).unwrap().text().unwrap(),
                 raw,
                 "artifact is the exact raw text"
             );
@@ -472,7 +472,7 @@ mod tests {
         let s = store.lock().unwrap();
         assert_eq!(s.len(), 1, "exactly the ordinary spill artifact");
         assert_eq!(s.pinned_len(), 0);
-        assert_eq!(s.list()[0].text, raw);
+        assert_eq!(s.list()[0].text().unwrap(), raw);
     }
 
     #[tokio::test]
