@@ -9,8 +9,10 @@
 //! Durable recovery (issue #517): a registry built with a durable artifact root
 //! writes every finalized spill through the real store, and a registry
 //! recreated against the same state after all handles are gone recovers the
-//! exact bytes — CRLF, trailing newlines and invalid UTF-8 included — while the
-//! same URI in another session, a legacy id and an expired body are refused.
+//! exact UTF-8 text bytes — NUL, multibyte characters, CRLF and trailing newlines
+//! included — while the same URI in another session, a legacy id and an expired
+//! body are refused. These are text spills, not arbitrary-byte insertion tests;
+//! byte ranges may split UTF-8 characters and are reversibly base64-encoded.
 
 use std::sync::Arc;
 
@@ -19,7 +21,7 @@ use base64::Engine as _;
 use ocean_runtime::capability::{
     BuiltinProvider, CapabilityRegistry, SessionContext, SPILL_HEAD_BYTES, SPILL_THRESHOLD_BYTES,
 };
-use ocean_runtime::tools::read::MAX_ARTIFACT_READ_BYTES;
+use ocean_runtime::tools::read::{MAX_ARTIFACT_RANGE_BYTES, MAX_ARTIFACT_READ_BYTES};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde_json::{json, Value};
 
@@ -68,40 +70,6 @@ impl CapabilityProvider for EchoProvider {
         vec![Arc::new(EchoTool {
             payload: self.payload.clone(),
         })]
-    }
-}
-
-/// A provider whose tool returns a text block from raw bytes, so a body that is
-/// not valid UTF-8 can be driven through the spill decorator the way a lossy
-/// decoder in a real tool would produce it.
-struct RawProvider {
-    payload: Vec<u8>,
-}
-#[async_trait]
-impl CapabilityProvider for RawProvider {
-    fn id(&self) -> &str {
-        "raw"
-    }
-    async fn tools(&self, _ctx: &SessionContext) -> Vec<Arc<dyn AgentTool>> {
-        struct Raw(Vec<u8>);
-        #[async_trait]
-        impl AgentTool for Raw {
-            fn name(&self) -> &str {
-                "raw"
-            }
-            fn description(&self) -> &str {
-                "raw"
-            }
-            fn parameters(&self) -> Value {
-                json!({ "type": "object" })
-            }
-            async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
-                Ok(AgentToolResult::text(
-                    String::from_utf8_lossy(&self.0).to_string(),
-                ))
-            }
-        }
-        vec![Arc::new(Raw(self.payload.clone()))]
     }
 }
 
@@ -191,12 +159,23 @@ async fn read_bytes(read: &Arc<dyn AgentTool>, path: &str) -> Vec<u8> {
                 .await
                 .expect("byte range read"),
         );
+        assert!(
+            out_text.len() < 32 * 1024,
+            "encoded page fits the transcript"
+        );
+        assert!(
+            !out_text.contains("full output: read artifact://"),
+            "artifact reads must never re-spill"
+        );
         let (start, bytes) = decode_range(&out_text);
         assert_eq!(start as u64, offset, "range starts where it was asked");
         out.extend_from_slice(&bytes);
         match out_text.rsplit_once("[continue with byte_offset=") {
             Some((_, rest)) => {
-                offset = rest.trim_end_matches("]\n").parse().expect("next offset");
+                let next = rest.trim_end_matches("]\n").parse().expect("next offset");
+                assert!(!bytes.is_empty(), "continuation makes progress");
+                assert_eq!(next, offset + bytes.len() as u64, "exact continuation");
+                offset = next;
             }
             None => break,
         }
@@ -728,94 +707,91 @@ async fn expired_and_missing_bodies_are_explicit() {
 }
 
 #[tokio::test]
-async fn binary_bytes_and_adjacent_ranges_reconstruct_exactly() {
+async fn registered_text_byte_ranges_survive_restart_and_reconstruct_exactly() {
     let state = tempfile::tempdir().unwrap();
     let root = state.path().join("state");
-    // Binary bytes, including NUL and a split multibyte UTF-8 char, padded over
-    // the threshold so the decorator spills it.
-    let mut raw_bytes: Vec<u8> = vec![0x00, 0xff, 0xfe, b'\n', 0xe2, 0x82, 0xac]; // €
-    raw_bytes.extend(std::iter::repeat_n(b'b', SPILL_THRESHOLD_BYTES + 100));
-    raw_bytes.extend_from_slice(b"\r\n\x7f");
-    let ctx = durable_ctx("s-binary");
-
-    let path = {
-        let registry = CapabilityRegistry::new(vec![
-            Arc::new(BuiltinProvider::with_artifact_state(&root)),
-            Arc::new(RawProvider {
-                payload: raw_bytes.clone(),
-            }),
-        ]);
-        let raw = tool_named(&registry, &ctx, "raw").await;
-        let shown = body(&raw.execute("1", json!({})).await.unwrap());
-        spill_path(&shown)
-    };
-    // The spill is the lossy text a real tool would have produced: the € is
-    // intact, the invalid bytes became U+FFFD. That text is what must round-trip.
-    let spilled = String::from_utf8_lossy(&raw_bytes).to_string();
-
-    let registry = durable_registry(&root, "x");
-    let read = tool_named(&registry, &ctx, "read").await;
-    assert_eq!(read_bytes(&read, &path).await, spilled.as_bytes());
-
-    // Adjacent byte ranges reconstruct the whole body with no gap or overlap,
-    // and a range splitting the multibyte character comes back base64-encoded
-    // and reversible.
-    let (a, b) = (7usize, 11usize);
-    let first = decode_range(&body(
-        &read
-            .execute(
-                "2",
-                json!({ "path": &path, "byte_offset": 4, "byte_limit": a }),
-            )
-            .await
-            .unwrap(),
-    ));
-    let second = decode_range(&body(
-        &read
-            .execute(
-                "3",
-                json!({ "path": &path, "byte_offset": 4 + a as u64, "byte_limit": b }),
-            )
-            .await
-            .unwrap(),
-    ));
-    let mut joined = first.1.clone();
-    joined.extend_from_slice(&second.1);
-    assert_eq!(&spilled.as_bytes()[4..4 + a + b], &joined[..]);
-    assert_eq!(first.0, 4);
-    assert_eq!(second.0, 4 + a);
-
-    // The split-character range is base64 and decodes to the exact bytes.
-    let shown = body(
-        &read
-            .execute(
-                "4",
-                json!({ "path": &path, "byte_offset": 4, "byte_limit": 2 }),
-            )
-            .await
-            .unwrap(),
+    // Valid UTF-8 text only: the spill store has no arbitrary-byte insertion API.
+    // NUL forces base64 for the oversized first page, exercising its encoded cap.
+    let payload = format!(
+        "\0prefix €\r\n{}\n",
+        "b".repeat(SPILL_THRESHOLD_BYTES.max(MAX_ARTIFACT_RANGE_BYTES) + 100)
     );
-    assert!(shown.contains("content_encoding: base64"), "{shown}");
-    let (_, bytes) = decode_range(&shown);
-    assert_eq!(&bytes, &spilled.as_bytes()[4..6]);
+    assert!(payload.len() > SPILL_THRESHOLD_BYTES);
+    assert!(payload.len() > MAX_ARTIFACT_READ_BYTES);
+    let euro = payload.find('€').unwrap();
+    assert_eq!(&payload.as_bytes()[euro..euro + 3], &[0xe2, 0x82, 0xac]);
+    let ctx = durable_ctx("s-text-ranges");
+    let mut path = String::new();
 
-    // An artifact read is never re-spilled, and a range read of this large
-    // artifact does not mint a nested artifact either.
-    let registry = durable_registry(&root, "x");
-    let read = tool_named(&registry, &ctx, "read").await;
-    let shown = body(
-        &read
-            .execute(
-                "5",
-                json!({ "path": &path, "byte_offset": 0, "byte_limit": 1000 }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert!(
-        !shown.contains("full output: read artifact://"),
-        "a range read is never re-spilled"
-    );
+    for restarted in [false, true] {
+        let registry = durable_registry(&root, &payload);
+        if !restarted {
+            let echo = tool_named(&registry, &ctx, "echo").await;
+            path = spill_path(&body(&echo.execute("spill", json!({})).await.unwrap()));
+        }
+        let read = tool_named(&registry, &ctx, "read").await;
+        assert_eq!(
+            read_bytes(&read, &path).await,
+            payload.as_bytes(),
+            "full continuation reconstruction, restarted={restarted}"
+        );
+
+        // Adjacent boundaries lie inside the actual three-byte Euro sign.
+        // Each partial character is invalid UTF-8, so every slice must use
+        // base64 and decode back to precisely its requested bytes.
+        let boundaries = [euro, euro + 1, euro + 2, euro + 3];
+        let mut joined = Vec::new();
+        for pair in boundaries.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let shown = body(
+                &read
+                    .execute(
+                        "adjacent",
+                        json!({ "path": &path, "byte_offset": start, "byte_limit": end - start }),
+                    )
+                    .await
+                    .unwrap(),
+            );
+            assert!(shown.contains("content_encoding: base64"), "{shown}");
+            let (actual_start, bytes) = decode_range(&shown);
+            assert_eq!(actual_start, start);
+            assert_eq!(bytes, payload.as_bytes()[start..end]);
+            assert!(shown.ends_with(&format!("[continue with byte_offset={end}]\n")));
+            assert!(!shown.contains("full output: read artifact://"));
+            joined.extend_from_slice(&bytes);
+        }
+        assert_eq!(joined, "€".as_bytes());
+
+        let shown = body(
+            &read
+                .execute(
+                    "oversized",
+                    json!({ "path": &path, "byte_offset": 0, "byte_limit": u64::MAX }),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(shown.contains("content_encoding: base64"), "{shown}");
+        assert!(
+            shown.len() < 32 * 1024,
+            "encoded response fits the transcript"
+        );
+        assert!(
+            !shown.contains("full output: read artifact://"),
+            "even the largest artifact range must never re-spill"
+        );
+        let (start, bytes) = decode_range(&shown);
+        assert_eq!(start, 0);
+        assert_eq!(
+            bytes.len(),
+            MAX_ARTIFACT_RANGE_BYTES,
+            "requested limit is clamped"
+        );
+        assert_eq!(bytes, payload.as_bytes()[..MAX_ARTIFACT_RANGE_BYTES]);
+        assert!(shown.ends_with(&format!(
+            "[continue with byte_offset={MAX_ARTIFACT_RANGE_BYTES}]\n"
+        )));
+    } // Every registry, provider, tool and store handle drops before recreation.
 }
 
 #[tokio::test]

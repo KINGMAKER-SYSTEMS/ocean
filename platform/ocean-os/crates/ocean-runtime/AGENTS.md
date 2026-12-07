@@ -166,6 +166,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- Issue #624: `tests/artifact_spill_wiring.rs` characterizes registered UTF-8
+  text spills (NUL, Euro sign, CRLF and trailing newline), not arbitrary-byte
+  insertion. Before and after registry recreation, it checks exact continuation
+  reconstruction, reversible ranges split inside the Euro sign, clamped oversized
+  requests, the encoded 32-KiB response bound and no re-spill. Run
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring` and
+  `cargo test --locked -p ocean-runtime --lib tools::read::tests`.
+
 - Issue #517 / PR #560: recovery preserves durable creation counters and resumes
   the store sequence from their maximum, keeping oldest-first eviction stable
   across repeated restarts after retention pressure. Regression:
