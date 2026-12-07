@@ -80,8 +80,15 @@ pub struct Artifact {
     pub tool: String,
     /// Monotonic creation counter (NOT wall-clock) — the eviction/order key.
     pub created_seq: u64,
-    /// The full, untruncated output text.
-    pub text: String,
+    /// The exact, untruncated output bytes.
+    pub bytes: Vec<u8>,
+}
+
+impl Artifact {
+    /// Borrow the body as text only when it is valid UTF-8.
+    pub fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes).ok()
+    }
 }
 
 /// Session-scoped, bounded, in-memory store of spilled outputs.
@@ -97,7 +104,7 @@ pub struct ArtifactStore {
     seq: u64,
     /// Provider-wide IDs survive session cache eviction without retaining bodies.
     id_counter: Option<Arc<AtomicU64>>,
-    /// Running sum of `text.len()` across live entries.
+    /// Running sum of `bytes.len()` across live entries.
     total_bytes: usize,
     max_total_bytes: usize,
     max_entries: usize,
@@ -176,18 +183,10 @@ impl ArtifactStore {
                 return;
             }
         };
-        for (mut artifact, bytes) in entries {
-            // A durable body is exact bytes; only valid UTF-8 can re-enter a
-            // text artifact. Anything else is refused rather than corrupted.
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            // Keep the durable eviction key unchanged across recoveries.
-            // New writes must sort after every retained artifact on disk.
+        for artifact in entries {
+            // Preserve the durable eviction key across recoveries.
             self.seq = self.seq.max(artifact.created_seq);
-            let bytes = text.len();
-            artifact.text = text;
-            self.total_bytes += bytes;
+            self.total_bytes += artifact.bytes.len();
             self.order.push_back(artifact.id.clone());
             self.entries.insert(artifact.id.clone(), artifact);
         }
@@ -198,23 +197,28 @@ impl ArtifactStore {
     /// Spill `text` produced by `tool`, returning the new artifact id. Enforces
     /// the count + byte bounds afterwards, evicting oldest-first.
     pub fn put(&mut self, tool: impl Into<String>, text: impl Into<String>) -> String {
-        self.insert(tool.into(), text.into(), false)
+        self.put_bytes(tool, text.into().into_bytes())
     }
 
-    fn insert(&mut self, tool: String, text: String, pin: bool) -> String {
+    /// Spill exact bytes, including bodies that are not valid UTF-8.
+    pub fn put_bytes(&mut self, tool: impl Into<String>, bytes: Vec<u8>) -> String {
+        self.insert_bytes(tool.into(), bytes, false)
+    }
+
+    fn insert_bytes(&mut self, tool: String, bytes: Vec<u8>, pin: bool) -> String {
         self.seq += 1;
         let id_seq = self.id_counter.as_ref().map_or(self.seq, |counter| {
             counter.fetch_add(1, Ordering::Relaxed) + 1
         });
         let id = format!("a{}-{id_seq}", self.nonce.simple());
-        let bytes = text.len();
+        let body_len = bytes.len();
         let artifact = Artifact {
             id: id.clone(),
             tool,
             created_seq: self.seq,
-            text,
+            bytes,
         };
-        self.total_bytes += bytes;
+        self.total_bytes += body_len;
         self.entries.insert(id.clone(), artifact);
         self.order.push_back(id.clone());
         if pin {
@@ -331,7 +335,7 @@ impl ArtifactStore {
             }
             let id = self.order.remove(index).expect("index is in bounds");
             if let Some(a) = self.entries.remove(&id) {
-                self.total_bytes = self.total_bytes.saturating_sub(a.text.len());
+                self.total_bytes = self.total_bytes.saturating_sub(a.bytes.len());
                 // Retention: an evicted artifact is gone everywhere, so a stale
                 // reference reports missing instead of outliving its session.
                 if let Some(durable) = self.durable.clone() {
@@ -446,17 +450,18 @@ fn encode_record(artifact: &Artifact) -> Vec<u8> {
         created_seq: artifact.created_seq,
     })
     .expect("artifact header serializes");
-    let mut bytes = Vec::with_capacity(RECORD_MAGIC.len() + 4 + header.len() + artifact.text.len());
+    let mut bytes =
+        Vec::with_capacity(RECORD_MAGIC.len() + 4 + header.len() + artifact.bytes.len());
     bytes.extend_from_slice(RECORD_MAGIC);
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(artifact.text.as_bytes());
+    bytes.extend_from_slice(&artifact.bytes);
     bytes
 }
 
 /// Parse one durable frame. Returns `None` for anything truncated, oversized
 /// or not produced by this writer; the caller then refuses the entry.
-fn decode_record(bytes: &[u8]) -> Option<(Artifact, Vec<u8>)> {
+fn decode_record(bytes: &[u8]) -> Option<Artifact> {
     if bytes.len() < RECORD_MAGIC.len() + 4 || bytes[..RECORD_MAGIC.len()] != *RECORD_MAGIC {
         return None;
     }
@@ -478,15 +483,12 @@ fn decode_record(bytes: &[u8]) -> Option<(Artifact, Vec<u8>)> {
     if !DurableArtifacts::accepts(&header.id) {
         return None;
     }
-    Some((
-        Artifact {
-            id: header.id,
-            tool: header.tool,
-            created_seq: header.created_seq,
-            text: String::new(),
-        },
-        bytes[header_end..].to_vec(),
-    ))
+    Some(Artifact {
+        id: header.id,
+        tool: header.tool,
+        created_seq: header.created_seq,
+        bytes: bytes[header_end..].to_vec(),
+    })
 }
 
 impl DurableArtifacts {
@@ -545,7 +547,7 @@ impl DurableArtifacts {
                 "artifact id is not a valid opaque token",
             ));
         }
-        if artifact.text.len() > MAX_DURABLE_ENTRY_BYTES {
+        if artifact.bytes.len() > MAX_DURABLE_ENTRY_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "artifact exceeds the durable entry size bound",
@@ -596,8 +598,8 @@ impl DurableArtifacts {
     /// single entries are skipped with a warning rather than failing the whole
     /// recovery. Expired bodies become empty, expired files (bounded to
     /// MAX_ENTRIES markers) so direct reads still report `Expired` after restart.
-    pub fn load(&self) -> std::io::Result<Vec<(Artifact, Vec<u8>)>> {
-        let mut entries: Vec<(Artifact, Vec<u8>)> = Vec::new();
+    pub fn load(&self) -> std::io::Result<Vec<Artifact>> {
+        let mut entries: Vec<Artifact> = Vec::new();
         let mut expired = Vec::new();
         let read_dir = std::fs::read_dir(&self.session_dir)?;
         for entry in read_dir {
@@ -653,11 +655,11 @@ impl DurableArtifacts {
                     continue;
                 }
             };
-            let Some((artifact, body)) = decode_record(&bytes) else {
+            let Some(artifact) = decode_record(&bytes) else {
                 tracing::warn!(id, "artifact recovery refused a malformed durable entry");
                 continue;
             };
-            if body.len() > MAX_DURABLE_ENTRY_BYTES {
+            if artifact.bytes.len() > MAX_DURABLE_ENTRY_BYTES {
                 tracing::warn!(id, "artifact recovery refused an oversized durable entry");
                 continue;
             }
@@ -665,7 +667,7 @@ impl DurableArtifacts {
                 // A body must belong to the file it is stored under.
                 continue;
             }
-            entries.push((artifact, body));
+            entries.push(artifact);
         }
         expired.sort_by_key(|(modified, _)| *modified);
         for (_, id) in expired
@@ -674,7 +676,7 @@ impl DurableArtifacts {
         {
             let _ = self.remove(id);
         }
-        entries.sort_by_key(|(artifact, _)| artifact.created_seq);
+        entries.sort_by_key(|artifact| artifact.created_seq);
         Ok(entries)
     }
 }
@@ -786,7 +788,7 @@ pub fn read_durable_artifact(
     }
     let bytes =
         std::fs::read(&path).map_err(|error| DurableReadError::Unavailable(error.to_string()))?;
-    let Some((artifact, body)) = decode_record(&bytes) else {
+    let Some(artifact) = decode_record(&bytes) else {
         return Err(DurableReadError::Unavailable(
             "durable entry is malformed".into(),
         ));
@@ -794,12 +796,12 @@ pub fn read_durable_artifact(
     if artifact.id != id {
         return Err(DurableReadError::NotFound);
     }
-    if body.len() > MAX_DURABLE_ENTRY_BYTES {
+    if artifact.bytes.len() > MAX_DURABLE_ENTRY_BYTES {
         return Err(DurableReadError::Unavailable(
             "durable entry exceeds bound".into(),
         ));
     }
-    Ok((artifact.tool, body))
+    Ok((artifact.tool, artifact.bytes))
 }
 
 /// Shared, session-scoped handle to an [`ArtifactStore`]. The spill decorator
@@ -860,7 +862,7 @@ impl PinBudget {
             usage.bytes += bytes;
         }
         let id = match store.lock() {
-            Ok(mut store) => store.insert(tool.to_string(), text, true),
+            Ok(mut store) => store.insert_bytes(tool.to_string(), text.into_bytes(), true),
             Err(_) => {
                 self.release(bytes);
                 return None;
@@ -934,6 +936,33 @@ impl Drop for ArtifactLease {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mixed_bytes_recover_and_evict_with_exact_accounting() {
+        let state = tempfile::tempdir().unwrap();
+        let mut store = ArtifactStore::new(8, 4).with_durable(state.path(), "binary");
+        let text = store.put("text", "€");
+        let bytes = vec![0, 255, 226, 130, 172];
+        let binary = store.put_bytes("binary", bytes.clone());
+        assert_eq!(store.total_bytes(), 8);
+        assert_eq!(store.get(&text).unwrap().text(), Some("€"));
+        assert_eq!(store.get(&binary).unwrap().text(), None);
+        drop(store);
+        let mut store = ArtifactStore::new(8, 4).with_durable(state.path(), "binary");
+        assert_eq!(store.total_bytes(), 8);
+        assert_eq!(store.get(&binary).unwrap().bytes, bytes);
+        store.put("text", "x");
+        assert!(store.get(&text).is_none());
+        assert_eq!(store.total_bytes(), 6);
+        let large = store.put_bytes("large", vec![255; 9]);
+        assert!(store.get(&binary).is_none());
+        assert_eq!(store.total_bytes(), 9);
+        drop(store);
+        let store = ArtifactStore::new(8, 4).with_durable(state.path(), "binary");
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.get(&large).unwrap().bytes, vec![255; 9]);
+        assert_eq!(store.total_bytes(), 9);
+    }
+
     #[cfg(unix)]
     #[test]
     fn retention_sweep_ignores_links_and_unrecognized_files() {
@@ -985,7 +1014,7 @@ mod tests {
                 id: format!("a{}-{seq}", uuid::Uuid::new_v4().simple()),
                 tool: "expired".into(),
                 created_seq: seq as u64,
-                text: "expired body".into(),
+                bytes: b"expired body".to_vec(),
             };
             durable.write(&artifact).unwrap();
             let path = durable.session_dir().join(artifact_id_file(&artifact.id));
@@ -1000,13 +1029,13 @@ mod tests {
             id: format!("a{}-999", uuid::Uuid::new_v4().simple()),
             tool: "retained".into(),
             created_seq: 999,
-            text: "body\r\nwith trailing lines\n\n".into(),
+            bytes: b"body\r\nwith trailing lines\n\n".to_vec(),
         };
         durable.write(&retained).unwrap();
         for _ in 0..2 {
             let recovered = ArtifactStore::default().with_durable(state.path(), "recovery-fixture");
-            assert_eq!(recovered.get(&retained.id).unwrap().text, retained.text);
-            assert_eq!(recovered.total_bytes(), retained.text.len());
+            assert_eq!(recovered.get(&retained.id).unwrap().bytes, retained.bytes);
+            assert_eq!(recovered.total_bytes(), retained.bytes.len());
             let files: Vec<_> = std::fs::read_dir(durable.session_dir())
                 .unwrap()
                 .map(Result::unwrap)
@@ -1074,7 +1103,7 @@ mod tests {
         for (id, seq) in ids {
             let artifact = store.get(&id).expect("newest outputs survive recovery");
             assert_eq!(artifact.created_seq, seq);
-            assert_eq!(artifact.text, format!("output {seq}"));
+            assert_eq!(artifact.text().unwrap(), format!("output {seq}"));
         }
     }
 
@@ -1085,7 +1114,7 @@ mod tests {
         assert_eq!(id, format!("a{}-1", s.nonce.simple()));
         let a = s.get(&id).expect("present");
         assert_eq!(a.tool, "bash");
-        assert_eq!(a.text, "hello world");
+        assert_eq!(a.text(), Some("hello world"));
         assert_eq!(a.created_seq, 1);
         assert_eq!(s.len(), 1);
     }

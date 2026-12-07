@@ -372,6 +372,18 @@ impl ResolvedResource {
         }
     }
 
+    /// Preserve exact bytes, using the text representation only for valid UTF-8.
+    pub fn from_bytes(uri: ResourceUri, bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(content) => Self::text(uri, content),
+            Err(error) => Self {
+                uri,
+                content: String::new(),
+                bytes: Some(error.into_bytes()),
+            },
+        }
+    }
+
     /// The exact stored bytes of this resource.
     pub fn exact_bytes(&self) -> &[u8] {
         self.bytes.as_deref().unwrap_or(self.content.as_bytes())
