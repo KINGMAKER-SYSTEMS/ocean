@@ -109,7 +109,7 @@ impl Recovery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryUnavailable {
-    /// The artifact store was unavailable (poisoned lock) at spill time.
+    /// The artifact store was disabled, unavailable, or could not retain the body.
     StoreUnavailable,
     /// The producer lost bytes before the runtime saw them (capture cap).
     CaptureFailed,
@@ -193,16 +193,57 @@ impl ShownRanges {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OutputMeta {
     /// `false` whenever anything was omitted — preview truncation or capture
-    /// failure. `true` only for an untouched, fully captured result.
+    /// failure. `true` only when the producer captured everything and the
+    /// entire output (or rendered text) is shown.
     pub complete: bool,
-    /// Preview truncation applied by the runtime. `None` for a small result
-    /// and for a result that is bounded only because capture failed.
+    /// Preview truncation applied by the runtime. `None` for small results,
+    /// rendered excerpts, and results bounded only because capture failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation: Option<Truncation>,
+    /// Transformed web-fetch text has no direct line or byte mapping to the raw body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rendered_excerpt: Option<RenderedExcerpt>,
     /// Bytes the producer could not capture. Reported separately from
     /// [`OutputMeta::truncation`]: nothing can recover these.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_failure: Option<CaptureFailure>,
+}
+
+/// A prefix of the rendered text of a captured response body. The offsets
+/// belong to the UTF-8 text after rendering, not to the response artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderedExcerpt {
+    /// Zero-based, half-open byte range in the rendered UTF-8 text.
+    pub shown_rendered_bytes: Range,
+    /// Size of the rendered text of the captured bytes (not necessarily the
+    /// whole page when capture failed).
+    pub captured_rendered_bytes: usize,
+    /// Number of exact decoded response-body bytes captured before rendering.
+    pub captured_body_bytes: usize,
+    /// Recovery of the full raw body, not of the rendered text.
+    pub raw_body_recovery: Recovery,
+}
+
+impl RenderedExcerpt {
+    fn footer(&self, body_complete: bool) -> String {
+        let range = self.shown_rendered_bytes;
+        let mut text = format!(
+            "rendered excerpt: bytes {}..{} (0-based, end exclusive) of {} rendered bytes from {} captured body bytes",
+            range.start, range.end, self.captured_rendered_bytes, self.captured_body_bytes
+        );
+        if body_complete {
+            text.push_str("; body capture complete");
+        }
+        match &self.raw_body_recovery {
+            Recovery::Artifact { id } => text.push_str(&format!(
+                "; exact decoded body: read artifact://{id} with byte_offset=0 (raw body offsets, not rendered text)"
+            )),
+            Recovery::Unavailable { reason } => text.push_str(&format!(
+                "; full raw body unavailable ({})", reason.as_str()
+            )),
+        }
+        text
+    }
 }
 
 /// Output the producer itself could not capture in full.
@@ -220,6 +261,7 @@ impl OutputMeta {
         Self {
             complete: true,
             truncation: None,
+            rendered_excerpt: None,
             capture_failure: None,
         }
     }
@@ -229,6 +271,7 @@ impl OutputMeta {
         Self {
             complete: false,
             truncation: Some(truncation),
+            rendered_excerpt: None,
             capture_failure: None,
         }
     }
@@ -238,7 +281,24 @@ impl OutputMeta {
         Self {
             complete: false,
             truncation: None,
+            rendered_excerpt: None,
             capture_failure: Some(CaptureFailure {
+                reason: reason.into(),
+            }),
+        }
+    }
+
+    /// Keep the rendered range, raw-body recovery, and capture failure distinct.
+    pub(crate) fn for_rendered_excerpt(
+        excerpt: RenderedExcerpt,
+        capture_failure: Option<&str>,
+    ) -> Self {
+        Self {
+            complete: capture_failure.is_none()
+                && excerpt.shown_rendered_bytes.end == excerpt.captured_rendered_bytes,
+            truncation: None,
+            rendered_excerpt: Some(excerpt),
+            capture_failure: capture_failure.map(|reason| CaptureFailure {
                 reason: reason.into(),
             }),
         }
@@ -260,8 +320,7 @@ impl OutputMeta {
 
     /// The concise model-visible continuation or recovery line. Bounded to a
     /// couple of short clauses so it always survives the agent loop's
-    /// transcript cap; `None` when the result is complete and has nothing to
-    /// say.
+    /// transcript cap; `None` when there is no truncation or recovery to report.
     pub fn footer(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         if let Some(capture) = &self.capture_failure {
@@ -272,6 +331,9 @@ impl OutputMeta {
         }
         if let Some(truncation) = &self.truncation {
             parts.push(truncation.footer());
+        }
+        if let Some(excerpt) = &self.rendered_excerpt {
+            parts.push(excerpt.footer(self.capture_failure.is_none()));
         }
         (!parts.is_empty()).then(|| format!("[{}]", parts.join("; ")))
     }
