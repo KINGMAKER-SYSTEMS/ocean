@@ -366,6 +366,10 @@ transcripts by session id.
 - `src/system_prompt.rs` is one intact cohesion boundary. Prompt wording and literal bytes are behavior; do not mix wording changes with structural extraction.
 - `src/session/mod.rs` is the intact persistence boundary. Do not split it or change schema, atomic-save order, duplicate healing, or resume behavior without a separately approved design and compatibility tests.
 - Avoid client-specific assumptions; daemon, TUI, and surface clients share this session layer.
+- Workspace root, branch and commit probes in `src/session/mod.rs` each have a
+  two-second deadline; kill and reap timed-out git children, then keep the cwd
+  fallback or absent metadata. Validate with
+  `cargo test --locked -p ocean-agent --lib session::git_probe_tests`.
 - Refresh the recorded `cwd` on every bind; update `workspace_root` and git metadata when the caller moves into a different workspace.
 - When changing prompt text, include tests for client-type differences when relevant.
 - The TUI fallback/profile guidance must advertise its supported terminal component

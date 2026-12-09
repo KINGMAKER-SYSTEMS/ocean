@@ -181,26 +181,65 @@ impl Session {
     }
 }
 
-/// Resolve the workspace root for `cwd`. Tries `git rev-parse --show-toplevel`
-/// first; falls back to the cwd itself when not in a repo or git is absent.
-pub fn workspace_root(cwd: &Path) -> PathBuf {
-    match std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                PathBuf::from(s)
-            } else {
-                cwd.to_path_buf()
+const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Git metadata is best-effort. In particular, git can hang in getcwd when a
+/// session's worktree has been deleted. Bound every probe and reap timed-out
+/// children rather than retaining a daemon slot (and a git process) forever.
+fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(cwd).arg("rev-parse").args(args);
+    git_output_with_timeout(&mut command, GIT_PROBE_TIMEOUT)
+}
+
+fn git_output_with_timeout(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                // rev-parse emits only a single path/ref, well below pipe
+                // capacity, and does not spawn descendants holding this pipe.
+                let mut output = Vec::new();
+                child.stdout.take()?.read_to_end(&mut output).ok()?;
+                let output = String::from_utf8_lossy(&output);
+                let output = output.trim();
+                return (!output.is_empty()).then(|| output.to_owned());
+            }
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                // Also clean up on wait errors. wait() reaps the killed child;
+                // do not replace this with dropping Child, which leaves it alive.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
-        _ => cwd.to_path_buf(),
     }
+}
+
+/// Resolve the workspace root for `cwd`. Tries `git rev-parse --show-toplevel`
+/// first; falls back to cwd when git fails, is absent, or exceeds two seconds.
+pub fn workspace_root(cwd: &Path) -> PathBuf {
+    git_output(cwd, &["--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// Encode a workspace path as a filesystem-safe slug. Leading slash
@@ -223,46 +262,8 @@ pub fn workspace_slug(root: &Path) -> String {
 }
 
 pub(crate) fn probe_git(cwd: &Path) -> (Option<String>, Option<String>) {
-    let branch = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .arg("rev-parse")
-        .arg("--abbrev-ref")
-        .arg("HEAD")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if s.is_empty() || s == "HEAD" {
-                    None
-                } else {
-                    Some(s)
-                }
-            } else {
-                None
-            }
-        });
-    let commit = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .arg("rev-parse")
-        .arg("--short")
-        .arg("HEAD")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s)
-                }
-            } else {
-                None
-            }
-        });
+    let branch = git_output(cwd, &["--abbrev-ref", "HEAD"]).filter(|s| s != "HEAD");
+    let commit = git_output(cwd, &["--short", "HEAD"]);
     (branch, commit)
 }
 
@@ -2180,5 +2181,105 @@ mod body_strip_tests {
         let once = strip_injected_turn_prep(&body).to_string();
         assert_eq!(once, "cwd?");
         assert_eq!(strip_injected_turn_prep(&once), once);
+    }
+}
+
+#[cfg(test)]
+mod git_probe_tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn missing_workspace_falls_back_without_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-worktree");
+        assert_eq!(workspace_root(&missing), missing);
+        assert_eq!(probe_git(&missing), (None, None));
+    }
+
+    #[test]
+    fn real_git_workspace_and_metadata_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        run(&["init", "-b", "probe-test"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "test",
+        ]);
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(workspace_root(&nested), dir.path().canonicalize().unwrap());
+        let (branch, commit) = probe_git(&nested);
+        assert_eq!(branch.as_deref(), Some("probe-test"));
+        assert!(commit.is_some());
+        run(&["checkout", "--detach"]);
+        assert_eq!(probe_git(&nested), (None, commit));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_git_is_killed_and_reaped_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = Command::new("sh");
+        // exec keeps the recorded PID on the hung process; no orphan sleep.
+        command
+            .arg("-c")
+            .arg("echo $$ > \"$1\"; exec sleep 60")
+            .arg("git-probe-test")
+            .arg(&pid_file);
+        let started = Instant::now();
+        assert_eq!(
+            git_output_with_timeout(&mut command, Duration::from_millis(200)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        assert!(!Command::new("kill")
+            .arg("-0")
+            .arg(pid.trim())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_trimmed_and_empty_or_failed_probes_are_ignored() {
+        for (script, expected) in [
+            ("printf '  main\\n'", Some("main")),
+            ("printf '  \\n'", None),
+            ("printf main; exit 1", None),
+        ] {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(script);
+            assert_eq!(
+                git_output_with_timeout(&mut command, GIT_PROBE_TIMEOUT).as_deref(),
+                expected
+            );
+        }
+        let mut absent = Command::new("/nonexistent/ocean-test-git");
+        assert_eq!(
+            git_output_with_timeout(&mut absent, GIT_PROBE_TIMEOUT),
+            None
+        );
     }
 }
