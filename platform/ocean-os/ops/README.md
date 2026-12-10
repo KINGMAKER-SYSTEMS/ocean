@@ -170,9 +170,13 @@ ops/install-ocean-daemon.sh
 
 This requires `main`, builds the daemon (release), renders both plists'
 `__OCEAN_HOME__` placeholders, copies them into `~/Library/LaunchAgents/`, then
-bootstraps + kickstarts the daemon job and loads the updater agent. Idempotent
-— safe to re-run after a pull/rebuild (the updater agent is booted out and
-re-bootstrapped on reinstall).
+bootstraps the daemon job (RunAtLoad starts it) and loads the updater agent.
+Before promotion or rollback bootstrap, each named job must disappear
+(launchctl print status 113); unload polling allows 60 seconds for graceful
+drain and bootstrap retries allow 10 seconds, checking absence each time.
+An unproven unload or failed recovery retains private backups. The updater
+remains interval-driven and both jobs' prior configuration is restored if
+installation fails.
 
 There are no equivalent manual steps. The tracked
 `deploy/dev.risingtides.ocean-daemon.plist` is a **template**: its program
@@ -201,6 +205,18 @@ that runs the updater every **600 seconds** (`StartInterval`). It keeps the
 supervised daemon current with reviewed `main`: each run fails closed — nothing is
 restarted unless `main` is ahead of the installed revision **and** its required
 checks are green **and** a release binary builds **and** the daemon is idle.
+Idle requires a valid zero `ocean_turns_in_flight` gauge from `GET /metrics`
+and only cancelled, completed or errored requests from `GET /v1/requests`.
+The updater logs executing/nonterminal counts and available busy session IDs.
+Unavailable or malformed observations block promotion. The monotonic
+`OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 1800 seconds) includes HTTP
+observations and the final recheck under the shared installer lock. Busy or
+unverified activity leaves the current daemon running and does not reject
+the candidate: the next scheduled run can retry. These two endpoint snapshots
+are not atomic and do not drain or disable intake. Coordinate a quiet-intake
+window through restart; a request admitted after the final snapshot can
+still be interrupted.
+
 It is a one-shot job, not a service: `RunAtLoad` is false (no run at install or
 login), `ProcessType` is `Background`, and there is no `KeepAlive` — a failed
 run waits for the next interval instead of respawning.

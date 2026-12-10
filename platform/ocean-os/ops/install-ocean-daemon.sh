@@ -49,12 +49,38 @@ PREVIOUS_REV=""
 PREVIOUS_TARGET=""
 PREVIOUS_UPDATE_LOADED=0
 
+# Only service-not-found proves absence; other observation errors fail closed.
+job_absent() {
+  local status=0
+  launchctl print "$DOMAIN/$1" >/dev/null 2>&1 || status=$?
+  case "$status" in
+    113) return 0 ;;
+    0) return 1 ;;
+    *) echo "FATAL: cannot observe $1 (launchctl print: $status)." >&2; return 2 ;;
+  esac
+}
+
 wait_unloaded() {
-  local attempt
-  for attempt in $(seq 1 50); do
-    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || return 0
-    sleep 0.2
+  local label="$1" attempt
+  # Allow the daemon's 20-second graceful drain to finish.
+  for ((attempt=0; attempt<=60; attempt++)); do
+    if job_absent "$label"; then return 0; else
+      [[ "$?" == 1 ]] || return 1
+    fi
+    [[ "$attempt" == 60 ]] || sleep 1
   done
+  echo "FATAL: $label did not unload within 60 seconds." >&2
+  return 1
+}
+
+bootstrap_unloaded() {
+  local label="$1" plist="$2" attempt
+  for ((attempt=0; attempt<=10; attempt++)); do
+    job_absent "$label" || return 1
+    if launchctl bootstrap "$DOMAIN" "$plist"; then return 0; fi
+    [[ "$attempt" == 10 ]] || sleep 1
+  done
+  echo "FATAL: $label bootstrap failed after bounded retries." >&2
   return 1
 }
 
@@ -117,26 +143,25 @@ rollback() {
   echo "==> installation failed; restoring the previous release selection and configuration" >&2
   if [[ "$SERVICE_TOUCHED" == 1 ]]; then
     launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-    wait_unloaded || failed=1
+    wait_unloaded "$LABEL" || failed=1
   fi
   restore_path previous-current "$LIBEXEC/current" || failed=1
   restore_path previous-launcher "$LIBEXEC/launch.sh" || failed=1
   restore_path previous-plist "$PLIST_DST" || failed=1
   restore_path previous-command "$COMMAND_LINK" || failed=1
+  if [[ "$failed" == 0 && "$SERVICE_TOUCHED" == 1 && "$PREVIOUS_LOADED" == 1 ]]; then
+    bootstrap_unloaded "$LABEL" "$PLIST_DST" &&
+      ready_matches "$PREVIOUS_REV" || failed=1
+  fi
   if [[ "$UPDATE_TOUCHED" == 1 ]]; then
+    launchctl bootout "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1 || true
+    wait_unloaded "$UPDATE_LABEL" || failed=1
     restore_path previous-update-script "$UPDATE_SCRIPT_DST" || failed=1
     restore_path previous-update-plist "$UPDATE_PLIST_DST" || failed=1
-    launchctl bootout "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1 || true
-    if [[ "$PREVIOUS_UPDATE_LOADED" == 1 ]]; then
-      launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST" || failed=1
+    if [[ "$failed" == 0 && "$PREVIOUS_UPDATE_LOADED" == 1 ]]; then
+      bootstrap_unloaded "$UPDATE_LABEL" "$UPDATE_PLIST_DST" &&
+        launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1 || failed=1
     fi
-  fi
-  if [[ "$SERVICE_TOUCHED" == 1 && "$PREVIOUS_LOADED" == 1 ]]; then
-    if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-      launchctl bootstrap "$DOMAIN" "$PLIST_DST" || failed=1
-    fi
-    launchctl kickstart -k "$DOMAIN/$LABEL" || failed=1
-    ready_matches "$PREVIOUS_REV" || failed=1
   fi
   if [[ "$failed" == 0 ]]; then
     echo "==> previous installation restored; the install still failed" >&2
@@ -226,13 +251,6 @@ if [[ -f "$UPDATE_SCRIPT_DST" ]] && ! cmp -s "$STAGE/update-script" "$UPDATE_SCR
   echo "FATAL: refusing to overwrite a locally modified $UPDATE_SCRIPT_DST" >&2
   exit 65
 fi
-if launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
-  PREVIOUS_UPDATE_LOADED=1
-  [[ -f "$UPDATE_SCRIPT_DST" && -f "$UPDATE_PLIST_DST" ]] || {
-    echo "FATAL: loaded updater agent has no complete recoverable installation." >&2
-    exit 70
-  }
-fi
 
 # Respect persistent operator disablement before changing selection or stopping
 # a loaded job. Neither successful install nor recovery writes that override.
@@ -250,6 +268,17 @@ if match and match[1] in ("true", "disabled"):
     print("FATAL: the named daemon is operator-disabled; preserve that override.", file=sys.stderr)
     sys.exit(75)
 PY
+if job_absent "$UPDATE_LABEL"; then
+  :
+else
+  [[ "$?" == 1 ]] || exit 70
+  PREVIOUS_UPDATE_LOADED=1
+  [[ -f "$UPDATE_SCRIPT_DST" && -f "$UPDATE_PLIST_DST" ]] || {
+    echo "FATAL: loaded updater agent has no complete recoverable installation." >&2
+    exit 70
+  }
+fi
+
 snapshot_path previous-current "$LIBEXEC/current"
 snapshot_path previous-launcher "$LIBEXEC/launch.sh"
 snapshot_path previous-plist "$PLIST_DST"
@@ -260,7 +289,13 @@ if [[ -L "$LIBEXEC/current" ]]; then
   PREVIOUS_TARGET="$(readlink "$LIBEXEC/current")"
   [[ "$PREVIOUS_TARGET" == /* ]] || PREVIOUS_TARGET="$LIBEXEC/$PREVIOUS_TARGET"
 fi
-if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+if job_absent "$LABEL"; then
+  if curl -fsS -m 2 http://127.0.0.1:4780/health >/dev/null 2>&1; then
+    echo "FATAL: a daemon is serving outside the named LaunchAgent; reconcile ownership first." >&2
+    exit 75
+  fi
+else
+  [[ "$?" == 1 ]] || exit 70
   PREVIOUS_LOADED=1
   if [[ ! -L "$LIBEXEC/current" || ! -x "$LIBEXEC/current" ||
         ! -f "$LIBEXEC/launch.sh" || ! -f "$PLIST_DST" ]]; then
@@ -295,61 +330,42 @@ except (OSError, ValueError, KeyError, AttributeError, TypeError):
     sys.exit(75)
 PY
 )"
-elif curl -fsS -m 2 http://127.0.0.1:4780/health >/dev/null 2>&1; then
-  echo "FATAL: a daemon is serving outside the named LaunchAgent; reconcile ownership first." >&2
-  exit 75
 fi
 
 echo "==> promoting $DEST_BIN; intake must remain quiet until restart completes"
 ln -s "$DEST_BIN" "$STAGE/current"
 ln -s "$LIBEXEC/current" "$STAGE/command"
 PROMOTED=1
+SERVICE_TOUCHED=1
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+wait_unloaded "$LABEL" || exit 75
 publish_path "$STAGE/current" "$LIBEXEC/current"
 publish_path "$STAGE/launcher" "$LIBEXEC/launch.sh"
 publish_path "$STAGE/plist" "$PLIST_DST"
 publish_path "$STAGE/command" "$COMMAND_LINK"
-SERVICE_TOUCHED=1
-launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
-if ! wait_unloaded; then
-  echo "FATAL: service did not unload within 10 seconds." >&2
-  exit 75
-fi
-if ! launchctl bootstrap "$DOMAIN" "$PLIST_DST"; then
-  sleep 1
-  launchctl bootstrap "$DOMAIN" "$PLIST_DST" || { echo "FATAL: bootstrap failed twice." >&2; exit 70; }
-fi
-launchctl kickstart -k "$DOMAIN/$LABEL"
+bootstrap_unloaded "$LABEL" "$PLIST_DST" || exit 70
 if ! ready_matches "$EXPECTED_REV"; then
   echo "FATAL: expected revision $EXPECTED_REV was not healthy and ready after bounded polling." >&2
   exit 70
 fi
-COMMITTED=1
-echo "==> installed and ready: $DEST_BIN"
 
 # --- 6. Load the updater LaunchAgent (#631) ----------------------------------
-# Deliberately AFTER the daemon's verified commit: the updater only ever
-# builds and promotes content from reviewed main, so it must never run
-# against a half-installed selection. Reinstall path: bootout + bootstrap
-# replaces the loaded job atomically enough for launchd (same pattern as the
-# daemon). RunAtLoad is false in the plist, so the first run is a full
-# interval away, never immediate.
+# Only after daemon readiness is verified. RunAtLoad is false, so the first
+# updater run is a full interval away, never immediate.
 echo "==> installing the daemon updater agent ($UPDATE_LABEL)"
-publish_path "$STAGE/update-script" "$UPDATE_SCRIPT_DST"
-publish_path "$STAGE/update-plist" "$UPDATE_PLIST_DST"
 UPDATE_TOUCHED=1
 launchctl bootout "$DOMAIN/$UPDATE_LABEL" 2>/dev/null || true
-if ! launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST"; then
-  sleep 1
-  launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST" || {
-    echo "FATAL: updater agent bootstrap failed twice." >&2
-    exit 70
-  }
-fi
+wait_unloaded "$UPDATE_LABEL" || exit 75
+publish_path "$STAGE/update-script" "$UPDATE_SCRIPT_DST"
+publish_path "$STAGE/update-plist" "$UPDATE_PLIST_DST"
+bootstrap_unloaded "$UPDATE_LABEL" "$UPDATE_PLIST_DST" || exit 70
 if ! launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
   echo "FATAL: updater agent is not loaded after bootstrap." >&2
   exit 70
 fi
 
+COMMITTED=1
+echo "==> installed and ready: $DEST_BIN"
 echo "==> updater agent installed: every 600s from $UPDATE_SCRIPT_DST"
 # Retire artifacts only after proven promotion. Preserve both selected and
 # previous working artifacts, even if the latter is outside the newest three.
