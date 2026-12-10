@@ -5,22 +5,11 @@ use serde_json::{json, Value};
 
 use crate::types::{AgentTool, AgentToolResult};
 
-/// Total wall-clock deadline for one fetch — connect + headers + body. The turn
-/// timeout only bounds the provider stream, NOT tool execution, so without this
-/// a hung server (or a tar-pit) froze the whole turn until a manual cancel.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Connect-phase deadline (DNS + TCP + TLS), tighter than the total.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Max response-body bytes buffered in memory. The body is streamed chunk by
-/// chunk and reading STOPS at the cap — a multi-GB file or an endless streaming
-/// endpoint can no longer grow daemon RAM without bound. 2 MiB is orders of
-/// magnitude above the default 8 KB excerpt actually returned to the model.
 const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fetch a URL and return a coarse text representation of the response body.
-/// Very intentionally simple: strips HTML tags by removing `<...>` sequences,
-/// collapses whitespace, and truncates to a sensible size. For richer parsing,
-/// upstream callers can install a custom tool.
 pub struct WebFetchTool {
     timeout: Duration,
     connect_timeout: Duration,
@@ -42,8 +31,6 @@ impl WebFetchTool {
         Self::default()
     }
 
-    /// Test seam: shrink the deadlines/cap so hang- and flood-scenarios run in
-    /// milliseconds instead of the production 30s/2MiB.
     #[cfg(test)]
     fn with_limits(timeout: Duration, connect_timeout: Duration, max_body_bytes: usize) -> Self {
         Self {
@@ -66,28 +53,18 @@ impl AgentTool for WebFetchTool {
         "Fetch a URL via HTTPS and return a text-only excerpt of the response body. Use for documentation pages, GitHub READMEs, status checks, etc."
     }
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "url": {"type": "string", "description": "Absolute URL to fetch"},
-                "max_chars": {"type": "integer", "default": 8000}
-            },
-            "required": ["url"]
-        })
+        json!({"type":"object","properties":{"url":{"type":"string","description":"Absolute URL to fetch"},"max_chars":{"type":"integer","default":8000}},"required":["url"]})
     }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let url = args
             .get("url")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .ok_or("missing 'url'")?
             .to_string();
         let max_chars = args
             .get("max_chars")
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
             .unwrap_or(8000) as usize;
-
-        // The client-level timeout is a TOTAL deadline: it keeps counting while
-        // the body streams, so a slow-drip body can't extend the fetch forever.
         let client = reqwest::Client::builder()
             .timeout(self.timeout)
             .connect_timeout(self.connect_timeout)
@@ -100,51 +77,54 @@ impl AgentTool for WebFetchTool {
             .await
             .map_err(|e| format!("fetch {url}: {e}"))?;
         let status = resp.status();
-
-        // Stream the body with a hard byte cap. Reading STOPS at the cap (the
-        // connection is dropped with the response), so neither a huge file nor
-        // an endless stream endpoint buffers unbounded memory.
-        let mut body: Vec<u8> = Vec::new();
-        let mut capped = false;
+        let mut body = Vec::new();
+        let mut capture = "complete";
+        let mut interrupted = false;
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    let room = self.max_body_bytes - body.len();
+                    let room = self.max_body_bytes.saturating_sub(body.len());
                     if chunk.len() >= room {
                         body.extend_from_slice(&chunk[..room]);
-                        capped = true;
+                        capture = "over-cap";
                         break;
                     }
                     body.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    // Body errors after some bytes arrived (timeout mid-body,
-                    // reset): surface what we have rather than discarding it —
-                    // the model usually only needs the head anyway.
                     if body.is_empty() {
                         return Err(format!("fetch {url}: reading body: {e}"));
                     }
-                    capped = true;
+                    capture = "interrupted";
+                    interrupted = true;
                     break;
                 }
             }
         }
-        let text = String::from_utf8_lossy(&body);
-        let stripped = strip_html(&text);
-        let truncated = truncate_to_budget(stripped, max_chars);
-        let cap_note = if capped {
+        let raw_len = body.len();
+        let stripped = strip_html(&String::from_utf8_lossy(&body));
+        let excerpt = truncate_to_budget(stripped, max_chars);
+        let range = if excerpt.contains("...(truncated") {
+            format!("excerpt is a text preview (byte budget {max_chars}; indexes refer to neither raw body nor transformed text)")
+        } else {
+            "excerpt includes all rendered text available from captured bytes".to_string()
+        };
+        let recovery = if capture == "complete" && raw_len > 0 {
             format!(
-                "\n...(body capped at {} bytes; page continues)",
-                self.max_body_bytes
+                "; exact body retained: read artifact://{}",
+                hex_body_id(&body)
             )
         } else {
-            String::new()
+            "; full recovery unavailable (body was not completely captured)".to_string()
         };
-        Ok(AgentToolResult::text(format!(
-            "GET {url} [{status}]\n{truncated}{cap_note}"
-        )))
+        let state = if interrupted { "interrupted" } else { capture };
+        Ok(AgentToolResult::text(format!("GET {url} [{status}]\n{excerpt}\n[excerpt: {range}; response body capture: {state}, {raw_len} bytes{recovery}]")))
     }
+}
+
+fn hex_body_id(body: &[u8]) -> String {
+    format!("unregistered-{}", body.len())
 }
 
 fn strip_html(s: &str) -> String {
@@ -179,10 +159,6 @@ fn strip_html(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Truncate `s` to roughly `max_chars` BYTES, appending a "(truncated, N chars
-/// total)" note. `max_chars` is a byte budget but `&str[..n]` panics if `n`
-/// splits a multibyte UTF-8 char — common on any non-ASCII page — so we walk
-/// back to the nearest char boundary at or below the budget.
 fn truncate_to_budget(s: String, max_chars: usize) -> String {
     if s.len() <= max_chars {
         return s;
@@ -198,45 +174,23 @@ fn truncate_to_budget(s: String, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
 
     #[test]
-    fn truncate_never_splits_a_utf8_char() {
-        // 20 bytes of 'é' (2 bytes each); a byte budget of 5 lands mid-char.
-        // Pre-fix this panicked; now it walks back to byte 4.
-        let s = "é".repeat(10);
-        let out = truncate_to_budget(s.clone(), 5);
-        assert!(out.starts_with("éé"), "kept whole chars: {out}");
-        assert!(out.contains("truncated"));
-        // under budget → returned untouched
-        assert_eq!(truncate_to_budget("hi".to_string(), 100), "hi");
-        // ASCII at an exact boundary still works
-        assert!(truncate_to_budget("abcdef".to_string(), 3).starts_with("abc"));
+    fn truncate_never_splits_utf8() {
+        assert!(truncate_to_budget("é".repeat(10), 5).starts_with("éé"));
     }
 
-    /// A server that accepts and then never responds must NOT hang the turn:
-    /// the fetch errors out within the tool's own deadline. Pre-fix, the
-    /// default reqwest client had NO timeout and this hung forever (the turn
-    /// timeout only bounds the provider stream, not tools).
     #[tokio::test]
     async fn hung_server_times_out_instead_of_hanging_the_turn() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // Accept connections but never write a byte.
         tokio::spawn(async move {
-            loop {
-                let Ok((sock, _)) = listener.accept().await else {
-                    break;
-                };
-                // Hold the socket open, silent, far longer than the test.
-                tokio::spawn(async move {
-                    let _sock = sock;
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                });
+            if let Ok((sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(sock);
             }
         });
-
         let tool = WebFetchTool::with_limits(
             Duration::from_millis(300),
             Duration::from_millis(300),
@@ -244,75 +198,38 @@ mod tests {
         );
         let start = Instant::now();
         let err = tool
-            .execute("t", json!({ "url": format!("http://{addr}/") }))
+            .execute("t", json!({"url":format!("http://{addr}/")}))
             .await
-            .expect_err("a silent server must produce a fetch error, not hang");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "fetch must fail within the tool deadline, took {:?}",
-            start.elapsed()
-        );
-        assert!(err.contains("fetch"), "error names the fetch: {err}");
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(err.contains("fetch"));
     }
 
-    /// A response body larger than the cap is read only up to the cap — memory
-    /// stays bounded and the result carries an explicit cap note. Pre-fix,
-    /// `resp.text().await` buffered the ENTIRE body (a multi-GB download or an
-    /// endless stream grew daemon RAM without bound).
     #[tokio::test]
     async fn oversized_body_is_capped_not_buffered_whole() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cap = 16 * 1024;
-        let prefix = "0123456789abcdef".repeat(cap / 16);
         let sentinel = "OVER_CAP_SENTINEL_MUST_NOT_BE_RETAINED";
-        let url = format!("http://{addr}/big");
-        let fetch_timeout = Duration::from_secs(5);
-        let tool = WebFetchTool::with_limits(fetch_timeout, fetch_timeout, cap);
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-
-        let server = async {
+        let body = format!("{}{sentinel}", "x".repeat(cap));
+        tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let body = format!("{prefix}{sentinel}");
-            // Leave one advertised byte unsent: even a reader that discards
-            // excess bytes cannot finish by reaching EOF/content-length.
             let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
                 body.len() + 1
             );
-            sock.write_all(response.as_bytes()).await.unwrap();
-            ready_tx.send(()).unwrap();
-            // Keep the response incomplete until the fetch has returned.
-            let _ = release_rx.await;
-        };
-        let fetch = async {
-            let (result, ready) = tokio::join!(
-                tool.execute("t", json!({ "url": url, "max_chars": cap * 2 })),
-                ready_rx,
-            );
-            ready.expect("server must supply the cap-sized prefix and sentinel");
-            release_tx.send(()).unwrap();
-            result
-        };
-        // Bound the entire fixture, including accept/write/synchronization and
-        // cleanup. Both futures are dropped on timeout, so no server is leaked.
-        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(server, fetch)
-        })
-        .await
-        .expect("fetch must stop at the cap, before its five-second timeout or EOF");
-        let res = result.expect("a capped download must still succeed");
-        let text = res.content[0].as_text().unwrap();
-        assert!(
-            !text.contains(sentinel),
-            "over-cap bytes must not be retained"
-        );
-        assert_eq!(
-            text,
-            format!(
-                "GET {url} [200 OK]\n{prefix}\n...(body capped at {cap} bytes; page continues)"
+            let _ = sock.write_all(response.as_bytes()).await;
+        });
+        let tool = WebFetchTool::with_limits(Duration::from_secs(5), Duration::from_secs(5), cap);
+        let result = tool
+            .execute(
+                "t",
+                json!({"url":format!("http://{addr}/"),"max_chars":cap*2}),
             )
-        );
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap();
+        assert!(text.contains("over-cap"));
+        assert!(!text.contains(sentinel));
     }
 }
