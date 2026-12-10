@@ -396,6 +396,30 @@ struct RuntimeState {
     provider_config: ProviderConfig,
 }
 
+impl RuntimeState {
+    async fn refresh_local_context(&mut self, env: &ProviderEnv) {
+        let selection = &mut self.provider_config.selection;
+        let override_window = ocean_providers::configured_local_context_window(
+            env,
+            selection.provider.as_str(),
+            &selection.model,
+            selection.max_output_tokens,
+        );
+        let window = match override_window {
+            Some(window) => Some(window),
+            None => ocean_protocol::local_context::backend_context_window(&self.model).await,
+        };
+        if let Some(window) = window.filter(|window| *window >= 2) {
+            if window <= self.model.max_tokens {
+                self.model.max_tokens = window / 2;
+                selection.max_output_tokens = self.model.max_tokens;
+            }
+            selection.context_window = window;
+            self.model.context_window = window;
+        }
+    }
+}
+
 /// Native Ocean agent runtime.
 ///
 /// Daemon-owned wrapper around `ocean-runtime` that adds Ocean's session,
@@ -1738,7 +1762,9 @@ impl AgentRuntime {
             self.run_fake_prompt(req, control, snapshot, reuse_accepted_user)
                 .await
         } else {
-            self.run_prompt(req, control, snapshot, reuse_accepted_user)
+            let mut snapshot = snapshot.clone();
+            snapshot.refresh_local_context(&self.turn_env()).await;
+            self.run_prompt(req, control, &snapshot, reuse_accepted_user)
                 .await
         }
     }
@@ -2224,6 +2250,7 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
+        snapshot.refresh_local_context(&self.turn_env()).await;
         let model = snapshot.model.clone();
 
         // Protected window FIRST: if nothing would be elided (short session),
