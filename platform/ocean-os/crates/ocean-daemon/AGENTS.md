@@ -99,6 +99,18 @@ target.
 
 ## Local Contracts
 
+- For every named folder-agent turn through `/v1/agent/turns`, `resolve_turn_agent`
+  reads `instructions.md` anew and `agent_turn` passes `resolved.instructions_layer`
+  through `PromptControl::with_agent_instructions`, without prepending it to the
+  user prompt. Agent rebuilds its system prompt every turn and appends one copy
+  with unchanged rules text and the existing folder-agent sentinel frame. This
+  layer stays out of persisted transcripts and applies on the first turn, after
+  rollover and after compaction; file edits replace the next turn's layer.
+  Non-agent turns pass no layer. Persistent-room convene in `persistent_rooms.rs`
+  intentionally keeps `compose_folder_agent_prompt` in the user-prompt path,
+  together with admitted package skills and room settings. Keep Agent's
+  `strip_folder_agent_block` for legacy transcript display. The shared delivery
+  regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Startup reserves and retains the primary HTTP listener after config/cwd/
   supervision validation but before runtime/store initialization and every
   restart-recovery sweep. An occupied port must fail without touching shared
@@ -957,3 +969,8 @@ stable run-id prompt correlation. Schedule admission reads one settings snapshot
 for both the gate and prompt overlay; an owner schedule permits waking even under
 explicit-only traffic activation. Verify with `cargo test --locked -p ocean-daemon
 --bin ocean-daemon schedule -- --test-threads=1`.
+
+Issue #672 keeps the `room_tools.rs` fixtures aligned with the scheduler's
+optional trigger/thread sequences and requires owned Axum fixture captures.
+Verify test-target compilation with
+`cargo test --locked -p ocean-daemon --no-run`.
