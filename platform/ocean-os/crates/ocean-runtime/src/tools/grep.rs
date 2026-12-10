@@ -1,7 +1,10 @@
+use super::result_window::{number, ResultWindow};
+use crate::artifacts::SharedArtifacts;
 use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
@@ -17,7 +20,7 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LINE_CHARS: usize = 500;
 
 fn clip_line(line: &str) -> String {
-    if line.chars().count() <= MAX_LINE_CHARS {
+    if line.chars().nth(MAX_LINE_CHARS).is_none() {
         return line.to_string();
     }
     let clipped: String = line.chars().take(MAX_LINE_CHARS).collect();
@@ -26,6 +29,7 @@ fn clip_line(line: &str) -> String {
 
 pub struct GrepTool {
     cwd: Option<PathBuf>,
+    artifacts: Option<SharedArtifacts>,
 }
 
 impl Default for GrepTool {
@@ -36,11 +40,21 @@ impl Default for GrepTool {
 
 impl GrepTool {
     pub fn new() -> Self {
-        Self { cwd: None }
+        Self {
+            cwd: None,
+            artifacts: None,
+        }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
-        Self { cwd: Some(cwd) }
+        Self {
+            cwd: Some(cwd),
+            artifacts: None,
+        }
+    }
+    pub(crate) fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
 }
 
@@ -62,7 +76,8 @@ impl AgentTool for GrepTool {
             "properties": {
                 "pattern": {"type": "string", "description": "Regex to search for (Rust regex syntax); an invalid regex is searched as a literal substring"},
                 "path": {"type": "string", "description": "Directory to search (default: cwd)"},
-                "max_matches": {"type": "integer", "default": 200}
+                "max_matches": {"type": "integer", "default": 200},
+                "offset": {"type": "integer", "description": "1-based match offset"}
             },
             "required": ["pattern"]
         })
@@ -79,11 +94,12 @@ impl AgentTool for GrepTool {
             .unwrap_or(".")
             .to_string();
         let path = resolve_against_cwd(self.cwd.as_deref(), &path);
-        let max = args
-            .get("max_matches")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(200) as usize;
-
+        let window = ResultWindow::new(
+            number(&args, "offset", 1),
+            number(&args, "max_matches", 200),
+            self.artifacts.is_some(),
+        );
+        let artifacts = self.artifacts.clone();
         // Regex when the pattern compiles, literal substring otherwise. The
         // fallback keeps the tool forgiving: a model that meant `foo(` literally
         // still gets matches instead of a hard error, and the note in the output
@@ -92,24 +108,22 @@ impl AgentTool for GrepTool {
         let literal_fallback = compiled.is_none();
 
         let (_guard, control) = WalkControl::new(WALK_BUDGET);
-        let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            search(
-                &path,
-                &pattern,
-                compiled.as_ref(),
-                literal_fallback,
-                max,
-                &control,
-            )
+        let result = tokio::task::spawn_blocking(move || {
+            search(&path, &pattern, compiled.as_ref(), window, &control)
         })
         .await
         .map_err(|e| e.to_string())??;
 
-        Ok(AgentToolResult::text(if result.is_empty() {
-            "(no matches)".to_string()
-        } else {
-            result
-        }))
+        Ok(result.finish(
+            "grep",
+            artifacts.as_ref(),
+            if literal_fallback {
+                "(pattern is not valid regex; searched as a literal substring)\n"
+            } else {
+                ""
+            },
+            "(no matches)",
+        ))
     }
 }
 
@@ -117,33 +131,26 @@ fn search(
     path: &std::path::Path,
     pattern: &str,
     compiled: Option<&regex::Regex>,
-    literal_fallback: bool,
-    max: usize,
+    mut window: ResultWindow,
     control: &WalkControl,
-) -> Result<String, String> {
+) -> Result<ResultWindow, String> {
     let matches_line = |line: &str| -> bool {
-        match &compiled {
+        match compiled {
             Some(re) => re.is_match(line),
-            None => line.contains(&pattern),
+            None => line.contains(pattern),
         }
     };
-    let mut buf = String::new();
-    if literal_fallback {
-        buf.push_str("(pattern is not valid regex; searched as a literal substring)\n");
-    }
-    let mut hits = 0usize;
     control.check()?;
-    let walker = WalkBuilder::new(&path).follow_links(false).build();
+    let walker = WalkBuilder::new(path).follow_links(false).build();
     for entry in walker {
         control.check()?;
         let entry = match entry {
             Ok(entry) => entry,
-            Err(_) => continue,
+            Err(_) => {
+                window.fail("walk_io");
+                continue;
+            }
         };
-        if hits >= max {
-            buf.push_str(&format!("... (truncated at {max} matches)\n"));
-            break;
-        }
         let p = entry.path();
         if !p.is_file() {
             continue;
@@ -157,28 +164,93 @@ fn search(
         {
             continue;
         }
-        let text = match fs::read_to_string(p) {
-            Ok(t) => t,
-            Err(_) => continue, // skip binary or unreadable
-        };
+        let mut text = String::new();
+        match fs::File::open(p)
+            .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text))
+        {
+            Ok(_) if text.len() as u64 <= MAX_FILE_BYTES => {}
+            Ok(_) => continue, // file grew past the search size guard
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue, // binary
+            Err(_) => {
+                window.fail("walk_io");
+                continue;
+            }
+        }
         for (i, line) in text.lines().enumerate() {
             control.check()?;
             if matches_line(line) {
-                buf.push_str(&format!("{}:{}:{}\n", p.display(), i + 1, clip_line(line)));
-                hits += 1;
-                if hits >= max {
-                    break;
-                }
+                let raw = format!("{}:{}:{}\n", p.display(), i + 1, line);
+                let preview = format!("{}:{}:{}\n", p.display(), i + 1, clip_line(line));
+                window.push(&raw, &preview);
             }
         }
     }
     control.check()?;
-    Ok(buf)
+    Ok(window)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn final_file_exact_fit_and_extra_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("only");
+        fs::write(&path, "needle( α\nneedle( β\n").unwrap();
+        let tool = GrepTool::for_cwd(dir.path().into());
+        let result = tool
+            .execute("test", json!({"pattern":"needle(", "max_matches":2}))
+            .await
+            .unwrap();
+        assert!(result.output_meta().unwrap().complete);
+        assert!(result.content[0]
+            .as_text()
+            .unwrap()
+            .contains("literal substring"));
+        let result = tool
+            .execute("test", json!({"pattern":"needle(", "max_matches":1}))
+            .await
+            .unwrap();
+        assert_eq!(result.details["records"]["overflow"], true);
+        assert_eq!(result.details["records"]["next_offset"], 2);
+        assert!(!result.content[0].as_text().unwrap().contains("β"));
+    }
+
+    #[tokio::test]
+    async fn search_honors_gitignore_and_reports_walk_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(dir.path().join("ignored.txt"), "needle ignored").unwrap();
+        fs::write(dir.path().join("included.txt"), "needle included").unwrap();
+        let tool =
+            GrepTool::for_cwd(dir.path().into()).with_artifacts(crate::artifacts::new_shared());
+        let result = tool
+            .execute("test", json!({"pattern":"needle", "max_matches":1}))
+            .await
+            .unwrap();
+        assert!(result.output_meta().unwrap().complete);
+        assert_eq!(result.details["records"]["total"], 1);
+        assert!(result.content[0].as_text().unwrap().contains("included"));
+        let result = tool
+            .execute("test", json!({"pattern":"needle", "path":"missing"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result
+                .output_meta()
+                .unwrap()
+                .capture_failure
+                .as_ref()
+                .unwrap()
+                .reason,
+            "walk_io"
+        );
+        assert!(result.details["records"]["total"].is_null());
+        assert!(result.details["records"]["overflow"].is_null());
+        assert!(!result.content[0].as_text().unwrap().contains("artifact://"));
+    }
 
     #[test]
     fn grep_rejects_expired_and_cancelled_walks() {
@@ -188,8 +260,7 @@ mod tests {
             std::path::Path::new("/"),
             "absent",
             None,
-            true,
-            200,
+            ResultWindow::new(1, 200, false),
             &control
         )
         .unwrap_err()
@@ -199,8 +270,7 @@ mod tests {
             std::path::Path::new("/"),
             "absent",
             None,
-            true,
-            200,
+            ResultWindow::new(1, 200, false),
             &control
         )
         .unwrap_err()

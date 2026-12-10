@@ -557,14 +557,25 @@ impl CapabilityProvider for BuiltinProvider {
                         );
                     }
                     "ls" => {
-                        *tool = Arc::new(crate::tools::ls::LsTool::for_cwd(ctx.cwd.clone()));
+                        let mut bound = crate::tools::ls::LsTool::for_cwd(ctx.cwd.clone());
+                        if ctx.artifacts {
+                            bound = bound.with_artifacts(self.artifacts_for(session_id));
+                        }
+                        *tool = Arc::new(bound);
                     }
                     "grep" => {
-                        *tool = Arc::new(crate::tools::grep::GrepTool::for_cwd(ctx.cwd.clone()));
+                        let mut bound = crate::tools::grep::GrepTool::for_cwd(ctx.cwd.clone());
+                        if ctx.artifacts {
+                            bound = bound.with_artifacts(self.artifacts_for(session_id));
+                        }
+                        *tool = Arc::new(bound);
                     }
                     "glob" => {
-                        *tool =
-                            Arc::new(crate::tools::glob_tool::GlobTool::for_cwd(ctx.cwd.clone()));
+                        let mut bound = crate::tools::glob_tool::GlobTool::for_cwd(ctx.cwd.clone());
+                        if ctx.artifacts {
+                            bound = bound.with_artifacts(self.artifacts_for(session_id));
+                        }
+                        *tool = Arc::new(bound);
                     }
                     _ => {}
                 }
