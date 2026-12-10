@@ -6960,21 +6960,21 @@ async fn agent_turn_admission(
             );
         }
     };
-    let (guided_prompt, agent_tool_allowlist, agent_model, agent_capabilities) =
+    // A named agent's `instructions.md` is NOT prepended to the user message:
+    // it travels on the turn control and the runtime puts it in this turn's
+    // system prompt. That prompt is rebuilt for every turn, so the rules hold on
+    // the first turn of every session, after a rollover and after compaction,
+    // and an edited file lands on the next turn — without one ~9 KB copy per
+    // user message piling up in the persisted transcript.
+    let (agent_instructions, agent_tool_allowlist, agent_model, agent_capabilities) =
         match resolved_agent {
-            Some(resolved) => {
-                let prompt = match resolved.instructions_layer {
-                    Some(instr) => compose_folder_agent_prompt(&instr, &guided_prompt),
-                    None => guided_prompt,
-                };
-                (
-                    prompt,
-                    resolved.tool_allowlist,
-                    resolved.model,
-                    resolved.subprocess_caps,
-                )
-            }
-            None => (guided_prompt, None, None, None),
+            Some(resolved) => (
+                resolved.instructions_layer,
+                resolved.tool_allowlist,
+                resolved.model,
+                resolved.subprocess_caps,
+            ),
+            None => (None, None, None, None),
         };
 
     // Resolve the complete model precedence only after folder-as-agent lookup,
@@ -7650,6 +7650,9 @@ async fn agent_turn_admission(
         None => control,
     };
     let control = control.with_agent_model(model_resolution.agent_model);
+    // Folder-as-agent rules as system-level context (see `agent_instructions`
+    // above). No-op for every non-agent turn.
+    let control = control.with_agent_instructions(agent_instructions);
     // A2 — bind the named agent's tier-1 subprocess capabilities for this turn
     // (no-op for every non-agent turn and every data-only agent).
     let control = match agent_capabilities {
@@ -7964,8 +7967,9 @@ const FOLDER_AGENT_FOOTER: &str = "[end folder-agent instructions]";
 /// steering layer (see [`FOLDER_AGENT_HEADER`]). `instructions` is the trimmed
 /// `instructions.md`; the header/footer lines bound it so a display projection can
 /// strip the layer deterministically even when the instructions body contains its
-/// own blank lines. The single source of truth for the folder-as-agent frame,
-/// shared by `agent_turn` and the persistent-room convene path.
+/// own blank lines. Used by the persistent-room convene path; `agent_turn` now
+/// delivers a named agent's instructions as system-level context instead
+/// (`PromptControl::with_agent_instructions`), with the same sentinel frame.
 fn compose_folder_agent_prompt(instructions: &str, prompt: &str) -> String {
     format!("{FOLDER_AGENT_HEADER}\n{instructions}\n{FOLDER_AGENT_FOOTER}\n\n{prompt}")
 }
@@ -27408,7 +27412,7 @@ mod tests {
         let agent_cwd = agent.find("state.runtime.resolve_cwd_for_turn(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
-            .find("            (guided_prompt, None, None, None)\n        }\n    };")
+            .find("            None => (None, None, None, None),\n        };")
             .unwrap();
         let agent_prep = agent.find(&prep_call).unwrap();
         let agent_apply = agent.find(&apply_call).unwrap();
