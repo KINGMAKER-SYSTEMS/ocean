@@ -59,8 +59,10 @@ OpenAI-compatible Chat Completions streaming. Ocean stores provider-qualified
 IDs in the normal session config and owns the conversation history and tool
 permissions. Local provider failures stay in that session without hosted
 failover. For each turn and manual compaction, Ocean reads the selected
-Ollama runner's context from `/api/ps` or the model's configured `num_ctx` from
-`/api/show` when unloaded. llama.cpp reports its per-slot context via
+Ollama model's configured serving context from `/api/show`, falling back to
+the loaded runner's context from `/api/ps` when sizing is automatic. On older
+Ollama versions, Ocean reads a model-specific `num_ctx` when available.
+llama.cpp reports its per-slot context via
 `/props` with model autoload disabled. Ocean reserves up to 2,048 tokens for
 output on these native routes. If serving metadata is unavailable, the native
 fallback is 16,384 tokens. Ocean does not increase the inference server's

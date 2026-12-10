@@ -46,23 +46,39 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
         return token_count(&props["default_generation_settings"]["n_ctx"]);
     }
 
-    if let Some(ps) = metadata(client.get(root.join("api/ps").ok()?)).await {
-        if let Some(window) = loaded_ollama_context(&ps, &model.id) {
-            return Some(window);
-        }
-    }
-    let info = metadata(
+    if let Some(info) = metadata(
         client
             .post(root.join("api/show").ok()?)
             .json(&serde_json::json!({ "model": model.id })),
     )
-    .await?;
-    info["parameters"].as_str()?.lines().find_map(|line| {
+    .await
+    {
+        if let Some(window) = configured_ollama_context(&info) {
+            return Some(window);
+        }
+    }
+    let ps = metadata(client.get(root.join("api/ps").ok()?)).await?;
+    loaded_ollama_context(&ps, &model.id)
+}
+
+fn configured_ollama_context(info: &Value) -> Option<u32> {
+    if let Some(window) = token_count(&info["serving_context_length"]) {
+        return Some(window);
+    }
+
+    let window = info["parameters"].as_str()?.lines().find_map(|line| {
         let (key, value) = line.trim().split_once(char::is_whitespace)?;
         (key == "num_ctx")
             .then(|| value.trim().parse::<u32>().ok().filter(|n| *n > 0))
             .flatten()
-    })
+    })?;
+    let model_info = &info["model_info"];
+    let native_limit = model_info["general.architecture"]
+        .as_str()
+        .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
+        .and_then(token_count);
+    // Older Ollama versions expose the raw model parameter without clamping.
+    Some(native_limit.map_or(window, |limit| limit.min(window)))
 }
 
 async fn metadata(request: RequestBuilder) -> Option<Value> {
@@ -82,18 +98,34 @@ fn token_count(value: &Value) -> Option<u32> {
 }
 
 fn loaded_ollama_context(ps: &Value, wire_id: &str) -> Option<u32> {
-    let last_segment = wire_id.rsplit('/').next()?;
-    let implicit_tag = (!last_segment.contains(':')).then(|| format!("{wire_id}:latest"));
+    let wire_id = canonical_ollama_name(wire_id);
     ps["models"].as_array()?.iter().find_map(|entry| {
         let name_matches = ["name", "model"].iter().any(|key| {
             entry[*key]
                 .as_str()
-                .is_some_and(|name| name == wire_id || Some(name) == implicit_tag.as_deref())
+                .is_some_and(|name| canonical_ollama_name(name) == wire_id)
         });
         name_matches
             .then(|| token_count(&entry["context_length"]))
             .flatten()
     })
+}
+
+fn canonical_ollama_name(wire_id: &str) -> String {
+    let wire_id = wire_id.to_ascii_lowercase();
+    let short = wire_id
+        .strip_prefix("registry.ollama.ai/")
+        .unwrap_or(&wire_id);
+    let short = short.strip_prefix("library/").unwrap_or(short);
+    if short
+        .rsplit('/')
+        .next()
+        .is_some_and(|part| part.contains(':'))
+    {
+        short.to_owned()
+    } else {
+        format!("{short}:latest")
+    }
 }
 
 #[cfg(test)]
@@ -146,10 +178,27 @@ mod tests {
     }
 
     #[test]
+    fn serving_context_takes_priority_and_legacy_overrides_respect_the_model_limit() {
+        let mut info = json!({
+            "serving_context_length": 32768,
+            "parameters": "temperature 0.7\nnum_ctx 1048576",
+            "model_info": {"general.architecture": "qwen", "qwen.context_length": 262144}
+        });
+        assert_eq!(configured_ollama_context(&info), Some(32_768));
+        info.as_object_mut()
+            .unwrap()
+            .remove("serving_context_length");
+        assert_eq!(configured_ollama_context(&info), Some(262_144));
+        info.as_object_mut().unwrap().remove("parameters");
+        assert_eq!(configured_ollama_context(&info), None);
+    }
+
+    #[test]
     fn loaded_context_matches_only_the_selected_ollama_route() {
         let ps = json!({
             "models": [
                 {"name": "qwen:other", "context_length": 8192},
+                {"name": "qwen:latest", "context_length": 65536},
                 {"model": "owner/qwen:latest", "context_length": 262144},
                 {"name": "bad:latest", "context_length": 4294967296_u64}
             ]
@@ -159,7 +208,16 @@ mod tests {
             loaded_ollama_context(&ps, "owner/qwen:latest"),
             Some(262_144)
         );
-        assert_eq!(loaded_ollama_context(&ps, "qwen"), None);
+        assert_eq!(loaded_ollama_context(&ps, "qwen"), Some(65_536));
+        assert_eq!(loaded_ollama_context(&ps, "library/QWEN"), Some(65_536));
+        assert_eq!(
+            loaded_ollama_context(&ps, "registry.ollama.ai/library/qwen:latest"),
+            Some(65_536)
+        );
+        assert_eq!(
+            loaded_ollama_context(&ps, "other.registry/library/qwen"),
+            None
+        );
         assert_eq!(loaded_ollama_context(&ps, "bad"), None);
     }
 }
