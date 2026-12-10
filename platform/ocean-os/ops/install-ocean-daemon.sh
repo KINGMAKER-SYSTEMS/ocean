@@ -7,9 +7,14 @@ umask 077
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LABEL="dev.risingtides.ocean-daemon"
+UPDATE_LABEL="dev.risingtides.ocean-daemon-update"
 DOMAIN="gui/$(id -u)"
 LIBEXEC="$HOME/.local/libexec/ocean-daemon"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UPDATE_PLIST_SRC="$REPO/deploy/$UPDATE_LABEL.plist"
+UPDATE_PLIST_DST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
+UPDATE_SCRIPT_SRC="$REPO/ops/update-ocean-daemon.sh"
+UPDATE_SCRIPT_DST="$LIBEXEC/update/update-ocean-daemon.sh"
 COMMAND_LINK="$HOME/.local/bin/ocean-daemon"
 # Only rustup's proxy directory: a direct toolchain bin would bypass the
 # platform/ocean-os/rust-toolchain.toml pin.
@@ -37,10 +42,12 @@ fi
 STAGE=""
 PROMOTED=0
 SERVICE_TOUCHED=0
+UPDATE_TOUCHED=0
 COMMITTED=0
 PREVIOUS_LOADED=0
 PREVIOUS_REV=""
 PREVIOUS_TARGET=""
+PREVIOUS_UPDATE_LOADED=0
 
 wait_unloaded() {
   local attempt
@@ -116,6 +123,14 @@ rollback() {
   restore_path previous-launcher "$LIBEXEC/launch.sh" || failed=1
   restore_path previous-plist "$PLIST_DST" || failed=1
   restore_path previous-command "$COMMAND_LINK" || failed=1
+  if [[ "$UPDATE_TOUCHED" == 1 ]]; then
+    restore_path previous-update-script "$UPDATE_SCRIPT_DST" || failed=1
+    restore_path previous-update-plist "$UPDATE_PLIST_DST" || failed=1
+    launchctl bootout "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1 || true
+    if [[ "$PREVIOUS_UPDATE_LOADED" == 1 ]]; then
+      launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST" || failed=1
+    fi
+  fi
   if [[ "$SERVICE_TOUCHED" == 1 && "$PREVIOUS_LOADED" == 1 ]]; then
     if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
       launchctl bootstrap "$DOMAIN" "$PLIST_DST" || failed=1
@@ -138,7 +153,8 @@ finish() {
   if [[ "$status" != 0 && "$PROMOTED" == 1 && "$COMMITTED" == 0 ]]; then
     rollback || retain=1
   fi
-  for path in "$LIBEXEC/current" "$LIBEXEC/launch.sh" "$PLIST_DST" "$COMMAND_LINK"; do
+  for path in "$LIBEXEC/current" "$LIBEXEC/launch.sh" "$PLIST_DST" "$COMMAND_LINK" \
+              "$UPDATE_SCRIPT_DST" "$UPDATE_PLIST_DST"; do
     rm -f "$path.install.$$"
   done
   if [[ "$retain" == 0 && -n "$STAGE" ]]; then
@@ -187,6 +203,37 @@ if grep -q "__OCEAN_HOME__" "$STAGE/plist"; then
   exit 70
 fi
 
+# --- Updater LaunchAgent (#631) -----------------------------------------------
+# The tracked ops/update-ocean-daemon.sh has documented this label since #499
+# without any shipped plist: operators hand-wrote it (or never did), and the
+# daemon drifted 92 commits behind main on one machine. The agent runs the
+# INSTALLED COPY of the updater — never a dev checkout (same isolation as
+# launch.sh) — and its source lives in a standalone clone, not a worktree.
+[[ -f "$UPDATE_PLIST_SRC" && -f "$UPDATE_SCRIPT_SRC" ]] || {
+  echo "FATAL: updater template or script missing from the checkout." >&2
+  exit 70
+}
+sed "s|__OCEAN_HOME__|$RENDER_HOME|g" "$UPDATE_PLIST_SRC" > "$STAGE/update-plist"
+plutil -lint "$STAGE/update-plist"
+if grep -q "__OCEAN_HOME__" "$STAGE/update-plist"; then
+  echo "FATAL: updater plist contains unexpanded placeholders." >&2
+  exit 70
+fi
+# The updater writes its state under this directory at run time.
+mkdir -p "$LIBEXEC/update"
+install -m 0755 "$UPDATE_SCRIPT_SRC" "$STAGE/update-script"
+if [[ -f "$UPDATE_SCRIPT_DST" ]] && ! cmp -s "$STAGE/update-script" "$UPDATE_SCRIPT_DST"; then
+  echo "FATAL: refusing to overwrite a locally modified $UPDATE_SCRIPT_DST" >&2
+  exit 65
+fi
+if launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
+  PREVIOUS_UPDATE_LOADED=1
+  [[ -f "$UPDATE_SCRIPT_DST" && -f "$UPDATE_PLIST_DST" ]] || {
+    echo "FATAL: loaded updater agent has no complete recoverable installation." >&2
+    exit 70
+  }
+fi
+
 # Respect persistent operator disablement before changing selection or stopping
 # a loaded job. Neither successful install nor recovery writes that override.
 launchctl print-disabled "$DOMAIN" > "$STAGE/disabled"
@@ -207,6 +254,8 @@ snapshot_path previous-current "$LIBEXEC/current"
 snapshot_path previous-launcher "$LIBEXEC/launch.sh"
 snapshot_path previous-plist "$PLIST_DST"
 snapshot_path previous-command "$COMMAND_LINK"
+snapshot_path previous-update-script "$UPDATE_SCRIPT_DST"
+snapshot_path previous-update-plist "$UPDATE_PLIST_DST"
 if [[ -L "$LIBEXEC/current" ]]; then
   PREVIOUS_TARGET="$(readlink "$LIBEXEC/current")"
   [[ "$PREVIOUS_TARGET" == /* ]] || PREVIOUS_TARGET="$LIBEXEC/$PREVIOUS_TARGET"
@@ -276,6 +325,32 @@ if ! ready_matches "$EXPECTED_REV"; then
 fi
 COMMITTED=1
 echo "==> installed and ready: $DEST_BIN"
+
+# --- 6. Load the updater LaunchAgent (#631) ----------------------------------
+# Deliberately AFTER the daemon's verified commit: the updater only ever
+# builds and promotes content from reviewed main, so it must never run
+# against a half-installed selection. Reinstall path: bootout + bootstrap
+# replaces the loaded job atomically enough for launchd (same pattern as the
+# daemon). RunAtLoad is false in the plist, so the first run is a full
+# interval away, never immediate.
+echo "==> installing the daemon updater agent ($UPDATE_LABEL)"
+publish_path "$STAGE/update-script" "$UPDATE_SCRIPT_DST"
+publish_path "$STAGE/update-plist" "$UPDATE_PLIST_DST"
+UPDATE_TOUCHED=1
+launchctl bootout "$DOMAIN/$UPDATE_LABEL" 2>/dev/null || true
+if ! launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST"; then
+  sleep 1
+  launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST" || {
+    echo "FATAL: updater agent bootstrap failed twice." >&2
+    exit 70
+  }
+fi
+if ! launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
+  echo "FATAL: updater agent is not loaded after bootstrap." >&2
+  exit 70
+fi
+
+echo "==> updater agent installed: every 600s from $UPDATE_SCRIPT_DST"
 # Retire artifacts only after proven promotion. Preserve both selected and
 # previous working artifacts, even if the latter is outside the newest three.
 ls -t "$LIBEXEC"/ocean-daemon-* 2>/dev/null | tail -n +4 | while IFS= read -r old; do
