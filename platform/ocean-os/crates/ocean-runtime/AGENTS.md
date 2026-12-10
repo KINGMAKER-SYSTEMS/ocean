@@ -35,6 +35,18 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   and `--lib` filters `artifacts::tests`, `tools::artifact_resource::tests`,
   `tools::read::tests`, `capability::session_store_tests`, `output_economy::tests`;
   text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`.
+- `web_fetch` maintains separate rendered-text UTF-8 byte ranges and raw
+  response capture status. Complete bodies (including exact-cap and empty
+  responses) are inserted unchanged into the artifact-enabled bound session's
+  store, shared with registered `read`; `byte_offset` indexes decoded body
+  bytes, never stripped text. Known oversize stops at the capture cap; unknown
+  length at equality probes for EOF or overflow under the existing request
+  timeout. Over-cap, interrupted and store-unavailable results never claim
+  exact-body recovery. Producer-bounded previews stay below the generic
+  transcript budget and are not re-spilled. Validate with
+  `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`:
+  synchronized capped length/chunked responses, exact fit, interrupted
+  responses, Unicode ranges, registered binary reads and durable recovery.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative

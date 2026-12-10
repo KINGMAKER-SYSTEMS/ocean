@@ -137,6 +137,9 @@ The workspace currently contains 32 Rust packages.
   exact-byte resolver adaptation (`src/artifacts.rs`, `tools/artifact_resource.rs`).
   Its devlog lists narrow storage, read, session-pressure and spill-wiring tests;
   text minimizer pins retain their existing budgets/publication boundary.
+  Built-in `web_fetch` uses that same session store for complete decoded bodies;
+  validate the producer/registered-reader wiring with
+  `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
 
 - Plugin stdio payloads are capped at 16 MiB by bounded reads and defensive checks before extracting buffered or EOF-delimited frames. The LF delimiter is excluded from the byte cap. Validate with `cargo test --locked -p ocean-plugin`.
 

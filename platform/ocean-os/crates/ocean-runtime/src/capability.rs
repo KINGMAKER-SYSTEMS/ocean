@@ -510,6 +510,12 @@ impl CapabilityProvider for BuiltinProvider {
                             bash
                         });
                     }
+                    "web_fetch" if ctx.artifacts => {
+                        *tool = Arc::new(
+                            crate::tools::web_fetch::WebFetchTool::new()
+                                .with_artifacts(self.artifacts_for(session_id)),
+                        );
+                    }
                     "read" => {
                         // Hashline profile: `read` tags output + records snapshots
                         // into the session store. Otherwise the classic read.
