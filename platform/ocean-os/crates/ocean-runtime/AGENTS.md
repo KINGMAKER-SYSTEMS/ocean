@@ -43,6 +43,18 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
+- `src/tools/web_fetch.rs` owns bounded HTTP transport. The existing
+  `web_fetch` tool retains its Reqwest HTTP(S) ten-hop redirect, proxy and
+  loopback behavior under its original dispatch/permission scope. Future
+  public-document tools must use `fetch_public_document` after their own normal
+  dispatch/approval: validate the initial and redirect URLs, disable proxies,
+  and reject empty or mixed/nonpublic DNS answers in the actual connection
+  resolver. The policy classifies destination addresses, not operator-defined
+  network routing. Both scopes share the total deadline, streamed body cap and
+  requested/final URL metadata; use `SourceCitation` for visible citations.
+  Room and other daemon fetch policies remain separate. Do not wire extraction
+  callers until destination-policy review is complete. Validate with
+  `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
 - IDE07 offers `ast_grep` for bound, code-intelligence-enabled turns with an
   absolute cwd. `ast_edit` and `ast_edit_apply` also require the daemon's
   explicit-preview client gate. Queries select Tree-sitter `@target` byte
