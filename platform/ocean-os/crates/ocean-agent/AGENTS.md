@@ -34,6 +34,13 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
+- Persist the latest admitted identity and running/terminal outcome under the
+  same session operation lease. The first accepted-user checkpoint fixes the
+  boundary across fallback and Stop hooks. Only matching unfinished identities
+  may finish; an already-terminal current identity cannot be readmitted.
+  `interrupt_unfinished_turns` is startup-only and marks explicit unfinished
+  running records interrupted with `daemon_restarted`, without replay or daemon
+  wiring. Verify with `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
 - Persist the latest terminal turn outcome under the same session operation lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round budget. Store the failure classification without retaining raw provider error text. Verify with `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
 - Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.

@@ -438,6 +438,20 @@ pub struct SessionToolContext {
     pub text: String,
 }
 
+/// Exact identity and durable acceptance checkpoint of the latest admitted turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableSessionTurn {
+    pub request_id: RequestId,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    pub prompt: String,
+    /// Transcript row count at the accepted-user checkpoint (not a live index
+    /// after subsequent history compaction or truncation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_user_boundary: Option<usize>,
+}
+
 /// Detailed session transcript returned by `GET /v1/sessions/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
@@ -471,6 +485,8 @@ pub struct SessionDetail {
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<DurableSessionTurn>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.
     #[serde(default)]
     pub config_revision: u64,
@@ -1870,6 +1886,33 @@ impl EventEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_session_turn_serde_compatibility() {
+        let legacy = serde_json::json!({
+            "id": SessionId::new_v4(), "created_ms": 1, "updated_ms": 2,
+            "model": "fake-ok", "provider": "fake", "turns": 1,
+            "title": "hello", "state": "stored", "resumable": true
+        });
+        let mut detail: SessionDetail = serde_json::from_value(legacy).unwrap();
+        assert!(detail.durable_turn.is_none());
+        assert!(serde_json::to_value(&detail)
+            .unwrap()
+            .get("durable_turn")
+            .is_none());
+        detail.durable_turn = Some(DurableSessionTurn {
+            request_id: RequestId::new_v4(),
+            started_ms: 3,
+            finished_ms: Some(4),
+            prompt: "hello".into(),
+            accepted_user_boundary: Some(1),
+        });
+        assert_eq!(
+            serde_json::from_value::<SessionDetail>(serde_json::to_value(&detail).unwrap())
+                .unwrap(),
+            detail
+        );
+    }
 
     #[test]
     fn decision_token_rejects_zero_padding_that_aliases_the_length_xor() {

@@ -13,6 +13,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 ## Local Contracts
 
 - Last-turn status and failure classification are additive, optional session detail fields.
+  `SessionDetail.durable_turn` is likewise legacy-default absent; it records the
+  exact latest request, timestamps, prompt and accepted-user checkpoint row count.
 - Prompt responses include a stable terminal reason and integer result code; decode older daemons without either field.
 - Treat public type changes as cross-crate contract changes.
 - `RoomAgentSchedule.quiet_hours` is optional and defaults absent on legacy

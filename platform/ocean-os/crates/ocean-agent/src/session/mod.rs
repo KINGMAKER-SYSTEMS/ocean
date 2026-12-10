@@ -69,6 +69,8 @@ pub struct Session {
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<DurableSessionTurn>,
 }
 
 impl Session {
@@ -121,7 +123,53 @@ impl Session {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            durable_turn: None,
         }
+    }
+
+    pub(crate) fn start_turn(&mut self, request_id: RequestId, prompt: &str) -> anyhow::Result<()> {
+        if let Some(turn) = self
+            .durable_turn
+            .as_ref()
+            .filter(|turn| turn.request_id == request_id)
+        {
+            anyhow::ensure!(
+                turn.finished_ms.is_none()
+                    && self.last_turn_status.as_deref() == Some("running")
+                    && turn.accepted_user_boundary.is_none()
+                    && turn.prompt == prompt,
+                "turn identity has already been accepted or finished"
+            );
+            return Ok(());
+        }
+        self.durable_turn = Some(DurableSessionTurn {
+            request_id,
+            started_ms: ocean_protocol::now_ms(),
+            finished_ms: None,
+            prompt: prompt.into(),
+            accepted_user_boundary: None,
+        });
+        self.last_turn_status = Some("running".into());
+        self.last_turn_error = None;
+        Ok(())
+    }
+
+    /// The fallback and stop-hook paths keep the original acceptance checkpoint.
+    pub(crate) fn accept_turn(&mut self, req: &PromptRequest) -> anyhow::Result<()> {
+        let request_id = req.request_id.context("missing turn identity")?;
+        if self.durable_turn.is_none() {
+            self.start_turn(request_id, &req.prompt)?;
+        }
+        let turn = self.durable_turn.as_mut().expect("turn marker");
+        anyhow::ensure!(
+            turn.request_id == request_id
+                && turn.finished_ms.is_none()
+                && self.last_turn_status.as_deref() == Some("running"),
+            "turn identity does not match running admission"
+        );
+        turn.accepted_user_boundary
+            .get_or_insert(self.messages.len());
+        Ok(())
     }
 
     /// Tag this session with workspace metadata derived from the caller's cwd.
@@ -954,6 +1002,38 @@ fn bounded_excerpt(text: &str, match_span: MatchSpan) -> String {
     excerpt
 }
 
+/// Enumerate session identities in both current buckets and the loose legacy layout.
+pub(crate) fn session_ids(config_dir: &Path) -> anyhow::Result<Vec<SessionId>> {
+    fn insert_id(path: &Path, ids: &mut std::collections::BTreeSet<SessionId>) {
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            if let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|s| s.parse().ok())
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    let entries = match std::fs::read_dir(sessions_dir(config_dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            for child in std::fs::read_dir(path)? {
+                insert_id(&child?.path(), &mut ids);
+            }
+        } else {
+            insert_id(&path, &mut ids);
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
 /// List sessions, optionally scoped to a single workspace root.
 /// `workspace_root = None` returns every session across every bucket.
 pub fn list(
@@ -1254,6 +1334,7 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         effective_provider: session.effective_provider,
         last_turn_status: session.last_turn_status,
         last_turn_error: session.last_turn_error,
+        durable_turn: session.durable_turn,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
         title,
@@ -1570,6 +1651,7 @@ mod history_search_tests {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            durable_turn: None,
         }
     }
 
