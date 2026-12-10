@@ -221,6 +221,22 @@ It is a one-shot job, not a service: `RunAtLoad` is false (no run at install or
 login), `ProcessType` is `Background`, and there is no `KeepAlive` — a failed
 run waits for the next interval instead of respawning.
 
+Promotion and rollback hold the shared installer lock through selection,
+restart and revision verification. An operator-disabled label or an unknown
+disabled-map observation blocks promotion; the updater never enables or
+disables labels. Each restart boots out only the named daemon job and polls
+`launchctl print` until exit status 113 proves it absent. The unload window
+(`OCEAN_UPDATE_UNLOAD_TIMEOUT`, default 60 seconds, also the bootout command
+timeout) allows the daemon's default 20-second graceful drain. Only then
+change the selection and bootstrap the installed LaunchAgent plist.
+`OCEAN_UPDATE_BOOTSTRAP_TIMEOUT` defaults to 10 seconds; each attempt requires
+a fresh absence observation, and a failed bootstrap that nevertheless loads
+the job stops retries. RunAtLoad starts the daemon without forced kickstart.
+A failed promotion rejects the candidate and restores the prior selection
+even if the restart fails. Recovery is verified only after successful
+supervision restart and both `/health` and `/ready` confirm the prior revision;
+otherwise the log and status report unproven recovery.
+
 | Thing | Value |
 |---|---|
 | launchd label | `dev.risingtides.ocean-daemon-update` |
