@@ -26557,6 +26557,51 @@ mod tests {
         );
     }
 
+    /// A multi-paragraph skill description must not put a blank line inside the
+    /// consult block: the transcript strip peels the block through the first
+    /// blank line, so one inside it leaked the rest of the brief into the user's
+    /// own message (factory-console Foreman chat).
+    #[test]
+    fn render_longhouse_prep_keeps_each_bullet_on_one_line() {
+        let long = "word ".repeat(200);
+        let prep = ocean_longhouse::TurnPrep {
+            skills: vec![
+                ocean_longhouse::SkillBrief {
+                    name: "Agent Memory Systems".to_string(),
+                    description:
+                        "Memory is the cornerstone.\n\nKey insight: retrieval.\n\tTabs too."
+                            .to_string(),
+                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
+                    source: ocean_longhouse::SkillSource::Repo,
+                },
+                ocean_longhouse::SkillBrief {
+                    name: "Long".to_string(),
+                    description: long,
+                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
+                    source: ocean_longhouse::SkillSource::Repo,
+                },
+            ],
+            ..Default::default()
+        };
+        let block = render_longhouse_prep(&prep).expect("renders");
+        assert!(
+            !block.contains("\n\n"),
+            "no blank line inside the block:\n{block}"
+        );
+        assert!(block.contains(
+            "\n- Agent Memory Systems — Memory is the cornerstone. Key insight: retrieval. Tabs too."
+        ));
+        let long_line = block.lines().last().unwrap();
+        assert!(
+            long_line.ends_with('…'),
+            "long description is capped: {long_line}"
+        );
+        assert!(long_line.chars().count() <= "- Long — ".chars().count() + 241);
+        let applied = apply_longhouse_prep("what john typed", Some(&prep));
+        assert!(applied.ends_with("\n\nwhat john typed"));
+        assert_eq!(applied.matches("\n\n").count(), 1);
+    }
+
     #[test]
     fn longhouse_turn_preparation_rendering_and_application_are_exact() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -26591,7 +26636,7 @@ mod tests {
                 source_path: workflow_path.clone(),
             }],
         };
-        let expected = "Longhouse consult (advisory — relevant skills/SOPs for this turn; recommendations only, not granted capabilities; you still route every action through the normal permission gates):\n- Skill Ω — Use first\nline two\n- Deploy SOP — Follow the checklist\n- Blank SOP\n- Nightly workflow — Run nightly";
+        let expected = "Longhouse consult (advisory — relevant skills/SOPs for this turn; recommendations only, not granted capabilities; you still route every action through the normal permission gates):\n- Skill Ω — Use first line two\n- Deploy SOP — Follow the checklist\n- Blank SOP\n- Nightly workflow — Run nightly";
         let rendered = render_longhouse_prep(&prep).expect("mixed prep renders");
         assert_eq!(rendered, expected);
         for private in [
@@ -27325,9 +27370,10 @@ mod tests {
                         || line.starts_with("pub(super) async fn ")
                 })
                 .count();
-            // 5 = the original 4 + prep_permit(), the TASK-21 single-flight
-            // accessor that bounds detached blocking work.
-            assert_eq!(definitions, 5, "private owner gained an extra function");
+            // 6 = the original 4 + prep_permit(), the TASK-21 single-flight
+            // accessor that bounds detached blocking work, + push_one_line(),
+            // the pure renderer helper that keeps each consult bullet on one line.
+            assert_eq!(definitions, 6, "private owner gained an extra function");
             assert_eq!(source.matches(&deadline_prefix).count(), 1);
             assert!(!source.contains("\nstruct "));
             assert!(!source.contains("\nenum "));
