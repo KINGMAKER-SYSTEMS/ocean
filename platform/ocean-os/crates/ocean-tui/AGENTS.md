@@ -388,7 +388,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `known_models_are_all_routable` / `id_equals_resolved_model` tests enforce
   the invariants — run `cargo test -p ocean-providers` after registry edits.
 - Daemon lifeline (`shell/daemon_boot.rs`): the shell runs a health monitor
-  (3s probes offline, 15s healthy) and may auto-start `ocean-daemon` — via
+  (3s probes offline, 15s healthy) and may auto-start `ocean-daemon` only
+  after a typed non-timeout connection failure, never a probe/request timeout,
+  HTTP error, or invalid response. Health failures still degrade status. Start via
   `launchctl kickstart` (no `-k`) when the LaunchAgent supervises it, direct
   spawn (cwd=$HOME, reaped child) only when unsupervised. Eligibility gates
   run BEFORE any process probe: default `127.0.0.1:4780` only,
@@ -469,6 +471,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
+- Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
 - Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`

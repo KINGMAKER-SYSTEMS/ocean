@@ -1005,21 +1005,27 @@ impl App {
                             }
                             tokio::time::sleep(Duration::from_secs(15)).await;
                         }
-                        Ok(Err(_)) | Err(_) => {
+                        failure => {
                             if healthy {
                                 healthy = false;
                             }
-                            let base_url2 = base_url.clone();
-                            let guard2 = Arc::clone(&guard);
-                            let outcome = tokio::task::spawn_blocking(move || {
-                                daemon_boot::maybe_autostart_prod(&base_url2, &guard2)
-                            })
-                            .await
-                            .unwrap_or(
-                                daemon_boot::AutostartOutcome::SpawnFailed(
-                                    "autostart task panicked".into(),
-                                ),
-                            );
+                            let outcome = if daemon_boot::health_probe_allows_autostart(&failure) {
+                                let base_url2 = base_url.clone();
+                                let guard2 = Arc::clone(&guard);
+                                tokio::task::spawn_blocking(move || {
+                                    daemon_boot::maybe_autostart_prod(&base_url2, &guard2)
+                                })
+                                .await
+                                .unwrap_or(
+                                    daemon_boot::AutostartOutcome::SpawnFailed(
+                                        "autostart task panicked".into(),
+                                    ),
+                                )
+                            } else {
+                                // Timeout, HTTP and decode failures describe a
+                                // degraded daemon, not an absent one.
+                                daemon_boot::AutostartOutcome::NotEligible
+                            };
                             // Typed degradation: the condition persists on the
                             // daemon source until ITS probe recovers — notices
                             // and SSE transitions can no longer overwrite it.

@@ -99,6 +99,12 @@ target.
 
 ## Local Contracts
 
+- Startup reserves and retains the primary HTTP listener after config/cwd/
+  supervision validation but before runtime/store initialization and every
+  restart-recovery sweep. An occupied port must fail without touching shared
+  durable state. Validate with `cargo test --locked -p ocean-daemon --test startup_bind`;
+  the fixture uses an occupied ephemeral port and isolated child environment.
+
 - Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 
 - `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
