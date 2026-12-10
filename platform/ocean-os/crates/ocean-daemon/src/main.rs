@@ -1035,6 +1035,12 @@ async fn main() -> anyhow::Result<()> {
     // exact address instead of re-reading the raw variable here (the old
     // disagreement let `OCEAN_BIND=`/padded values validate and then abort).
     let addr = startup_config.bind;
+    // Reserve the serving address before opening stores or running restart
+    // recovery. A duplicate process must fail without interrupting live work.
+    // Keep this listener until it is handed to axum; never probe then rebind.
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding daemon listener at {addr}"))?;
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1411,7 +1417,6 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::Extension(github_service));
 
     tracing::info!(%addr, "ocean-daemon listening");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
 
     // Companion IPv6 loopback listener. macOS resolves `localhost` ::1-first,
     // so a client holding an `http://localhost:4780` URL (WKWebView in the

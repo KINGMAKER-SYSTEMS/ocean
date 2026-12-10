@@ -92,16 +92,14 @@ impl DaemonClient {
         &self.base
     }
 
-    pub async fn health(&self) -> Result<HealthResponse, String> {
+    pub async fn health(&self) -> Result<HealthResponse, reqwest::Error> {
         self.http
             .get(format!("{}/health", self.base))
             .send()
             .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| e.to_string())?
+            .and_then(|r| r.error_for_status())?
             .json::<HealthResponse>()
             .await
-            .map_err(|e| e.to_string())
     }
 
     /// Session mint with mid-blip retry — see [`Self::agent_turn_retrying`] for

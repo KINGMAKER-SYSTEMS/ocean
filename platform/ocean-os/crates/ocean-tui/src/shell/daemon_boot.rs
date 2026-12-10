@@ -11,6 +11,14 @@ use std::process::Command;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Only a failed connection is evidence that autostart may be needed. A slow
+/// or erroring live daemon must never be replaced by a second process.
+pub fn health_probe_allows_autostart<T>(
+    probe: &Result<Result<T, reqwest::Error>, tokio::time::error::Elapsed>,
+) -> bool {
+    matches!(probe, Ok(Err(error)) if error.is_connect() && !error.is_timeout())
+}
+
 // ── rate-limit guard ────────────────────────────────────────────────────────────
 
 /// Cheap rate-limit guard — one attempt per 30s, backed by an epoch-seconds
@@ -444,6 +452,63 @@ pub fn maybe_autostart_prod(url: &str, guard: &AutostartGuard) -> AutostartOutco
 mod tests {
     use super::*;
     use std::env;
+
+    #[tokio::test]
+    async fn health_probe_autostarts_only_on_connection_failure() {
+        use super::super::client::DaemonClient;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(!health_probe_allows_autostart(&Ok(
+            Ok::<_, reqwest::Error>(())
+        )));
+
+        // Keep ownership of this port until immediately before dialing it.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let client = DaemonClient::new(&url).unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(3), client.health()).await;
+        assert!(health_probe_allows_autostart(&refused));
+
+        // HTTP errors and invalid health bodies prove the daemon is reachable.
+        for response in [
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                stream.read(&mut request).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let probe = tokio::time::timeout(Duration::from_secs(3), client.health()).await;
+            assert!(matches!(&probe, Ok(Err(_))));
+            assert!(!health_probe_allows_autostart(&probe));
+            server.await.unwrap();
+        }
+
+        // A live listener that never answers must not trigger a second daemon.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = DaemonClient::new(&url).unwrap();
+        let probe = tokio::time::timeout(Duration::from_millis(20), client.health()).await;
+        assert!(probe.is_err());
+        assert!(!health_probe_allows_autostart(&probe));
+
+        // Also exclude reqwest's own timeout, not just the outer probe deadline.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(20))
+            .build()
+            .unwrap();
+        let error = http.get(&url).send().await.unwrap_err();
+        assert!(error.is_timeout());
+        assert!(!health_probe_allows_autostart(&Ok(Err::<(), _>(error))));
+    }
 
     // ── URL eligibility ─────────────────────────────────────────────────────
 
