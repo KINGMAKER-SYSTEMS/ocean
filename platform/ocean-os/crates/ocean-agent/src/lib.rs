@@ -2136,7 +2136,12 @@ impl AgentRuntime {
             .into(),
         );
         session.last_turn_error = (!result.ok).then(|| {
-            // Persist the fixed terminal classification, never a raw provider body.
+            // Persist the terminal HTTP status, never a raw provider body.
+            if result.stop_reason == "provider_rejected" {
+                if let Some(code) = result.code {
+                    return format!("provider returned an error (status {code})");
+                }
+            }
             result.stop_reason.clone()
         });
         session::save(&self.config_dir, &session)?;
@@ -3564,10 +3569,20 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
         Some(AgentError::Timeout { .. }) => (408, "provider_round_timeout"),
         Some(AgentError::Tool { .. }) => (1, "tool_error"),
-        Some(AgentError::Provider(ocean_protocol::Error::ProviderError { status, .. })) => {
-            (i32::from(*status), "provider_rejected")
+        Some(AgentError::Provider(error)) => {
+            // The retry wrapper retains the last upstream error. Keep its
+            // status in the terminal response and the session classification.
+            let mut cause = error;
+            while let ocean_protocol::Error::RetryExhausted { source, .. } = cause {
+                cause = source;
+            }
+            match cause {
+                ocean_protocol::Error::ProviderError { status, .. } => {
+                    (i32::from(*status), "provider_rejected")
+                }
+                _ => (1, "provider_error"),
+            }
         }
-        Some(AgentError::Provider(_)) => (1, "provider_error"),
         _ => (1, "runtime_error"),
     }
 }

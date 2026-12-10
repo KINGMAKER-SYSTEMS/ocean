@@ -1436,6 +1436,9 @@ pub struct RequestStatus {
     pub permission_id: Option<PermissionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Terminal failure text, present only for errored requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1881,6 +1884,21 @@ mod tests {
         assert!(!decision_token_matches(Some(&padded), Some(expected)));
         assert!(decision_token_matches(Some(expected), Some("tok")));
         assert!(!decision_token_matches(Some(expected), Some("tox")));
+    }
+
+    #[test]
+    fn request_status_error_is_additive_and_optional() {
+        let mut value = serde_json::json!({
+            "request_id": RequestId::new_v4(),
+            "state": "errored",
+            "message": "provider status 429"
+        });
+        let old: RequestStatus = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(old.error, None);
+        assert!(serde_json::to_value(old).unwrap().get("error").is_none());
+        value["error"] = value["message"].clone();
+        let current: RequestStatus = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(current).unwrap(), value);
     }
 
     #[test]
