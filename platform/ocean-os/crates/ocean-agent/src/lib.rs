@@ -2906,6 +2906,7 @@ impl AgentRuntime {
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
+            agent_instructions,
             extra_tools,
             requested_model: _,
             requested_provider: _,
@@ -3053,6 +3054,9 @@ impl AgentRuntime {
         }
         if room_mail.is_some() && !tools_disabled {
             system_prompt::append_room_mail_context(&mut system_prompt);
+        }
+        if let Some(instructions) = agent_instructions.as_deref() {
+            system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
         }
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
@@ -3705,6 +3709,16 @@ pub struct PromptControl {
     /// don't set it; the read side then derives and cleans the label from the
     /// first user message. Set via [`PromptControl::with_display_title`].
     pub display_title: Option<String>,
+    /// A folder-as-agent's resolved `instructions.md`, delivered as SYSTEM-level
+    /// context for this turn (framed by the same `[folder-agent instructions]`
+    /// sentinels the daemon used to prepend to the user message). The system
+    /// prompt is rebuilt for every turn, so the rules are in force on the first
+    /// turn of every session, after a rollover to a fresh session and after
+    /// compaction, and an edited file reaches the next turn; but they are never
+    /// copied into the persisted transcript, so a long session no longer carries
+    /// one copy per user message. `None` for every non-agent turn. Set via
+    /// [`PromptControl::with_agent_instructions`].
+    pub agent_instructions: Option<String>,
     /// Daemon-built tools bound to this turn's own context (team-platform P4:
     /// a room turn's `room_post_update` / `room_ask`). Appended after allowlist
     /// narrowing and folder-agent capabilities; never shadows an existing
@@ -3991,6 +4005,7 @@ impl PromptControl {
             code_intelligence: true,
             structural_edits: false,
             display_title: None,
+            agent_instructions: None,
             extra_tools: Vec::new(),
             requested_model: None,
             requested_provider: None,
@@ -4162,6 +4177,13 @@ impl PromptControl {
     /// first user message instead.
     pub fn with_display_title(mut self, title: Option<String>) -> Self {
         self.display_title = title.filter(|t| !t.trim().is_empty());
+        self
+    }
+
+    /// Deliver a folder-as-agent's instructions as system-level context for
+    /// this turn (see [`PromptControl::agent_instructions`]). Blank is `None`.
+    pub fn with_agent_instructions(mut self, instructions: Option<String>) -> Self {
+        self.agent_instructions = instructions.filter(|i| !i.trim().is_empty());
         self
     }
 }
@@ -5521,6 +5543,176 @@ mod tests {
             }
             std::fs::remove_dir_all(config_dir).unwrap();
         }
+    }
+
+    /// The provider-visible context of each turn: (system prompt, text of every
+    /// user message in the history sent with that turn).
+    type SeenTurn = (String, Vec<String>);
+    struct ContextCaptureProvider(Arc<std::sync::Mutex<Vec<SeenTurn>>>);
+    #[async_trait]
+    impl ocean_protocol::Provider for ContextCaptureProvider {
+        async fn stream(
+            &self,
+            _model: &ocean_protocol::Model,
+            ctx: &ocean_protocol::Context,
+            _options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            let users = ctx
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content, .. } => Some(
+                        content
+                            .iter()
+                            .filter_map(|c| c.as_text())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            self.0
+                .lock()
+                .unwrap()
+                .push((ctx.system_prompt.clone().unwrap_or_default(), users));
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                ocean_protocol::AssistantMessageEvent::Done {
+                    reason: ocean_protocol::StopReason::Stop,
+                    message: scripted_assistant("done"),
+                },
+            )])))
+        }
+    }
+
+    /// Folder-as-agent rules ride in the system prompt, rebuilt every turn, and
+    /// never in the user message: present on turn 1, absent from every user
+    /// message on turn 2+ (while still in force), a changed rules file reaches
+    /// the next turn, and a fresh session after a rollover starts with them.
+    #[tokio::test]
+    async fn folder_agent_instructions_are_system_context_not_user_text() {
+        const RULES: &str = "# Foreman\n\nRule one.\n\nRule two.";
+        const RULES_V2: &str = "# Foreman\n\nRule one, edited on disk.";
+        let config_dir = temp_config_dir("folder-agent-system-context");
+        let mut runtime = runtime_with_env(
+            config_dir.clone(),
+            provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
+            Some(provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")])),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let request = |prompt: &str, session_id: Option<SessionId>| PromptRequest {
+            prompt: prompt.into(),
+            images: None,
+            request_id: None,
+            session_id,
+            create_if_missing: session_id.is_none(),
+            max_turns: Some(1),
+            yolo: true,
+            cwd: config_dir.display().to_string(),
+            project_id: None,
+            client_type: Some("factory-console".into()),
+            decision_token: None,
+        };
+        let control = |rules: &str| {
+            PromptControl::yolo(true)
+                .without_tools()
+                .with_agent_instructions(Some(rules.to_string()))
+        };
+        let framed = |rules: &str| {
+            format!("[folder-agent instructions]\n{rules}\n[end folder-agent instructions]\n")
+        };
+
+        // Turn 1 of a session.
+        let first = runtime.prompt(request("hello", None), control(RULES)).await;
+        assert!(first.ok, "{}", first.stderr);
+        let session = first.session_id.expect("session minted");
+        // Turn 2 and turn 3 of the same session; the rules file changes before turn 3.
+        let second = runtime
+            .prompt(request("status?", Some(session)), control(RULES))
+            .await;
+        assert!(second.ok, "{}", second.stderr);
+        let third = runtime
+            .prompt(request("and now?", Some(session)), control(RULES_V2))
+            .await;
+        assert!(third.ok, "{}", third.stderr);
+        // Rollover: the chat moves to a fresh session.
+        let rolled = runtime
+            .prompt(request("after rollover", None), control(RULES))
+            .await;
+        assert!(rolled.ok, "{}", rolled.stderr);
+        assert_ne!(rolled.session_id, Some(session));
+        // A turn that names no agent carries no folder-agent layer.
+        let plain = runtime
+            .prompt(
+                request("plain", None),
+                PromptControl::yolo(true).without_tools(),
+            )
+            .await;
+        assert!(plain.ok, "{}", plain.stderr);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 5, "one provider call per turn");
+        assert!(!seen[4].0.contains("[folder-agent instructions]"));
+        let rules_in_user_text = |turn: &SeenTurn| {
+            turn.1.iter().any(|text| {
+                text.contains("[folder-agent instructions]") || text.contains("Rule one")
+            })
+        };
+        // Turn 1: rules in force (system), not in the user message.
+        assert!(
+            seen[0].0.contains(&framed(RULES)),
+            "turn 1 system: {}",
+            seen[0].0
+        );
+        assert!(
+            !rules_in_user_text(&seen[0]),
+            "turn 1 users: {:?}",
+            seen[0].1
+        );
+        // Turn 2+: still in force, never in any user message of the history.
+        assert!(seen[1].0.contains(&framed(RULES)));
+        assert!(
+            !rules_in_user_text(&seen[1]),
+            "turn 2 users: {:?}",
+            seen[1].1
+        );
+        // A changed rules file reaches the next turn, replacing (not stacking on) the old one.
+        assert!(seen[2].0.contains(&framed(RULES_V2)));
+        assert!(!seen[2].0.contains("Rule two."));
+        assert!(!rules_in_user_text(&seen[2]));
+        // First turn after rollover: rules present again.
+        assert!(
+            seen[3].0.contains(&framed(RULES)),
+            "rollover system: {}",
+            seen[3].0
+        );
+        assert_eq!(seen[3].1.len(), 1, "fresh session history");
+        assert!(!rules_in_user_text(&seen[3]));
+        // Exactly one copy per request, and nothing in the persisted transcript.
+        assert!(seen[..4]
+            .iter()
+            .all(|t| t.0.matches("[folder-agent instructions]").count() == 1));
+        // The persisted transcript (what every later turn of the session replays)
+        // holds all three user turns, and none of them carries the rules.
+        let saved = session::load(&runtime.config_dir, session).unwrap();
+        let saved_users: Vec<String> = saved
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => {
+                    Some(content.iter().filter_map(|c| c.as_text()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved_users.len(), 3, "{saved_users:?}");
+        assert!(saved_users.iter().all(
+            |text| !text.contains("[folder-agent instructions]") && !text.contains("Rule one")
+        ));
+
+        std::fs::remove_dir_all(config_dir).unwrap();
     }
 
     #[tokio::test]
