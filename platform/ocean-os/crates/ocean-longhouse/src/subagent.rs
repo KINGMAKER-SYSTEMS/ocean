@@ -224,8 +224,8 @@ pub struct SubagentSpec {
 /// set, default policy/turns/budget), so the assembler can never hand back an
 /// unusable spec.
 ///
-/// **Read-only.** Skill selection reuses [`SkillIndex::prepare_top_n`] (the same
-/// ranking OCEAN-281's `query` uses); nothing here mutates the hive or spawns
+/// **Read-only.** Skill selection reuses [`SkillIndex::rank_for_role`] (the
+/// description-tolerant ranking, without the per-turn consult's name gate); nothing here mutates the hive or spawns
 /// anything. The caller is responsible for loading the index off disk on a
 /// blocking thread — this function is pure given the index.
 pub fn assemble_spec(req: &SubagentRequest, index: &SkillIndex) -> SubagentSpec {
@@ -239,9 +239,9 @@ pub fn assemble_spec(req: &SubagentRequest, index: &SkillIndex) -> SubagentSpec 
         .and_then(ModelPolicy::parse)
         .unwrap_or_else(|| infer_policy(&role));
 
-    // Skill ids: rank the library against the role/objective using the SAME
-    // SkillIndex ranking the skill librarian uses — we do not reimplement
-    // selection. The ranking text is the objective if present (more specific),
+    // Skill ids: rank the library against the role/objective using the
+    // SkillIndex's description-tolerant ranking (`rank_for_role`) — we do not
+    // reimplement selection. The ranking text is the objective if present (more specific),
     // else the role. Returned ids are source_paths fetch can resolve.
     let ranking_text = req
         .objective
@@ -254,7 +254,7 @@ pub fn assemble_spec(req: &SubagentRequest, index: &SkillIndex) -> SubagentSpec 
         cwd: req.cwd.clone(),
         ..Default::default()
     };
-    let ranked = index.prepare_top_n(&brief, skill_count);
+    let ranked = index.rank_for_role(&brief, skill_count);
     let skill_ids: Vec<String> = ranked
         .skills
         .iter()

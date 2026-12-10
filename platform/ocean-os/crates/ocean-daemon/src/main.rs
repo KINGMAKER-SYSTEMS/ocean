@@ -25203,7 +25203,9 @@ mod tests {
         plant_repo_skill(cwd, "c", "Zorpquok Charlie", "a zorpquok skill charlie");
 
         let req = LonghousePrepareRequest {
-            prompt: "zorpquok please".to_string(),
+            // The consult selects only skills the prompt names (a majority of
+            // the name's words), so each planted skill is named in full.
+            prompt: "zorpquok alpha bravo charlie please".to_string(),
             session_id: None,
             cwd: Some(cwd.to_string_lossy().into_owned()),
             client_type: None,
@@ -25771,7 +25773,9 @@ mod tests {
         .expect("workflow");
 
         let req = LonghousePrepareRequest {
-            prompt: format!("{prompt_secret} inspectnonce alpha"),
+            // Names both planted skills and the workflow: the consult only
+            // selects candidates the prompt names.
+            prompt: format!("{prompt_secret} inspectnonce alpha bravo workflow"),
             session_id: Some("private-session-id".to_string()),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             client_type: Some("test-client".to_string()),
