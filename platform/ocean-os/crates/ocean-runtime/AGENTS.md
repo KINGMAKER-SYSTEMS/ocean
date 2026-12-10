@@ -194,6 +194,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- Issue #518: disk reads stream the opened file to EOF with bounded preview and
+  capture memory, so 1-based line windows can advance beyond the old byte
+  prefix. Bounded windows report their actual half-open line range and clipped
+  lines report their exact shown character/byte prefix. Only an EOF-complete,
+  quota-fitting, unchanged exact capture may publish a full-output artifact;
+  binary and newline bytes remain recoverable through artifact byte paging.
+  Validate with `cargo test --locked -p ocean-runtime --lib tools::read::tests`
+  and `cargo test --locked -p ocean-runtime --test hashline_wiring`.
+
 - Issue #624: `tests/artifact_spill_wiring.rs` characterizes registered UTF-8
   text spills (NUL, Euro sign, CRLF and trailing newline), not arbitrary-byte
   insertion. Before and after registry recreation, it checks exact continuation
