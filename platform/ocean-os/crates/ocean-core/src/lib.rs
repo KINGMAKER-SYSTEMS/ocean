@@ -438,6 +438,16 @@ pub struct SessionToolContext {
     pub text: String,
 }
 
+/// Exact identity and transcript position of the latest durably admitted turn.
+/// Absence on legacy sessions is not evidence of interrupted execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DurableSessionTurn {
+    pub id: RequestId,
+    pub started_ms: i64,
+    pub user_index: usize,
+    pub prompt: String,
+}
+
 /// Detailed session transcript returned by `GET /v1/sessions/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
@@ -469,6 +479,8 @@ pub struct SessionDetail {
     pub effective_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<DurableSessionTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.

@@ -1058,6 +1058,10 @@ async fn main() -> anyhow::Result<()> {
             .await,
     );
 
+    // Reconcile session markers before any request can acquire a session lane.
+    let interrupted = runtime.interrupt_unfinished_session_turns()?;
+    tracing::info!(interrupted, "reconciled unfinished session turns");
+
     // Persistent rooms (OCEAN-107): open the durable SQLite store at startup so
     // rooms + transcripts survive a daemon restart. The DB lives under the same
     // config dir the agent uses for sessions/projects (`OCEAN_CONFIG_DIR`,
@@ -2386,6 +2390,30 @@ async fn prompt(
         AgentSessionId(req.session_id.expect("pinned session id")),
     );
 
+    req.request_id.get_or_insert_with(RequestId::new_v4);
+    if state
+        .runtime
+        .record_turn_admitted_with_lease(session_lease.as_ref().expect("pinned lease"), &req, None)
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ocean_core::PromptResponse {
+                ok: false,
+                request_id: req.request_id,
+                session_id: req.session_id,
+                code: Some(500),
+                stop_reason: "session_persistence_failed".into(),
+                wall_ms: 0,
+                stdout: String::new(),
+                stderr: "could not persist turn admission".into(),
+                cwd: req.cwd,
+                usage: ocean_core::TokenUsage::default(),
+                tool_activity: String::new(),
+            }),
+        );
+    }
+
     let (request_id, cancel, registration) = register_running_request_with_registration(
         &state.requests,
         &mut req,
@@ -2459,6 +2487,11 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
+    if let Some(lease) = session_lease.as_ref() {
+        if let Err(error) = state.runtime.record_turn_completed_with_lease(lease, &res) {
+            tracing::warn!(%error, "could not persist legacy terminal outcome");
+        }
+    }
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -2534,6 +2567,21 @@ async fn create_request(
         &state.agent_events,
         AgentSessionId(req.session_id.expect("pinned session id")),
     );
+
+    req.request_id.get_or_insert_with(RequestId::new_v4);
+    if state
+        .runtime
+        .record_turn_admitted_with_lease(session_lease.as_ref().expect("pinned lease"), &req, None)
+        .is_err()
+    {
+        return Json(RequestCreateResponse {
+            ok: false,
+            request_id: req.request_id.expect("pinned request"),
+            session_id: req.session_id,
+            state: RequestState::Errored,
+            message: "could not persist turn admission".into(),
+        });
+    }
 
     let (request_id, cancel, registration) = register_running_request_with_registration(
         &state.requests,
@@ -7096,6 +7144,37 @@ async fn agent_turn_admission(
         decision_token: decision_token.clone(),
     };
 
+    if state
+        .runtime
+        .record_turn_admitted_with_lease(
+            &session_lease,
+            &prompt_req,
+            model_resolution.model_id.as_deref().or(model_resolution
+                .agent_model
+                .as_deref()
+                .filter(|model| state.runtime.model_is_routable(model))),
+        )
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AgentTurnResponse {
+                ok: false,
+                turn_id,
+                session_id,
+                status: AgentTurnStatus::Failed,
+                event_id_prefix: event_prefix,
+                error: Some("could not persist turn admission".into()),
+                output_tokens: None,
+                input_tokens: None,
+                cache_read_tokens: None,
+                tokens_per_second: None,
+                context_usage: None,
+                wall_ms: None,
+            }),
+        );
+    }
+
     // Register the turn in the request map so it's cancellable via
     // POST /v1/requests/{turn_id}/cancel (the turn_id IS the request_id). The
     // returned token is threaded into PromptControl below; the agent loop polls
@@ -9606,6 +9685,30 @@ fn turns_from_detail(session: &SessionDetail) -> Vec<AgentTurn> {
             }
         })
         .collect();
+    if let Some(durable) = &session.durable_turn {
+        let status = match session.last_turn_status.as_deref() {
+            Some("running") => AgentTurnStatus::Running,
+            Some("completed" | "max_turns") => AgentTurnStatus::Completed,
+            // The existing SDK represents interrupted execution as Failed with
+            // a fixed diagnostic; do not invent a successful idle completion.
+            _ => AgentTurnStatus::Failed,
+        };
+        let turn = AgentTurn {
+            id: AgentTurnId(durable.id),
+            session_id: sid,
+            prompt: durable.prompt.clone(),
+            status,
+            started_at: ms_to_datetime(durable.started_ms),
+            finished_at: (status != AgentTurnStatus::Running)
+                .then(|| ms_to_datetime(session.updated_ms)),
+            error: session.last_turn_error.clone(),
+        };
+        if let Some(existing) = turns.get_mut(durable.user_index) {
+            *existing = turn;
+        } else {
+            turns.push(turn);
+        }
+    }
     // Newest first per the AgentSessionResponse contract.
     turns.reverse();
     turns
@@ -13504,6 +13607,7 @@ mod tests {
             effective_model: None,
             effective_provider: None,
             last_turn_status: None,
+            durable_turn: None,
             last_turn_error: None,
             config_revision: 0,
             turns: 2,
@@ -13556,6 +13660,82 @@ mod tests {
         assert_eq!(turns[1].prompt, "first ask");
         // A completed session has all turns completed.
         assert!(turns.iter().all(|t| t.status == AgentTurnStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn turns_from_detail_durable_restart_is_one_failed_outcome() {
+        let _guard = PROCESS_ENV_LOCK.lock().await;
+        let _env =
+            TestEnvRestore::capture(&["OCEAN_MODEL", "OCEAN_AUTH_FILE", "OCEAN_RUNTIME_AUTH_FILE"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_MODEL", "fake-ok");
+        std::env::set_var("OCEAN_AUTH_FILE", dir.path().join("auth.json"));
+        std::env::set_var(
+            "OCEAN_RUNTIME_AUTH_FILE",
+            dir.path().join("runtime-auth.json"),
+        );
+        let runtime = AgentRuntime::with_config_dir(dir.path().to_path_buf()).unwrap();
+        let sid = SessionId::new_v4();
+        let request_id = RequestId::new_v4();
+        let req = PromptRequest {
+            prompt: "admitted before crash".into(),
+            images: None,
+            request_id: Some(request_id),
+            session_id: Some(sid),
+            create_if_missing: true,
+            max_turns: None,
+            yolo: false,
+            cwd: dir.path().display().to_string(),
+            project_id: None,
+            client_type: None,
+            decision_token: None,
+        };
+        let lease = runtime.try_session_operation(sid).unwrap();
+        runtime
+            .record_turn_admitted_with_lease(&lease, &req, None)
+            .unwrap();
+        // A killed daemon does not run in-process finalizers.
+        std::mem::forget(lease);
+        drop(runtime);
+        let next_boot = AgentRuntime::with_config_dir(dir.path().to_path_buf()).unwrap();
+        assert_eq!(next_boot.interrupt_unfinished_session_turns().unwrap(), 1);
+        let turns = turns_from_detail(&next_boot.session_detail(sid).unwrap());
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, AgentTurnId(request_id));
+        assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+        assert_eq!(turns[0].error.as_deref(), Some("daemon_restarted"));
+        assert_eq!(next_boot.interrupt_unfinished_session_turns().unwrap(), 0);
+        let again = turns_from_detail(&next_boot.session_detail(sid).unwrap());
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].id, turns[0].id);
+        assert_eq!(again[0].finished_at, turns[0].finished_at);
+    }
+
+    #[test]
+    fn turns_from_detail_durable_interruption_overrides_idle_success() {
+        let mut detail = detail_fixture(SessionRunState::Stored);
+        let id = RequestId::new_v4();
+        detail.durable_turn = Some(ocean_core::DurableSessionTurn {
+            id,
+            started_ms: 3_000,
+            user_index: 1,
+            prompt: "second ask".into(),
+        });
+        detail.last_turn_status = Some("interrupted".into());
+        detail.last_turn_error = Some("daemon_restarted".into());
+        let turns = turns_from_detail(&detail);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, AgentTurnId(id));
+        assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+        assert_eq!(turns[0].error.as_deref(), Some("daemon_restarted"));
+        assert_eq!(turns[1].status, AgentTurnStatus::Completed);
+        // Crash after admission, before an accepted-user checkpoint: do not
+        // apply this turn's outcome to the previous transcript's final turn.
+        detail.durable_turn.as_mut().unwrap().user_index = 2;
+        let turns = turns_from_detail(&detail);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].id, AgentTurnId(id));
+        assert_eq!(turns[1].status, AgentTurnStatus::Completed);
     }
 
     #[test]

@@ -68,6 +68,8 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<ocean_core::DurableSessionTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
 }
 
@@ -120,6 +122,7 @@ impl Session {
             effective_model: None,
             effective_provider: None,
             last_turn_status: None,
+            durable_turn: None,
             last_turn_error: None,
         }
     }
@@ -954,6 +957,56 @@ fn bounded_excerpt(text: &str, match_span: MatchSpan) -> String {
     excerpt
 }
 
+/// Reconcile explicitly marked unfinished turns before the daemon accepts work.
+/// Load through duplicate selection, never let an older file override a later turn.
+pub fn interrupt_unfinished_turns(config_dir: &Path) -> anyhow::Result<usize> {
+    let root = sessions_dir(config_dir);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = std::collections::HashSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        let paths = if path.is_dir() {
+            std::fs::read_dir(path)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![path]
+        };
+        for path in paths {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            // Unrelated/corrupt legacy files are not unfinished-turn evidence.
+            if let Ok(session) = serde_json::from_slice::<Session>(&std::fs::read(path)?) {
+                if session.durable_turn.is_some()
+                    && session.last_turn_status.as_deref() == Some("running")
+                {
+                    ids.insert(session.id);
+                }
+            }
+        }
+    }
+    let mut count = 0;
+    for id in ids {
+        let Some(mut session) = load_resumable(config_dir, id)? else {
+            continue;
+        };
+        if session.durable_turn.is_some() && session.last_turn_status.as_deref() == Some("running")
+        {
+            session.last_turn_status = Some("interrupted".into());
+            session.last_turn_error = Some("daemon_restarted".into());
+            session.updated_ms = ocean_protocol::now_ms();
+            save(config_dir, &session)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// List sessions, optionally scoped to a single workspace root.
 /// `workspace_root = None` returns every session across every bucket.
 pub fn list(
@@ -1253,6 +1306,7 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         effective_model: session.effective_model,
         effective_provider: session.effective_provider,
         last_turn_status: session.last_turn_status,
+        durable_turn: session.durable_turn,
         last_turn_error: session.last_turn_error,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
@@ -1569,6 +1623,7 @@ mod history_search_tests {
             effective_model: None,
             effective_provider: None,
             last_turn_status: None,
+            durable_turn: None,
             last_turn_error: None,
         }
     }

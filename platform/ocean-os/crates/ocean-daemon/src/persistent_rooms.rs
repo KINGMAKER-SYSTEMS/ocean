@@ -4064,6 +4064,24 @@ pub(super) async fn spawn_room_agent_turn(
         tracker: None,
         armed: true,
     };
+    // Persist before returning the queued ACK. Room authority and its own run
+    // ledger remain unchanged; this is only the session lifecycle marker.
+    state
+        .runtime
+        .record_turn_admitted_with_lease(
+            &session_lease,
+            &prompt_req,
+            admission
+                .settings_snapshot
+                .model
+                .as_deref()
+                .filter(|model| state.runtime.model_is_routable(model))
+                .or(admission.package.model.as_deref())
+                .filter(|model| state.runtime.model_is_routable(model)),
+        )
+        .map_err(|_| {
+            RoomTurnStartError::Authority(ApiError::internal("session_persistence_failed"))
+        })?;
     emit_session_changed(&state.agent_events, session_id);
 
     if operation_authority.is_current().ok() == Some(true) {
@@ -4287,6 +4305,12 @@ pub(super) async fn spawn_room_agent_turn(
         };
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
+        }
+        if let Err(error) = state
+            .runtime
+            .record_turn_completed_with_lease(&session_lease, &result)
+        {
+            tracing::warn!(%error, "could not persist Room session terminal outcome");
         }
         record_prompt_result(&state, request_id, &result, None, None).await;
         terminal.disarm();

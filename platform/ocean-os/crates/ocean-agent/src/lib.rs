@@ -404,7 +404,44 @@ struct RuntimeState {
 /// not exposed so callers cannot unlock early or operate on another id.
 pub struct SessionOperationLease {
     id: SessionId,
+    pending_turn: std::sync::Mutex<Option<(PathBuf, RequestId)>>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+// A dropped future has a terminal outcome too. Settle before releasing the
+// mutation lane. An abrupt process exit does not run Drop and is reconciled at
+// startup instead. Exact identity prevents late cleanup changing a later turn.
+impl Drop for SessionOperationLease {
+    fn drop(&mut self) {
+        let pending = self
+            .pending_turn
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let Some((config_dir, id)) = pending else {
+            return;
+        };
+        let outcome = (|| -> anyhow::Result<()> {
+            let Some(mut session) = session::load_resumable(&config_dir, self.id)? else {
+                return Ok(());
+            };
+            if session
+                .durable_turn
+                .as_ref()
+                .is_some_and(|turn| turn.id == id)
+                && session.last_turn_status.as_deref() == Some("running")
+            {
+                session.last_turn_status = Some("failed".into());
+                session.last_turn_error = Some("turn_aborted".into());
+                session.updated_ms = ocean_protocol::now_ms();
+                session::save(&config_dir, &session)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            tracing::warn!(%error, "could not persist aborted session turn");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -750,6 +787,7 @@ impl AgentRuntime {
     pub async fn session_operation(&self, id: SessionId) -> SessionOperationLease {
         SessionOperationLease {
             id,
+            pending_turn: Default::default(),
             _guard: self.session_lock(id).lock_owned().await,
         }
     }
@@ -807,7 +845,11 @@ impl AgentRuntime {
     ) -> Result<SessionOperationLease, SessionOperationBusy> {
         self.session_lock(id)
             .try_lock_owned()
-            .map(|guard| SessionOperationLease { id, _guard: guard })
+            .map(|guard| SessionOperationLease {
+                id,
+                pending_turn: Default::default(),
+                _guard: guard,
+            })
             .map_err(|_| SessionOperationBusy)
     }
 
@@ -1079,10 +1121,36 @@ impl AgentRuntime {
     /// publication after this future returns.
     pub async fn prompt_with_lease(
         &self,
-        req: PromptRequest,
+        mut req: PromptRequest,
         control: PromptControl,
         lease: &SessionOperationLease,
     ) -> PromptResponse {
+        req.request_id.get_or_insert_with(RequestId::new_v4);
+        if self
+            .record_turn_admitted_with_lease(
+                lease,
+                &req,
+                control.model_id.as_deref().or(control
+                    .agent_model
+                    .as_deref()
+                    .filter(|model| self.model_is_routable(model))),
+            )
+            .is_err()
+        {
+            return PromptResponse {
+                ok: false,
+                request_id: req.request_id,
+                session_id: req.session_id,
+                code: Some(500),
+                stop_reason: "session_persistence_failed".into(),
+                wall_ms: 0,
+                stdout: String::new(),
+                stderr: "could not persist turn admission".into(),
+                cwd: req.cwd,
+                usage: TokenUsage::default(),
+                tool_activity: String::new(),
+            };
+        }
         let result = self.prompt_inner(req, control, Some(lease)).await;
         if let Err(error) = self.record_turn_completed_with_lease(lease, &result) {
             tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
@@ -1422,6 +1490,7 @@ impl AgentRuntime {
             None => {
                 owned_lease = SessionOperationLease {
                     id: session_id,
+                    pending_turn: Default::default(),
                     _guard: self.session_lock(session_id).lock_owned().await,
                 };
                 &owned_lease
@@ -2042,6 +2111,7 @@ impl AgentRuntime {
     ) -> anyhow::Result<bool> {
         let lease = SessionOperationLease {
             id,
+            pending_turn: Default::default(),
             _guard: self.session_lock(id).lock_owned().await,
         };
         self.append_session_message_with_lease(&lease, text)
@@ -2077,6 +2147,7 @@ impl AgentRuntime {
     ) -> anyhow::Result<Option<SessionDetail>> {
         let lease = SessionOperationLease {
             id,
+            pending_turn: Default::default(),
             _guard: self.session_lock(id).lock_owned().await,
         };
         self.set_session_model_with_lease(&lease, model, provider)
@@ -2106,12 +2177,98 @@ impl AgentRuntime {
     ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
         let lease = SessionOperationLease {
             id,
+            pending_turn: Default::default(),
             _guard: self.session_lock(id).lock_owned().await,
         };
         self.sync_session_with_lease(&lease)
     }
 
-    /// Check existence/readability without constructing the unbounded ordinary
+    /// Called only at startup, before intake; Room and Observatory reconcile
+    /// their own records separately and remain their respective authorities.
+    pub fn interrupt_unfinished_session_turns(&self) -> anyhow::Result<usize> {
+        session::interrupt_unfinished_turns(&self.config_dir)
+    }
+
+    /// Persist exact admission before execution (and before a daemon ACK).
+    /// Repeated admission of the same turn preserves its original position.
+    pub fn record_turn_admitted_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        req: &PromptRequest,
+        model_spec: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(req.session_id == Some(lease.id), "session lease mismatch");
+        let id = req
+            .request_id
+            .ok_or_else(|| anyhow::anyhow!("missing turn identity"))?;
+        let mut session = match session::load_resumable(&self.config_dir, lease.id)? {
+            Some(session) => session,
+            None => {
+                anyhow::ensure!(req.create_if_missing, "session not found");
+                let snapshot = match model_spec {
+                    Some(spec) => self.resolve_state_for_model(spec)?,
+                    None => self.snapshot(),
+                };
+                let mut session = session::Session::new_with_route(
+                    lease.id,
+                    snapshot.model.id,
+                    snapshot
+                        .provider_config
+                        .selection
+                        .provider
+                        .as_str()
+                        .to_string(),
+                );
+                session.bind_workspace(Path::new(&req.cwd));
+                session
+            }
+        };
+        if session
+            .durable_turn
+            .as_ref()
+            .is_some_and(|turn| turn.id == id)
+            && session.last_turn_status.as_deref() == Some("running")
+        {
+            if session
+                .durable_turn
+                .as_ref()
+                .is_some_and(|turn| turn.prompt.is_empty())
+                && !req.prompt.is_empty()
+            {
+                session
+                    .durable_turn
+                    .as_mut()
+                    .expect("checked marker")
+                    .prompt = req.prompt.clone();
+                session::save(&self.config_dir, &session)?;
+            }
+            *lease
+                .pending_turn
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some((self.config_dir.clone(), id));
+            return Ok(());
+        }
+        session.durable_turn = Some(ocean_core::DurableSessionTurn {
+            id,
+            started_ms: ocean_protocol::now_ms(),
+            user_index: session
+                .messages
+                .iter()
+                .filter(|message| matches!(message, Message::User { .. }))
+                .count(),
+            prompt: req.prompt.clone(),
+        });
+        session.last_turn_status = Some("running".into());
+        session.last_turn_error = None;
+        session.updated_ms = ocean_protocol::now_ms();
+        session::save(&self.config_dir, &session)?;
+        *lease
+            .pending_turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((self.config_dir.clone(), id));
+        Ok(())
+    }
+
     /// Save terminal status using the same lease as the turn transcript.
     pub fn record_turn_completed_with_lease(
         &self,
@@ -2124,6 +2281,14 @@ impl AgentRuntime {
         let Some(mut session) = session::load_resumable(&self.config_dir, lease.id)? else {
             return Ok(());
         };
+        if !session
+            .durable_turn
+            .as_ref()
+            .is_some_and(|turn| Some(turn.id) == result.request_id)
+            || session.last_turn_status.as_deref() != Some("running")
+        {
+            return Ok(());
+        }
         session.last_turn_status = Some(
             match (result.stop_reason.as_str(), result.ok) {
                 ("max_turns", _) => "max_turns",
@@ -2136,7 +2301,13 @@ impl AgentRuntime {
             // Persist the fixed terminal classification, never a raw provider body.
             result.stop_reason.clone()
         });
+        session.updated_ms = ocean_protocol::now_ms();
         session::save(&self.config_dir, &session)?;
+        lease
+            .pending_turn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
         Ok(())
     }
 
@@ -2172,7 +2343,11 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         let guard = self.session_lock(id).lock_owned().await;
-        let lease = SessionOperationLease { id, _guard: guard };
+        let lease = SessionOperationLease {
+            id,
+            pending_turn: Default::default(),
+            _guard: guard,
+        };
         self.compact_session_with_lease(&lease).await
     }
 
@@ -6718,6 +6893,154 @@ mod tests {
                 round.into_iter().map(Ok).collect();
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    #[tokio::test]
+    async fn durable_turn_restart_reconciles_only_explicit_unfinished_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let new_runtime = || {
+            runtime(
+                dir.path().to_path_buf(),
+                provider_config(ProviderId::Fake, "fake-ok", false),
+            )
+        };
+        let rt = new_runtime();
+        let sid = SessionId::new_v4();
+        let mut req = PromptRequest {
+            prompt: "accepted work".into(),
+            images: None,
+            request_id: Some(RequestId::new_v4()),
+            session_id: Some(sid),
+            create_if_missing: true,
+            max_turns: None,
+            yolo: false,
+            cwd: dir.path().display().to_string(),
+            project_id: None,
+            client_type: None,
+            decision_token: None,
+        };
+        let lease = rt.try_session_operation(sid).unwrap();
+        rt.record_turn_admitted_with_lease(&lease, &req, None)
+            .unwrap();
+        let mut active = session::load_resumable(dir.path(), sid).unwrap().unwrap();
+        active.messages.push(Message::user_text("accepted work"));
+        active
+            .messages
+            .push(Message::Assistant(scripted_assistant("partial reply")));
+        session::save(dir.path(), &active).unwrap();
+        // Abrupt process death does not run the lease's Drop finalizer.
+        std::mem::forget(lease);
+        drop(rt);
+        let next_boot = new_runtime();
+        assert_eq!(next_boot.interrupt_unfinished_session_turns().unwrap(), 1);
+        let interrupted = next_boot.session_detail(sid).unwrap();
+        assert_eq!(interrupted.last_turn_status.as_deref(), Some("interrupted"));
+        assert_eq!(
+            interrupted.last_turn_error.as_deref(),
+            Some("daemon_restarted")
+        );
+        assert_eq!(
+            interrupted.durable_turn.as_ref().unwrap().id,
+            req.request_id.unwrap()
+        );
+        assert_eq!(interrupted.transcript.len(), 2);
+        assert!(interrupted.transcript[1].text.contains("partial reply"));
+        assert_eq!(next_boot.interrupt_unfinished_session_turns().unwrap(), 0);
+
+        let response = |id| PromptResponse {
+            ok: true,
+            request_id: id,
+            session_id: Some(sid),
+            code: Some(0),
+            stop_reason: "stop".into(),
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            cwd: req.cwd.clone(),
+            usage: TokenUsage::default(),
+            tool_activity: String::new(),
+        };
+        let old_response = response(req.request_id);
+        req.request_id = Some(RequestId::new_v4());
+        let lease = next_boot.try_session_operation(sid).unwrap();
+        next_boot
+            .record_turn_admitted_with_lease(&lease, &req, None)
+            .unwrap();
+        next_boot
+            .record_turn_completed_with_lease(&lease, &old_response)
+            .unwrap();
+        assert_eq!(
+            next_boot
+                .session_detail(sid)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("running")
+        );
+        next_boot
+            .record_turn_completed_with_lease(&lease, &response(req.request_id))
+            .unwrap();
+        drop(lease);
+        let completed = next_boot.session_detail(sid).unwrap();
+        assert_eq!(completed.last_turn_status.as_deref(), Some("completed"));
+        // A stale duplicate marker cannot override the newer completed turn.
+        active.updated_ms = 0;
+        let stale = session::sessions_dir(dir.path()).join("stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(
+            stale.join(format!("{sid}.json")),
+            serde_json::to_vec(&active).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            new_runtime().interrupt_unfinished_session_turns().unwrap(),
+            0
+        );
+        assert_eq!(next_boot.session_detail(sid).unwrap(), completed);
+
+        // Historical status without an explicit marker proves nothing.
+        let mut legacy =
+            session::Session::new_with_route(SessionId::new_v4(), "fake-ok".into(), "fake".into());
+        legacy.last_turn_status = Some("running".into());
+        let path = session::save(dir.path(), &legacy).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            new_runtime().interrupt_unfinished_session_turns().unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn durable_turn_dropped_lease_is_terminal_not_a_restart_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+        );
+        let sid = SessionId::new_v4();
+        let req = PromptRequest {
+            prompt: "abort me".into(),
+            images: None,
+            request_id: Some(RequestId::new_v4()),
+            session_id: Some(sid),
+            create_if_missing: true,
+            max_turns: None,
+            yolo: false,
+            cwd: dir.path().display().to_string(),
+            project_id: None,
+            client_type: None,
+            decision_token: None,
+        };
+        let lease = rt.try_session_operation(sid).unwrap();
+        rt.record_turn_admitted_with_lease(&lease, &req, None)
+            .unwrap();
+        drop(lease);
+        assert_eq!(
+            rt.session_detail(sid).unwrap().last_turn_error.as_deref(),
+            Some("turn_aborted")
+        );
+        assert_eq!(rt.interrupt_unfinished_session_turns().unwrap(), 0);
     }
 
     #[tokio::test]

@@ -99,6 +99,16 @@ target.
 
 ## Local Contracts
 
+- Session turn recovery (#634) persists an exact session marker before ordinary,
+  legacy prompt/request and Room execution ACKs. Startup reconciles those markers
+  before intake, independently of the existing Room-run and Observatory sweeps;
+  no duplicate execution ledger is introduced. Turn detail uses the persisted
+  identity/position even if death preceded the accepted-user checkpoint. The SDK
+  projects an interrupted turn as `Failed` with `daemon_restarted`, not an idle
+  success. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon turns_from_detail`.
+  Two pre-existing Room-tool test compilation defects (optional trigger arguments
+  and an owned HTTP fixture closure) are repaired to permit this focused binary.
+
 - Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 
 - `/v1/models` includes Grok Build and Cursor CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `CLI unavailable`). Safe bounded CLI status probes run on the existing blocking catalog worker; no provider auth files are imported. Native turns require skip-all and reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
