@@ -1063,9 +1063,26 @@ fn strip_surface_flag(text: &str) -> &str {
 /// and never reach this path. Deliberately narrow — a marker-anchored fallback
 /// for the OCEAN-318 pollution this field was added to fix, not a general
 /// prompt un-composer.
+///
+/// The daemon now renders every bullet on one line, so the block's first blank
+/// line is its end. Bodies stored before that carried multi-paragraph skill
+/// descriptions (blank lines INSIDE the block); for those, when a later blank
+/// line is followed by the next layer the daemon stacks after Longhouse (the
+/// folder-agent frame or operator guidance), the block is taken to end there.
 fn strip_longhouse_block(text: &str) -> &str {
     const MARKER: &str = "Longhouse consult (advisory";
+    const NEXT_LAYERS: &[&str] = &[
+        "\n\n[folder-agent instructions]\n",
+        "\n\nOperator guidance for this turn:",
+    ];
     if text.starts_with(MARKER) {
+        if let Some(idx) = NEXT_LAYERS
+            .iter()
+            .filter_map(|layer| text.find(layer))
+            .min()
+        {
+            return text[idx + 2..].trim_start();
+        }
         if let Some(idx) = text.find("\n\n") {
             return text[idx + 2..].trim_start();
         }
@@ -1963,6 +1980,20 @@ mod body_strip_tests {
     /// user's words alone. Reaching the advisory requires the flag strip first
     /// (the advisory is never leading), exactly as the session-label derivation
     /// does.
+    #[test]
+    fn legacy_multi_paragraph_longhouse_block_is_peeled_up_to_the_next_layer() {
+        let body = format!(
+            "[?] {LONGHOUSE_MARKER}\n- Agent Memory Systems — Memory is the cornerstone.\n\n\
+             Key insight: retrieval.\n- Color Theory — Great color work.\n\n\
+             It is invisible.\n\n{FOLDER_AGENT_HEADER}\n# Foreman\n\nbe brief\n\
+             {FOLDER_AGENT_FOOTER}\n\nstop the harbor job"
+        );
+        assert_eq!(strip_injected_turn_prep(&body), "stop the harbor job");
+        let guided =
+            format!("{LONGHOUSE_MARKER}\n- s — a\n\nb\n\n{GUIDANCE_MARKER}\n- terse\n\nship it");
+        assert_eq!(strip_injected_turn_prep(&guided), "ship it");
+    }
+
     #[test]
     fn detail_transcript_strips_flag_and_longhouse_from_user_body() {
         let composed =
