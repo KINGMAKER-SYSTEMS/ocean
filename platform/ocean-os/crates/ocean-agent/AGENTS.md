@@ -34,8 +34,18 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
-- Persist the latest terminal turn outcome under the same session operation lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round budget. Store the failure classification without retaining raw provider error text. Verify with `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
-- A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
+- Persist the latest terminal turn outcome under the same session operation
+  lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
+  budget. Store the failure classification (including the terminal HTTP status,
+  even when wrapped by exhausted provider retries) without retaining raw provider
+  error text. Verify with
+  `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
+- A terminal provider failure returns streamed partial output and accumulated
+  checkpoint usage without replaying the turn. The failed prompt response keeps
+  the terminal error in stderr, with a fixed fallback only if no error text was
+  supplied. The daemon projects this text in the errored request and live
+  session detail; durable session storage keeps a body-free classification.
+  See the daemon's `terminal_provider_error` integration test.
 - Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
 - OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
 - Turn-time OAuth refresh performs network work without auth-file custody, then

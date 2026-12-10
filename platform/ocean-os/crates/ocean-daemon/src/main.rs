@@ -5689,6 +5689,11 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
     } else if let Some(latest) = matching.first() {
         session.state = session_run_state(latest.state);
         session.resumable = true;
+        // Expose the terminal detail while the request is retained, without
+        // writing the potentially sensitive provider body to session storage.
+        if latest.state == RequestState::Errored && latest.error.is_some() {
+            session.last_turn_error = latest.error.clone();
+        }
     }
 
     // Session→project binding (OCEAN-228): map the session's bound
@@ -10540,6 +10545,7 @@ mod tests {
                 state,
                 permission_id: None,
                 message: None,
+                error: None,
                 started_at: Some(Utc::now()),
                 updated_at: Some(Utc::now()),
                 finished_at: None,
@@ -10582,6 +10588,7 @@ mod tests {
                 state,
                 permission_id: None,
                 message: None,
+                error: None,
                 started_at: Some(finished_at),
                 updated_at: Some(finished_at),
                 finished_at: Some(finished_at),
@@ -13042,6 +13049,7 @@ mod tests {
         let requests = requests.read().await;
         let control = requests.get(&request_id).unwrap();
         assert_eq!(control.status.state, RequestState::Cancelled);
+        assert_eq!(control.status.error, None);
         assert_eq!(control.status.session_id, Some(replacement_session));
         assert_eq!(
             control.status.message.as_deref(),
@@ -13177,6 +13185,8 @@ mod tests {
         assert_eq!(errored.status.state, RequestState::Errored);
         assert_eq!(errored.status.session_id, Some(replacement_error_session));
         assert_eq!(errored.status.message.as_deref(), Some("errored exactly"));
+        assert_eq!(errored.status.error.as_deref(), Some("errored exactly"));
+        assert_eq!(completed.status.error, None);
         assert!(errored.status.updated_at.unwrap() > previous_update);
         assert!(errored.status.finished_at.unwrap() > previous_update);
         assert!(errored.status.updated_at <= errored.status.finished_at);
@@ -13582,6 +13592,7 @@ mod tests {
             state,
             permission_id: None,
             message: None,
+            error: None,
             started_at: Some(Utc::now()),
             updated_at: Some(Utc::now()),
             finished_at: None,

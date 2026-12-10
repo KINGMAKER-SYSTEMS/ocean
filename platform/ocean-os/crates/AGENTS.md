@@ -24,6 +24,10 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
 - Every package manifest must inherit the root non-publication contract with `publish.workspace = true` / `publish = { workspace = true }`, or set `publish = false` explicitly. `cargo xtask docs-check` rejects a workspace member that omits this safeguard.
 - Keep entry points and narrow validation current; stale routing information is a correctness defect for agent work.
 - Agent turns are session/workspace scoped and do not carry a Track-0 `room_id`. Durable collaboration uses `RoomKey` and `/v1/rooms/persistent/*`; LiveKit token minting remains independent at `/v1/rooms/{room_id}/livekit-token`.
+- Terminal failures cross ocean-agent (prompt stderr and body-free session
+  classification), ocean-core (optional request error), and ocean-daemon
+  (atomic request settlement). Verify with
+  `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
 - Operator steering joins the daemon's HTTP and outcome ledger with
   `ocean-agent`'s turn-scoped inbox registry. The inbox registration supplies
   the accepting turn ID. Follow the two owning devlogs for focused fixtures.
