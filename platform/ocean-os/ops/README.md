@@ -58,8 +58,21 @@ comma-separated backend model names, including tags. The two servers use
 OpenAI-compatible Chat Completions streaming. Ocean stores provider-qualified
 IDs in the normal session config and owns the conversation history and tool
 permissions. Local provider failures stay in that session without hosted
-failover. These routes use a 16,384-token context budget and a 2,048-token
-output cap in Ocean.
+failover. For each turn and manual compaction, Ocean reads the selected
+Ollama model's configured serving context from `/api/show`, falling back to
+the loaded runner's context from `/api/ps` when sizing is automatic. On older
+Ollama versions, Ocean reads a model-specific `num_ctx` when available.
+llama.cpp reports its per-slot context via
+`/props` with model autoload disabled. Ocean reserves up to 2,048 tokens for
+output on these native routes. If serving metadata is unavailable, the native
+fallback is 16,384 tokens. Ocean does not increase the inference server's
+configured window.
+
+Set `OCEAN_LOCAL_CONTEXT_WINDOWS` to a JSON object to override the budget for
+exact provider-qualified routes. This also works for generic OpenAI-compatible
+servers, which have no standard context metadata field. Use the actual serving
+window for each model. A valid explicit override takes precedence over
+discovery.
 
 | Provider | Picker model list | Base URL override | Default base URL |
 |---|---|---|---|
@@ -73,6 +86,7 @@ and select the provider-qualified model in the picker. Example configuration:
 export OCEAN_OLLAMA_MODELS=model:tag
 export OCEAN_LLAMA_CPP_MODELS=local-model
 export OCEAN_LLAMA_CPP_BASE_URL=http://127.0.0.1:8080/v1
+export OCEAN_LOCAL_CONTEXT_WINDOWS='{"ollama/model:tag":262144,"llama-cpp/local-model":32768}'
 ```
 
 ### Discovered models

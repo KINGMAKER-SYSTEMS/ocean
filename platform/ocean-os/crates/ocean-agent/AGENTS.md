@@ -112,6 +112,10 @@ transcripts by session id.
   The daemon must take the label from that mark, never from the turn's `ok`.
 - `AgentRuntime::model_is_routable` delegates to the turn resolver and wire-model construction without mutating selection or contacting a provider. Routability is not readiness, entitlement, or successful inference.
 - Persist local model selections as a provider and exact wire ID, and resolve the qualified route on every resumed turn.
+- Refresh the selected local route's context budget before provider history
+  shaping and manual compaction. Keep the agent and provider selection budgets
+  equal. Context overrides are scoped to exact routes and take precedence over
+  advisory backend metadata.
 - Preserve session compatibility unless a migration is documented.
 - Every advertised catalog model must construct a runtime wire model with the
   same id and limits. Current Opus/Sonnet 5.5 constructors use 1M/128K;

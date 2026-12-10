@@ -396,6 +396,30 @@ struct RuntimeState {
     provider_config: ProviderConfig,
 }
 
+impl RuntimeState {
+    async fn refresh_local_context(&mut self, env: &ProviderEnv) {
+        let selection = &mut self.provider_config.selection;
+        let override_window = ocean_providers::configured_local_context_window(
+            env,
+            selection.provider.as_str(),
+            &selection.model,
+            selection.max_output_tokens,
+        );
+        let window = match override_window {
+            Some(window) => Some(window),
+            None => ocean_protocol::local_context::backend_context_window(&self.model).await,
+        };
+        if let Some(window) = window.filter(|window| *window >= 2) {
+            if window <= self.model.max_tokens {
+                self.model.max_tokens = window / 2;
+                selection.max_output_tokens = self.model.max_tokens;
+            }
+            selection.context_window = window;
+            self.model.context_window = window;
+        }
+    }
+}
+
 /// Native Ocean agent runtime.
 ///
 /// Daemon-owned wrapper around `ocean-runtime` that adds Ocean's session,
@@ -1738,7 +1762,9 @@ impl AgentRuntime {
             self.run_fake_prompt(req, control, snapshot, reuse_accepted_user)
                 .await
         } else {
-            self.run_prompt(req, control, snapshot, reuse_accepted_user)
+            let mut snapshot = snapshot.clone();
+            snapshot.refresh_local_context(&self.turn_env()).await;
+            self.run_prompt(req, control, &snapshot, reuse_accepted_user)
                 .await
         }
     }
@@ -2224,6 +2250,7 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
+        snapshot.refresh_local_context(&self.turn_env()).await;
         let model = snapshot.model.clone();
 
         // Protected window FIRST: if nothing would be elided (short session),
@@ -2285,7 +2312,7 @@ impl AgentRuntime {
         // Reserve the summary output and system prompt before dispatch, just as
         // a normal turn does. Unlike a live turn, compaction must refuse if this
         // budget would drop source history that its summary would replace.
-        let summary_max_tokens = model.max_tokens / 4;
+        let summary_max_tokens = (model.max_tokens / 4).max(1);
         let source_message_count = ctx.messages.len();
         ctx.messages = ocean_runtime::agent_loop::trim_to_context_window(
             &ctx.messages,
@@ -2826,8 +2853,9 @@ impl AgentRuntime {
             }
         }
 
-        // Shape provider bytes without changing row ordinals. Checkpoint-enabled
-        // sessions retain their original bodies and reasoning for inspection.
+        // Shape provider bytes without changing row ordinals. Keep this
+        // projection out of local transcripts: a temporary metadata failure
+        // can shrink the replay window for one turn.
         let mut history = session.messages.clone();
         let elided = compact_history(&mut history, snapshot.model.context_window);
         if elided > 0 {
@@ -2840,8 +2868,13 @@ impl AgentRuntime {
 
         // Keep the original prefix available until a successful mark activates
         // append-only history. Sessions that never mark retain the row cap.
+        let preserve_original = checkpoint_tools
+            || matches!(
+                selection.provider,
+                ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::OpenAiCompatible
+            );
         let mut capped_messages = session.context_history.is_none().then(|| {
-            if checkpoint_tools {
+            if preserve_original {
                 session.messages.clone()
             } else {
                 history.clone()
@@ -7590,6 +7623,119 @@ mod tests {
                 },
             )])))
         }
+    }
+
+    fn local_context_runtime(base_url: String) -> (tempfile::TempDir, AgentRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            ("OCEAN_MODEL", "llama-cpp/fixture"),
+            ("OCEAN_LLAMA_CPP_BASE_URL", &base_url),
+        ]);
+        let config = resolve_provider_config(&env).unwrap();
+        let rt = runtime_with_env(dir.path().to_path_buf(), config, Some(env));
+        std::fs::create_dir_all(rt.config_dir.join("workspace")).unwrap();
+        (dir, rt)
+    }
+
+    async fn local_context_fixture(window: Option<u32>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /props?model=fixture&autoload=false "));
+            loop {
+                line.clear();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body) = match window {
+                Some(window) => (
+                    "200 OK",
+                    serde_json::json!({ "default_generation_settings": { "n_ctx": window } }),
+                ),
+                None => ("503 Service Unavailable", serde_json::json!({})),
+            };
+            let body = body.to_string();
+            socket.get_mut().write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()
+            ).await.unwrap();
+        });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn local_context_probe_failure_keeps_old_tool_output_in_resumed_chat() {
+        let (base, server) = local_context_fixture(None).await;
+        let (_dir, mut rt) = local_context_runtime(base);
+        rt.test_dispatch_status.insert("llama-cpp", 503);
+        let mut req = provider_refusal_prompt(&rt);
+        req.client_type = Some("surface-web".into());
+        let body = "old tool output ".repeat(3_000);
+        let model = rt.snapshot().model;
+        let mut stored = session::Session::new(&model);
+        stored.bind_workspace(Path::new(&req.cwd));
+        let mut call = scripted_assistant("");
+        call.content = vec![Content::ToolCall {
+            id: "previous-call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        }];
+        stored.messages = vec![
+            Message::user_text("read fixture"),
+            Message::Assistant(call),
+            Message::ToolResult(ocean_protocol::ToolResultMessage {
+                tool_call_id: "previous-call".into(),
+                tool_name: "read".into(),
+                content: vec![Content::text(&body)],
+                is_error: false,
+                timestamp: 0,
+            }),
+            big_user(16_000),
+        ];
+        assert_eq!(compact_history(&mut stored.messages.clone(), 16_384), 1);
+        session::save(&rt.config_dir, &stored).unwrap();
+        req.session_id = Some(stored.id);
+        req.create_if_missing = false;
+        let response = rt.prompt(req, PromptControl::yolo(false)).await;
+        assert!(!response.ok);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = session::load(&rt.config_dir, stored.id).unwrap();
+        assert!(
+            saved.messages.len() > stored.messages.len(),
+            "turn was durably accepted"
+        );
+        let Message::ToolResult(result) = &saved.messages[2] else {
+            panic!("stored result missing");
+        };
+        assert_eq!(result.content[0].as_text(), Some(body.as_str()));
+    }
+
+    #[tokio::test]
+    async fn local_context_manual_compaction_uses_the_served_window() {
+        let (base, server) = local_context_fixture(Some(65_536)).await;
+        let (_dir, mut rt) = local_context_runtime(base);
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+        let history = (0..8).map(|_| big_user(2_200)).collect::<Vec<_>>();
+        assert!(compact_protected_split(&history, 16_384) > 0);
+        let (id, _) = seeded_session(&rt, history);
+        let result = rt.compact_session(id).await.unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(result.elided_messages, 0);
+        assert!(provider.request.lock().unwrap().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     async fn assert_compaction_refuses_missing_source(name: &str, original: Vec<Message>) {
