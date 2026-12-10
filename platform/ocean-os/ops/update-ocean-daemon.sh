@@ -108,23 +108,87 @@ sys.exit(0 if valid else 1)
 ' "$rev"
 }
 
-# Idle = no executing turns and every admitted request is terminal. Same
-# observation ops/install-ocean-daemon.sh makes before promotion. A turn
-# admitted after the last poll is not protected by this script.
+# Idle is an observation, not an atomic drain of request intake.
+# Both the polling loop and the lock-held recheck share a monotonic deadline.
 idle() {
-  curl -fsS -m 3 "http://$BIND/metrics" 2>/dev/null > "$STATE_DIR/metrics" &&
-    curl -fsS -m 3 "http://$BIND/v1/requests" 2>/dev/null > "$STATE_DIR/requests.json" &&
-    python3 - "$STATE_DIR/metrics" "$STATE_DIR/requests.json" <<'PY'
-import json, sys
-metrics = [line.split() for line in open(sys.argv[1]).read().splitlines()]
-gauges = [float(p[1]) for p in metrics if len(p) == 2 and p[0] == "ocean_turns_in_flight"]
-requests = json.load(open(sys.argv[2]))
+  python3 - "$BIND" "$IDLE_DEADLINE" "$1" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
+import json, re, subprocess, sys, time
+from decimal import Decimal, InvalidOperation
+
+bind, deadline, retry = sys.argv[1:]
+deadline = float(deadline)
 terminal = {"cancelled", "completed", "errored"}
-ok = (gauges == [0.0] and requests.get("ok") is True
-      and isinstance(requests.get("requests"), list)
-      and all(item.get("state") in terminal for item in requests["requests"]))
-sys.exit(0 if ok else 1)
-PY
+active = {"queued", "running", "waiting_for_permission", "cancelling"}
+
+def get(endpoint):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("idle deadline expired")
+    timeout = min(3, remaining)
+    response = subprocess.run(
+        ["curl", "-fsS", "-m", str(timeout), "-w", "\n%{http_code}",
+         f"http://{bind}/{endpoint}"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        timeout=timeout, check=True,
+    ).stdout
+    body, _, status = response.rpartition("\n")
+    if status != "200":
+        raise ValueError(f"{endpoint} returned non-200 HTTP status")
+    return body
+
+def observe():
+    executing = nonterminal = "unknown"
+    sessions = set()
+    missing = 0
+    try:
+        rows = [line.split() for line in get("metrics").splitlines()]
+        gauges = [row for row in rows if row and
+                  (row[0] == "ocean_turns_in_flight" or
+                   row[0].startswith("ocean_turns_in_flight{"))]
+        if len(gauges) != 1 or len(gauges[0]) != 2 or gauges[0][0] != "ocean_turns_in_flight":
+            raise ValueError("missing or invalid executing-turn gauge")
+        value = gauges[0][1]
+        if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+            raise ValueError("invalid executing-turn gauge")
+        count = Decimal(value)
+        if count < 0 or count != count.to_integral_value():
+            raise ValueError("invalid executing-turn count")
+        executing = count
+    except (OSError, ValueError, InvalidOperation, subprocess.SubprocessError) as exc:
+        print(f"Activity observation unavailable: metrics ({type(exc).__name__})", flush=True)
+    try:
+        body = json.loads(get("v1/requests"))
+        if not isinstance(body, dict) or body.get("ok") is not True or not isinstance(body.get("requests"), list):
+            raise ValueError("invalid requests response")
+        pending = []
+        for item in body["requests"]:
+            if not isinstance(item, dict) or item.get("state") not in terminal | active:
+                raise ValueError("invalid or unknown request state")
+            if not isinstance(item.get("request_id"), str) or not item["request_id"]:
+                raise ValueError("invalid request ID")
+            session = item.get("session_id")
+            if session is not None and (not isinstance(session, str) or not session):
+                raise ValueError("invalid session ID")
+            if item["state"] in active:
+                pending.append(session)
+        nonterminal = len(pending)
+        sessions = {session for session in pending if session is not None}
+        missing = pending.count(None)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"Activity observation unavailable: requests ({type(exc).__name__})", flush=True)
+    print(f"Activity: executing={executing} nonterminal={nonterminal} "
+          f"sessions={json.dumps(sorted(sessions))} missing_session_id={missing if nonterminal != 'unknown' else 'unknown'}",
+          flush=True)
+    return executing == 0 and nonterminal == 0 and time.monotonic() < deadline
+
+while time.monotonic() < deadline:
+    if observe():
+        sys.exit(0)
+    if retry != "wait":
+        break
+    time.sleep(max(0, min(2, deadline - time.monotonic())))
+sys.exit(1)
+PY_IDLE
 }
 
 wait_healthy() {
@@ -141,12 +205,8 @@ wait_healthy() {
 }
 
 wait_for_idle() {
-  local waited=0
-  while :; do
-    if idle; then return 0; fi
-    (( waited >= IDLE_MAX_WAIT )) && return 1
-    sleep 15; waited=$((waited + 15))
-  done
+  IDLE_DEADLINE="$(python3 -c 'import sys,time; print(time.monotonic() + int(sys.argv[1]))' "$IDLE_MAX_WAIT")" || return 1
+  idle wait
 }
 
 flip() {
@@ -388,7 +448,7 @@ record built "built $TARGET_REV; waiting for idle" "$INSTALLED" "$TARGET"
 
 # --- 4. Wait for the daemon to go idle (bounded) ------------------------------
 if ! wait_for_idle; then
-  log "SKIP: daemon still busy after ${IDLE_MAX_WAIT}s; will retry next run"
+  log "SKIP: daemon not verified idle after ${IDLE_MAX_WAIT}s; will retry next run"
   record skip "busy-after-wait" "$INSTALLED" "$TARGET"
   exit 0
 fi
@@ -427,6 +487,14 @@ fi
 if [[ "$INSTALLED" != "$PREVIOUS" ]]; then
   log "SKIP: selection moved to ${INSTALLED:0:12} during this run; will re-evaluate next run"
   record skip "selection-changed-during-run" "$INSTALLED" "$TARGET"
+  exit 0
+fi
+
+# Intake may have changed while acquiring the shared lock. Do not wait here:
+# preserve the selection and let a later scheduled run retry.
+if ! idle recheck; then
+  log "SKIP: daemon not verified idle under install lock; will retry next run"
+  record skip "busy-at-promotion" "$INSTALLED" "$TARGET"
   exit 0
 fi
 
