@@ -91,39 +91,37 @@
     "selected": []
   },
   {
-    "case": "two-description-terms-clear-floor",
+    "case": "description-terms-alone-never-select",
     "prompt": "deploy production",
     "top_n": 5,
     "candidates": [
       { "name": "Release Helper", "description": "Deploy production services" }
     ],
-    "candidate_count": 1,
-    "selected": [
-      { "name": "Release Helper", "score": 4, "matched_prompt_terms": ["deploy", "production"], "exact_name_phrase": false }
-    ]
+    "candidate_count": 0,
+    "selected": []
   },
   {
     "case": "name-and-description-mixed-evidence",
-    "prompt": "migration schema",
+    "prompt": "migration database relational",
     "top_n": 5,
     "candidates": [
       { "name": "Database Migration", "description": "Author relational schema safely" }
     ],
     "candidate_count": 1,
     "selected": [
-      { "name": "Database Migration", "score": 5, "matched_prompt_terms": ["migration", "schema"], "exact_name_phrase": false }
+      { "name": "Database Migration", "score": 8, "matched_prompt_terms": ["migration", "database", "relational"], "exact_name_phrase": false }
     ]
   },
   {
     "case": "duplicate-prompt-terms-do-not-inflate-score",
-    "prompt": "migration migration schema schema",
+    "prompt": "migration migration database database relational relational",
     "top_n": 5,
     "candidates": [
       { "name": "Database Migration", "description": "Author relational schema safely" }
     ],
     "candidate_count": 1,
     "selected": [
-      { "name": "Database Migration", "score": 5, "matched_prompt_terms": ["migration", "schema"], "exact_name_phrase": false }
+      { "name": "Database Migration", "score": 8, "matched_prompt_terms": ["migration", "database", "relational"], "exact_name_phrase": false }
     ]
   },
   {
@@ -150,16 +148,16 @@
   },
   {
     "case": "deterministic-name-tie-break",
-    "prompt": "gamma delta",
+    "prompt": "alpha beta gamma delta",
     "top_n": 2,
     "candidates": [
-      { "name": "Beta Tool", "description": "Gamma delta" },
-      { "name": "Alpha Tool", "description": "Gamma delta" }
+      { "name": "Beta", "description": "Gamma delta" },
+      { "name": "Alpha", "description": "Gamma delta" }
     ],
     "candidate_count": 2,
     "selected": [
-      { "name": "Alpha Tool", "score": 4, "matched_prompt_terms": ["gamma", "delta"], "exact_name_phrase": false },
-      { "name": "Beta Tool", "score": 4, "matched_prompt_terms": ["gamma", "delta"], "exact_name_phrase": false }
+      { "name": "Alpha", "score": 7, "matched_prompt_terms": ["alpha", "gamma", "delta"], "exact_name_phrase": false },
+      { "name": "Beta", "score": 7, "matched_prompt_terms": ["beta", "gamma", "delta"], "exact_name_phrase": false }
     ]
   },
   {
@@ -196,14 +194,14 @@
   },
   {
     "case": "description-when-to-use-metadata-remains-eligible",
-    "prompt": "typescript imports",
+    "prompt": "migration helper for typescript imports",
     "top_n": 5,
     "candidates": [
       { "name": "Migration Helper", "description": "Use when migrating TypeScript imports across modules" }
     ],
     "candidate_count": 1,
     "selected": [
-      { "name": "Migration Helper", "score": 4, "matched_prompt_terms": ["typescript", "imports"], "exact_name_phrase": false }
+      { "name": "Migration Helper", "score": 13, "matched_prompt_terms": ["migration", "helper", "typescript", "imports"], "exact_name_phrase": true }
     ]
   },
   {
