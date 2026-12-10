@@ -500,7 +500,10 @@ impl CapabilityProvider for BuiltinProvider {
                         ));
                     }
                     "bash" => {
-                        let bash = crate::tools::bash::BashTool::for_cwd(ctx.cwd.clone());
+                        let mut bash = crate::tools::bash::BashTool::for_cwd(ctx.cwd.clone());
+                        if ctx.artifacts {
+                            bash = bash.with_artifacts(self.artifacts_for(session_id));
+                        }
                         // Minimizer M2: the additive argv mode is offered only
                         // under the default-off minimization gate, so every
                         // other turn keeps the exact legacy schema.

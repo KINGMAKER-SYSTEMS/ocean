@@ -58,6 +58,16 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Grep and glob blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
+- Bash drains stdout and stderr independently, retaining exact bytes up to
+  the artifact entry quota (or the legacy cap when unbound); login-PATH
+  probes keep their own cap. Bounded results describe each stream's byte
+  range, known total, continuation and recovery independently of exit status.
+  Only EOF-complete streams with successful store publication receive artifact
+  links; never spill or minimize a bounded preview. Small complete UTF-8
+  results retain the existing provider-only minimization envelope. Validate
+  with `cargo test --locked -p ocean-runtime --test tools_smoke bash`,
+  `--lib tools::bash::tests`, `--lib output_economy`,
+  `--test artifact_spill_wiring bash` and `--test m2b_command_minimization`.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `LazyBrowser` (legacy-chromium feature only) startup remains mutex-single-flight: one caller probes/launches while peers wait. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while cancellation/launch timeout must cache nothing partial and leave the slot retryable. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`; never let a default build launch or probe a browser.
 - Tool-using turns must reserve a final synthesis path: do not let repeated tool

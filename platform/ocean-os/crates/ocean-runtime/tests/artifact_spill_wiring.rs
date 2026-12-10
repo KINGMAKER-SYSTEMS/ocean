@@ -868,3 +868,78 @@ async fn direct_binary_artifacts_survive_registry_and_store_recovery() {
         }
     }
 }
+
+#[tokio::test]
+async fn bash_recovers_separate_exact_streams_after_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = spill_ctx("bash-recovery");
+    let (stdout, stderr) = {
+        let registry = durable_registry(state.path(), "");
+        let bash = tool_named(&registry, &ctx, "bash").await;
+        let result = bash.execute("capture", json!({
+            "command": "head -c 2200000 /dev/zero; printf '\\377'; printf '\\342\\202\\254\\000\\377' >&2; exit 7"
+        })).await.unwrap();
+        assert!(body(&result).contains("[exit 7]"));
+        assert!(body(&result).len() < 24000);
+        let streams = &result.details["streams"];
+        assert_eq!(streams["stdout"]["total_bytes"], 2200001);
+        assert_eq!(streams["stderr"]["total_bytes"], 5);
+        let uri = |name: &str| {
+            format!(
+                "artifact://{}",
+                streams[name]["recovery"]["id"].as_str().unwrap()
+            )
+        };
+        (uri("stdout"), uri("stderr"))
+    };
+    let registry = durable_registry(state.path(), "");
+    let read = tool_named(&registry, &ctx, "read").await;
+    let mut expected = vec![0; 2200000];
+    expected.push(255);
+    assert_eq!(read_bytes(&read, &stdout).await, expected);
+    assert_eq!(read_bytes(&read, &stderr).await, b"\xe2\x82\xac\0\xff");
+}
+
+#[tokio::test]
+async fn bash_storage_failure_never_promises_recovery() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(state.path().join("artifacts"), b"not a directory").unwrap();
+    let registry = durable_registry(state.path(), "");
+    let bash = tool_named(&registry, &spill_ctx("bash-failure"), "bash").await;
+    let result = bash
+        .execute(
+            "capture",
+            json!({
+                "command": "printf '\\377'; printf '\\377' >&2"
+            }),
+        )
+        .await
+        .unwrap();
+    for stream in ["stdout", "stderr"] {
+        assert_eq!(
+            result.details["streams"][stream]["recovery"]["status"],
+            "unavailable"
+        );
+    }
+    assert!(!body(&result).contains("artifact://"));
+    assert!(body(&result).contains("[exit 0]"));
+}
+
+#[tokio::test]
+async fn bash_preview_split_and_quota_failure_are_explicit() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let bash = tool_named(&registry, &spill_ctx("bash-quota"), "bash").await;
+    let result = bash.execute("capture", json!({
+        "command": "head -c 8388609 /dev/zero; head -c 9999 /dev/zero | tr '\\0' x >&2; printf '\\342\\202\\254' >&2; head -c 15000 /dev/zero | tr '\\0' y >&2"
+    })).await.unwrap();
+    let streams = &result.details["streams"];
+    assert_eq!(streams["stdout"]["total_bytes"], 8388609);
+    assert_eq!(streams["stdout"]["capture_complete"], false);
+    assert_eq!(streams["stdout"]["recovery"]["status"], "unavailable");
+    assert_eq!(streams["stderr"]["shown"]["end"], 9999);
+    assert_eq!(streams["stderr"]["next_offset"], 9999);
+    assert_eq!(streams["stderr"]["capture_complete"], true);
+    assert!(result.output_meta().unwrap().capture_failure.is_some());
+    assert!(!body(&result).contains('\u{fffd}'));
+}

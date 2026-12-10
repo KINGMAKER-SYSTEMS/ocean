@@ -7,13 +7,12 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
+use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
+use crate::output_meta::OutputMeta;
 use crate::types::{AgentTool, AgentToolResult};
 
-/// Max bytes captured per stream (stdout, stderr). Output beyond the cap is
-/// discarded while the command runs to completion — side effects and the exit
-/// code are preserved, only the *capture* is bounded, so a chatty build can't
-/// balloon daemon memory. The transcript is capped far lower by the loop
-/// (`cap_tool_content`); this bound is about process memory, not tokens.
+/// Retention bound for unbound commands and the separately capped login-PATH
+/// probes. Artifact-enabled executions instead use the durable entry quota.
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct BashTool {
@@ -23,6 +22,7 @@ pub struct BashTool {
     /// built-in provider enables it only for turns whose `SessionContext`
     /// carries the (default-off) command-output-minimization gate.
     argv_mode: bool,
+    artifacts: Option<SharedArtifacts>,
 }
 
 /// Description offered when argv mode is enabled.
@@ -157,6 +157,7 @@ impl BashTool {
         Self {
             cwd: None,
             argv_mode: false,
+            artifacts: None,
         }
     }
 
@@ -164,7 +165,13 @@ impl BashTool {
         Self {
             cwd: Some(cwd),
             argv_mode: false,
+            artifacts: None,
         }
+    }
+
+    pub(crate) fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
 
     /// Enable the additive, explicitly tokenized `argv` mode (minimizer M2).
@@ -180,30 +187,42 @@ impl BashTool {
     }
 }
 
-/// Read a child stream to completion, keeping at most `MAX_CAPTURE_BYTES`.
-/// Draining continues past the cap (storing nothing) so the child never blocks
-/// on a full pipe. Returns the captured bytes and whether the cap was hit.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut stream: R) -> (Vec<u8>, bool) {
-    let mut captured = Vec::new();
-    let mut truncated = false;
+/// A bounded byte capture. EOF is distinct from an I/O failure, and
+/// counting continues after the retention quota has been exhausted.
+struct Capture {
+    bytes: Vec<u8>,
+    total: usize,
+    eof: bool,
+}
+
+impl Capture {
+    fn complete(&self) -> bool {
+        self.eof && self.bytes.len() == self.total
+    }
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut stream: R, cap: usize) -> Capture {
+    let mut capture = Capture {
+        bytes: Vec::new(),
+        total: 0,
+        eof: false,
+    };
     let mut buf = [0u8; 8192];
     loop {
         match stream.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => {
+                capture.eof = true;
+                break;
+            }
+            Err(_) => break,
             Ok(n) => {
-                if captured.len() < MAX_CAPTURE_BYTES {
-                    let take = n.min(MAX_CAPTURE_BYTES - captured.len());
-                    captured.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
+                capture.total = capture.total.saturating_add(n);
+                let take = n.min(cap - capture.bytes.len());
+                capture.bytes.extend_from_slice(&buf[..take]);
             }
         }
     }
-    (captured, truncated)
+    capture
 }
 
 #[async_trait]
@@ -353,7 +372,9 @@ async fn resolve_login_path_probe(
         return Ok(None);
     };
     let probe = async {
-        let (stdout, truncated) = read_capped(stdout).await;
+        let capture = read_capped(stdout, MAX_CAPTURE_BYTES).await;
+        let truncated = !capture.complete();
+        let stdout = capture.bytes;
         let status = child.wait().await;
         (stdout, truncated, status)
     };
@@ -445,8 +466,8 @@ async fn resolve_login_path_probe(
 
 impl BashTool {
     /// Shared capture path for both modes: cwd, closed stdin, piped streams,
-    /// timeout, Unix process group, `kill_on_drop`, capture caps, lossy
-    /// decoding, and the generated stderr/cap/exit markers.
+    /// timeout, Unix process group, `kill_on_drop`, exact byte capture, and
+    /// bounded stream previews.
     async fn run_captured(
         &self,
         mut command: Command,
@@ -474,23 +495,30 @@ impl BashTool {
         let stdout_pipe = child.stdout.take().expect("stdout piped above");
         let stderr_pipe = child.stderr.take().expect("stderr piped above");
 
+        let capture_cap = if self.artifacts.is_some() {
+            MAX_DURABLE_ENTRY_BYTES
+        } else {
+            MAX_CAPTURE_BYTES
+        };
         let work = async {
             // Drain both pipes before reaping the group leader. A descendant
             // can inherit a pipe and then escape the process group; retaining
             // the unreaped leader prevents its PID/PGID from being reused while
             // the guard remains armed and the inherited pipe stays open.
-            let (stdout_res, stderr_res) =
-                tokio::join!(read_capped(stdout_pipe), read_capped(stderr_pipe));
+            let (stdout_res, stderr_res) = tokio::join!(
+                read_capped(stdout_pipe, capture_cap),
+                read_capped(stderr_pipe, capture_cap)
+            );
             let status = child.wait().await;
             (stdout_res, stderr_res, status)
         };
-        let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc), status) =
-            match timeout(Duration::from_millis(timeout_ms), work).await {
-                Ok(r) => r,
-                // On elapse the process-group guard kills descendants and
-                // kill_on_drop also targets the direct child.
-                Err(_) => return Err(format!("command timed out after {reported_timeout_ms}ms")),
-            };
+        let (stdout, stderr, status) = match timeout(Duration::from_millis(timeout_ms), work).await
+        {
+            Ok(r) => r,
+            // On elapse the process-group guard kills descendants and
+            // kill_on_drop also targets the direct child.
+            Err(_) => return Err(format!("command timed out after {reported_timeout_ms}ms")),
+        };
         let status = match status {
             Ok(status) => {
                 // child.wait() succeeded, so this PID/PGID can eventually be
@@ -501,27 +529,157 @@ impl BashTool {
             Err(error) => return Err(format!("wait: {error}")),
         };
 
-        let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-        let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
         let code = status.code().unwrap_or(-1);
-        let mut combined = String::new();
-        if !stdout.is_empty() {
-            combined.push_str(&stdout);
-        }
-        if stdout_trunc {
-            combined.push_str("\n[stdout capped at 2MiB; the command ran to completion]");
-        }
-        if !stderr.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
+        // Preserve the ordinary text envelope for small complete UTF-8
+        // captures, so eligible argv output can still be minimized.
+        let intact = [&stdout, &stderr].iter().all(|capture| {
+            capture.complete()
+                && !capture.bytes.contains(&0)
+                && std::str::from_utf8(&capture.bytes).is_ok()
+        });
+        let small = stdout.total.saturating_add(stderr.total).saturating_add(64)
+            <= crate::capability::SPILL_THRESHOLD_BYTES;
+        if intact && small {
+            let stdout = std::str::from_utf8(&stdout.bytes).unwrap();
+            let stderr = std::str::from_utf8(&stderr.bytes).unwrap();
+            let mut combined = stdout.to_owned();
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str("[stderr]\n");
+                combined.push_str(stderr);
             }
-            combined.push_str("[stderr]\n");
-            combined.push_str(&stderr);
+            combined.push_str(&format!("\n[exit {code}]"));
+            return Ok(AgentToolResult::text(combined));
         }
-        if stderr_trunc {
-            combined.push_str("\n[stderr capped at 2MiB; the command ran to completion]");
+
+        let mut combined = String::new();
+        let mut streams = serde_json::Map::new();
+        let mut capture_failed = false;
+        let mut store = self.artifacts.as_ref().and_then(|store| store.lock().ok());
+        // Keep the two previews below the transcript cap together. Only show
+        // a valid UTF-8 prefix; invalid bytes are recoverable via byte reads.
+        let captures = [("stdout", stdout), ("stderr", stderr)];
+        let mut records = Vec::new();
+        for (name, capture) in captures {
+            let end = capture.bytes.len().min(10_000);
+            let prefix = &capture.bytes[..end];
+            let prefix = &prefix[..prefix
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(prefix.len())];
+            let shown = match std::str::from_utf8(prefix) {
+                Ok(_) => prefix.len(),
+                Err(error) => error.valid_up_to(),
+            };
+            let complete = capture.complete();
+            capture_failed |= !complete;
+            combined.push_str(&format!(
+                "[{name}]\n{}\n",
+                std::str::from_utf8(&prefix[..shown]).unwrap()
+            ));
+            let id = if complete {
+                store.as_mut().and_then(|store| {
+                    store.put_capture(
+                        if name == "stdout" {
+                            "bash.stdout"
+                        } else {
+                            "bash.stderr"
+                        },
+                        capture.bytes,
+                    )
+                })
+            } else {
+                None
+            };
+            records.push((
+                name,
+                shown,
+                capture.eof.then_some(capture.total),
+                complete,
+                id,
+            ));
+        }
+        for (name, shown, total, complete, id) in records {
+            // The second insertion may have evicted the first under quota.
+            let id = id.filter(|id| store.as_ref().is_some_and(|store| store.get(id).is_some()));
+            let next = id
+                .as_ref()
+                .and_then(|_| total.filter(|total| shown < *total).map(|_| shown));
+            let reason = if !complete {
+                "capture_failed"
+            } else {
+                "store_unavailable"
+            };
+            let recovery = match &id {
+                Some(id) => format!("read artifact://{id}"),
+                None => format!("full stream unavailable ({reason})"),
+            };
+            combined.push_str(&format!(
+                "\n[{name}: bytes 0..{shown} of {}; {recovery}{}]",
+                total.map_or("unknown".into(), |n| n.to_string()),
+                next.map_or(String::new(), |n| format!("; next byte_offset {n}"))
+            ));
+            streams.insert(
+                name.into(),
+                json!({
+                    "unit": "bytes",
+                    "shown": {"start": 0, "end": shown},
+                    "total_bytes": total,
+                    "capture_complete": complete,
+                    "capture_failure": if complete { None } else if total.is_some() {
+                        Some("capture_quota")
+                    } else {
+                        Some("pipe_io")
+                    },
+                    "next_offset": next,
+                    "recovery": match id {
+                        Some(id) => json!({"status": "artifact", "id": id}),
+                        None => json!({"status": "unavailable", "reason": reason}),
+                    }
+                }),
+            );
         }
         combined.push_str(&format!("\n[exit {code}]"));
-        Ok(AgentToolResult::text(combined))
+        let mut result = AgentToolResult::text(combined);
+        result.details = json!({"streams": streams, "exit_code": code});
+        Ok(result.with_output_meta(OutputMeta {
+            complete: false,
+            truncation: None,
+            capture_failure: capture_failed.then(|| crate::output_meta::CaptureFailure {
+                reason: "bash_stream_incomplete".into(),
+            }),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_counts_past_quota_and_distinguishes_read_errors() {
+        let capped = read_capped(&b"abcdef"[..], 3).await;
+        assert_eq!(capped.bytes, b"abc");
+        assert_eq!(capped.total, 6);
+        assert!(capped.eof);
+        assert!(!capped.complete());
+
+        struct Broken;
+        impl tokio::io::AsyncRead for Broken {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("pipe failure")))
+            }
+        }
+        let failed = read_capped((&b"abc"[..]).chain(Broken), 10).await;
+        assert_eq!(failed.bytes, b"abc");
+        assert_eq!(failed.total, 3);
+        assert!(!failed.eof);
+        assert!(!failed.complete());
     }
 }

@@ -101,6 +101,10 @@ pub(crate) fn project(
     store: &SharedArtifacts,
     budget: &PinBudget,
 ) -> Option<ProviderProjection> {
+    if result.is_bounded_by_producer() || result.output.as_ref().is_some_and(|meta| !meta.complete)
+    {
+        return None;
+    }
     let [Content::Text { text: raw }] = result.content.as_slice() else {
         return None;
     };
@@ -421,6 +425,16 @@ mod tests {
             );
             assert!(store.lock().unwrap().is_empty(), "no artifact for {args}");
         }
+    }
+
+    #[test]
+    fn incomplete_capture_cannot_be_projected() {
+        let invocation = invocation_for_args(&json!({"argv": ["git", "status"]})).unwrap();
+        let store = new_shared();
+        let result = AgentToolResult::text(format!("{}\n[exit 0]", fixture("git/status-long.raw")))
+            .with_output_meta(crate::output_meta::OutputMeta::capture_failed("pipe_io"));
+        assert!(project(&invocation, &result, &store, &PinBudget::default()).is_none());
+        assert!(store.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
