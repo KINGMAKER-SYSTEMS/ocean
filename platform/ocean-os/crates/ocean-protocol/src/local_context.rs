@@ -23,7 +23,8 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
     {
         return None;
     }
-    let path = root.path().trim_end_matches('/').strip_suffix("/v1")?;
+    let path = root.path().trim_end_matches('/');
+    let path = path.strip_suffix("/v1").unwrap_or(path);
     root.set_path(&format!("{path}/"));
 
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
@@ -142,9 +143,20 @@ mod tests {
 
     #[tokio::test]
     async fn llama_cpp_reads_the_selected_slot_without_autoload() {
+        for (base, endpoint) in [
+            ("/proxy/v1/", "/proxy/props"),
+            ("", "/props"),
+            ("/proxy/", "/proxy/props"),
+        ] {
+            assert_llama_cpp_probe(base, endpoint).await;
+        }
+    }
+
+    async fn assert_llama_cpp_probe(base: &str, endpoint: &str) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let expected = format!("GET {endpoint}?model=owner%2Fmodel%3Atag&autoload=false HTTP/1.1");
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -157,8 +169,7 @@ mod tests {
                 }
                 request.push_str(&line);
             }
-            assert!(request
-                .starts_with("GET /proxy/props?model=owner%2Fmodel%3Atag&autoload=false HTTP/1.1"));
+            assert!(request.starts_with(&expected));
             assert!(!request.to_ascii_lowercase().contains("authorization:"));
             let body = r#"{"default_generation_settings":{"n_ctx":32768},"total_slots":4}"#;
             socket
@@ -176,7 +187,7 @@ mod tests {
         let model = Model::openai_compat(
             "llama-cpp",
             "owner/model:tag",
-            format!("http://{address}/proxy/v1/"),
+            format!("http://{address}{base}"),
             16_384,
             2_048,
         );
