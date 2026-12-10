@@ -170,9 +170,13 @@ ops/install-ocean-daemon.sh
 
 This requires `main`, builds the daemon (release), renders both plists'
 `__OCEAN_HOME__` placeholders, copies them into `~/Library/LaunchAgents/`, then
-bootstraps + kickstarts the daemon job and loads the updater agent. Idempotent
-— safe to re-run after a pull/rebuild (the updater agent is booted out and
-re-bootstrapped on reinstall).
+bootstraps the daemon job (RunAtLoad starts it) and loads the updater agent.
+Before promotion or rollback bootstrap, each named job must disappear
+(launchctl print status 113); unload polling allows 60 seconds for graceful
+drain and bootstrap retries allow 10 seconds, checking absence each time.
+An unproven unload or failed recovery retains private backups. The updater
+remains interval-driven and both jobs' prior configuration is restored if
+installation fails.
 
 There are no equivalent manual steps. The tracked
 `deploy/dev.risingtides.ocean-daemon.plist` is a **template**: its program
