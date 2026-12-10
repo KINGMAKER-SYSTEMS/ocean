@@ -1279,6 +1279,9 @@ impl AgentRuntime {
                     stderr.push('\n');
                 }
                 stderr.push_str(&e.to_string());
+                if stderr.is_empty() {
+                    stderr = "agent turn failed without an error message".to_string();
+                }
                 PromptResponse {
                     request_id: Some(request_id),
                     ok: false,
