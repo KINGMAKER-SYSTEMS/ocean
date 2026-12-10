@@ -65,6 +65,12 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   `cargo check --workspace` and, when touching the legacy feature,
   `cargo clippy -p ocean-daemon --features legacy-chromium -- -D warnings` locally.
 
+Trusted project skill discovery (#531) is owned by
+`ocean-agent/src/project_instruction.rs`, indexed by `ocean-longhouse/src/prepare.rs`,
+and shared by daemon advisory/query/fetch through `longhouse_turn_preparation`.
+See `ocean-daemon/AGENTS.md` for identity, confinement, diagnostics, and the
+provider-free `project_compat_skill` validation command.
+
 ## Workspace Package Index
 
 The workspace currently contains 32 Rust packages.

@@ -129,7 +129,13 @@ transcripts by session id.
   linked worktrees and nested repositories. Outside Git, the turn cwd is the
   workspace root. Only the exact canonical root in the daemon's
   `[[project_compatibility]]` allowlist enables named sources. Project records
-  and session metadata confer no import authority. See the
+  and session metadata confer no import authority. `project_skill_files` uses
+  this same resolver for opted-in `codex`, `opencode`, and `claude` project
+  skill folders. Import only immediate `<skill>/SKILL.md`: at most 256
+  directory entries per source and 64 KiB UTF-8 Markdown per file, rejecting
+  links, control bytes, truncation, and overflowing listings. No scripts,
+  supporting files, foreign home settings, or execution authority are imported.
+  See the
   [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.

@@ -1251,8 +1251,8 @@ mod tests {
                     "doer",
                     session_id,
                     uuid::Uuid::new_v4(),
-                    1,
-                    1,
+                    Some(1),
+                    Some(1),
                     std::env::temp_dir().display().to_string(),
                 )
                 .unwrap(),
@@ -1389,7 +1389,7 @@ mod tests {
         let app = axum::Router::new().route(
             "/api/v1/ops/file_issue",
             axum::routing::post(
-                |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
                     let captured = captured.clone();
                     async move {
                         let actor = headers

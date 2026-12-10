@@ -113,7 +113,7 @@ impl TurnBrief {
 
 /// Where a loaded skill came from — useful for the daemon to fetch the full body
 /// later and for debugging which library a brief was sourced from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
     /// `~/.config/ocean-rs/skills/**` — Ocean's own user library (either format).
@@ -124,6 +124,9 @@ pub enum SkillSource {
     Codex,
     /// Repo-local `./skills/**`
     Repo,
+    ProjectCodex,
+    ProjectOpencode,
+    ProjectClaude,
 }
 
 /// A *compact* skill brief: name + one-line when-to-use, plus where the full
@@ -239,6 +242,25 @@ pub struct SkillRoots {
     pub codex: Option<PathBuf>,
     /// Repo-local `./skills` (relative to a cwd, if provided).
     pub repo: Option<PathBuf>,
+    /// Confined Markdown snapshots supplied by the operator-owned resolver.
+    pub project: Vec<ProjectSkill>,
+}
+
+/// Project skill identity is its exact, case-sensitive frontmatter `name`.
+/// Fetch identity remains the absolute discovered SKILL.md path. Native Ocean
+/// and repo definitions win; multiple foreign definitions of a name are denied.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProjectSkill {
+    pub source_path: PathBuf,
+    pub source: SkillSource,
+    pub markdown: Result<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDiagnostic {
+    pub source_path: PathBuf,
+    pub source: SkillSource,
+    pub diagnostic: String,
 }
 
 impl Default for SkillRoots {
@@ -251,6 +273,7 @@ impl Default for SkillRoots {
             // Repo-local skills are cwd-relative and the daemon supplies the cwd
             // per-turn; the global default index does not assume one.
             repo: None,
+            project: Vec::new(),
         }
     }
 }
@@ -289,6 +312,7 @@ fn ocean_root_from(env_override: Option<std::ffi::OsString>) -> Option<PathBuf> 
 #[derive(Debug, Clone, Default)]
 pub struct SkillIndex {
     skills: Vec<SkillBrief>,
+    diagnostics: Vec<SkillDiagnostic>,
 }
 
 impl SkillIndex {
@@ -319,13 +343,84 @@ impl SkillIndex {
             scan_dir(dir, SkillSource::Repo, &mut skills);
         }
 
-        tracing::debug!(count = skills.len(), "longhouse skill index loaded");
-        Self { skills }
+        let mut index = Self {
+            skills,
+            diagnostics: Vec::new(),
+        };
+        index.add_project_skills(&roots.project);
+        index
+    }
+
+    fn add_project_skills(&mut self, project: &[ProjectSkill]) {
+        let mut diagnostics = Vec::new();
+        let mut foreign = Vec::new();
+        for file in project {
+            let parsed = file.markdown.as_ref().ok().and_then(|text| {
+                let metadata: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&extract_frontmatter(text)?).ok()?;
+                let name = Some(metadata.get("name")?.as_str()?.to_owned()).filter(|s| {
+                    !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+                })?;
+                let description =
+                    Some(metadata.get("description")?.as_str()?.to_owned()).filter(|s| {
+                        !s.trim().is_empty()
+                            && s.len() <= 4096
+                            && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+                    })?;
+                Some(SkillBrief {
+                    name,
+                    description,
+                    source_path: file.source_path.clone(),
+                    source: file.source,
+                })
+            });
+            match parsed {
+                Some(brief) => foreign.push(brief),
+                None => diagnostics.push(SkillDiagnostic {
+                    source_path: file.source_path.clone(), source: file.source,
+                    diagnostic: file.markdown.as_ref().err().cloned().unwrap_or_else(|| "invalid SKILL.md metadata: expected bounded name and description strings".to_owned()),
+                }),
+            }
+        }
+        for brief in &foreign {
+            if self.skills.iter().any(|native| {
+                matches!(native.source, SkillSource::Ocean | SkillSource::Repo)
+                    && native.name == brief.name
+            }) {
+                continue;
+            }
+            if foreign
+                .iter()
+                .filter(|other| other.name == brief.name)
+                .count()
+                > 1
+            {
+                diagnostics.push(SkillDiagnostic {
+                    source_path: brief.source_path.clone(),
+                    source: brief.source,
+                    diagnostic: "ambiguous foreign skill name; no definition exposed".to_owned(),
+                });
+            } else {
+                self.skills.push(brief.clone());
+            }
+        }
+        for diagnostic in &diagnostics {
+            tracing::warn!(path = ?diagnostic.source_path, source = ?diagnostic.source, diagnostic = %diagnostic.diagnostic, "project skill rejected");
+        }
+        tracing::debug!(count = self.skills.len(), "longhouse skill index loaded");
+        self.diagnostics = diagnostics;
     }
 
     /// Build an index directly from already-parsed briefs (test/embed helper).
     pub fn from_briefs(skills: Vec<SkillBrief>) -> Self {
-        Self { skills }
+        Self {
+            skills,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    pub fn diagnostics(&self) -> &[SkillDiagnostic] {
+        &self.diagnostics
     }
 
     /// The number of skills currently indexed.
@@ -556,6 +651,16 @@ fn cache_ttl() -> Duration {
 /// and malformed files are skipped), and a poisoned cache lock is recovered, so
 /// a consult can always get *some* index back (an empty one at worst).
 pub fn cached_index_for(roots: &SkillRoots) -> std::sync::Arc<SkillIndex> {
+    // Project snapshots are refreshed on every request (including revocation)
+    // and must not accumulate full Markdown bodies as process-wide cache keys.
+    // Reuse the ordinary native/home TTL scan, then merge the fresh project set.
+    if !roots.project.is_empty() {
+        let mut native = roots.clone();
+        native.project.clear();
+        let mut index = (*cached_index_for(&native)).clone();
+        index.add_project_skills(&roots.project);
+        return std::sync::Arc::new(index);
+    }
     let ttl = cache_ttl();
 
     // TTL == 0 → caching disabled: always load fresh, don't touch the map.
@@ -1399,6 +1504,7 @@ mod tests {
         );
 
         let roots = SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: Some(spawner),
             codex: Some(codex),
@@ -1427,6 +1533,7 @@ mod tests {
     #[test]
     fn missing_dir_yields_empty_no_error() {
         let roots = SkillRoots {
+            project: Vec::new(),
             ocean: Some(PathBuf::from("/nonexistent/ocean/skills/xyz")),
             spawner: Some(PathBuf::from("/nonexistent/spawner/skills/xyz")),
             codex: Some(PathBuf::from("/nonexistent/codex/skills/xyz")),
@@ -1453,6 +1560,7 @@ mod tests {
         write(&root, "junk/skill.yaml", "\x00\x01 not yaml at all :::");
 
         let roots = SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: Some(root),
             codex: None,
@@ -1473,6 +1581,7 @@ mod tests {
             "---\ndescription: \"does a thing\"\n---\n\n# Thing Skill\n",
         );
         let roots = SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: None,
             codex: Some(root),
@@ -1500,6 +1609,7 @@ mod tests {
         let roots = SkillRoots::for_cwd(cwd);
         // Don't depend on the host's real ~/.spawner — only assert the repo ones.
         let index = SkillIndex::load_from(&SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: None,
             codex: None,
@@ -1530,6 +1640,7 @@ mod tests {
             "name: Foreign\ndescription: foreign library skill\n",
         );
         let index = SkillIndex::load_from(&SkillRoots {
+            project: Vec::new(),
             ocean: Some(ocean),
             spawner: Some(spawner),
             codex: None,
@@ -1597,6 +1708,7 @@ mod tests {
         );
 
         let index = SkillIndex::load_from(&SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: Some(spawner),
             codex: Some(codex),
@@ -1640,6 +1752,7 @@ mod tests {
         // description was the literal `>-`, so nothing could match.
         // Don't depend on the host's real ~/.spawner — only the repo root.
         let index = SkillIndex::load_from(&SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: None,
             codex: None,
@@ -1811,6 +1924,7 @@ mod tests {
             ),
         );
         let index = SkillIndex::load_from(&SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: Some(tmp.path().to_path_buf()),
             codex: None,
@@ -2165,6 +2279,7 @@ mod tests {
             "name: Zorptastic\ndescription: build a zorptastic widget\n",
         );
         let roots = SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: None,
             codex: None,
@@ -2216,6 +2331,7 @@ mod tests {
             "name: Alpha\ndescription: alpha skill\n",
         );
         let roots = SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: None,
             codex: None,

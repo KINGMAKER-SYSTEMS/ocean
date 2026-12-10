@@ -70,6 +70,7 @@ pub struct ProjectCompatibility {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectSource {
     Codex,
+    Opencode,
     Claude,
 }
 

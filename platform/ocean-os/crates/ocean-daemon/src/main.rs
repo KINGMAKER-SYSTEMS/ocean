@@ -3671,23 +3671,20 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
     // librarian shares one index with the prep loop. Fail-open: a JoinError
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
-        let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
-            _ => ocean_longhouse::SkillRoots::default(),
-        };
+        let roots = longhouse_turn_preparation::skill_roots(brief.cwd.as_deref());
         let index = ocean_longhouse::cached_index_for(&roots);
         let skills_indexed = index.len();
         let prep = match top_n {
             Some(n) => index.prepare_top_n(&brief, n),
             None => index.prepare(&brief),
         };
-        (prep.skills, skills_indexed)
+        (prep.skills, skills_indexed, index.diagnostics().to_vec())
     })
     .await;
 
-    let (skills, skills_indexed) = result.unwrap_or_else(|err| {
+    let (skills, skills_indexed, diagnostics) = result.unwrap_or_else(|err| {
         tracing::warn!(error = %err, "skills query task failed; returning empty result");
-        (Vec::new(), 0)
+        (Vec::new(), 0, Vec::new())
     });
 
     // Shape each brief as a librarian record: a fetchable `id` (the source path)
@@ -3712,6 +3709,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
         // Diagnostic: distinguishes "no library on disk" from "library present,
         // nothing matched the query".
         "skills_indexed": skills_indexed,
+        "diagnostics": diagnostics,
         "skills": skills,
     }))
 }
@@ -3777,6 +3775,15 @@ fn read_skill_body_guarded(
     source_path: &std::path::Path,
     roots: &ocean_longhouse::SkillRoots,
 ) -> Result<String, String> {
+    // Foreign Markdown is already read from a confined handle in this request's
+    // fresh resolver snapshot. Never reopen a path from the cached index.
+    if let Some(file) = roots
+        .project
+        .iter()
+        .find(|file| file.source_path == source_path)
+    {
+        return file.markdown.clone();
+    }
     use std::path::{Path, PathBuf};
     // (trusted_prefix, full_root). Home roots trust the whole root; the repo
     // root trusts only its parent (the operator cwd).
@@ -3923,31 +3930,8 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
     // falls through to the `Unreadable` (TOCTOU) arm, exactly as before.
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let roots = match cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
-            _ => ocean_longhouse::SkillRoots::default(),
-        };
-        let index = ocean_longhouse::cached_index_for(&roots);
-        let matched = index
-            .skills()
-            .iter()
-            .find(|s| s.source_path.to_string_lossy() == id_for_task)
-            .cloned();
-
-        match matched {
-            // Known skill: read its full body through the symlink-safe guard
-            // (TASK-30). The cached index can name a path that has since been
-            // retargeted, and the repo-local `<cwd>/skills` root means the
-            // retarget can be shipped by an UNTRUSTED repository, so a plain
-            // `read_to_string` (which follows symlinks in the final component
-            // AND every ancestor) would be an arbitrary file read.
-            Some(brief) => match read_skill_body_guarded(&brief.source_path, &roots) {
-                Ok(body) => SkillFetchOutcome::Found { brief, body },
-                Err(error) => SkillFetchOutcome::Unreadable { error },
-            },
-            // Not in the index → unknown id. Never read the raw `id` path.
-            None => SkillFetchOutcome::Unknown,
-        }
+        let roots = longhouse_turn_preparation::skill_roots(cwd.as_deref());
+        resolve_skill_fetch(&id_for_task, &roots)
     })
     .await;
 
@@ -3974,6 +3958,10 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
                 },
             })),
         ),
+        SkillFetchOutcome::Rejected { diagnostic } => (
+            StatusCode::CONFLICT,
+            Json(json!({"ok": false, "error": diagnostic.diagnostic, "origin": diagnostic})),
+        ),
         SkillFetchOutcome::Unknown => (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -3991,6 +3979,38 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
     }
 }
 
+fn resolve_skill_fetch(id: &str, roots: &ocean_longhouse::SkillRoots) -> SkillFetchOutcome {
+    let index = ocean_longhouse::cached_index_for(roots);
+    let matched = index
+        .skills()
+        .iter()
+        .find(|s| s.source_path.to_string_lossy() == id)
+        .cloned();
+
+    match matched {
+        // Known skill: read its full body through the symlink-safe guard
+        // (TASK-30). The cached index can name a path that has since been
+        // retargeted, and the repo-local `<cwd>/skills` root means the
+        // retarget can be shipped by an UNTRUSTED repository, so a plain
+        // `read_to_string` (which follows symlinks in the final component
+        // AND every ancestor) would be an arbitrary file read.
+        Some(brief) => match read_skill_body_guarded(&brief.source_path, roots) {
+            Ok(body) => SkillFetchOutcome::Found { brief, body },
+            Err(error) => SkillFetchOutcome::Unreadable { error },
+        },
+        None => match index
+            .diagnostics()
+            .iter()
+            .find(|d| d.source_path.to_string_lossy() == id)
+        {
+            Some(diagnostic) => SkillFetchOutcome::Rejected {
+                diagnostic: diagnostic.clone(),
+            },
+            None => SkillFetchOutcome::Unknown,
+        },
+    }
+}
+
 /// Result of resolving a `POST /v1/skills/fetch` id against the index, kept as
 /// an enum so the blocking closure stays synchronous (no `StatusCode` inside).
 enum SkillFetchOutcome {
@@ -3998,6 +4018,9 @@ enum SkillFetchOutcome {
     Found {
         brief: ocean_longhouse::SkillBrief,
         body: String,
+    },
+    Rejected {
+        diagnostic: ocean_longhouse::SkillDiagnostic,
     },
     /// Id matched no skill in the index → `404`.
     Unknown,
@@ -9818,6 +9841,7 @@ mod tests {
     #[cfg(test)]
     fn roots_with_repo(cwd: &std::path::Path) -> ocean_longhouse::SkillRoots {
         ocean_longhouse::SkillRoots {
+            project: Vec::new(),
             ocean: None,
             spawner: None,
             codex: None,
@@ -27194,13 +27218,16 @@ mod tests {
         let spawn = prepare
             .find("tokio::task::spawn_blocking(move || {")
             .unwrap();
-        let empty_cwd = prepare.find("if cwd.is_empty()").unwrap();
-        let default_roots = prepare
-            .find("ocean_longhouse::SkillRoots::default()")
+        let roots = prepare
+            .find("let roots = skill_roots(Some(&cwd));")
             .unwrap();
-        let cwd_roots = prepare
-            .find("ocean_longhouse::SkillRoots::for_cwd(&cwd)")
-            .unwrap();
+        let root_resolver = function_item(&source, "pub(crate) fn skill_roots(");
+        assert!(root_resolver.contains("cwd.filter(|cwd| !cwd.is_empty())"));
+        assert!(root_resolver.contains("return ocean_longhouse::SkillRoots::default()"));
+        assert!(root_resolver.contains("ocean_longhouse::SkillRoots::for_cwd(cwd)"));
+        assert!(root_resolver.contains("ocean_agent::DaemonConfig::load("));
+        assert!(root_resolver.contains("add_project_skills("));
+        assert!(!root_resolver.contains("current_dir"));
         let cache = prepare
             .find("ocean_longhouse::cached_index_for(&roots)")
             .unwrap();
@@ -27218,10 +27245,8 @@ mod tests {
         assert!(
             gate_check < empty_check
                 && empty_check < spawn
-                && spawn < empty_cwd
-                && empty_cwd < default_roots
-                && default_roots < cwd_roots
-                && cwd_roots < cache
+                && spawn < roots
+                && roots < cache
                 && cache < brief
                 && brief < brief_cwd
                 && brief_cwd < rank
@@ -27312,11 +27337,12 @@ mod tests {
                         || line.starts_with("async fn ")
                         || line.starts_with("pub(super) fn ")
                         || line.starts_with("pub(super) async fn ")
+                        || line.starts_with("pub(crate) fn ")
                 })
                 .count();
-            // 5 = the original 4 + prep_permit(), the TASK-21 single-flight
-            // accessor that bounds detached blocking work.
-            assert_eq!(definitions, 5, "private owner gained an extra function");
+            // Original four + single-flight permit + shared project roots and
+            // the resolver-to-index adapter (#531), all read-only.
+            assert_eq!(definitions, 7, "private owner gained an extra function");
             assert_eq!(source.matches(&deadline_prefix).count(), 1);
             assert!(!source.contains("\nstruct "));
             assert!(!source.contains("\nenum "));
@@ -33404,3 +33430,6 @@ argv = ["status", "--requester", "{requester}"]
         );
     }
 }
+
+#[cfg(test)]
+mod project_compat_skill_tests;

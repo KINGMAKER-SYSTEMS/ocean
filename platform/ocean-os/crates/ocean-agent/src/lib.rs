@@ -36,7 +36,8 @@ use tracing::Instrument;
 
 mod config;
 pub use config::{
-    DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, WebSearchConfig,
+    DaemonConfig, McpSection, OffshoreSection, ProjectCompatibility, ProjectSource, SearchAdapter,
+    SearchProviderConfig, WebSearchConfig,
 };
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -12873,7 +12874,7 @@ done
     }
 }
 
-mod project_instruction;
+pub mod project_instruction;
 mod system_prompt;
 
 #[cfg(test)]

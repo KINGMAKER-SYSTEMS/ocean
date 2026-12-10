@@ -63,6 +63,7 @@ impl<'a> ProjectInstructions<'a> {
             None => "Ocean AGENTS.md",
             Some(ProjectSource::Codex) => "Codex AGENTS.override.md",
             Some(ProjectSource::Claude) => "Claude CLAUDE.md",
+            Some(ProjectSource::Opencode) => "OpenCode project Markdown",
         };
         let relative = path.strip_prefix(&self.root).ok();
         anyhow::ensure!(
@@ -207,4 +208,79 @@ fn open_regular(_path: &Path) -> io::Result<File> {
         io::ErrorKind::Unsupported,
         "confined project instruction reads are unavailable",
     ))
+}
+
+/// Maximum imported Markdown size; scripts and supporting files are never read.
+pub const PROJECT_SKILL_BYTES: usize = 64 * 1024;
+
+/// A bounded, no-follow snapshot from an explicitly granted project source.
+#[derive(Debug)]
+pub struct ProjectSkillFile {
+    pub path: PathBuf,
+    pub source: ProjectSource,
+    pub markdown: Result<String, String>,
+}
+
+/// Resolve exactly the same checkout boundary and operator grants as project
+/// instructions. Only immediate `<source>/skills/<skill>/SKILL.md` files count.
+pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<ProjectSkillFile> {
+    let Ok(project) = ProjectInstructions::resolve(cwd, grants) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for (source, folder) in [
+        (ProjectSource::Codex, ".agents/skills"),
+        (ProjectSource::Opencode, ".opencode/skills"),
+        (ProjectSource::Claude, ".claude/skills"),
+    ] {
+        if !project.sources.contains(&source) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(project.root.join(folder)) else {
+            continue;
+        };
+        // Refuse an overflowing/unreadable listing rather than exposing a
+        // partial set which could hide an ambiguous name beyond the limit.
+        let entries = entries.take(257).collect::<io::Result<Vec<_>>>();
+        let entries = match entries {
+            Ok(entries) if entries.len() <= 256 => entries,
+            _ => {
+                files.push(ProjectSkillFile {
+                    path: project.root.join(folder),
+                    source,
+                    markdown: Err(
+                        "project skill directory exceeds entry limit or is unreadable".to_owned(),
+                    ),
+                });
+                continue;
+            }
+        };
+        for entry in entries {
+            let path = entry.path().join("SKILL.md");
+            match project.open(Some(source), &path) {
+                Ok(None) => {}
+                opened => {
+                    let markdown = opened
+                        .and_then(|file| file.expect("present file").read(PROJECT_SKILL_BYTES))
+                        .map_err(|_| "project skill could not be read without links".to_owned())
+                        .and_then(|(text, truncated)| {
+                            if truncated {
+                                Err("project skill exceeds Markdown byte limit".to_owned())
+                            } else if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                                Err("project skill must contain Markdown text without control bytes".to_owned())
+                            } else {
+                                Ok(text)
+                            }
+                        });
+                    files.push(ProjectSkillFile {
+                        path,
+                        source,
+                        markdown,
+                    });
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
 }

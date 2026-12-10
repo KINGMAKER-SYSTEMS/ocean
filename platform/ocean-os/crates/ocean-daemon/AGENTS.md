@@ -97,6 +97,34 @@ The Unix HTTP fixtures use Python to exchange fixture messages and simulate an
 adapter helper surviving leader exit. They never launch or attach to a debug
 target.
 
+## Trusted project skill index (#531)
+
+`longhouse_turn_preparation::skill_roots` supplies the same operator-granted
+project snapshots to advisory turns, prepare/inspect, and skills query/fetch.
+The agent resolver maps `codex` to `.agents/skills`, `opencode` to
+`.opencode/skills`, and `claude` to `.claude/skills` at the exact checkout root.
+Omitted cwd or absent/invalid daemon grants import nothing. OpenCode opt-in
+adds skills only, not settings or prompt instructions.
+
+Skill identity is the **exact, case-sensitive frontmatter `name`** (a nonempty
+string, at most 128 bytes, without control characters). `description` must be
+a nonempty string of at most 4096 bytes; YAML must parse completely, with no
+heading fallback or scalar coercion. Native Ocean/user and repo definitions
+win over project imports. Multiple project definitions with the same name
+are excluded together; query returns `diagnostics` with source/path and a fixed
+safe reason, and fetch of a rejected path returns 409 with origin. Parser
+errors and file contents never appear in diagnostics.
+
+Fetch IDs remain absolute discovered `SKILL.md` paths, scoped to the request
+cwd and fresh grants. Project fetch returns the bounded no-follow snapshot
+captured for that request, never reopening a cached path. Only the native/home
+index is TTL-cached: project bodies do not accumulate as cache keys, and grant
+revocation, changed Markdown, or symlink retargeting takes effect immediately.
+The brief remains advisory, not a capability grant.
+
+Offline fixtures: `src/project_compat_skill_tests.rs`.
+Validate: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
+
 ## Local Contracts
 
 - Startup reserves and retains the primary HTTP listener after config/cwd/
