@@ -957,3 +957,8 @@ stable run-id prompt correlation. Schedule admission reads one settings snapshot
 for both the gate and prompt overlay; an owner schedule permits waking even under
 explicit-only traffic activation. Verify with `cargo test --locked -p ocean-daemon
 --bin ocean-daemon schedule -- --test-threads=1`.
+
+Issue #672 keeps the `room_tools.rs` fixtures aligned with the scheduler's
+optional trigger/thread sequences and requires owned Axum fixture captures.
+Verify test-target compilation with
+`cargo test --locked -p ocean-daemon --no-run`.
