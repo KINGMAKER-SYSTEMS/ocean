@@ -19,6 +19,18 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Named folder-agent turns through `/v1/agent/turns` receive the daemon's
+  resolved `instructions.md` via `PromptControl::agent_instructions` /
+  `with_agent_instructions`. `run_prompt` rebuilds the system prompt every turn
+  and `system_prompt::append_folder_agent_instructions` appends one unchanged
+  rules copy inside `[folder-agent instructions]` / `[end folder-agent instructions]`.
+  This layer is never added to user messages or persisted transcripts; it applies
+  on the first turn, after session rollover and after compaction. The daemon
+  resolves the file anew each turn, so edits replace the next turn's system layer.
+  Non-agent turns carry no layer. Persistent-room convene intentionally retains
+  user-prompt composition in the daemon, including admitted package skills and
+  room settings; `strip_folder_agent_block` still handles legacy transcript display.
+  Verify with `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
 - Agent passes the daemon-approved structural edit gate to the per-turn
   capability registry before tool discovery and allowlist filtering.
