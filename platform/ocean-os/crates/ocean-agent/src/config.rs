@@ -71,6 +71,7 @@ pub struct ProjectCompatibility {
 pub enum ProjectSource {
     Codex,
     Claude,
+    Opencode,
 }
 
 impl DaemonConfig {

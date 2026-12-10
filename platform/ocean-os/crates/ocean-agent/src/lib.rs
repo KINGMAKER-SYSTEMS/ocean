@@ -12873,6 +12873,7 @@ done
     }
 }
 
+pub mod project_command;
 mod project_instruction;
 mod system_prompt;
 

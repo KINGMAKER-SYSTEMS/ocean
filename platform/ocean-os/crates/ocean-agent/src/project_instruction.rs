@@ -9,9 +9,9 @@ use anyhow::{Context, Result};
 use crate::config::{ProjectCompatibility, ProjectSource};
 
 pub(crate) struct ProjectInstructions<'a> {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     cwd: PathBuf,
-    sources: &'a [ProjectSource],
+    pub(crate) sources: &'a [ProjectSource],
 }
 
 impl<'a> ProjectInstructions<'a> {
@@ -63,6 +63,7 @@ impl<'a> ProjectInstructions<'a> {
             None => "Ocean AGENTS.md",
             Some(ProjectSource::Codex) => "Codex AGENTS.override.md",
             Some(ProjectSource::Claude) => "Claude CLAUDE.md",
+            Some(ProjectSource::Opencode) => "OpenCode commands",
         };
         let relative = path.strip_prefix(&self.root).ok();
         anyhow::ensure!(

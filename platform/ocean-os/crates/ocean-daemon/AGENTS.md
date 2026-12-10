@@ -99,6 +99,14 @@ target.
 
 ## Local Contracts
 
+- Trusted project slash commands: `GET /v1/agent/project-commands?cwd=...`
+  returns the agent-owned bounded catalog. `AgentTurnRequest.project_command`
+  carries explicit root/name/arguments intent; `agent_turn_admission` resolves
+  cwd, revalidates trust/root and expands before normal user-turn admission.
+  Plain prompt text is never implicitly interpreted as a project command.
+  Failure refuses admission rather than falling back to sending raw intent.
+  Verify: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`.
+
 - Startup reserves and retains the primary HTTP listener after config/cwd/
   supervision validation but before runtime/store initialization and every
   restart-recovery sweep. An occupied port must fail without touching shared

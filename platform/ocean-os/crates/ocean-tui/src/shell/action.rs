@@ -115,6 +115,16 @@ pub enum Action {
         submission_id: u64,
         prompt: String,
     },
+    SubmitProjectCommand {
+        submission_id: u64,
+        prompt: String,
+        intent: ocean_agent_sdk::ProjectCommandIntent,
+    },
+    ProjectCommandsLoaded {
+        workspace: String,
+        generation: u64,
+        catalog: ocean_agent_sdk::ProjectCommandCatalog,
+    },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
     /// Async completion of compaction. Session id plus binding/operation

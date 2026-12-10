@@ -1008,6 +1008,22 @@ pub struct MemoryResponse {
 impl DaemonClient {
     /// `GET /v1/models` — the registry with per-model readiness, for the
     /// `/models` picker overlay.
+    pub async fn project_commands(
+        &self,
+        cwd: &str,
+    ) -> Result<ocean_agent_sdk::ProjectCommandCatalog, String> {
+        self.http
+            .get(format!("{}/v1/agent/project-commands", self.base))
+            .query(&[("cwd", cwd)])
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn models(&self) -> Result<ModelsResponse, String> {
         self.http
             .get(format!("{}/v1/models", self.base))
@@ -1907,6 +1923,7 @@ mod tests {
             project_id: None,
             client_type: Some("tui".into()),
             agent: None,
+            project_command: None,
             require_named_agent: false,
             role: None,
             thinking_level: None,
@@ -1979,6 +1996,7 @@ mod tests {
             project_id: None,
             client_type: Some("tui".into()),
             agent: None,
+            project_command: None,
             require_named_agent: false,
             role: None,
             thinking_level: None,
@@ -2095,6 +2113,7 @@ mod tests {
             project_id: None,
             client_type: Some("tui".into()),
             agent: None,
+            project_command: None,
             require_named_agent: false,
             role: None,
             thinking_level: None,

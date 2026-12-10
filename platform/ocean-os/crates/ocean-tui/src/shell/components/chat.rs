@@ -379,6 +379,13 @@ enum QueuePauseOwner {
     Interrupt,
 }
 
+struct PaletteCommand {
+    name: String,
+    desc: String,
+    group: &'static str,
+    soon: bool,
+}
+
 #[derive(Default)]
 pub struct ChatComponent {
     /// Throughput of the LAST finished turn, exactly as the daemon reported
@@ -406,6 +413,7 @@ pub struct ChatComponent {
     /// tail index alone cannot safely identify the row to roll back.
     next_submission_id: u64,
     pending_submission_id: Option<u64>,
+    project_command_submission: Option<u64>,
     accepted_submission_id: Option<u64>,
     accepted_turn_id: Option<AgentTurnId>,
     finished_while_awaiting_ack: Vec<(AgentTurnId, AgentTurnStatus)>,
@@ -435,6 +443,7 @@ pub struct ChatComponent {
     queued_prompts_pause_generation: u64,
     /// Highlighted row in the `/` command palette (see `slash_matches`).
     menu_sel: usize,
+    project_commands: ocean_agent_sdk::ProjectCommandCatalog,
     /// Streaming markdown renderer + frozen-block cache for assistant text.
     md: Markdown,
     /// When true, tool cards render their full output instead of a tail window.
@@ -2370,13 +2379,62 @@ impl ChatComponent {
     /// the composer isn't in `/`-command mode. Active only when the input starts
     /// with `/` and the query (everything after it) has no whitespace — so a
     /// normal message that merely mentions a slash never triggers the menu.
-    fn slash_matches(&self) -> Vec<&'static slash::SlashCommand> {
-        match self.input.strip_prefix('/') {
-            Some(q) if !q.contains(char::is_whitespace) => {
-                slash::filter(q).into_iter().map(|(c, _)| c).collect()
-            }
-            _ => Vec::new(),
+    fn slash_matches(&self) -> Vec<PaletteCommand> {
+        let Some(q) = self.input.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if q.contains(char::is_whitespace) {
+            return Vec::new();
         }
+        let mut matches: Vec<_> = slash::filter(q)
+            .into_iter()
+            .map(|(c, score)| {
+                (
+                    PaletteCommand {
+                        name: c.name.into(),
+                        desc: c.desc.into(),
+                        group: c.group,
+                        soon: c.soon,
+                    },
+                    score,
+                )
+            })
+            .collect();
+        matches.extend(
+            self.project_commands
+                .commands
+                .iter()
+                .filter(|c| !slash::is_command(&c.name))
+                .filter_map(|c| {
+                    slash::subseq_score(q, c.name.trim_start_matches('/')).map(|score| {
+                        (
+                            PaletteCommand {
+                                name: c.name.clone(),
+                                desc: sanitize_line(&format!("{} · {}", c.description, c.source)),
+                                group: "project",
+                                soon: false,
+                            },
+                            score,
+                        )
+                    })
+                }),
+        );
+        if !q.is_empty() {
+            matches.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.0.soon.cmp(&b.0.soon))
+                    .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
+                    .then_with(|| a.0.name.cmp(&b.0.name))
+            });
+        }
+        matches.into_iter().map(|(command, _)| command).collect()
+    }
+
+    pub fn set_project_commands(&mut self, catalog: ocean_agent_sdk::ProjectCommandCatalog) {
+        for diagnostic in &catalog.diagnostics {
+            self.turns.push(Turn::Notice(sanitize_line(diagnostic)));
+        }
+        self.project_commands = catalog;
     }
 
     /// Whether Tab should route to the composer instead of cycling focus — true
@@ -2656,6 +2714,46 @@ impl ChatComponent {
     /// surfaces an honest "not wired on this branch" hint. Pane focus rides
     /// [`Action::Navigate`]; chat never reaches into the app's Focus/Center.
     fn run_slash(&mut self, name: &str, args: &str) -> Option<Action> {
+        if !slash::is_command(name)
+            && self
+                .project_commands
+                .commands
+                .iter()
+                .any(|c| c.name == name)
+        {
+            if self.busy || self.queued_prompts_paused {
+                return Some(Action::Status(
+                    "project commands require an idle turn".into(),
+                ));
+            }
+            let prompt = if args.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} {args}")
+            };
+            let intent = ocean_agent_sdk::ProjectCommandIntent {
+                root: self.project_commands.root.clone(),
+                name: name.into(),
+                arguments: args.into(),
+            };
+            self.input.clear();
+            self.cursor = None;
+            self.menu_sel = 0;
+            self.history.push(&prompt);
+            self.reset_history_nav();
+            self.scroll_back = 0;
+            self.turns.push(Turn::User(prompt.clone()));
+            self.busy = true;
+            self.next_submission_id = self.next_submission_id.wrapping_add(1);
+            let submission_id = self.next_submission_id;
+            self.pending_submission_id = Some(submission_id);
+            self.project_command_submission = Some(submission_id);
+            return Some(Action::SubmitProjectCommand {
+                submission_id,
+                prompt,
+                intent,
+            });
+        }
         self.input.clear();
         self.cursor = None;
         self.menu_sel = 0;
@@ -2967,7 +3065,7 @@ impl ChatComponent {
     /// muted `group ›` breadcrumb so you still see where a command lives. The
     /// selection rides on a `BG_HL` bed. Overlaid last so it sits on top of the
     /// transcript.
-    fn draw_menu(&self, frame: &mut Frame, composer: Rect, matches: &[&slash::SlashCommand]) {
+    fn draw_menu(&self, frame: &mut Frame, composer: Rect, matches: &[PaletteCommand]) {
         if matches.is_empty() {
             return;
         }
@@ -2978,7 +3076,7 @@ impl ChatComponent {
         // (in grouped mode) a header row at each group boundary.
         enum Row<'a> {
             Header(&'static str),
-            Cmd(usize, &'a slash::SlashCommand),
+            Cmd(usize, &'a PaletteCommand),
         }
         let mut rows: Vec<Row> = Vec::new();
         let mut last_group = "";
@@ -2999,7 +3097,7 @@ impl ChatComponent {
         // + `{:<11}` name + ` — ` (3) + desc + the soon badge; mirror that
         // exactly or long descriptions clip mid-word.
         const BADGE_W: usize = 7; // " · soon"
-        let crumb_w = |c: &slash::SlashCommand| {
+        let crumb_w = |c: &PaletteCommand| {
             if grouped {
                 0
             } else {
@@ -3477,8 +3575,8 @@ impl Component for ChatComponent {
                 }
                 KeyCode::Enter => {
                     let sel = self.menu_sel.min(matches.len() - 1);
-                    let name = matches[sel].name;
-                    return self.run_slash(name, "");
+                    let name = matches[sel].name.clone();
+                    return self.run_slash(&name, "");
                 }
                 KeyCode::Esc => {
                     self.input.clear();
@@ -3601,7 +3699,13 @@ impl Component for ChatComponent {
                     };
                     // `/Model x` is the command, not a prompt for the model.
                     let command = name.to_ascii_lowercase();
-                    if slash::is_command(&command) {
+                    if slash::is_command(&command)
+                        || self
+                            .project_commands
+                            .commands
+                            .iter()
+                            .any(|c| c.name == command)
+                    {
                         return self.run_slash(&command, args);
                     }
                     let looks_like_cmd = name
@@ -3881,6 +3985,41 @@ impl Component for ChatComponent {
             // model-change barrier directly so it can retain the exact
             // generation that a later successful save is allowed to release.
             self.pause_queued_prompts_for_interrupt();
+        }
+
+        // Imported commands are explicit intent, never ordinary queued text.
+        // A busy race or model-pin rejection must require a fresh invocation,
+        // not accidentally drain the slash text as an unexpanded prompt.
+        let rejected_project_command = match action {
+            Action::TurnSendFailed {
+                submission_id,
+                prompt,
+                err,
+            } if self.project_command_submission == Some(*submission_id) => {
+                Some((*submission_id, prompt, err.as_str(), false))
+            }
+            Action::TurnSessionBusy {
+                submission_id,
+                prompt,
+                ..
+            } if self.project_command_submission == Some(*submission_id) => {
+                Some((*submission_id, prompt, "session is still working", true))
+            }
+            _ => None,
+        };
+        if let Some((submission_id, prompt, error, busy)) = rejected_project_command {
+            if !self.rollback_optimistic_user(submission_id, prompt) {
+                return None;
+            }
+            self.project_command_submission = None;
+            self.busy = busy;
+            if self.input.is_empty() {
+                self.input = prompt.clone();
+                self.cursor = None;
+            }
+            self.turns.push(Turn::Notice(format!("Project command {prompt} could not start — {}. Invoke it again when the session is idle.", errfmt::humanize(error))));
+            self.scroll_back = 0;
+            return None;
         }
 
         // The turn (or its session mint) never reached the daemon, even after
@@ -5607,12 +5746,147 @@ mod tests {
         assert!(unk.contains("bar: baz"), "string fallback: {unk}");
     }
 
+    fn project_compat_command_catalog() -> ocean_agent_sdk::ProjectCommandCatalog {
+        ocean_agent_sdk::ProjectCommandCatalog {
+            root: "/workspace/a".into(),
+            commands: vec![ocean_agent_sdk::ProjectCommandEntry {
+                name: "/review".into(),
+                source: "Claude .claude/commands/review.md".into(),
+                description: "Review changes".into(),
+            }],
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn project_compat_command_palette_to_intent_and_arguments() {
+        for (input, expected) in [
+            ("/review", ""),
+            ("/review a  b $ARGUMENTS", "a  b $ARGUMENTS"),
+        ] {
+            let mut chat = chat_with(input);
+            chat.set_project_commands(project_compat_command_catalog());
+            if expected.is_empty() {
+                let matches = chat.slash_matches();
+                assert_eq!(matches[0].name, "/review");
+                assert!(matches[0]
+                    .desc
+                    .contains("Claude .claude/commands/review.md"));
+            }
+            let action = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let Some(Action::SubmitProjectCommand {
+                intent,
+                prompt,
+                submission_id,
+            }) = action
+            else {
+                panic!("expected command intent");
+            };
+            assert_eq!(intent.name, "/review");
+            assert_eq!(intent.root, "/workspace/a");
+            assert_eq!(intent.arguments, expected);
+            assert_eq!(prompt, input);
+            assert!(chat.has_pending_submission(submission_id));
+            assert!(chat.is_busy());
+        }
+    }
+
+    #[test]
+    fn project_compat_command_native_precedence_and_catalog_clear() {
+        assert_eq!(
+            slash::COMMANDS.iter().map(|c| c.name).collect::<Vec<_>>(),
+            ocean_agent_sdk::NATIVE_SLASH_NAMES
+        );
+        let mut chat = chat_with("/new");
+        let mut catalog = project_compat_command_catalog();
+        catalog.commands[0].name = "/new".into();
+        chat.set_project_commands(catalog);
+        assert_eq!(
+            chat.slash_matches()
+                .iter()
+                .filter(|c| c.name == "/new")
+                .count(),
+            1
+        );
+        assert!(matches!(
+            chat.run_slash("/new", ""),
+            Some(Action::RequestNewSession { .. })
+        ));
+        chat.set_project_commands(project_compat_command_catalog());
+        chat.set_project_commands(Default::default());
+        chat.input = "/review".into();
+        assert!(chat.slash_matches().is_empty());
+        assert!(matches!(
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::Status(_))
+        ));
+    }
+
+    #[test]
+    fn project_compat_command_exact_foreign_name_beats_native_prefix_match() {
+        let mut chat = chat_with("/mo");
+        let mut catalog = project_compat_command_catalog();
+        catalog.commands[0].name = "/mo".into();
+        chat.set_project_commands(catalog);
+        assert_eq!(chat.slash_matches()[0].name, "/mo");
+        assert!(
+            matches!(chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Some(Action::SubmitProjectCommand { intent, .. }) if intent.name == "/mo")
+        );
+    }
+
+    #[test]
+    fn project_compat_command_rejection_never_queues_raw_slash_text() {
+        for busy in [false, true] {
+            let mut chat = chat_with("/review x");
+            chat.set_project_commands(project_compat_command_catalog());
+            let Some(Action::SubmitProjectCommand {
+                submission_id,
+                prompt,
+                ..
+            }) = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            else {
+                panic!("command");
+            };
+            let action = if busy {
+                Action::TurnSessionBusy {
+                    submission_id,
+                    prompt,
+                    session_id: AgentSessionId(Uuid::from_u128(532)),
+                    binding_generation: 0,
+                }
+            } else {
+                chat.queued_prompts_model_generation = Some(1);
+                Action::TurnSendFailed {
+                    submission_id,
+                    prompt,
+                    err: "rejected".into(),
+                }
+            };
+            chat.update(&action);
+            assert!(chat.queued_prompts.is_empty());
+            assert_eq!(chat.input, "/review x");
+        }
+    }
+
+    #[test]
+    fn project_compat_command_busy_refuses_without_queueing_or_losing_input() {
+        let mut chat = chat_with("/review x");
+        chat.set_project_commands(project_compat_command_catalog());
+        chat.busy = true;
+        assert!(matches!(
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::Status(_))
+        ));
+        assert_eq!(chat.input, "/review x");
+        assert!(chat.queued_prompts.is_empty());
+    }
+
     #[test]
     fn slash_prefix_opens_palette() {
         let chat = chat_with("/mod");
         assert!(ChatComponent::default().slash_matches().is_empty());
         let m = chat.slash_matches();
-        assert_eq!(m.first().map(|c| c.name), Some("/model"));
+        assert_eq!(m.first().map(|c| c.name.as_str()), Some("/model"));
         // A message that merely contains a slash mid-text is not command mode.
         assert!(chat_with("/model with args").slash_matches().is_empty());
     }

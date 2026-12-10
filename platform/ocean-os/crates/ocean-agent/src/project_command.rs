@@ -1,0 +1,241 @@
+//! Bounded, opt-in Markdown prompt imports. No foreign execution semantics.
+use std::{collections::BTreeMap, fs, path::Path};
+
+use anyhow::{bail, ensure, Context, Result};
+use ocean_agent_sdk::{
+    ProjectCommandCatalog, ProjectCommandEntry, ProjectCommandIntent, NATIVE_SLASH_NAMES,
+};
+
+use crate::{
+    config::{DaemonConfig, ProjectCompatibility, ProjectSource},
+    project_instruction::ProjectInstructions,
+};
+
+const MAX_FILES: usize = 128;
+const MAX_TEMPLATE: usize = 16 * 1024;
+const MAX_ARGUMENTS: usize = 16 * 1024;
+const MAX_EXPANSION: usize = 64 * 1024;
+
+pub fn catalog(cwd: &Path, config_dir: &Path) -> Result<ProjectCommandCatalog> {
+    let grants = DaemonConfig::load(config_dir)?.project_compatibility;
+    Ok(load(cwd, &grants)?.0)
+}
+
+/// Reload trust, workspace identity and templates on every invocation. A catalog
+/// is not a grant, and a previously valid entry is not an execution capability.
+pub fn expand(cwd: &Path, config_dir: &Path, intent: &ProjectCommandIntent) -> Result<String> {
+    let grants = DaemonConfig::load(config_dir)?.project_compatibility;
+    expand_with_grants(cwd, &grants, intent)
+}
+
+fn expand_with_grants(
+    cwd: &Path,
+    grants: &[ProjectCompatibility],
+    intent: &ProjectCommandIntent,
+) -> Result<String> {
+    ensure!(
+        intent.arguments.len() <= MAX_ARGUMENTS,
+        "project command arguments exceed byte limit"
+    );
+    let project = ProjectInstructions::resolve(cwd, grants)?;
+    ensure!(
+        project.root.to_string_lossy() == intent.root,
+        "project command workspace changed; refresh catalog"
+    );
+    let (catalog, bodies) = load(cwd, grants)?;
+    ensure!(
+        catalog.root == intent.root,
+        "project command workspace changed; refresh catalog"
+    );
+    let body = bodies.get(&intent.name).with_context(|| {
+        format!(
+            "project command {} unavailable or untrusted: {}",
+            intent.name,
+            catalog.diagnostics.join("; ")
+        )
+    })?;
+    // Replacement is literal and single-pass: argument text is never parsed.
+    let count = body.matches("$ARGUMENTS").count();
+    let size = body
+        .len()
+        .saturating_sub(count * "$ARGUMENTS".len())
+        .saturating_add(count.saturating_mul(intent.arguments.len()));
+    ensure!(
+        size <= MAX_EXPANSION,
+        "project command expansion exceeds byte limit"
+    );
+    Ok(body.replace("$ARGUMENTS", &intent.arguments))
+}
+
+fn load(
+    cwd: &Path,
+    grants: &[ProjectCompatibility],
+) -> Result<(ProjectCommandCatalog, BTreeMap<String, String>)> {
+    let project = ProjectInstructions::resolve(cwd, grants)?;
+    let mut catalog = ProjectCommandCatalog {
+        root: project.root.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let mut candidates: BTreeMap<String, Vec<(ProjectCommandEntry, Result<String>)>> =
+        BTreeMap::new();
+    for (source, relative, label) in [
+        (ProjectSource::Claude, ".claude/commands", "Claude"),
+        (ProjectSource::Opencode, ".opencode/commands", "OpenCode"),
+    ] {
+        if !project.sources.contains(&source) {
+            continue;
+        }
+        let dir = project.root.join(relative);
+        let scan = || -> Result<Vec<std::path::PathBuf>> {
+            // Do not enumerate linked directories. Actual file reads use the
+            // descriptor-anchored, no-follow instruction reader as well.
+            for parent in [dir.parent().unwrap(), dir.as_path()] {
+                let meta = fs::symlink_metadata(parent)?;
+                ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "expected unlinked command directory"
+                );
+            }
+            let mut paths = Vec::new();
+            for entry in fs::read_dir(&dir)?.take(MAX_FILES + 1) {
+                paths.push(entry?.path());
+            }
+            ensure!(
+                paths.len() <= MAX_FILES,
+                "command directory exceeds {MAX_FILES} entries"
+            );
+            paths.sort();
+            Ok(paths)
+        };
+        let paths = match scan() {
+            Ok(paths) => paths,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue
+            }
+            Err(error) => {
+                catalog
+                    .diagnostics
+                    .push(format!("{label} {relative}: {error:#}"));
+                continue;
+            }
+        };
+        for path in paths {
+            if path.extension().is_none_or(|ext| ext != "md") {
+                continue;
+            }
+            let origin = format!("{label} {}", path.strip_prefix(&project.root)?.display());
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                catalog
+                    .diagnostics
+                    .push(format!("{origin}: invalid command name"));
+                continue;
+            };
+            if stem.is_empty()
+                || !stem
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                || stem.len() > 64
+            {
+                catalog
+                    .diagnostics
+                    .push(format!("{origin}: invalid command name"));
+                continue;
+            }
+            let name = format!("/{stem}");
+            if NATIVE_SLASH_NAMES.contains(&name.as_str()) {
+                continue;
+            }
+            let parsed = (|| {
+                let file = project
+                    .open(Some(source), &path)?
+                    .context("command disappeared")?;
+                let (text, truncated) = file.read(MAX_TEMPLATE)?;
+                ensure!(!truncated, "template exceeds {MAX_TEMPLATE} bytes");
+                parse(&text.replace("\r\n", "\n"))
+            })();
+            let (description, body) = match parsed {
+                Ok((desc, body)) => (desc, Ok(body)),
+                Err(error) => (String::new(), Err(error)),
+            };
+            candidates.entry(name.clone()).or_default().push((
+                ProjectCommandEntry {
+                    name,
+                    source: origin,
+                    description,
+                },
+                body,
+            ));
+        }
+    }
+    let mut bodies = BTreeMap::new();
+    for (name, entries) in candidates {
+        if entries.len() != 1 {
+            catalog.diagnostics.push(format!(
+                "duplicate project command {name}: {}",
+                entries
+                    .iter()
+                    .map(|(entry, _)| entry.source.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            continue;
+        }
+        for (entry, result) in entries {
+            match result {
+                Ok(body) => {
+                    bodies.insert(name.clone(), body);
+                    catalog.commands.push(entry);
+                }
+                Err(error) => catalog
+                    .diagnostics
+                    .push(format!("{}: {error:#}", entry.source)),
+            }
+        }
+    }
+    Ok((catalog, bodies))
+}
+
+fn parse(text: &str) -> Result<(String, String)> {
+    let (description, body) = if let Some(rest) = text.strip_prefix("---\n") {
+        let (metadata, body) = rest
+            .split_once("\n---\n")
+            .context("unterminated frontmatter")?;
+        let mut description = None;
+        for line in metadata.lines() {
+            let value = line
+                .strip_prefix("description:")
+                .context("unsupported metadata; only description is allowed")?
+                .trim();
+            ensure!(
+                description.is_none() && !value.is_empty() && value.len() <= 256,
+                "invalid description"
+            );
+            // This is a literal one-line subset, not a YAML interpreter.
+            ensure!(
+                !value.starts_with(['|', '>', '&', '*', '{', '[']),
+                "unsupported description syntax"
+            );
+            description = Some(value.trim_matches(['\'', '"']).to_owned());
+        }
+        (description.unwrap_or_default(), body)
+    } else {
+        ensure!(!text.starts_with("---"), "malformed frontmatter");
+        (String::new(), text)
+    };
+    ensure!(!body.trim().is_empty(), "empty template");
+    // Refuse foreign shell interpolation and includes rather than silently
+    // treating unsupported executable syntax as supported prompt semantics.
+    if body.contains("!`") || body.contains("$(") || body.contains('@') || body.contains("${") {
+        bail!("unsupported shell expansion or file include syntax");
+    }
+    let without_arguments = body.replace("$ARGUMENTS", "");
+    ensure!(
+        !without_arguments.contains('$'),
+        "only literal $ARGUMENTS substitution is supported"
+    );
+    Ok((description, body.to_owned()))
+}

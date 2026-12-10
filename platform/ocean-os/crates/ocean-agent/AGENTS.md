@@ -19,6 +19,20 @@ transcripts by session id.
 
 ## Local Contracts
 
+- `src/project_command.rs` imports only top-level `.claude/commands/*.md` and
+  `.opencode/commands/*.md` from exact-root operator grants (`claude` and
+  `opencode` in `[[project_compatibility]]`). It reuses the workspace resolver
+  and confined instruction reader; catalogs are display metadata, not grants.
+  Invocation reloads trust/templates and compares the canonical workspace root.
+  The shared SDK owns catalog/intent DTOs and reserved native slash names.
+  Bounds: 128 directory entries per source, 16 KiB/template and arguments,
+  64 KiB expanded prompt. Only optional one-line `description` frontmatter and
+  literal, single-pass `$ARGUMENTS` substitution are supported. Other metadata,
+  shell interpolation, positional variables and `@` includes refuse with
+  source-labelled diagnostics. Duplicate foreign names are unavailable;
+  native names remain reserved. No foreign agent/model/tool policy is applied.
+  Verify through daemon `project_compat_command` tests and source fixtures.
+
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
 - Agent passes the daemon-approved structural edit gate to the per-turn
   capability registry before tool discovery and allowlist filtering.
@@ -426,5 +440,7 @@ transcripts by session id.
 - `cargo check --workspace`
 
 ## Child devlog Index
+
+- `src/project_command.rs` — bounded command catalog and literal expansion; daemon source fixtures validate admission.
 
 No child boundaries defined within `ocean-agent/` at this time.
