@@ -438,6 +438,18 @@ pub struct SessionToolContext {
     pub text: String,
 }
 
+/// Exact durable identity of the latest admitted turn. Its lifecycle status is
+/// `SessionDetail::last_turn_status`; only `running` is unfinished.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DurableSessionTurn {
+    pub request_id: RequestId,
+    pub started_ms: i64,
+    pub finished_ms: Option<i64>,
+    /// Whether this turn reached its accepted-user transcript checkpoint.
+    pub user_message_saved: bool,
+    pub prompt: String,
+}
+
 /// Detailed session transcript returned by `GET /v1/sessions/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
@@ -469,6 +481,8 @@ pub struct SessionDetail {
     pub effective_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<DurableSessionTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.

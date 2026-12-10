@@ -3743,6 +3743,7 @@ pub(super) struct QueuedRoomAgentTurn {
 pub(super) enum RoomTurnStartError {
     Authority(ApiError),
     WorkspaceUnavailable,
+    SessionPersistenceUnavailable,
     RoomHistoryUnavailable,
     RoomResourcesUnavailable,
 }
@@ -3752,6 +3753,7 @@ impl RoomTurnStartError {
         match self {
             Self::Authority(error) => error.code(),
             Self::WorkspaceUnavailable => "workspace_unavailable",
+            Self::SessionPersistenceUnavailable => "session_persistence_unavailable",
             Self::RoomHistoryUnavailable => "room_history_unavailable",
             Self::RoomResourcesUnavailable => "room_resources_unavailable",
         }
@@ -3760,6 +3762,10 @@ impl RoomTurnStartError {
     fn response(self) -> (StatusCode, Json<serde_json::Value>) {
         match self {
             Self::Authority(error) => error.response(),
+            Self::SessionPersistenceUnavailable => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": "session_persistence_unavailable"})),
+            ),
             Self::WorkspaceUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"ok": false, "error": "workspace_unavailable"})),
@@ -3847,6 +3853,7 @@ impl Drop for RoomTurnFinalizer {
             runtime.spawn(async move {
                 let result = interrupted_room_result(request_id, session_id);
                 record_prompt_result(&state, request_id, &result, None, None).await;
+                super::persist_abandoned_session_turn(&state.runtime, core_sid(session_id), request_id).await;
                 if room_agent_authority::append_remote_output_outcome(&state, &admission, "refused", "turn_interrupted").is_err() {
                     tracing::warn!(%request_id, error_code = "room_turn_outcome_audit_failed", "Room turn interruption audit unavailable");
                 }
@@ -4127,6 +4134,18 @@ pub(super) async fn spawn_room_agent_turn(
         .map_err(|error| RoomTurnStartError::Authority(ApiError::from(error)))?,
     ));
     terminal.tracker = Some(tracker.clone());
+    let admission_control = room_agent_authority::apply_admission_to_control(
+        ocean_agent::PromptControl::yolo(permission_mode == PermissionMode::SkipAll),
+        &admission,
+        &state.runtime,
+    );
+    state
+        .runtime
+        .record_turn_started_with_lease(&session_lease, &prompt_req, &admission_control)
+        .map_err(|error| {
+            tracing::warn!(%error, "could not persist Room turn admission");
+            RoomTurnStartError::SessionPersistenceUnavailable
+        })?;
     let requests = state.requests.clone();
     let handle = tokio::spawn(async move {
         let _operation_lifetime = operation_lifetime;
@@ -4285,6 +4304,12 @@ pub(super) async fn spawn_room_agent_turn(
             _ = cancel.cancelled() => interrupted_room_result(request_id, session_id),
             result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => result,
         };
+        if let Err(error) = state
+            .runtime
+            .record_turn_completed_with_lease(&session_lease, &result)
+        {
+            tracing::warn!(%error, "could not persist Room terminal outcome");
+        }
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
         }

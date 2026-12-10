@@ -19,6 +19,16 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Durable turn admission is saved under the session operation lease before execution.
+  `durable_turn` retains the exact request ID, timestamps and transcript acceptance
+  boundary; `last_turn_status: "running"` is the explicit unfinished marker.
+  Only a matching terminal result can finish it. Startup recovery changes only
+  unfinished marked turns to `interrupted` / `daemon_restarted`, leaving transcript,
+  historical unmarked sessions and completed turns untouched. Recovery is daemon-
+  invoked before intake, never an ordinary runtime-constructor side effect.
+  Verify with `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`
+  and the existing `turn_limit_reports_the_outcome_and_persists_the_reply` fixture.
+
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
 - Agent passes the daemon-approved structural edit gate to the per-turn
   capability registry before tool discovery and allowlist filtering.

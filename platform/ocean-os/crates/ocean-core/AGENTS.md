@@ -12,6 +12,13 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 
 ## Local Contracts
 
+- `SessionDetail::durable_turn` is an additive optional latest-turn identity and
+  transcript-acceptance boundary. Its lifecycle uses `last_turn_status` and
+  `last_turn_error`; older session files/clients omit the field. A daemon restart
+  reports `interrupted` with fixed `daemon_restarted` context, projected as a failed
+  SDK turn without inventing a new execution record. Agent owns persistence;
+  daemon owns boot reconciliation and detail enrichment.
+
 - Last-turn status and failure classification are additive, optional session detail fields.
 - Prompt responses include a stable terminal reason and integer result code; decode older daemons without either field.
 - Treat public type changes as cross-crate contract changes.

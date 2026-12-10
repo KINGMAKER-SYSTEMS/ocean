@@ -68,6 +68,8 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<ocean_core::DurableSessionTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
 }
 
@@ -120,6 +122,7 @@ impl Session {
             effective_model: None,
             effective_provider: None,
             last_turn_status: None,
+            durable_turn: None,
             last_turn_error: None,
         }
     }
@@ -513,6 +516,30 @@ fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) 
             );
         }
     }
+}
+
+/// Startup-only recovery, after exclusive daemon listener acquisition and before
+/// intake. Never infer unfinished work from transcript shape or session age.
+pub fn interrupt_unfinished_turns(config_dir: &Path) -> anyhow::Result<usize> {
+    let mut count = 0;
+    for summary in list(config_dir, None)? {
+        let mut session = load(config_dir, summary.id)?;
+        if session.last_turn_status.as_deref() != Some("running") {
+            continue;
+        }
+        let Some(turn) = session.durable_turn.as_mut() else {
+            continue;
+        };
+        if turn.finished_ms.is_some() {
+            continue;
+        }
+        turn.finished_ms = Some(ocean_protocol::now_ms());
+        session.last_turn_status = Some("interrupted".into());
+        session.last_turn_error = Some("daemon_restarted".into());
+        save(config_dir, &session)?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 pub fn load(config_dir: &Path, id: SessionId) -> anyhow::Result<Session> {
@@ -1253,6 +1280,7 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         effective_model: session.effective_model,
         effective_provider: session.effective_provider,
         last_turn_status: session.last_turn_status,
+        durable_turn: session.durable_turn,
         last_turn_error: session.last_turn_error,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
@@ -1569,6 +1597,7 @@ mod history_search_tests {
             effective_model: None,
             effective_provider: None,
             last_turn_status: None,
+            durable_turn: None,
             last_turn_error: None,
         }
     }

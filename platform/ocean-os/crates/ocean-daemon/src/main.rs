@@ -1064,6 +1064,12 @@ async fn main() -> anyhow::Result<()> {
             .await,
     );
 
+    // Listener custody above prevents a second daemon from interrupting live work.
+    let interrupted = runtime
+        .interrupt_unfinished_turns()
+        .context("reconciling unfinished session turns")?;
+    tracing::info!(interrupted, "reconciled unfinished session turns");
+
     // Persistent rooms (OCEAN-107): open the durable SQLite store at startup so
     // rooms + transcripts survive a daemon restart. The DB lives under the same
     // config dir the agent uses for sessions/projects (`OCEAN_CONFIG_DIR`,
@@ -2400,7 +2406,11 @@ async fn prompt(
     .await;
     // Arm before any further await, including advisory preparation.
     let mut terminal_guard =
-        LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
+        LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration)
+            .with_durable_turn(
+                state.runtime.clone(),
+                req.session_id.expect("pinned session id"),
+            );
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
@@ -2417,9 +2427,6 @@ async fn prompt(
     // advisory is prepended, and thread it to the runtime as the display title so
     // the first-turn label is the user's own words instead of the boilerplate.
     let display_title = req.prompt.clone();
-    let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
-    req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
-
     let control = build_prompt_control(
         &state,
         request_id,
@@ -2429,6 +2436,33 @@ async fn prompt(
         req.decision_token.clone(),
     )
     .with_display_title(Some(display_title));
+    if let Some(lease) = session_lease.as_ref() {
+        if let Err(error) = state
+            .runtime
+            .record_turn_started_with_lease(lease, &req, &control)
+        {
+            tracing::warn!(%error, "could not persist legacy admission");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ocean_core::PromptResponse {
+                    ok: false,
+                    request_id: Some(request_id),
+                    session_id: req.session_id,
+                    code: Some(500),
+                    stop_reason: "turn_admission_failed".into(),
+                    wall_ms: 0,
+                    stdout: String::new(),
+                    stderr: "turn admission persistence failed".into(),
+                    cwd: req.cwd,
+                    usage: ocean_core::TokenUsage::default(),
+                    tool_activity: String::new(),
+                }),
+            );
+        }
+    }
+    let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
+    req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
+
     let session_id = req.session_id;
     let cwd = req.cwd.clone();
     let started = std::time::Instant::now();
@@ -2464,6 +2498,11 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
+    if let Some(lease) = session_lease.as_ref() {
+        if let Err(error) = state.runtime.record_turn_completed_with_lease(lease, &res) {
+            tracing::warn!(%error, "could not persist legacy terminal outcome");
+        }
+    }
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -2549,7 +2588,11 @@ async fn create_request(
     .await;
     // Arm before any further await, including advisory preparation.
     let terminal_guard =
-        LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
+        LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration)
+            .with_durable_turn(
+                state.runtime.clone(),
+                req.session_id.expect("pinned session id"),
+            );
     let session_id = req.session_id;
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
     let permission_mode = resolve_request_permission_mode(req.yolo);
@@ -2568,6 +2611,21 @@ async fn create_request(
         req.decision_token.clone(),
     )
     .with_display_title(Some(req.prompt.clone()));
+    if let Some(lease) = session_lease.as_ref() {
+        if let Err(error) = state
+            .runtime
+            .record_turn_started_with_lease(lease, &req, &control)
+        {
+            tracing::warn!(%error, "could not persist legacy admission");
+            return Json(RequestCreateResponse {
+                ok: false,
+                request_id,
+                session_id,
+                state: RequestState::Errored,
+                message: "turn admission persistence failed".into(),
+            });
+        }
+    }
     let task_state = state.clone();
     let handle = tokio::spawn(async move {
         // `permit` is moved in and dropped when this future ends (or is aborted),
@@ -5683,6 +5741,12 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
         .take(FINISHED_REQUESTS_RETAIN)
         .collect();
 
+    if let Some(turn) = &session.durable_turn {
+        if turn.finished_ms.is_some() && !session.finished_requests.contains(&turn.request_id) {
+            session.finished_requests.push(turn.request_id);
+        }
+    }
+
     if let Some(active) = matching.iter().find(|status| !status.state.is_terminal()) {
         session.state = session_run_state(active.state);
         session.resumable = false;
@@ -6310,6 +6374,32 @@ async fn terminate_orphaned_turn(
     .await;
 }
 
+/// Cleanup runs after the abandoned task releases its operation lease. Exact
+/// request identity prevents delayed cleanup from touching a successor turn.
+async fn persist_abandoned_session_turn(
+    runtime: &AgentRuntime,
+    session_id: SessionId,
+    request_id: RequestId,
+) {
+    let lease = runtime.session_operation(session_id).await;
+    let result = ocean_core::PromptResponse {
+        ok: false,
+        request_id: Some(request_id),
+        session_id: Some(session_id),
+        code: Some(1),
+        stop_reason: "turn_dropped".into(),
+        wall_ms: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+        cwd: String::new(),
+        usage: Default::default(),
+        tool_activity: String::new(),
+    };
+    if let Err(error) = runtime.record_turn_completed_with_lease(&lease, &result) {
+        tracing::warn!(%request_id, %error, "could not persist abandoned turn outcome");
+    }
+}
+
 const LEGACY_ORPHANED_PROMPT_ERROR: &str = "legacy prompt dropped or panicked before completing";
 
 /// Registry-only counterpart to `TurnTerminalGuard` for legacy prompt routes.
@@ -6322,6 +6412,7 @@ struct LegacyPromptTerminalGuard {
     requests: RequestRegistry,
     request_id: RequestId,
     registration: Uuid,
+    durable: Option<(Arc<AgentRuntime>, SessionId)>,
     armed: bool,
 }
 
@@ -6331,8 +6422,14 @@ impl LegacyPromptTerminalGuard {
             requests,
             request_id,
             registration,
+            durable: None,
             armed: true,
         }
+    }
+
+    fn with_durable_turn(mut self, runtime: Arc<AgentRuntime>, session_id: SessionId) -> Self {
+        self.durable = Some((runtime, session_id));
+        self
     }
 
     fn disarm(&mut self) {
@@ -6348,6 +6445,7 @@ impl Drop for LegacyPromptTerminalGuard {
         let requests = self.requests.clone();
         let request_id = self.request_id;
         let registration = self.registration;
+        let durable = self.durable.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
@@ -6361,6 +6459,9 @@ impl Drop for LegacyPromptTerminalGuard {
                         |_| {},
                     )
                     .await;
+                    if let Some((runtime, session_id)) = durable {
+                        persist_abandoned_session_turn(&runtime, session_id, request_id).await;
+                    }
                 });
             }
             Err(_) => tracing::error!(
@@ -6401,6 +6502,7 @@ struct TurnTerminalGuard {
     session_id: AgentSessionId,
     turn_id: AgentTurnId,
     lifecycle: Option<LifecycleTerminalContext>,
+    durable: Option<Arc<AgentRuntime>>,
 }
 
 impl TurnTerminalGuard {
@@ -6422,6 +6524,7 @@ impl TurnTerminalGuard {
             session_id,
             turn_id,
             lifecycle: None,
+            durable: None,
         }
     }
 
@@ -6443,7 +6546,13 @@ impl TurnTerminalGuard {
             session_id,
             turn_id,
             lifecycle,
+            durable: None,
         }
+    }
+
+    fn with_durable_turn(mut self, runtime: Arc<AgentRuntime>) -> Self {
+        self.durable = Some(runtime);
+        self
     }
 
     /// The turn recorded its own result and emitted its own terminal frame, so a
@@ -6466,6 +6575,7 @@ impl Drop for TurnTerminalGuard {
         let session_id = self.session_id;
         let turn_id = self.turn_id;
         let lifecycle = self.lifecycle.clone();
+        let durable = self.durable.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
@@ -6479,6 +6589,10 @@ impl Drop for TurnTerminalGuard {
                         lifecycle,
                     )
                     .await;
+                    if let Some(runtime) = durable {
+                        persist_abandoned_session_turn(&runtime, core_sid(session_id), request_id)
+                            .await;
+                    }
                 });
             }
             Err(_) => {
@@ -7168,7 +7282,8 @@ async fn agent_turn_admission(
         session_id,
         turn_id,
         lifecycle_terminal.clone(),
-    );
+    )
+    .with_durable_turn(state.runtime.clone());
     state
         .extension_lifecycle
         .publish(LifecycleSource::OrdinaryTurnAdmission {
@@ -7660,6 +7775,30 @@ async fn agent_turn_admission(
         .runtime
         .open_steering(core_sid(session_id), request_id);
     let control = control.with_steering(steering.inbox());
+    if let Err(error) =
+        state
+            .runtime
+            .record_turn_started_with_lease(&session_lease, &prompt_req, &control)
+    {
+        tracing::warn!(%error, "could not persist turn admission");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AgentTurnResponse {
+                ok: false,
+                turn_id,
+                session_id,
+                status: AgentTurnStatus::Failed,
+                event_id_prefix: event_prefix,
+                error: Some("turn admission persistence failed".into()),
+                output_tokens: None,
+                input_tokens: None,
+                cache_read_tokens: None,
+                tokens_per_second: None,
+                context_usage: None,
+                wall_ms: None,
+            }),
+        );
+    }
     // ── fire-and-ack (OCEAN-410): spawn the turn, ACK immediately ──
     // The POST is an ACK carrying turn_id / session_id / event_id_prefix so the
     // client correlates the SSE stream (/v1/agent/events) that delivers ALL turn
@@ -9611,6 +9750,27 @@ fn turns_from_detail(session: &SessionDetail) -> Vec<AgentTurn> {
             }
         })
         .collect();
+    if let Some(turn) = &session.durable_turn {
+        let status = match session.last_turn_status.as_deref() {
+            Some("running") => AgentTurnStatus::Running,
+            Some("completed" | "max_turns") => AgentTurnStatus::Completed,
+            _ => AgentTurnStatus::Failed,
+        };
+        let durable = AgentTurn {
+            id: AgentTurnId(turn.request_id),
+            session_id: sid,
+            prompt: turn.prompt.clone(),
+            status,
+            started_at: ms_to_datetime(turn.started_ms),
+            finished_at: turn.finished_ms.map(ms_to_datetime),
+            error: session.last_turn_error.clone(),
+        };
+        if let Some(existing) = turns.last_mut().filter(|_| turn.user_message_saved) {
+            *existing = durable;
+        } else {
+            turns.push(durable);
+        }
+    }
     // Newest first per the AgentSessionResponse contract.
     turns.reverse();
     turns
@@ -13509,6 +13669,7 @@ mod tests {
             effective_model: None,
             effective_provider: None,
             last_turn_status: None,
+            durable_turn: None,
             last_turn_error: None,
             config_revision: 0,
             turns: 2,
@@ -13561,6 +13722,68 @@ mod tests {
         assert_eq!(turns[1].prompt, "first ask");
         // A completed session has all turns completed.
         assert!(turns.iter().all(|t| t.status == AgentTurnStatus::Completed));
+    }
+
+    #[tokio::test]
+    async fn turns_from_detail_recovers_one_interrupted_turn_after_boot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let sid = SessionId::new_v4();
+        let request_id = RequestId::new_v4();
+        let req = PromptRequest {
+            prompt: "interrupted ask".into(),
+            images: None,
+            request_id: Some(request_id),
+            session_id: Some(sid),
+            create_if_missing: true,
+            max_turns: None,
+            yolo: false,
+            cwd: tmp.path().display().to_string(),
+            project_id: None,
+            client_type: None,
+            decision_token: None,
+        };
+        let lease = state.runtime.try_session_operation(sid).unwrap();
+        state
+            .runtime
+            .record_turn_started_with_lease(&lease, &req, &ocean_agent::PromptControl::yolo(false))
+            .unwrap();
+        drop(lease);
+        drop(state);
+        let next_boot = isolated_room_fixture_state(&tmp);
+        assert_eq!(next_boot.runtime.interrupt_unfinished_turns().unwrap(), 1);
+        let mut detail = next_boot.runtime.session_detail(sid).unwrap();
+        enrich_session_detail(&next_boot, &mut detail).await;
+        let turns = turns_from_detail(&detail);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, AgentTurnId(request_id));
+        assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+        assert_eq!(turns[0].error.as_deref(), Some("daemon_restarted"));
+        assert!(turns[0].finished_at.is_some());
+        assert!(detail.finished_requests.contains(&request_id));
+        assert_eq!(next_boot.runtime.interrupt_unfinished_turns().unwrap(), 0);
+        assert_eq!(turns_from_detail(&detail)[0].id, turns[0].id);
+    }
+
+    #[test]
+    fn turns_from_detail_preserves_interrupted_accepted_transcript_identity() {
+        let mut detail = detail_fixture(SessionRunState::Stored);
+        let id = RequestId::new_v4();
+        detail.last_turn_status = Some("interrupted".into());
+        detail.last_turn_error = Some("daemon_restarted".into());
+        detail.durable_turn = Some(ocean_core::DurableSessionTurn {
+            request_id: id,
+            started_ms: 100,
+            finished_ms: Some(200),
+            user_message_saved: true,
+            prompt: "second ask".into(),
+        });
+        let turns = turns_from_detail(&detail);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].id, AgentTurnId(id));
+        assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+        assert_eq!(turns[0].error.as_deref(), Some("daemon_restarted"));
+        assert_eq!(turns[1].status, AgentTurnStatus::Completed);
     }
 
     #[test]

@@ -99,6 +99,18 @@ target.
 
 ## Local Contracts
 
+- Persist ordinary, legacy prompt/request and Room session-turn admission before
+  execution (and before asynchronous ACK). Startup reconciles explicit unfinished
+  session markers only after binding the listener and before intake. Existing Room
+  run and Observatory sweeps remain their own authorities; no execution rows are
+  duplicated. Timeout, cancellation and abandoned-task cleanup finish only the
+  exact request marker under the session lease, so delayed cleanup cannot overwrite
+  a successor. `turns_from_detail` projects the retained turn identity and failure
+  diagnostic even with an idle request registry or no accepted transcript row.
+  Narrow checks: `cargo test --locked -p ocean-daemon --bin ocean-daemon turns_from_detail`,
+  `agent_turn_`, `legacy_prompt_terminal`, `actual_room_success_releases_capacity`,
+  and `abort_before_first_poll_restores_room_capacity` (same command prefix).
+
 - Startup reserves and retains the primary HTTP listener after config/cwd/
   supervision validation but before runtime/store initialization and every
   restart-recovery sweep. An occupied port must fail without touching shared
