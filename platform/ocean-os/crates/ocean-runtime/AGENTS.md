@@ -55,7 +55,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   final comparison and rename. Cancellation before publication drops the staged
   file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
   and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
-- Grep and glob blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls own their bounded record windows in
+  `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
+  physical lines); next offsets repeat the tool with the same query, while
+  byte paging through `read artifact://<id>` recovers the exact original
+  traversal without rerunning it. Preview rows are bounded separately from
+  capture (grep recovery keeps unclipped rows). Only complete captures within
+  the artifact quota receive a full-output link. Walk failures and exhausted
+  sorting/capture quotas report incomplete output; grep's original ignored,
+  binary and oversized-file exclusions still define its search scope.
+  Validate `cargo test --locked -p ocean-runtime --lib tools::grep`,
+  `--lib tools::glob_tool`, `--lib tools::ls` and
+  `--test artifact_spill_wiring filesystem_record_windows`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
 - Bash drains stdout and stderr independently, retaining exact bytes up to
