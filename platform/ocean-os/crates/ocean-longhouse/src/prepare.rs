@@ -1475,11 +1475,12 @@ struct RelevanceEvidence {
 /// paragraphs of prose, so nearly any everyday word ("text", "like", "well",
 /// "good", "system") occurs in some of them. Description hits therefore only
 /// *corroborate*; they never select a candidate on their own. A candidate is
-/// eligible only when the prompt names it: either every retained name term
-/// appears in the prompt ("firebase" → `Firebase`), or at least one name term
-/// does AND one more distinct prompt term hits its name or description
+/// eligible only when distinct prompt terms contain a strict majority of its
+/// non-stopword name words of at least two characters, excluding parenthesized
+/// aliases, and at least one name hit contributes to the score. One-word names
+/// need their word, two-word names need both, and three-word names need two
 /// ("text" alone does not pick `Text to Video`; "text … video" does). Description
-/// hits on `generic` terms (common across the whole library) do not count. An
+/// hits cannot satisfy this gate; `generic` description terms do not score. An
 /// ineligible candidate scores 0, so the floor drops it in one place for both
 /// ordinary preparation and inspection.
 fn analyze_relevance(
@@ -1550,7 +1551,7 @@ fn names_candidate(prompt_terms: &PromptTerms<'_>, name: &str) -> bool {
     let mut matched = 0usize;
     for word in core
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.len() >= 2 && !is_stop_word_ascii_case(word))
+        .filter(|word| word.chars().count() >= 2 && !is_stop_word_ascii_case(word))
     {
         words += 1;
         if prompt_terms
@@ -2316,6 +2317,83 @@ mod tests {
     }
 
     #[test]
+    fn consult_name_majority_boundaries_have_skill_and_workflow_parity() {
+        for (name, prompt, score) in [
+            ("Firebase", "deploy production", 0),
+            ("Firebase", "firebase", 3),
+            ("界 Firebase", "firebase", 3),
+            ("Docker & Containers", "docker deploy production", 0),
+            ("Docker & Containers", "docker containers", 9),
+            ("Text to Video", "text deploy production", 0),
+            ("Text to Video", "text video", 9),
+            ("Alpha Bravo Charlie", "alpha alpha deploy production", 0),
+            ("Alpha Bravo Charlie", "alpha charlie", 6),
+            (
+                "Alpha Bravo Charlie Delta",
+                "alpha charlie deploy production",
+                0,
+            ),
+            ("Alpha Bravo Charlie Delta", "alpha charlie delta", 9),
+            ("Accessibility (a11y)", "accessibility", 3),
+            ("Accessibility (a11y)", "a11y deploy production", 0),
+            ("v0.dev", "dev deploy production", 0),
+            // Removing an alias can join words, but eligibility still needs an
+            // actual scored name hit, not merely a hit on that joined string.
+            ("Alpha(alias)bravo", "alphabravo deploy production", 0),
+        ] {
+            let description = "Deploy production services";
+            let terms = PromptTerms::from_text(prompt);
+            assert_eq!(
+                relevance_score(&terms, name, description, Scoring::NAMED),
+                score,
+                "{name}: {prompt}"
+            );
+            let skills = SkillIndex::from_briefs(vec![brief(name, description)]);
+            let workflows = WorkflowIndex {
+                workflows: vec![WorkflowBrief {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    source_path: PathBuf::from("/synthetic/workflow.md"),
+                }],
+            };
+            let turn = TurnBrief::from_prompt(prompt);
+            let inspection = skills.inspect_top_n(&turn, 1);
+            assert_eq!(inspection.prep, skills.prepare_top_n(&turn, 1));
+            assert_eq!(inspection.skill_candidates, usize::from(score > 0));
+            let (explained, candidates) = workflows.rank_explained(prompt, 1);
+            assert_eq!(candidates, inspection.skill_candidates);
+            assert_eq!(workflows.rank(prompt, 1).len(), candidates);
+            if score > 0 {
+                assert_eq!(inspection.selected_skills[0].score, score);
+                assert_eq!(explained[0].score, score);
+            }
+        }
+    }
+
+    #[test]
+    fn description_only_role_ranking_returns_skills_without_workflows_or_sops() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "docs/orchestrator/workflows/deploy.md",
+            "---\nname: deploy-production\ndescription: Deploy production services\n---\n",
+        );
+        let index =
+            SkillIndex::from_briefs(vec![brief("Release Helper", "Deploy production services")]);
+        let turn = TurnBrief {
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            ..TurnBrief::from_prompt("deploy production")
+        };
+        let prep = index.prepare_top_n(&turn, 1);
+        assert!(prep.skills.is_empty());
+        assert_eq!(prep.workflows.len(), 1);
+        let role = index.rank_for_role(&turn, 1);
+        assert_eq!(role.skills[0].name, "Release Helper");
+        assert!(role.workflows.is_empty());
+        assert!(role.sops.is_empty());
+    }
+
+    #[test]
     fn unrelated_prompt_returns_empty() {
         let index = sample_index();
         let prep = index.prepare(&TurnBrief::from_prompt(
@@ -2374,7 +2452,10 @@ mod tests {
             "Author and run schema migrations against Postgres",
         )]);
         // "schema" hits the description once and nothing else → dropped.
-        let prep = index.prepare(&TurnBrief::from_prompt("rename a schema thing"));
+        let prep = index.rank_for_role(
+            &TurnBrief::from_prompt("rename a schema thing"),
+            DEFAULT_TOP_N,
+        );
         assert!(
             prep.skills.is_empty(),
             "a lone description-only hit must fall below the floor, got {:?}",
