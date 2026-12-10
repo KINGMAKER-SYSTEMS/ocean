@@ -42,11 +42,35 @@ PREVIOUS_LOADED=0
 PREVIOUS_REV=""
 PREVIOUS_TARGET=""
 
+# Allow more than the daemon's default 20-second graceful drain. Never
+# bootstrap a replacement until launchd reports that the named job is absent.
 wait_unloaded() {
+  local deadline=$((SECONDS + 60)) status
+  while (( SECONDS < deadline )); do
+    if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+      sleep 0.2
+    else
+      status=$?
+      # 113 is launchctl's "service not found"; other errors do not prove
+      # absence (for example, a domain/permission failure).
+      [[ "$status" == 113 ]] && return 0
+      return 1
+    fi
+  done
+  return 1
+}
+
+bootstrap_job() {
   local attempt
-  for attempt in $(seq 1 50); do
-    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || return 0
-    sleep 0.2
+  for attempt in 1 2 3; do
+    wait_unloaded || return 1
+    if launchctl bootstrap "$DOMAIN" "$PLIST_DST"; then
+      # RunAtLoad already starts it: kickstart -k here would kill that process.
+      return 0
+    fi
+    # A failed bootstrap may have partially registered the job. Drain it too.
+    launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+    sleep 1
   done
   return 1
 }
@@ -106,21 +130,20 @@ restore_path() {
 }
 
 rollback() {
-  local failed=0
+  local failed=0 unloaded=1
   echo "==> installation failed; restoring the previous release selection and configuration" >&2
   if [[ "$SERVICE_TOUCHED" == 1 ]]; then
     launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-    wait_unloaded || failed=1
+    wait_unloaded || { failed=1; unloaded=0; }
   fi
   restore_path previous-current "$LIBEXEC/current" || failed=1
   restore_path previous-launcher "$LIBEXEC/launch.sh" || failed=1
   restore_path previous-plist "$PLIST_DST" || failed=1
   restore_path previous-command "$COMMAND_LINK" || failed=1
   if [[ "$SERVICE_TOUCHED" == 1 && "$PREVIOUS_LOADED" == 1 ]]; then
-    if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-      launchctl bootstrap "$DOMAIN" "$PLIST_DST" || failed=1
+    if [[ "$unloaded" == 1 ]]; then
+      bootstrap_job || failed=1
     fi
-    launchctl kickstart -k "$DOMAIN/$LABEL" || failed=1
     ready_matches "$PREVIOUS_REV" || failed=1
   fi
   if [[ "$failed" == 0 ]]; then
@@ -262,14 +285,10 @@ publish_path "$STAGE/command" "$COMMAND_LINK"
 SERVICE_TOUCHED=1
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 if ! wait_unloaded; then
-  echo "FATAL: service did not unload within 10 seconds." >&2
+  echo "FATAL: service did not unload within 60 seconds." >&2
   exit 75
 fi
-if ! launchctl bootstrap "$DOMAIN" "$PLIST_DST"; then
-  sleep 1
-  launchctl bootstrap "$DOMAIN" "$PLIST_DST" || { echo "FATAL: bootstrap failed twice." >&2; exit 70; }
-fi
-launchctl kickstart -k "$DOMAIN/$LABEL"
+bootstrap_job || { echo "FATAL: bootstrap failed after bounded retries." >&2; exit 70; }
 if ! ready_matches "$EXPECTED_REV"; then
   echo "FATAL: expected revision $EXPECTED_REV was not healthy and ready after bounded polling." >&2
   exit 70

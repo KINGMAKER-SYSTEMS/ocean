@@ -78,15 +78,25 @@ elif name == "launchctl":
             disabled = "true" if state.get("disabled", False) else "false"
         end(value='disabled services = {\n "dev.risingtides.ocean-daemon" => ' + disabled + '\n}')
     if action == "print":
+        if state.get("unloading", 0):
+            state["unloading"] -= 1
+            if not state["unloading"]:
+                state["loaded"] = False
+                state["running_rev"] = None
         end(0 if state["loaded"] else 113)
     if action == "bootout":
         state["bootouts"] = state.get("bootouts", 0) + 1
         if scenario == "unload_failure" and state["bootouts"] == 1:
             end(23)
-        state["loaded"] = False
-        state["running_rev"] = None
+        state["unloading"] = 4 if scenario in ("async_unload", "transient_bootstrap", "not_ready") else 1
         end()
     if action == "bootstrap":
+        if state["loaded"]:
+            state["bootstrap_before_unload"] = True
+            end(98)  # never bootstrap before the old job disappears
+        state["bootstraps"] = state.get("bootstraps", 0) + 1
+        if scenario == "transient_bootstrap" and state["bootstraps"] == 1:
+            end(9)
         if state.get("disabled", False):
             end(9)
         if selected_new and scenario == "bootstrap_failure":
@@ -101,13 +111,6 @@ elif name == "launchctl":
         end()
     if action == "disable":
         state["disabled"] = True
-        end()
-    if action == "kickstart":
-        if selected_new and scenario == "kickstart_failure":
-            end(23)
-        if not state["loaded"]:
-            end(6)
-        state["running_rev"] = ("1" if selected_new else "2") * 12
         end()
     end(97)
 elif name == "curl":
@@ -155,6 +158,7 @@ class InstallerFixture(unittest.TestCase):
         source = SOURCE.read_text()
         source = re.sub(r"(?<=\$)HOME\b|(?<=\$\{)HOME\b", "OCEAN_INSTALL_FIXTURE_HOME", source)
         self.script = self.repo / "ops/install-ocean-daemon.sh"
+        self.script_source = source
         self.script.write_text(source)
         (self.repo / "deploy/ocean-daemon.sh").write_text("#!/bin/sh\n# candidate launcher\n")
         (self.repo / f"deploy/{LABEL}.plist").write_text("<plist>__OCEAN_HOME__</plist>\n")
@@ -206,10 +210,14 @@ class InstallerFixture(unittest.TestCase):
         env = dict(os.environ)
         env["OCEAN_INSTALL_FIXTURE_HOME"] = str(self.fixture_home)
         env["CARGO_TARGET_DIR"] = str(self.root / "wrong inherited target")
+        self.script.write_text(self.script_source.replace("SECONDS + 60", "SECONDS + 1")
+                               if scenario == "unload_failure" else self.script_source)
         completed = subprocess.run(["bash", str(self.script)], env=env, capture_output=True,
                                    text=True, timeout=20)
         self.state = json.loads(self.state_file.read_text())
         self.last_output = completed.stdout + completed.stderr
+        self.assertFalse(self.state.get("bootstrap_before_unload", False))
+        self.assertFalse(any(call[:2] == ["launchctl", "kickstart"] for call in self.state["calls"]))
         self.assertFalse((self.libexec / ".install-lock").exists())
         return completed
 
@@ -226,10 +234,21 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(os.readlink(self.current), str(self.libexec / f"ocean-daemon-{NEW_SHA}"))
         self.assertEqual(self.old_binary.read_bytes(), b"known working binary\n")
         self.assertEqual(self.state["running_rev"], NEW_REV)
+        self.assertEqual(self.state["bootstraps"], 1)
+        self.assertFalse(any(call[:2] == ["launchctl", "kickstart"] for call in self.state["calls"]))
         cargo = next(call for call in self.state["calls"] if call[0] == "cargo")
         self.assertEqual(cargo[1:], ["build", "--locked", "-p", "ocean-daemon", "--release",
                                   "--features", "legacy-chromium", "--target-dir", str(self.repo / "target")])
         self.assertEqual(self.plist.read_text(), f"<plist>{self.fixture_home}</plist>\n")
+
+    def test_async_unload_and_transient_bootstrap_are_serialized(self):
+        for scenario, attempts in (("async_unload", 1), ("transient_bootstrap", 2)):
+            with self.subTest(scenario=scenario):
+                self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
+                result = self.run_install(scenario)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.state["bootstraps"], attempts)
+                self.assertFalse(any(call[:2] == ["launchctl", "kickstart"] for call in self.state["calls"]))
 
     def test_prepublication_failures_leave_prior_installation_untouched(self):
         for scenario, code in (("fetch_failure", 12), ("old_main", 64), ("dirty", 64),
@@ -268,7 +287,6 @@ class InstallerFixture(unittest.TestCase):
 
     def test_failed_restart_and_readiness_restore_prior_tuple_and_job(self):
         for scenario, code in (("unload_failure", 75), ("bootstrap_failure", 70),
-                               ("kickstart_failure", 23),
                                ("health_failure", 70), ("stale_health", 70),
                                ("stale_ready", 70), ("not_ready", 70)):
             with self.subTest(scenario=scenario):

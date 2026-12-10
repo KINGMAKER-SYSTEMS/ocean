@@ -123,6 +123,45 @@ and ocean-surface) steer this one daemon, so when it's down, everything is down 
 which is exactly why it now runs under a launchd **LaunchAgent** that respawns it
 on crash (`KeepAlive`) and starts it at login/reboot (`RunAtLoad`).
 
+### Idle promotion and graceful restart
+
+`ops/update-ocean-daemon.sh` waits up to `OCEAN_UPDATE_IDLE_MAX_WAIT` seconds
+(default 1800) for both zero `ocean_turns_in_flight` from `/metrics` and no
+nonterminal requests from `/v1/requests`. Activity reports include executing
+and nonterminal counts and the active session IDs (or `unassigned`). Missing,
+invalid, or unavailable observations never authorize a restart. A timeout keeps
+the existing selection and daemon running, does not reject the revision, and
+retries at the next scheduled update. The updater rechecks activity while holding
+the installer's shared installation lock immediately before promotion.
+
+**Coordinate a quiet-intake window through restart.** These two API observations
+are separate snapshots, not an atomic intake drain: new requests can arrive
+between them or after the final check. The lock serializes installers/updaters,
+not clients, and cannot guarantee completion of newly admitted work.
+
+Both installer and updater restart only the named job: `bootout`, poll `print`
+for service-not-found for up to 60 seconds (longer than the default 20-second
+graceful drain), then retry bootstrap at most three times with the installed
+plist. Failed bootstrap registrations are also unloaded before retry. A successful
+`RunAtLoad` bootstrap is never followed by a forced kickstart. Rollback uses the
+same discipline and verifies the previous revision's health and readiness; no
+enable/disable override is written.
+
+Offline validation (no live launchd):
+
+```sh
+bash -n ops/update-ocean-daemon.sh ops/install-ocean-daemon.sh
+PYTHONDONTWRITEBYTECODE=1 python3 ops/test_update_ocean_daemon.py
+PYTHONDONTWRITEBYTECODE=1 python3 ops/test_install_ocean_daemon.py
+```
+
+Separate live acceptance requires an authorized supervised Mac and a reviewed
+candidate: start a 60-second bash turn, initiate an update while that turn is
+active, maintain quiet intake thereafter, and verify the turn completes before
+any bootout/restart. Confirm the new revision at both `/health` and `/ready` and
+one successful bootstrap without a forced kickstart. Fixtures do not establish
+this live result.
+
 | Thing | Value |
 |---|---|
 | launchd label | `dev.risingtides.ocean-daemon` |
