@@ -19,6 +19,7 @@ umask 077
 LABEL="dev.risingtides.ocean-daemon"
 DOMAIN="gui/$(id -u)"
 LIBEXEC="$HOME/.local/libexec/ocean-daemon"
+PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE_DIR="$LIBEXEC/update"
 STATUS="$STATE_DIR/state.json"
 LOG="$STATE_DIR/log"
@@ -112,19 +113,54 @@ sys.exit(0 if valid else 1)
 # observation ops/install-ocean-daemon.sh makes before promotion. A turn
 # admitted after the last poll is not protected by this script.
 idle() {
-  curl -fsS -m 3 "http://$BIND/metrics" 2>/dev/null > "$STATE_DIR/metrics" &&
-    curl -fsS -m 3 "http://$BIND/v1/requests" 2>/dev/null > "$STATE_DIR/requests.json" &&
-    python3 - "$STATE_DIR/metrics" "$STATE_DIR/requests.json" <<'PY'
-import json, sys
-metrics = [line.split() for line in open(sys.argv[1]).read().splitlines()]
-gauges = [float(p[1]) for p in metrics if len(p) == 2 and p[0] == "ocean_turns_in_flight"]
-requests = json.load(open(sys.argv[2]))
-terminal = {"cancelled", "completed", "errored"}
-ok = (gauges == [0.0] and requests.get("ok") is True
-      and isinstance(requests.get("requests"), list)
-      and all(item.get("state") in terminal for item in requests["requests"]))
-sys.exit(0 if ok else 1)
-PY
+  local deadline="$1" remaining
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  (( remaining <= 3 )) || remaining=3
+  if ! curl -fsS -m "$remaining" "http://$BIND/metrics" 2>/dev/null > "$STATE_DIR/metrics"; then
+    log "activity unavailable: metrics"; return 1
+  fi
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  (( remaining <= 3 )) || remaining=3
+  if ! curl -fsS -m "$remaining" "http://$BIND/v1/requests" 2>/dev/null > "$STATE_DIR/requests.json"; then
+    log "activity unavailable: requests"; return 1
+  fi
+  local observation status=0
+  observation="$(python3 - "$STATE_DIR/metrics" "$STATE_DIR/requests.json" <<'PYOBS'
+import json, math, sys
+try:
+    metrics = [line.split() for line in open(sys.argv[1]).read().splitlines()]
+    samples = [p for p in metrics if p and p[0] == "ocean_turns_in_flight"]
+    if len(samples) != 1 or len(samples[0]) != 2:
+        raise ValueError()
+    gauges = [float(samples[0][1])]
+    if len(gauges) != 1 or not math.isfinite(gauges[0]) or gauges[0] < 0 or not gauges[0].is_integer():
+        raise ValueError()
+    requests = json.load(open(sys.argv[2]))
+    if requests.get("ok") is not True or not isinstance(requests.get("requests"), list):
+        raise ValueError()
+    terminal = {"cancelled", "completed", "errored"}
+    states = terminal | {"queued", "running", "waiting_for_permission", "cancelling"}
+    active = []
+    for item in requests["requests"]:
+        if item.get("state") not in states:
+            raise ValueError()
+        if item["state"] not in terminal:
+            session = item.get("session_id") or "unknown"
+            if not isinstance(session, str) or not session:
+                raise ValueError()
+            active.append(session)
+    print(f"activity: executing={int(gauges[0])} nonterminal={len(active)} sessions={','.join(sorted(set(active))) or '-'}")
+    sys.exit(0 if gauges[0] == 0 and not active else 1)
+except (OSError, ValueError, KeyError, AttributeError, TypeError):
+    print("activity unavailable: invalid observation")
+    sys.exit(1)
+PYOBS
+)" || status=$?
+  log "$observation"
+  (( SECONDS < deadline )) && return "$status"
+  return 1
 }
 
 wait_healthy() {
@@ -141,12 +177,46 @@ wait_healthy() {
 }
 
 wait_for_idle() {
-  local waited=0
-  while :; do
-    if idle; then return 0; fi
-    (( waited >= IDLE_MAX_WAIT )) && return 1
-    sleep 15; waited=$((waited + 15))
+  local deadline=$((SECONDS + IDLE_MAX_WAIT))
+  while (( SECONDS < deadline )); do
+    if idle "$deadline"; then return 0; fi
+    (( SECONDS < deadline )) || break
+    sleep 1
   done
+  return 1
+}
+
+# launchd bootout is asynchronous. Allow more than the default 20s drain,
+# and accept only launchctl's explicit "service not found" (113) as unloaded.
+wait_unloaded() {
+  local label="${1:-$LABEL}" deadline=$((SECONDS + ${OCEAN_DAEMON_UNLOAD_TIMEOUT:-60})) status
+  while (( SECONDS < deadline )); do
+    if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+      :
+    else
+      status=$?
+      [[ "$status" == 113 ]] && return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+bootstrap_retry() {
+  local label="$1" plist="$2" deadline=$((SECONDS + ${OCEAN_DAEMON_BOOTSTRAP_TIMEOUT:-10})) status
+  while (( SECONDS < deadline )); do
+    # Never bootstrap over an existing or unobservably unloaded job, including
+    # one which a failed bootstrap may nevertheless have registered.
+    if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+      return 1
+    else
+      status=$?
+      [[ "$status" == 113 ]] || return 1
+    fi
+    launchctl bootstrap "$DOMAIN" "$plist" && return 0
+    sleep 1
+  done
+  return 1
 }
 
 flip() {
@@ -161,8 +231,13 @@ restore_previous() {
     log "ERROR: could not restore the previous artifact selection"
     return 1
   fi
-  if ! launchctl kickstart -k "$DOMAIN/$LABEL"; then
-    log "ERROR: kickstart failed for the previous artifact"
+  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+  if ! wait_unloaded; then
+    log "ERROR: previous job did not unload; refusing rollback bootstrap"
+    return 1
+  fi
+  if ! bootstrap_retry "$LABEL" "$PLIST_DST"; then
+    log "ERROR: bootstrap failed for the previous artifact"
     failed=1
   fi
   if ! wait_healthy "${PREVIOUS:0:12}" "$HEALTH_TIMEOUT"; then
@@ -388,7 +463,7 @@ record built "built $TARGET_REV; waiting for idle" "$INSTALLED" "$TARGET"
 
 # --- 4. Wait for the daemon to go idle (bounded) ------------------------------
 if ! wait_for_idle; then
-  log "SKIP: daemon still busy after ${IDLE_MAX_WAIT}s; will retry next run"
+  log "SKIP: daemon busy or activity unavailable after ${IDLE_MAX_WAIT}s; will retry next run"
   record skip "busy-after-wait" "$INSTALLED" "$TARGET"
   exit 0
 fi
@@ -430,10 +505,42 @@ if [[ "$INSTALLED" != "$PREVIOUS" ]]; then
   exit 0
 fi
 
+if ! launchctl print-disabled "$DOMAIN" > "$STATE_DIR/disabled"; then
+  record skip "disabled-policy-unavailable" "$INSTALLED" "$TARGET"
+  exit 75
+fi
+if ! python3 - "$STATE_DIR/disabled" "$LABEL" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+target = '"' + re.escape(sys.argv[2]) + '"'
+# launchctl spells the override true/false on older macOS, enabled/disabled on newer.
+match = re.search(r'^\s*' + target + r'\s*=>\s*(true|false|enabled|disabled)\s*[,;]?\s*$', text, re.M)
+if not re.search(r"disabled services\s*=\s*\{", text) or (re.search(target, text) and not match):
+    print("FATAL: cannot establish the prior supervision override.", file=sys.stderr)
+    sys.exit(70)
+if match and match[1] in ("true", "disabled"):
+    print("FATAL: the named daemon is operator-disabled; preserve that override.", file=sys.stderr)
+    sys.exit(75)
+PY
+then
+  record skip "disabled-policy-refused" "$INSTALLED" "$TARGET"
+  exit 75
+fi
+
+# This is still an observation, not an atomic intake fence: keep intake quiet
+# until the named job has drained and restarted.
+if ! idle "$((SECONDS + 6))"; then
+  record skip "activity-changed-or-unavailable" "$INSTALLED" "$TARGET"
+  exit 0
+fi
+[[ -f "$PLIST_DST" ]] || { record error "installed-plist-missing" "$INSTALLED" "$TARGET"; exit 70; }
 flip "$DEST_BIN"
 FAILURE=""
-if ! launchctl kickstart -k "$DOMAIN/$LABEL"; then
-  FAILURE="kickstart-failed"
+launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+if ! wait_unloaded; then
+  FAILURE="unload-failed"
+elif ! bootstrap_retry "$LABEL" "$PLIST_DST"; then
+  FAILURE="bootstrap-failed"
 elif ! wait_healthy "$TARGET_REV" "$HEALTH_TIMEOUT"; then
   FAILURE="health-check-failed"
 fi

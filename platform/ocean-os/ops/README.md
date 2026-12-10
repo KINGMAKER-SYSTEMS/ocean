@@ -170,7 +170,7 @@ ops/install-ocean-daemon.sh
 
 This requires `main`, builds the daemon (release), renders both plists'
 `__OCEAN_HOME__` placeholders, copies them into `~/Library/LaunchAgents/`, then
-bootstraps + kickstarts the daemon job and loads the updater agent. Idempotent
+bootstraps the daemon job (started by `RunAtLoad`) and loads the updater agent. Idempotent
 — safe to re-run after a pull/rebuild (the updater agent is booted out and
 re-bootstrapped on reinstall).
 
@@ -204,6 +204,32 @@ checks are green **and** a release binary builds **and** the daemon is idle.
 It is a one-shot job, not a service: `RunAtLoad` is false (no run at install or
 login), `ProcessType` is `Background`, and there is no `KeepAlive` — a failed
 run waits for the next interval instead of respawning.
+
+The updater logs executing-turn and nonterminal-request counts plus available
+session IDs from `/metrics` and `/v1/requests`. It waits up to
+`OCEAN_UPDATE_IDLE_MAX_WAIT` seconds (default 1800), including observation time;
+unavailable or invalid activity never authorizes a restart. A timeout leaves the
+daemon running, does not reject the revision, and retries at the next interval.
+After taking the shared installer lock it checks activity again before promotion.
+
+**Coordinate a quiet-intake window through restart.** The metrics and request
+snapshots are separate HTTP calls, not an atomic drain or intake fence. A new
+request can arrive between observations or after the final check; the installer
+lock serializes installations, not request admission.
+
+Both installation and update use `bootout`, poll until the named job disappears,
+and only then bootstrap the installed plist with bounded retries. The default
+unload deadline is 60 seconds (longer than the daemon's 20-second graceful drain)
+and bootstrap retry deadline is 10 seconds, configurable with
+`OCEAN_DAEMON_UNLOAD_TIMEOUT` and `OCEAN_DAEMON_BOOTSTRAP_TIMEOUT`. Rollback uses
+the same discipline and verifies the prior revision at both `/health` and
+`/ready`; no forced kickstart follows a successful bootstrap.
+
+Release verification on an authorized supervised Mac remains separate from the
+fixture suites: start a 60-second bash turn, trigger the updater with a pending
+candidate, and confirm the turn completes before bootout/restart using the
+activity log and revision-specific health/readiness readback. Do not use a live
+LaunchAgent as a fixture.
 
 | Thing | Value |
 |---|---|

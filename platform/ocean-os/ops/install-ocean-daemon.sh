@@ -49,11 +49,35 @@ PREVIOUS_REV=""
 PREVIOUS_TARGET=""
 PREVIOUS_UPDATE_LOADED=0
 
+# launchd bootout is asynchronous. Allow more than the default 20s drain,
+# and accept only launchctl's explicit "service not found" (113) as unloaded.
 wait_unloaded() {
-  local attempt
-  for attempt in $(seq 1 50); do
-    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || return 0
-    sleep 0.2
+  local label="${1:-$LABEL}" deadline=$((SECONDS + ${OCEAN_DAEMON_UNLOAD_TIMEOUT:-60})) status
+  while (( SECONDS < deadline )); do
+    if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+      :
+    else
+      status=$?
+      [[ "$status" == 113 ]] && return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+bootstrap_retry() {
+  local label="$1" plist="$2" deadline=$((SECONDS + ${OCEAN_DAEMON_BOOTSTRAP_TIMEOUT:-10})) status
+  while (( SECONDS < deadline )); do
+    # Never bootstrap over an existing or unobservably unloaded job, including
+    # one which a failed bootstrap may nevertheless have registered.
+    if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+      return 1
+    else
+      status=$?
+      [[ "$status" == 113 ]] || return 1
+    fi
+    launchctl bootstrap "$DOMAIN" "$plist" && return 0
+    sleep 1
   done
   return 1
 }
@@ -113,11 +137,11 @@ restore_path() {
 }
 
 rollback() {
-  local failed=0
+  local failed=0 unloaded=1
   echo "==> installation failed; restoring the previous release selection and configuration" >&2
   if [[ "$SERVICE_TOUCHED" == 1 ]]; then
     launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-    wait_unloaded || failed=1
+    wait_unloaded || { failed=1; unloaded=0; }
   fi
   restore_path previous-current "$LIBEXEC/current" || failed=1
   restore_path previous-launcher "$LIBEXEC/launch.sh" || failed=1
@@ -127,15 +151,18 @@ rollback() {
     restore_path previous-update-script "$UPDATE_SCRIPT_DST" || failed=1
     restore_path previous-update-plist "$UPDATE_PLIST_DST" || failed=1
     launchctl bootout "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1 || true
-    if [[ "$PREVIOUS_UPDATE_LOADED" == 1 ]]; then
-      launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST" || failed=1
+    if wait_unloaded "$UPDATE_LABEL"; then
+      if [[ "$PREVIOUS_UPDATE_LOADED" == 1 ]]; then
+        bootstrap_retry "$UPDATE_LABEL" "$UPDATE_PLIST_DST" || failed=1
+      fi
+    else
+      failed=1
     fi
   fi
   if [[ "$SERVICE_TOUCHED" == 1 && "$PREVIOUS_LOADED" == 1 ]]; then
-    if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-      launchctl bootstrap "$DOMAIN" "$PLIST_DST" || failed=1
+    if [[ "$unloaded" == 1 ]]; then
+      bootstrap_retry "$LABEL" "$PLIST_DST" || failed=1
     fi
-    launchctl kickstart -k "$DOMAIN/$LABEL" || failed=1
     ready_matches "$PREVIOUS_REV" || failed=1
   fi
   if [[ "$failed" == 0 ]]; then
@@ -226,13 +253,6 @@ if [[ -f "$UPDATE_SCRIPT_DST" ]] && ! cmp -s "$STAGE/update-script" "$UPDATE_SCR
   echo "FATAL: refusing to overwrite a locally modified $UPDATE_SCRIPT_DST" >&2
   exit 65
 fi
-if launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
-  PREVIOUS_UPDATE_LOADED=1
-  [[ -f "$UPDATE_SCRIPT_DST" && -f "$UPDATE_PLIST_DST" ]] || {
-    echo "FATAL: loaded updater agent has no complete recoverable installation." >&2
-    exit 70
-  }
-fi
 
 # Respect persistent operator disablement before changing selection or stopping
 # a loaded job. Neither successful install nor recovery writes that override.
@@ -250,6 +270,14 @@ if match and match[1] in ("true", "disabled"):
     print("FATAL: the named daemon is operator-disabled; preserve that override.", file=sys.stderr)
     sys.exit(75)
 PY
+if launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
+  PREVIOUS_UPDATE_LOADED=1
+  [[ -f "$UPDATE_SCRIPT_DST" && -f "$UPDATE_PLIST_DST" ]] || {
+    echo "FATAL: loaded updater agent has no complete recoverable installation." >&2
+    exit 70
+  }
+fi
+
 snapshot_path previous-current "$LIBEXEC/current"
 snapshot_path previous-launcher "$LIBEXEC/launch.sh"
 snapshot_path previous-plist "$PLIST_DST"
@@ -311,14 +339,11 @@ publish_path "$STAGE/command" "$COMMAND_LINK"
 SERVICE_TOUCHED=1
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 if ! wait_unloaded; then
-  echo "FATAL: service did not unload within 10 seconds." >&2
+  echo "FATAL: service did not unload within the unload deadline." >&2
   exit 75
 fi
-if ! launchctl bootstrap "$DOMAIN" "$PLIST_DST"; then
-  sleep 1
-  launchctl bootstrap "$DOMAIN" "$PLIST_DST" || { echo "FATAL: bootstrap failed twice." >&2; exit 70; }
-fi
-launchctl kickstart -k "$DOMAIN/$LABEL"
+bootstrap_retry "$LABEL" "$PLIST_DST" || { echo "FATAL: bootstrap failed within deadline." >&2; exit 70; }
+# RunAtLoad already starts the job; kickstart -k here would kill that new process.
 if ! ready_matches "$EXPECTED_REV"; then
   echo "FATAL: expected revision $EXPECTED_REV was not healthy and ready after bounded polling." >&2
   exit 70
@@ -338,13 +363,11 @@ publish_path "$STAGE/update-script" "$UPDATE_SCRIPT_DST"
 publish_path "$STAGE/update-plist" "$UPDATE_PLIST_DST"
 UPDATE_TOUCHED=1
 launchctl bootout "$DOMAIN/$UPDATE_LABEL" 2>/dev/null || true
-if ! launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST"; then
-  sleep 1
-  launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST_DST" || {
-    echo "FATAL: updater agent bootstrap failed twice." >&2
-    exit 70
-  }
-fi
+wait_unloaded "$UPDATE_LABEL" || { echo "FATAL: updater did not unload." >&2; exit 75; }
+bootstrap_retry "$UPDATE_LABEL" "$UPDATE_PLIST_DST" || {
+  echo "FATAL: updater agent bootstrap failed within deadline." >&2
+  exit 70
+}
 if ! launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
   echo "FATAL: updater agent is not loaded after bootstrap." >&2
   exit 70

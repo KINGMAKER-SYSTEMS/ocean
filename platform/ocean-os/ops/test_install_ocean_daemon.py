@@ -82,6 +82,10 @@ elif name == "launchctl":
         if args[-1].endswith("ocean-daemon-update"):
             # The updater agent (#631): 113 from launchctl means "not loaded".
             end(0 if state.get("update_loaded", False) else 113)
+        if state.get("unloading", 0):
+            state["unloading"] -= 1
+            if not state["unloading"]:
+                state["loaded"] = False
         end(0 if state["loaded"] else 113)
     if action == "bootout":
         if args[-1].endswith("ocean-daemon-update"):
@@ -90,7 +94,10 @@ elif name == "launchctl":
         state["bootouts"] = state.get("bootouts", 0) + 1
         if scenario == "unload_failure" and state["bootouts"] == 1:
             end(23)
-        state["loaded"] = False
+        if scenario in ("async_unload", "transient_bootstrap"):
+            state["unloading"] = 3
+        else:
+            state["loaded"] = False
         state["running_rev"] = None
         end()
     if action == "bootstrap":
@@ -99,6 +106,12 @@ elif name == "launchctl":
                 end(9)
             state["update_loaded"] = True
             end()
+        if state["loaded"] or state.get("unloading", 0):
+            state["bootstrap_before_unload"] = True
+            end(98)
+        state["bootstrap_attempts"] = state.get("bootstrap_attempts", 0) + 1
+        if scenario == "transient_bootstrap" and state["bootstrap_attempts"] == 1:
+            end(9)
         if state.get("disabled", False):
             end(9)
         if selected_new and scenario == "bootstrap_failure":
@@ -223,12 +236,15 @@ class InstallerFixture(unittest.TestCase):
         self.state_file.write_text(json.dumps(self.state))
         env = dict(os.environ)
         env["OCEAN_INSTALL_FIXTURE_HOME"] = str(self.fixture_home)
+        env["OCEAN_DAEMON_UNLOAD_TIMEOUT"] = "2"
+        env["OCEAN_DAEMON_BOOTSTRAP_TIMEOUT"] = "2"
         env["CARGO_TARGET_DIR"] = str(self.root / "wrong inherited target")
         completed = subprocess.run(["bash", str(self.script)], env=env, capture_output=True,
                                    text=True, timeout=20)
         self.state = json.loads(self.state_file.read_text())
         self.last_output = completed.stdout + completed.stderr
         self.assertFalse((self.libexec / ".install-lock").exists())
+        self.assertFalse(self.state.get("bootstrap_before_unload", False))
         return completed
 
     def assert_restored(self, completed, expected_status, recovered=True):
@@ -286,13 +302,21 @@ class InstallerFixture(unittest.TestCase):
 
     def test_failed_restart_and_readiness_restore_prior_tuple_and_job(self):
         for scenario, code in (("unload_failure", 75), ("bootstrap_failure", 70),
-                               ("kickstart_failure", 23),
                                ("health_failure", 70), ("stale_health", 70),
                                ("stale_ready", 70), ("not_ready", 70)):
             with self.subTest(scenario=scenario):
                 self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
                 self.assert_restored(self.run_install(scenario), code)
                 self.assertIn("previous installation restored", self.last_output)
+
+    def test_async_unload_and_transient_bootstrap(self):
+        for scenario, attempts in (("async_unload", 1), ("transient_bootstrap", 2)):
+            with self.subTest(scenario=scenario):
+                self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
+                result = self.run_install(scenario)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.state["bootstrap_attempts"], attempts)
+                self.assertFalse(any(c[:2] == ["launchctl", "kickstart"] for c in self.state["calls"]))
 
     def test_rollback_failure_retains_private_backup_and_original_status(self):
         result = self.run_install("rollback_failure")
