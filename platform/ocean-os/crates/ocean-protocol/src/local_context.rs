@@ -68,9 +68,13 @@ fn configured_ollama_context(info: &Value) -> Option<u32> {
 
     let window = info["parameters"].as_str()?.lines().find_map(|line| {
         let (key, value) = line.trim().split_once(char::is_whitespace)?;
-        (key == "num_ctx")
-            .then(|| value.trim().parse::<u32>().ok().filter(|n| *n > 0))
-            .flatten()
+        if key != "num_ctx" {
+            return None;
+        }
+        // Older Ollama servers can format this JSON number in scientific notation.
+        let number = value.trim().parse::<f64>().ok()?;
+        (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
+            .then_some(number as u32)
     })?;
     let model_info = &info["model_info"];
     let native_limit = model_info["general.architecture"]
@@ -116,7 +120,10 @@ fn canonical_ollama_name(wire_id: &str) -> String {
     let short = wire_id
         .strip_prefix("registry.ollama.ai/")
         .unwrap_or(&wire_id);
-    let short = short.strip_prefix("library/").unwrap_or(short);
+    let short = match short.split_once('/') {
+        Some(("library", model)) if !model.contains('/') => model,
+        _ => short,
+    };
     if short
         .rsplit('/')
         .next()
@@ -189,6 +196,10 @@ mod tests {
             .unwrap()
             .remove("serving_context_length");
         assert_eq!(configured_ollama_context(&info), Some(262_144));
+        info["parameters"] = json!("num_ctx 1.048576e+06");
+        assert_eq!(configured_ollama_context(&info), Some(262_144));
+        info["parameters"] = json!("num_ctx 32768.5");
+        assert_eq!(configured_ollama_context(&info), None);
         info.as_object_mut().unwrap().remove("parameters");
         assert_eq!(configured_ollama_context(&info), None);
     }
@@ -199,6 +210,8 @@ mod tests {
             "models": [
                 {"name": "qwen:other", "context_length": 8192},
                 {"name": "qwen:latest", "context_length": 65536},
+                {"name": "acme/qwen:latest", "context_length": 131072},
+                {"name": "library/acme/qwen:latest", "context_length": 32768},
                 {"model": "owner/qwen:latest", "context_length": 262144},
                 {"name": "bad:latest", "context_length": 4294967296_u64}
             ]
@@ -217,6 +230,11 @@ mod tests {
         assert_eq!(
             loaded_ollama_context(&ps, "other.registry/library/qwen"),
             None
+        );
+        assert_eq!(loaded_ollama_context(&ps, "acme/qwen"), Some(131_072));
+        assert_eq!(
+            loaded_ollama_context(&ps, "library/acme/qwen"),
+            Some(32_768)
         );
         assert_eq!(loaded_ollama_context(&ps, "bad"), None);
     }
