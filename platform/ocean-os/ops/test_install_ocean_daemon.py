@@ -19,6 +19,7 @@ NEW_SHA = "1" * 40
 NEW_REV = NEW_SHA[:12]
 OLD_REV = "2" * 12
 LABEL = "dev.risingtides.ocean-daemon"
+UPDATE_LABEL = "dev.risingtides.ocean-daemon-update"
 
 MOCK = r"""
 import json, os, pathlib, subprocess, sys
@@ -78,8 +79,14 @@ elif name == "launchctl":
             disabled = "true" if state.get("disabled", False) else "false"
         end(value='disabled services = {\n "dev.risingtides.ocean-daemon" => ' + disabled + '\n}')
     if action == "print":
+        if args[-1].endswith("ocean-daemon-update"):
+            # The updater agent (#631): 113 from launchctl means "not loaded".
+            end(0 if state.get("update_loaded", False) else 113)
         end(0 if state["loaded"] else 113)
     if action == "bootout":
+        if args[-1].endswith("ocean-daemon-update"):
+            state["update_loaded"] = False
+            end()
         state["bootouts"] = state.get("bootouts", 0) + 1
         if scenario == "unload_failure" and state["bootouts"] == 1:
             end(23)
@@ -87,6 +94,11 @@ elif name == "launchctl":
         state["running_rev"] = None
         end()
     if action == "bootstrap":
+        if args[-1].endswith(".ocean-daemon-update.plist"):
+            if scenario == "update_bootstrap_failure":
+                end(9)
+            state["update_loaded"] = True
+            end()
         if state.get("disabled", False):
             end(9)
         if selected_new and scenario == "bootstrap_failure":
@@ -158,6 +170,12 @@ class InstallerFixture(unittest.TestCase):
         self.script.write_text(source)
         (self.repo / "deploy/ocean-daemon.sh").write_text("#!/bin/sh\n# candidate launcher\n")
         (self.repo / f"deploy/{LABEL}.plist").write_text("<plist>__OCEAN_HOME__</plist>\n")
+        # #631: the installer also renders + loads the updater agent, so the
+        # fixture repo must ship both templates and the updater script.
+        (self.repo / f"deploy/{UPDATE_LABEL}.plist").write_text(
+            "<plist>__OCEAN_HOME__ update</plist>\n")
+        (self.repo / "ops/update-ocean-daemon.sh").write_text(
+            "#!/bin/sh\n# candidate updater script\n")
         self.libexec = self.fixture_home / ".local/libexec/ocean-daemon"
         self.libexec.mkdir(parents=True)
         self.old_binary = self.libexec / f"ocean-daemon-{OLD_REV}"

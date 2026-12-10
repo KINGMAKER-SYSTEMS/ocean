@@ -168,10 +168,11 @@ on crash (`KeepAlive`) and starts it at login/reboot (`RunAtLoad`).
 ops/install-ocean-daemon.sh
 ```
 
-This requires `main`, builds the daemon (release), renders the plist's
-`__OCEAN_HOME__` placeholders, copies it into `~/Library/LaunchAgents/`, then
-bootstraps + kickstarts the job. Idempotent — safe to re-run after a
-pull/rebuild.
+This requires `main`, builds the daemon (release), renders both plists'
+`__OCEAN_HOME__` placeholders, copies them into `~/Library/LaunchAgents/`, then
+bootstraps + kickstarts the daemon job and loads the updater agent. Idempotent
+— safe to re-run after a pull/rebuild (the updater agent is booted out and
+re-bootstrapped on reinstall).
 
 There are no equivalent manual steps. The tracked
 `deploy/dev.risingtides.ocean-daemon.plist` is a **template**: its program
@@ -191,6 +192,50 @@ silently override the pin with whatever `stable` is installed, unlike CI.
 > **This supersedes the hand-launch.** Once installed, do **not** also run
 > `./target/release/ocean-daemon` by hand — you'd get two daemons fighting over
 > `:4780`. launchd owns it now.
+
+### The updater agent (`dev.risingtides.ocean-daemon-update`)
+
+The installer also loads the **daemon updater** described in
+`ops/update-ocean-daemon.sh`: a second LaunchAgent (`dev.risingtides.ocean-daemon-update`)
+that runs the updater every **600 seconds** (`StartInterval`). It keeps the
+supervised daemon current with reviewed `main`: each run fails closed — nothing is
+restarted unless `main` is ahead of the installed revision **and** its required
+checks are green **and** a release binary builds **and** the daemon is idle.
+It is a one-shot job, not a service: `RunAtLoad` is false (no run at install or
+login), `ProcessType` is `Background`, and there is no `KeepAlive` — a failed
+run waits for the next interval instead of respawning.
+
+| Thing | Value |
+|---|---|
+| launchd label | `dev.risingtides.ocean-daemon-update` |
+| Version-controlled plist | `deploy/dev.risingtides.ocean-daemon-update.plist` |
+| Script it runs (installed copy) | `~/.local/libexec/ocean-daemon/update/update-ocean-daemon.sh` |
+| Cadence | `StartInterval` 600 (seconds) |
+| Updater source clone | `~/.local/share/ocean-daemon/src` (standalone clone, **never** a linked worktree) |
+| Updater state | `~/.local/libexec/ocean-daemon/update/state.json`, `.../log` |
+| Logs (launchd stdout+stderr) | `~/.local/libexec/ocean-daemon/update/launchd.log` |
+
+The updater runs an **installed copy** of the script (same isolation as the
+daemon's `launch.sh`), and its `OCEAN_UPDATE_REPO` points at a **standalone
+clone** — the updater refuses linked worktrees and must never build from a dev
+checkout's working tree. That clone is created on the updater's first run; it
+is not the repo you installed from. Check what the updater last decided with:
+
+```bash
+cat ~/.local/libexec/ocean-daemon/update/state.json
+launchctl print gui/$(id -u)/dev.risingtides.ocean-daemon-update | grep -E 'state|last exit'
+```
+
+There are no equivalent manual steps for this agent either:
+`install-ocean-daemon.sh` renders the updater plist's `__OCEAN_HOME__`
+placeholders and copies both the rendered plist and the updater script into
+place. `uninstall-ocean-daemon.sh` boots this agent out and removes its plist
+too, so an uninstalled daemon cannot quietly keep updating itself.
+
+> The updater's source is `origin/main`, not your working tree: it exists so
+> machines drift *less*, by one reviewed revision at a time. Feature branches
+> and worktrees still build and test everywhere; the updater is not a path to
+> ship unreviewed code.
 
 ### Check status
 
@@ -228,9 +273,10 @@ tail -f /private/tmp/ocean-daemon.log
 ops/uninstall-ocean-daemon.sh
 ```
 
-Boots the job out of launchd and removes the installed plist. The repo and the
-built binary are left untouched. After this the daemon is unsupervised again
-(won't survive crash/reboot) until you re-install.
+Boots both jobs (daemon and updater) out of launchd and removes both installed
+plists. The repo and the built binary are left untouched. After this the daemon
+is unsupervised again (won't survive crash/reboot, and the updater no longer
+runs) until you re-install.
 
 > **Supervision state on this box drifts** — agents and operators have
 > hand-launched things over time. Before assuming the daemon is (or isn't)

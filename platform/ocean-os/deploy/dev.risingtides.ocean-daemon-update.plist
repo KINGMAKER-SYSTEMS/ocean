@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Ocean daemon updater (OCEAN-631).
+       ops/update-ocean-daemon.sh documents that it "runs every 10 minutes from
+       launchd" under this label, but until now no LaunchAgent shipped for it:
+       operators had to hand-write the plist, so on most machines the updater
+       never ran and the supervised daemon drifted far behind main. This
+       template closes that gap; install-ocean-daemon.sh renders and
+       bootstraps it beside the daemon job.
+
+       NOTE: this file is a TEMPLATE — ops/install-ocean-daemon.sh renders the
+       home placeholder to the operator home at install time (same
+       __OCEAN_HOME__ rendering as the daemon plist), so no machine-specific
+       path is committed. -->
+  <key>Label</key>
+  <string>dev.risingtides.ocean-daemon-update</string>
+
+  <!-- Exec the updater COPY under ~/.local/libexec — never the ops/ script
+       inside a dev checkout, so working-tree state can't affect what runs on
+       a schedule (same isolation as the daemon's launch.sh, TASK-15). The
+       installer refreshes this copy on every run. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>__OCEAN_HOME__/.local/libexec/ocean-daemon/update/update-ocean-daemon.sh</string>
+  </array>
+
+  <!-- The updater clones/checkout-detaches its own source and only builds from
+       origin/main; a dev checkout's cwd must never leak in. -->
+  <key>WorkingDirectory</key>
+  <string>__OCEAN_HOME__</string>
+
+  <!-- launchd StartInterval drives the every-10-minutes cadence the updater
+       documents; the script itself never loops. No KeepAlive: a failed run
+       must not respawn-on-exit like a service — it is a one-shot job, and the
+       next interval is the retry. RunAtLoad false: an install is not a reason
+       to run immediately; the first check happens one interval later. -->
+  <key>StartInterval</key>
+  <integer>600</integer>
+
+  <key>RunAtLoad</key>
+  <false/>
+
+  <key>KeepAlive</key>
+  <false/>
+
+  <!-- Nothing serves from this job, and it must never compete with the
+       daemon for CPU under launchd's app-level limits: Background is the
+       correct class for periodic maintenance. -->
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <!-- launchd supplies no log rotation; the updater's own STATE_DIR log is the
+       durable record. This file is the launchd-side stdout/stderr of the one
+       short run (FATAL lines land here when state recording itself fails). -->
+  <key>StandardOutPath</key>
+  <string>__OCEAN_HOME__/.local/libexec/ocean-daemon/update/launchd.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__OCEAN_HOME__/.local/libexec/ocean-daemon/update/launchd.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd starts with a minimal PATH; give the updater a sane one. It
+         shells out to git/curl/python3/cargo. Only rustup's proxy directory
+         is included so the rust-toolchain.toml pin is honored; never a direct
+         toolchain bin directory. -->
+    <key>PATH</key>
+    <string>__OCEAN_HOME__/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- The updater's private source clone. STANDALONE clone only — never a
+         linked worktree: the updater refuses worktrees (it checkout-detaches
+         and may promote changes), and this must not point at a dev checkout
+         whose dirty state could leak into a release build. It clones itself
+         on first run when missing. -->
+    <key>OCEAN_UPDATE_REPO</key>
+    <string>__OCEAN_HOME__/.local/share/ocean-daemon/src</string>
+    <!-- OCEAN_UPDATE_ORIGIN (clone URL) and GITHUB_TOKEN (private forks) are
+         deliberately unset: the script's defaults are the public origin, and
+         a token is never required for public repositories. Override only to
+         point at a fork. -->
+  </dict>
+</dict>
+</plist>
