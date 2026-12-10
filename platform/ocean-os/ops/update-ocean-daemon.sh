@@ -19,6 +19,7 @@ umask 077
 LABEL="dev.risingtides.ocean-daemon"
 DOMAIN="gui/$(id -u)"
 LIBEXEC="$HOME/.local/libexec/ocean-daemon"
+PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 STATE_DIR="$LIBEXEC/update"
 STATUS="$STATE_DIR/state.json"
 LOG="$STATE_DIR/log"
@@ -37,6 +38,8 @@ SOURCE_URL="${OCEAN_UPDATE_ORIGIN:-https://github.com/KINGMAKER-SYSTEMS/ocean.gi
 BIND="${OCEAN_UPDATE_BIND:-127.0.0.1:4780}"
 IDLE_MAX_WAIT="${OCEAN_UPDATE_IDLE_MAX_WAIT:-1800}"   # seconds to wait for idle
 HEALTH_TIMEOUT="${OCEAN_UPDATE_HEALTH_TIMEOUT:-60}"    # seconds to come up healthy
+UNLOAD_TIMEOUT="${OCEAN_UPDATE_UNLOAD_TIMEOUT:-60}"    # allow graceful daemon drain
+BOOTSTRAP_TIMEOUT="${OCEAN_UPDATE_BOOTSTRAP_TIMEOUT:-10}"
 KEEP="${OCEAN_UPDATE_KEEP:-4}"                        # artifacts retained per install
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 command -v curl >/dev/null || { echo "FATAL: curl is required." >&2; exit 69; }
@@ -215,15 +218,84 @@ flip() {
   ln -s "$to" "$tmp" && mv -f "$tmp" "$LIBEXEC/current"
 }
 
+# Never change persistent launchd overrides. Accept both macOS spellings, and
+# refuse incomplete or unrecognisable observations of the disabled map.
+label_enabled() {
+  timeout "${1:-$BOOTSTRAP_TIMEOUT}" launchctl print-disabled "$DOMAIN" | python3 -c '
+import re, sys
+block = re.fullmatch(r"\s*disabled services\s*=\s*\{(.*?)\}\s*", sys.stdin.read(), re.S)
+if not block:
+    sys.exit(1)
+seen = {}
+for line in block[1].splitlines():
+    if not line.strip():
+        continue
+    entry = re.fullmatch(r"""\s*"([^"]+)"\s*=>\s*(true|false|enabled|disabled)\s*[,;]?\s*""", line)
+    if not entry or entry[1] in seen:
+        sys.exit(1)
+    seen[entry[1]] = entry[2]
+sys.exit(1 if seen.get(sys.argv[1]) in ("true", "disabled") else 0)
+' "$LABEL"
+}
+
+wait_unloaded() {
+  local deadline=$((SECONDS + UNLOAD_TIMEOUT)) status remaining
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    status=0
+    timeout "$remaining" launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || status=$?
+    case "$status" in
+      113) return 0 ;; # explicit service-not-found, not just any failure
+      0) ;;
+      *) log "ERROR: cannot establish unload (launchctl print status $status)"; return 1 ;;
+    esac
+    sleep 1
+  done
+  log "ERROR: job still loaded after ${UNLOAD_TIMEOUT}s"
+  return 1
+}
+
+bootstrap_retry() {
+  local deadline=$((SECONDS + BOOTSTRAP_TIMEOUT)) status remaining
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    if ! label_enabled "$remaining"; then
+      log "ERROR: daemon label disabled or override unknown"
+      return 1
+    fi
+    (( (remaining = deadline - SECONDS) > 0 )) || break
+    # Even a failed bootstrap can register the job. Never bootstrap over it.
+    status=0
+    timeout "$remaining" launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || status=$?
+    if (( status != 113 )); then
+      log "ERROR: refusing bootstrap without proven absence (launchctl print status $status)"
+      return 1
+    fi
+    (( (remaining = deadline - SECONDS) > 0 )) || break
+    if timeout "$remaining" launchctl bootstrap "$DOMAIN" "$PLIST_DST"; then
+      return 0 # RunAtLoad starts the selected daemon.
+    fi
+    sleep 1
+  done
+  log "ERROR: bootstrap retry deadline (${BOOTSTRAP_TIMEOUT}s) exhausted"
+  return 1
+}
+
+restart_selected() {
+  # bootout may report an error while removal is in progress or the job is
+  # already absent. Only the subsequent named-job print proves absence.
+  timeout "$UNLOAD_TIMEOUT" launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  wait_unloaded && flip "$1" && bootstrap_retry
+}
+
 restore_previous() {
   local failed=0
-  if ! flip "$PREVIOUS_BIN"; then
-    log "ERROR: could not restore the previous artifact selection"
-    return 1
-  fi
-  if ! launchctl kickstart -k "$DOMAIN/$LABEL"; then
-    log "ERROR: kickstart failed for the previous artifact"
+  if ! label_enabled || ! restart_selected "$PREVIOUS_BIN"; then
+    log "ERROR: restart failed for the previous artifact"
     failed=1
+    # Restore the selection even if launchd recovery could not be proven.
+    if ! flip "$PREVIOUS_BIN"; then
+      log "ERROR: could not restore the previous artifact selection"
+      return 1
+    fi
   fi
   if ! wait_healthy "${PREVIOUS:0:12}" "$HEALTH_TIMEOUT"; then
     log "ERROR: previous revision ${PREVIOUS:0:12} was not healthy and ready within ${HEALTH_TIMEOUT}s"
@@ -461,11 +533,6 @@ if [[ ! -x "$PREVIOUS_BIN" ]]; then
   record error "previous-artifact-missing" "$INSTALLED" "$TARGET"
   exit 70
 fi
-if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-  log "FATAL: $LABEL is not loaded in launchd; run ops/install-ocean-daemon.sh"
-  record error "job-not-loaded" "$INSTALLED" "$TARGET"
-  exit 70
-fi
 
 # From here on `current` and the supervised service change, so hold the same
 # installation lock the installer holds. It is taken only now: a build or an
@@ -490,6 +557,22 @@ if [[ "$INSTALLED" != "$PREVIOUS" ]]; then
   exit 0
 fi
 
+if ! label_enabled; then
+  log "SKIP: daemon label disabled or override unknown; refusing to restart"
+  record skip "label-disabled-or-unknown" "$INSTALLED" "$TARGET"
+  exit 75
+fi
+if [[ ! -f "$PLIST_DST" ]]; then
+  log "FATAL: installed LaunchAgent plist missing; run ops/install-ocean-daemon.sh"
+  record error "installed-plist-missing" "$INSTALLED" "$TARGET"
+  exit 70
+fi
+if ! timeout "$UNLOAD_TIMEOUT" launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+  log "FATAL: cannot confirm $LABEL loaded in launchd; run ops/install-ocean-daemon.sh"
+  record error "job-not-loaded" "$INSTALLED" "$TARGET"
+  exit 70
+fi
+
 # Intake may have changed while acquiring the shared lock. Do not wait here:
 # preserve the selection and let a later scheduled run retry.
 if ! idle recheck; then
@@ -498,10 +581,9 @@ if ! idle recheck; then
   exit 0
 fi
 
-flip "$DEST_BIN"
 FAILURE=""
-if ! launchctl kickstart -k "$DOMAIN/$LABEL"; then
-  FAILURE="kickstart-failed"
+if ! restart_selected "$DEST_BIN"; then
+  FAILURE="restart-failed"
 elif ! wait_healthy "$TARGET_REV" "$HEALTH_TIMEOUT"; then
   FAILURE="health-check-failed"
 fi
