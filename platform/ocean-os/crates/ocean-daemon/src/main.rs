@@ -130,6 +130,8 @@ mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
 /// Daemon-wide Host allowlist against DNS rebinding.
+/// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
+mod host;
 mod host_guard;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
@@ -181,7 +183,6 @@ mod room_attachments;
 mod room_connection;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
-mod room_mail_dispatch;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
@@ -775,6 +776,9 @@ fn app_router(
         // Rooms S0: who this daemon says its human is (member.toml, then
         // OCEAN_MEMBER_ID, never the process user). Credential-free.
         .route("/v1/identity", get(identity::identity))
+        // FLOW rail host card: load, memory and swap of this daemon's box,
+        // read from /proc at request time. Credential-free.
+        .route("/v1/host", get(host::host))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
@@ -1778,6 +1782,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /ready",
         "GET /metrics",
         "GET /v1/identity",
+        "GET /v1/host",
         "POST /v1/agent/turns",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
@@ -1946,6 +1951,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /ready",
             "GET /metrics",
             "GET /v1/identity",
+            "GET /v1/host",
             "POST /v1/agent/turns",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
@@ -28946,9 +28952,11 @@ mod tests {
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
+        // 152 -> 153: GET /v1/host, the FLOW rail host card (load, memory and
+        // swap of the daemon's own box from /proc; credential-free).
         assert_eq!(
             banner.len(),
-            152,
+            153,
             "route baseline changed; review the manifest"
         );
 
