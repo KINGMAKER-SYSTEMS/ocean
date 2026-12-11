@@ -46,6 +46,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   `grok-4.6` and `grok-4.5`; Cursor uses
   its CLI-owned `auto` model until its safe status surface reports model ids.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
+- Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
   routes to integer context budgets above their reserved output. Missing or invalid
   values preserve the normal route defaults.
