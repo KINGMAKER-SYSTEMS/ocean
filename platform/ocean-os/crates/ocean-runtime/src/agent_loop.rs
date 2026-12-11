@@ -587,7 +587,12 @@ pub async fn run_agent_with_history(
     // on every return path.
     let mut provider_overrides = ProviderOverrides::default();
 
-    'outer: while turn < config.max_turns {
+    // The reserved synthesis round can be answered with yet another tool call
+    // (the transcript still shows tools being used). That call is refused, and
+    // the model gets exactly one more tools-off round to write its summary.
+    let mut extra_synthesis_rounds: u32 = 0;
+
+    'outer: while turn < config.max_turns.saturating_add(extra_synthesis_rounds) {
         // Honor a cancellation request before starting another round. The daemon
         // signals `StreamOptions::cancel` from POST /v1/requests/{id}/cancel; the
         // provider stream also observes it mid-flight, but checking here stops the
@@ -628,7 +633,7 @@ pub async fn run_agent_with_history(
         // return no user-visible reply. On the last round we hide tools and make
         // the instruction explicit so the provider must answer from the results
         // it already has.
-        let final_answer_round = turn == config.max_turns
+        let final_answer_round = turn >= config.max_turns
             && matches!(
                 messages[..round_message_end].last(),
                 Some(Message::ToolResult(_))
@@ -637,7 +642,8 @@ pub async fn run_agent_with_history(
         let system_prompt = if final_answer_round {
             format!(
                 "{}\n\n[Ocean runtime: tool-call budget is exhausted. Do not call tools. \
-                 Reply to the user now with a concise text summary of what you found or did.]",
+                 Reply to the user now in plain prose: summarize what you did and found, and \
+                 say what is left to do. Do not paste raw tool output.]",
                 config.system_prompt
             )
         } else if discovery && can_discover {
@@ -1162,6 +1168,19 @@ pub async fn run_agent_with_history(
         let singleton = tool_calls.len() == 1;
         let mut gated: Vec<Gated> = Vec::with_capacity(tool_calls.len());
         for (id, name, args) in tool_calls {
+            if final_answer_round {
+                // Never run a tool on the synthesis round, whatever the model
+                // asked for: answer the call so the transcript stays valid and
+                // grant one more tools-off round for the summary.
+                extra_synthesis_rounds = MAX_EXTRA_SYNTHESIS_ROUNDS;
+                gated.push(Gated::ReadyResult {
+                    id,
+                    name,
+                    content: BUDGET_EXHAUSTED_TOOL_RESULT.to_string(),
+                    is_error: true,
+                });
+                continue;
+            }
             if discovery && !offered_this_round.contains(&name) {
                 gated.push(Gated::ReadyResult {
                     id,
@@ -1588,7 +1607,7 @@ pub async fn run_agent_with_history(
     let stopped_at_turn_limit =
         stop_reason.is_none() && matches!(last_round_message, Some(Message::ToolResult(_)));
     if stop_reason.is_none() {
-        let reply = tool_limit_fallback_reply(last_round_message);
+        let reply = tool_limit_fallback_reply();
         emit(
             &events,
             AgentEvent::TextDelta {
@@ -1998,35 +2017,21 @@ fn finalize_outcome(
     terminate
 }
 
-fn tool_limit_fallback_reply(last_message: Option<&Message>) -> String {
-    let Some(Message::ToolResult(result)) = last_message else {
-        return TURN_LIMIT_NOTE.to_string();
-    };
-    let mut text = result
-        .content
-        .iter()
-        .filter_map(|content| content.as_text())
-        .collect::<Vec<_>>()
-        .join("\n");
-    const PREVIEW_LIMIT: usize = 2000;
-    if text.len() > PREVIEW_LIMIT {
-        // `String::truncate` panics off a char boundary; back up to one.
-        let mut end = PREVIEW_LIMIT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        text.push('…');
-    }
-    if text.trim().is_empty() {
-        text = "(tool returned no text output)".to_string();
-    }
-    format!(
-        "{TURN_LIMIT_NOTE} Latest tool result from `{}`{}:\n{}",
-        result.tool_name,
-        if result.is_error { " (error)" } else { "" },
-        text
-    )
+/// Extra tools-off rounds granted when the reserved synthesis round is answered
+/// with a tool call instead of text.
+const MAX_EXTRA_SYNTHESIS_ROUNDS: u32 = 1;
+
+/// Result recorded for a tool call the model made on a synthesis round. The
+/// call is never executed.
+const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget for this turn is \
+     exhausted. Do not call tools. Reply to the user in plain prose with what you did, what you \
+     found, and what is left to do.";
+
+/// Last-resort reply for a turn that used every round and still produced no
+/// summary. A plain sentence: tool output is never echoed into the chat, where
+/// it reads as the model's answer.
+fn tool_limit_fallback_reply() -> String {
+    format!("{TURN_LIMIT_NOTE} The work so far is saved in this session; send \"continue\" to pick it up.")
 }
 
 fn assistant_text(message: &AssistantMessage) -> String {
@@ -2432,13 +2437,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_limit_fallback_preview_truncates_on_a_char_boundary() {
-        // 1999 ASCII bytes then a 3-byte char straddling the 2000-byte limit.
-        let text = format!("{}€tail", "a".repeat(1999));
-        let result = tool_result("t1", &text);
-        let reply = tool_limit_fallback_reply(Some(&result));
-        let preview = reply.split_once(":\n").expect("preview follows header").1;
-        assert_eq!(preview, format!("{}…", "a".repeat(1999)));
+    fn tool_limit_fallback_is_one_plain_line() {
+        let reply = tool_limit_fallback_reply();
+        assert!(reply.starts_with(TURN_LIMIT_NOTE), "{reply}");
+        assert!(!reply.contains('\n'), "{reply}");
+        assert!(!reply.contains("Latest tool result"), "{reply}");
     }
 
     #[tokio::test]

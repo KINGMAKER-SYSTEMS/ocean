@@ -38,6 +38,16 @@ Root GitHub Actions builds for the public Ocean monorepo.
   has read-only permissions and uploads checked candidates without signing or
   publishing. Windows additionally exercises the actual NSIS installer on its
   disposable hosted account before artifact upload.
+- `validate-linux` is a read-only release leg that builds the same binaries the
+  macOS `validate` leg packages (`ocean-tui` -> `ocean`, and `ocean-daemon`) on
+  `ubuntu-22.04` so the output runs on glibc 2.35 (Ubuntu 22.04+). It assembles
+  `ocean-linux-x86_64.tar.gz` plus its `.sha256` under the same nine-file
+  contract and uploads a digest-verified artifact. `publish` `needs` both legs,
+  downloads and verifies both artifacts, and attaches the macOS and linux
+  tarballs to the GitHub Release. A plain `workflow_dispatch` (all probe flags
+  off) runs both validate legs and uploads their artifacts without ever
+  reaching `publish`; a real release publishes only on a stable
+  `vMAJOR.MINOR.PATCH` tag contained in `main`.
 - `test-windows-installer.py` refuses non-hosted/non-Windows execution and any
   existing Ocean install, process or profile. It checks silent install, refusal
   for a running app and locked sidecars without killing processes or changing
