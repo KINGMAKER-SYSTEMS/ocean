@@ -421,7 +421,10 @@ launchctl kickstart -k gui/$(id -u)/dev.risingtides.ocean-daemon
 The daemon traps `SIGTERM` and `SIGINT` (Ctrl-C) and **drains in-flight work**
 before exiting, in two stages, instead of dropping it mid-stream:
 
-1. **Open HTTP connections** are drained by axum's `with_graceful_shutdown`.
+1. **Open HTTP connections** are drained by axum's `with_graceful_shutdown`,
+   bounded by `OCEAN_SHUTDOWN_CONNECTION_GRACE_SECS` (default **5s**). A client
+   that never hangs up is dropped after that instead of holding the process
+   until the supervisor kills it.
 2. **Detached turn tasks.** A turn submitted via `POST /v1/requests` runs in a
    background task — the HTTP call returns immediately while the turn keeps
    running. After connections drain, the daemon waits for these registered turn
@@ -429,7 +432,9 @@ before exiting, in two stages, instead of dropping it mid-stream:
 
 The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
-daemon logs a warning and exits anyway, so a stuck turn can't hang shutdown.
+daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
+(running tools are stopped, a resumable transcript is saved), gives them 5s to
+unwind, and then exits, so a stuck turn can't hang shutdown.
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
