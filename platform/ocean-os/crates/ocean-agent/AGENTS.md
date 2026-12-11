@@ -168,7 +168,10 @@ transcripts by session id.
   Markdown imports expose metadata only, reserving native names and rejecting
   duplicates and unsupported syntax. Commands and skills share
   `ProjectSource::Opencode` (`OpenCode` compatibility alias) with the `opencode` configuration spelling.
-  No invocation authority is added.
+  Explicit SDK intent reloads grants and templates on every invocation and
+  requires the catalog canonical root. Literal one-pass `$ARGUMENTS` expansion
+  accepts at most 16 KiB of arguments and 64 KiB of expanded user text.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
   When native guidance is absent, one opted-in fallback can supply the
