@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::artifacts::SharedArtifacts;
 use crate::output_meta::{CaptureFailure, OutputMeta};
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -244,6 +245,10 @@ pub struct WebFetchTool {
     timeout: Duration,
     connect_timeout: Duration,
     max_body_bytes: usize,
+    /// Session artifact store. When bound, a complete capture publishes the
+    /// exact decoded body bytes as one retained `artifact://<id>`; when absent,
+    /// behavior is byte-for-byte the pre-binding contract.
+    artifacts: Option<SharedArtifacts>,
 }
 
 impl Default for WebFetchTool {
@@ -252,6 +257,7 @@ impl Default for WebFetchTool {
             timeout: DEFAULT_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            artifacts: None,
         }
     }
 }
@@ -259,6 +265,14 @@ impl Default for WebFetchTool {
 impl WebFetchTool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind the session artifact store so a complete capture retains the exact
+    /// decoded body bytes for `read artifact://<id>` (W3). No new request is
+    /// made: the store receives the same GET's captured bytes unchanged.
+    pub fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
 
     /// Test seam: shrink the deadlines/cap so hang- and flood-scenarios run in
@@ -269,6 +283,7 @@ impl WebFetchTool {
             timeout,
             connect_timeout,
             max_body_bytes,
+            artifacts: None,
         }
     }
 }
@@ -282,7 +297,9 @@ impl AgentTool for WebFetchTool {
         crate::types::Concurrency::Shared
     }
     fn description(&self) -> &str {
-        "Fetch a URL via HTTPS and return a text-only excerpt of the response body. Use for documentation pages, GitHub READMEs, status checks, etc."
+        "Fetch a URL via HTTPS and return a text-only excerpt of the response body. \
+A complete capture also retains the exact decoded body bytes; read artifact://<id> \
+with byte_offset (0 or a later offset) to page raw decoded bytes — never rendered text."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -309,6 +326,21 @@ impl AgentTool for WebFetchTool {
         let status = fetched.status;
         let body = fetched.body;
         let capture_status = fetched.capture_status;
+        let capture_complete = capture_status == "complete";
+        // Publish only a COMPLETE capture: the exact decoded body bytes of this
+        // same GET, unchanged (never lossy UTF-8, stripped text or an excerpt)
+        // and never a second request. Over-cap and interrupted captures keep
+        // nothing: a partial prefix advertised as the full body would lie.
+        let retained = capture_complete
+            .then(|| {
+                self.artifacts.as_ref().and_then(|store| {
+                    store
+                        .lock()
+                        .ok()
+                        .and_then(|mut store| store.put_capture("web_fetch", body.clone()))
+                })
+            })
+            .flatten();
         let text = String::from_utf8_lossy(&body);
         let stripped = strip_html(&text);
         let shown_url = truncate_to_budget(&url, PREVIEW_BYTES - 128);
@@ -322,16 +354,21 @@ impl AgentTool for WebFetchTool {
         let shown = excerpt.len();
         let rendered = stripped.len();
         let captured = body.len();
-        let capture_complete = capture_status == "complete";
         let reason = if capture_complete {
             "store_unavailable"
         } else {
             "capture_failed"
         };
+        let recovery = match retained.as_deref() {
+            Some(id) => {
+                format!("full body: read artifact://{id} with byte_offset=0 (raw decoded bytes)")
+            }
+            None => format!("full body recovery unavailable ({reason})"),
+        };
         let mut result = AgentToolResult::text(format!(
             "{header}{excerpt}\n[rendered text bytes 0..{shown} (end exclusive) of {rendered} \
              from captured prefix; decoded body: {captured} bytes captured ({capture_status}); \
-             full body recovery unavailable ({reason})]"
+             {recovery}]"
         ));
         // The generic metadata's truncation ranges count lines, not bytes.
         // Keep the rendered byte window separate from raw-body capture truth.
@@ -339,7 +376,10 @@ impl AgentTool for WebFetchTool {
             "body": {
                 "captured_bytes": captured,
                 "capture_status": capture_status,
-                "recovery": {"status": "unavailable", "reason": reason},
+                "recovery": match &retained {
+                    Some(id) => json!({"status": "artifact", "id": id}),
+                    None => json!({"status": "unavailable", "reason": reason}),
+                },
             },
             "excerpt": {
                 "unit": "rendered_text_bytes",

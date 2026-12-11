@@ -1053,3 +1053,75 @@ async fn filesystem_record_windows_refuse_partial_capture() {
     assert!(body(&result).contains("capture incomplete"));
     assert!(!body(&result).contains("artifact://"));
 }
+
+// Issue #514 policy/retention integration: the public helper must refuse
+// loopback while the registered legacy tool follows it and retains that GET.
+#[tokio::test]
+async fn web_fetch_legacy_redirect_retains_exact_body_under_public_policy_split() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let registry = CapabilityRegistry::new(vec![Arc::new(BuiltinProvider::with_artifact_state(
+        root.path(),
+    ))]);
+    let ctx = spill_ctx("web-fetch-policy-retention");
+    let fetch = tool_named(&registry, &ctx, "web_fetch").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/start", listener.local_addr().unwrap());
+    let raw = b"<p>redirect\r\n\xff\0exact</p>";
+    assert!(ocean_runtime::tools::web_fetch::fetch_public_document(&url)
+        .await
+        .is_err());
+
+    let server = async {
+        for path in ["/start", "/body"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            assert!(first.starts_with(&format!("GET {path} ")));
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            if path == "/start" {
+                socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /body\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            } else {
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            raw.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(raw).await.unwrap();
+            }
+        }
+    };
+    let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            server,
+            fetch.execute("redirect", json!({"url": url, "max_chars": 2}))
+        )
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.details["body"]["capture_status"], "complete");
+    assert_eq!(result.details["body"]["captured_bytes"], raw.len());
+    assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+    let id = result.details["body"]["recovery"]["id"].as_str().unwrap();
+    let uri = format!("artifact://{id}");
+    assert!(body(&result).contains(&format!("read {uri}")));
+    drop(listener); // Recovery must not issue another GET.
+    assert_eq!(read_bytes(&read, &uri).await, raw);
+}

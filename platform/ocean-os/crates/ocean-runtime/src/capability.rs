@@ -563,6 +563,17 @@ impl CapabilityProvider for BuiltinProvider {
                         }
                         *tool = Arc::new(bound);
                     }
+                    "web_fetch" => {
+                        // Same session store the spill decorator and `read`
+                        // use, including its durable recovery. Only a bound,
+                        // artifact-enabled session binds storage; disabled or
+                        // unbound turns keep the unbound default.
+                        if ctx.artifacts {
+                            let bound = crate::tools::web_fetch::WebFetchTool::new()
+                                .with_artifacts(self.artifacts_for(session_id));
+                            *tool = Arc::new(bound);
+                        }
+                    }
                     "grep" => {
                         let mut bound = crate::tools::grep::GrepTool::for_cwd(ctx.cwd.clone());
                         if ctx.artifacts {
