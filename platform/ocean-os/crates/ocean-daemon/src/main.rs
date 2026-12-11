@@ -928,6 +928,14 @@ fn app_router(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // `--version` prints the build revision and exits before any startup work
+    // (no logging, config, stores or listener), so the updater can prove which
+    // sha a freshly built artifact came from without booting it.
+    if version_requested(env::args_os().skip(1)) {
+        println!("{}", version_line());
+        return Ok(());
+    }
+
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
     //
@@ -2110,6 +2118,17 @@ async fn root(
         "longhouse": longhouse_enabled,
         "routes": banner_routes_for(longhouse_enabled),
     }))
+}
+
+/// True when the daemon was started as `ocean-daemon --version` (or `-V`).
+/// Only the first argument counts; the daemon takes no other arguments.
+fn version_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    matches!(args.next(), Some(arg) if arg == "--version" || arg == "-V")
+}
+
+/// `ocean-daemon <rev>`: the same `OCEAN_BUILD_REV` that `/health` reports.
+fn version_line() -> String {
+    format!("ocean-daemon {}", env!("OCEAN_BUILD_REV"))
 }
 
 /// `GET /health` wire payload: the shared [`HealthResponse`] flattened together
@@ -10136,6 +10155,22 @@ fn event_type_name(event: &OceanEvent) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_leading_version_flag_skips_startup() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(super::version_requested(args(&["--version"])));
+        assert!(super::version_requested(args(&["-V"])));
+        assert!(!super::version_requested(args(&[])));
+        assert!(!super::version_requested(args(&["--versions"])));
+        assert!(!super::version_requested(args(&["serve", "--version"])));
+        assert!(super::version_line().starts_with("ocean-daemon "));
+    }
+
     use super::*;
 
     #[test]
