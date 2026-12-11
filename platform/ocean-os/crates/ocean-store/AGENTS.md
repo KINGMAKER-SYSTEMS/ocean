@@ -51,6 +51,12 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   `room_resource_decisions` and content-free `room_resource_audit`.
 - `src/room_retirement.rs` owns `room_participant_aliases` and immutable
   `room_retirement_decisions`; aliases preserve frozen historical bindings.
+- `src/room_mail_drafts.rs` owns immutable draft versions, decisions and mail
+  dispatch reservations. Reservation rechecks the current approved version,
+  open-room active agent authority and exact stored payload in one IMMEDIATE
+  transaction. The daily cap counts reservations per sending mailbox across
+  rooms by UTC calendar day (`YYYY-MM-DD`); ambiguous attempts stay reserved,
+  and only provider confirmation changes a row to confirmed.
 - `room_access` — per-room access projection (`state`, `confirmed_sequence`
   as canonical decimal u64 TEXT, `member_projection` JSON).
 - `outbox` — locally-authored unconfirmed events with full producer tuple

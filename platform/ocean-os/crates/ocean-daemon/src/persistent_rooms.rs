@@ -41,6 +41,75 @@ use crate::request_control::{
     attach_request_handle, cancel_permission_waiter, register_room_agent_request_checked,
     RoomAgentRequestAuthority,
 };
+use crate::room_mail_dispatch::{send_request, MailDispatchPolicy, RoomMailTransport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MailDispatchOutcome {
+    Confirmed,
+    Disabled,
+    Unconfigured,
+    Refused,
+    CapReached,
+    AlreadyAttempted,
+    ProviderOutcomeUnknown,
+}
+
+/// Dispatch one approved immutable version. The store guard is dropped before
+/// provider I/O. A reserved row survives every non-confirmation, so a retry or
+/// ambiguous provider response cannot produce a duplicate send.
+pub(super) async fn dispatch_approved_room_mail(
+    rooms: &RoomStoreHandle,
+    transport: Option<&dyn RoomMailTransport>,
+    policy: MailDispatchPolicy,
+    room: &RoomKey,
+    draft_id: &str,
+    version_id: &str,
+) -> Result<MailDispatchOutcome, ocean_store::RoomStoreError> {
+    if !policy.connector_sends_enabled {
+        return Ok(MailDispatchOutcome::Disabled);
+    }
+    let Some(transport) = transport else {
+        return Ok(MailDispatchOutcome::Unconfigured);
+    };
+    let reserved = with_rooms_handle(rooms, |store| {
+        store.reserve_room_mail_dispatch(
+            room,
+            draft_id,
+            version_id,
+            transport.mailbox_id(),
+            policy.daily_cap,
+            Utc::now(),
+        )
+    })?;
+    let mail = match reserved {
+        ocean_store::MailDispatchReservation::Reserved(mail) => mail,
+        ocean_store::MailDispatchReservation::AlreadyReserved => {
+            return Ok(MailDispatchOutcome::AlreadyAttempted)
+        }
+        ocean_store::MailDispatchReservation::Refused => return Ok(MailDispatchOutcome::Refused),
+        ocean_store::MailDispatchReservation::CapReached => {
+            return Ok(MailDispatchOutcome::CapReached)
+        }
+    };
+    let request = send_request(mail);
+    let Ok(confirmation) = transport.send(request).await else {
+        return Ok(MailDispatchOutcome::ProviderOutcomeUnknown);
+    };
+    let confirmed = with_rooms_handle(rooms, |store| {
+        store.confirm_room_mail_delivery(
+            room,
+            draft_id,
+            version_id,
+            &confirmation.provider_delivery_id,
+            Utc::now(),
+        )
+    })?;
+    Ok(if confirmed {
+        MailDispatchOutcome::Confirmed
+    } else {
+        MailDispatchOutcome::AlreadyAttempted
+    })
+}
 
 use crate::room_agent_authority::{
     self, AdmissionTrigger, ApiError, RoomAgentAdmission, RoomOperationAuthority,

@@ -91,6 +91,23 @@ pub(super) const ROOM_MAIL_DRAFT_DDL: &str = r#"
         decided_at   TEXT NOT NULL,
         PRIMARY KEY (room_id, draft_id, version_id)
     );
+
+    -- Reservations are the irreversible side-effect boundary. Ambiguous
+    -- provider outcomes remain reserved and are never automatically retried.
+    CREATE TABLE IF NOT EXISTS room_mail_deliveries (
+        room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+        draft_id TEXT NOT NULL,
+        version_id TEXT NOT NULL,
+        mailbox_id TEXT NOT NULL,
+        utc_day TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('reserved', 'confirmed')),
+        reserved_at TEXT NOT NULL,
+        provider_delivery_id TEXT,
+        confirmed_at TEXT,
+        PRIMARY KEY (room_id, draft_id, version_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_room_mail_delivery_quota
+        ON room_mail_deliveries(mailbox_id, utc_day);
 "#;
 
 /// The stored draft version a card is projected from.
@@ -132,6 +149,27 @@ pub struct RoomMailDraftDecisionRecord {
     pub approver_member_id: String,
     pub operator_principal_id: String,
     pub decided_at: DateTime<Utc>,
+}
+
+/// Exact immutable payload returned only after an atomic dispatch reservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservedRoomMail {
+    pub room_id: RoomKey,
+    pub draft_id: String,
+    pub version_id: String,
+    pub mailbox_id: String,
+    pub kind: RoomMailDraftKind,
+    pub recipient: String,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailDispatchReservation {
+    Reserved(ReservedRoomMail),
+    AlreadyReserved,
+    Refused,
+    CapReached,
 }
 
 /// What a decision request named versus what the draft holds.
@@ -241,6 +279,117 @@ fn bounded(raw: &str, max: usize, field: &'static str) -> Result<String> {
 }
 
 impl SqliteRoomStore {
+    /// Atomically recheck approval, current draft and live room authority, then
+    /// reserve quota. The mailbox-wide cap resets at UTC midnight.
+    pub fn reserve_room_mail_dispatch(
+        &mut self,
+        room: &RoomKey,
+        draft_id: &str,
+        version_id: &str,
+        mailbox_id: &str,
+        daily_cap: u32,
+        now: DateTime<Utc>,
+    ) -> Result<MailDispatchReservation> {
+        if mailbox_id.trim().is_empty() || daily_cap == 0 {
+            return Ok(MailDispatchReservation::Refused);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_mail_deliveries
+              WHERE room_id=?1 AND draft_id=?2 AND version_id=?3)",
+            params![room.as_str(), draft_id, version_id],
+            |r| r.get(0),
+        )?;
+        if duplicate {
+            tx.commit()?;
+            return Ok(MailDispatchReservation::AlreadyReserved);
+        }
+        let version = versions_on(&tx, room, draft_id)?
+            .into_iter()
+            .find(|v| v.version_id == version_id);
+        let Some(version) = version else {
+            tx.commit()?;
+            return Ok(MailDispatchReservation::Refused);
+        };
+        let current = latest_version_number_on(&tx, room, draft_id)? == Some(version.version);
+        let approved = decision_on(&tx, room, draft_id, version_id)?
+            .is_some_and(|d| d.decision == RoomMailDraftDecision::Approve);
+        let authority: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rooms r
+              JOIN room_agent_bindings b ON b.room_id=r.id
+              WHERE r.id=?1 AND r.closed_at IS NULL AND b.agent_member_id=?2
+                AND b.status='active')",
+            params![room.as_str(), version.agent_member_id],
+            |r| r.get(0),
+        )?;
+        if !current || !approved || !authority {
+            tx.commit()?;
+            return Ok(MailDispatchReservation::Refused);
+        }
+        let utc_day = now.format("%Y-%m-%d").to_string();
+        let used: u32 = tx.query_row(
+            "SELECT COUNT(*) FROM room_mail_deliveries WHERE mailbox_id=?1 AND utc_day=?2",
+            params![mailbox_id, utc_day],
+            |r| r.get(0),
+        )?;
+        if used >= daily_cap {
+            tx.commit()?;
+            return Ok(MailDispatchReservation::CapReached);
+        }
+        tx.execute(
+            "INSERT INTO room_mail_deliveries
+             (room_id,draft_id,version_id,mailbox_id,utc_day,state,reserved_at)
+             VALUES (?1,?2,?3,?4,?5,'reserved',?6)",
+            params![
+                room.as_str(),
+                draft_id,
+                version_id,
+                mailbox_id,
+                utc_day,
+                fmt_ts(now)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(MailDispatchReservation::Reserved(ReservedRoomMail {
+            room_id: room.clone(),
+            draft_id: draft_id.into(),
+            version_id: version_id.into(),
+            mailbox_id: mailbox_id.into(),
+            kind: version.kind,
+            recipient: version.recipient,
+            subject: version.subject,
+            body: version.body,
+        }))
+    }
+
+    /// Record delivery only after an affirmative provider confirmation.
+    pub fn confirm_room_mail_delivery(
+        &mut self,
+        room: &RoomKey,
+        draft_id: &str,
+        version_id: &str,
+        provider_delivery_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        if provider_delivery_id.trim().is_empty() {
+            return Ok(false);
+        }
+        Ok(self.conn.execute(
+            "UPDATE room_mail_deliveries SET state='confirmed', provider_delivery_id=?4,
+             confirmed_at=?5 WHERE room_id=?1 AND draft_id=?2 AND version_id=?3
+             AND state='reserved'",
+            params![
+                room.as_str(),
+                draft_id,
+                version_id,
+                provider_delivery_id,
+                fmt_ts(now)
+            ],
+        )? == 1)
+    }
+
     /// Append a new immutable version to `draft_id` in `room`.
     ///
     /// The first version of a draft is `1`; each later save appends the next

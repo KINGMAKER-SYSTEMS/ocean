@@ -183,6 +183,7 @@ mod room_attachments;
 mod room_connection;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
+mod room_mail_dispatch;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
@@ -1458,22 +1459,38 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    match listener_v6 {
-        Some(l6) => {
-            let (r4, r6) = tokio::join!(
-                axum::serve(listener, app.clone())
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-                axum::serve(l6, app)
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-            );
-            r4?;
-            r6?;
+    // `with_graceful_shutdown` waits for EVERY open connection, with no bound.
+    // Any stream that does not watch the shutdown token, or a client that never
+    // hangs up, would hold the process here until the supervisor's SIGKILL, and
+    // the turn drain below would never run. Once the signal fires, connections
+    // get `shutdown_connection_grace()` to close and are then dropped.
+    let serve = async {
+        match listener_v6 {
+            Some(l6) => {
+                let (r4, r6) = tokio::join!(
+                    axum::serve(listener, app.clone())
+                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
+                    axum::serve(l6, app)
+                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
+                );
+                r4.and(r6)
+            }
+            None => {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+                    .await
+            }
         }
-        None => {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
-                .await?;
-        }
+    };
+    if let Some(served) =
+        bounded_after_shutdown(serve, &shutdown_token, shutdown_connection_grace()).await
+    {
+        served?;
+    } else {
+        tracing::warn!(
+            grace_secs = shutdown_connection_grace().as_secs(),
+            "connections still open after the shutdown grace; closing them and continuing"
+        );
     }
 
     // daemon_stopping is the last accepted lifecycle fact. Publish it
@@ -1516,6 +1533,36 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long open HTTP connections get to close once shutdown is signalled,
+/// before the daemon stops waiting for them. Overridable via
+/// `OCEAN_SHUTDOWN_CONNECTION_GRACE_SECS` (default 5s).
+fn shutdown_connection_grace() -> std::time::Duration {
+    let secs = env::var("OCEAN_SHUTDOWN_CONNECTION_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Drive `future` to completion, but once `shutdown` fires give it only `grace`
+/// longer. Returns `None` when the grace ran out, dropping `future`.
+async fn bounded_after_shutdown<F: std::future::Future>(
+    future: F,
+    shutdown: &CancellationToken,
+    grace: std::time::Duration,
+) -> Option<F::Output> {
+    tokio::pin!(future);
+    tokio::select! {
+        output = &mut future => return Some(output),
+        () = shutdown.cancelled() => {}
+    }
+    tokio::time::timeout(grace, future).await.ok()
+}
+
+/// How long cancelled turns get to unwind (stop their tools, save a valid
+/// transcript) after the drain grace ran out and shutdown cancelled them.
+const SHUTDOWN_CANCEL_UNWIND: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Total wall-clock budget for draining in-flight turn tasks on shutdown.
 /// Overridable via `OCEAN_SHUTDOWN_GRACE_SECS` (default 20s). A value of `0`
 /// disables waiting entirely (exit as soon as connections are drained).
@@ -1534,7 +1581,8 @@ fn shutdown_grace() -> std::time::Duration {
 /// process dies instead of hanging forever (the live-incident failure mode).
 ///
 /// Overridable via `OCEAN_SHUTDOWN_HARD_CEILING_SECS`. The default is `grace +
-/// 5s` so the ceiling always sits strictly *after* the normal grace window and
+/// SHUTDOWN_CANCEL_UNWIND + 5s` so the ceiling always sits strictly *after* the
+/// grace window and the cancelled turns' unwind window, and
 /// only fires when the graceful path itself failed to terminate. A value of `0`
 /// disables the watchdog (the drain then relies solely on `grace`).
 fn shutdown_hard_ceiling() -> std::time::Duration {
@@ -1543,7 +1591,7 @@ fn shutdown_hard_ceiling() -> std::time::Duration {
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
         Some(secs) => std::time::Duration::from_secs(secs),
-        None => shutdown_grace() + std::time::Duration::from_secs(5),
+        None => shutdown_grace() + SHUTDOWN_CANCEL_UNWIND + std::time::Duration::from_secs(5),
     }
 }
 
@@ -1618,11 +1666,27 @@ async fn sleep_or_never(dur: std::time::Duration) {
 /// out of its `RequestControl`, then drop the guard BEFORE awaiting any handle —
 /// the awaits never run while the lock is held.
 async fn drain_request_tasks(requests: &RequestRegistry, grace: std::time::Duration) {
-    let handles: Vec<JoinHandle<()>> = {
+    drain_request_tasks_then_cancel(requests, grace, SHUTDOWN_CANCEL_UNWIND).await;
+}
+
+/// [`drain_request_tasks`] with an explicit unwind window. Turns still running
+/// when `grace` ends are cancelled through their own cancel token, the same
+/// path as `POST /v1/requests/{id}/cancel`, and get `unwind` to stop: that ends
+/// their running tools and saves a transcript the session can resume from,
+/// where exiting underneath them would leave both to the supervisor's SIGKILL.
+async fn drain_request_tasks_then_cancel(
+    requests: &RequestRegistry,
+    grace: std::time::Duration,
+    unwind: std::time::Duration,
+) {
+    let (cancels, handles): (Vec<CancellationToken>, Vec<JoinHandle<()>>) = {
         let mut reqs = requests.write().await;
         reqs.values_mut()
-            .filter_map(|ctl| ctl.handle.take())
-            .collect()
+            .filter_map(|ctl| {
+                let handle = ctl.handle.take()?;
+                Some((ctl.cancel.clone(), handle))
+            })
+            .unzip()
     };
 
     if handles.is_empty() {
@@ -1636,22 +1700,37 @@ async fn drain_request_tasks(requests: &RequestRegistry, grace: std::time::Durat
         "draining in-flight turn tasks before exit"
     );
 
-    let drained = tokio::time::timeout(grace, async {
+    // A task that already finished resolves immediately; a JoinError
+    // (panic/abort) is fine to ignore: we only care that it stopped running.
+    let all_done = async {
         for handle in handles {
-            // A task that already finished resolves immediately; a JoinError
-            // (panic/abort) is fine to ignore — we only care that it's no longer
-            // running.
             let _ = handle.await;
         }
-    })
-    .await;
+    };
+    tokio::pin!(all_done);
 
-    match drained {
-        Ok(()) => tracing::info!(in_flight = count, "in-flight turn tasks drained; exiting"),
+    if tokio::time::timeout(grace, &mut all_done).await.is_ok() {
+        tracing::info!(in_flight = count, "in-flight turn tasks drained; exiting");
+        return;
+    }
+
+    tracing::warn!(
+        in_flight = count,
+        grace_secs = grace.as_secs(),
+        "shutdown grace elapsed with turns still running; cancelling them"
+    );
+    for cancel in &cancels {
+        cancel.cancel();
+    }
+    match tokio::time::timeout(unwind, &mut all_done).await {
+        Ok(()) => tracing::info!(
+            in_flight = count,
+            "cancelled turns stopped cleanly; exiting"
+        ),
         Err(_) => tracing::warn!(
             in_flight = count,
-            grace_secs = grace.as_secs(),
-            "shutdown grace elapsed with turns still running; exiting anyway"
+            unwind_secs = unwind.as_secs(),
+            "cancelled turns did not stop in time; exiting anyway"
         ),
     }
 }
@@ -13884,13 +13963,82 @@ mod tests {
             .insert(id, running_with_handle(handle));
 
         let start = std::time::Instant::now();
-        drain_request_tasks(&requests, std::time::Duration::from_millis(100)).await;
+        drain_request_tasks_then_cancel(
+            &requests,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(100),
+        )
+        .await;
         let elapsed = start.elapsed();
 
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "drain returned promptly on timeout instead of hanging (took {elapsed:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn drain_cancels_turns_that_outlive_the_grace_and_waits_for_them_to_unwind() {
+        let requests: RequestRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let unwound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id = RequestId::new_v4();
+        let mut control = status(id, RequestState::Running);
+        let cancel = control.cancel.clone();
+        let unwound_w = unwound.clone();
+        control.handle = Some(tokio::spawn(async move {
+            // A turn that only ends when it is cancelled, then needs a moment
+            // to clean up (stop its tool, save the transcript).
+            cancel.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            unwound_w.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        requests.write().await.insert(id, control);
+
+        let start = std::time::Instant::now();
+        drain_request_tasks_then_cancel(
+            &requests,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            unwound.load(std::sync::atomic::Ordering::SeqCst),
+            "the turn was cancelled and allowed to finish unwinding"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn bounded_after_shutdown_stops_waiting_once_the_grace_is_spent() {
+        let shutdown = CancellationToken::new();
+        // Finishes on its own before any signal: the output is passed through.
+        let done = bounded_after_shutdown(async { 7 }, &shutdown, std::time::Duration::ZERO).await;
+        assert_eq!(done, Some(7));
+
+        // Never finishes (a connection that will not close): bounded by grace.
+        shutdown.cancel();
+        let start = std::time::Instant::now();
+        let stuck = bounded_after_shutdown(
+            std::future::pending::<()>(),
+            &shutdown,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(stuck, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        // Finishes inside the grace after the signal: still passed through.
+        let late = bounded_after_shutdown(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                9
+            },
+            &shutdown,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(late, Some(9));
     }
 
     #[tokio::test]
