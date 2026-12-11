@@ -31,6 +31,9 @@ transcripts by session id.
   user-prompt composition in the daemon, including admitted package skills and
   room settings; `strip_folder_agent_block` still handles legacy transcript display.
   Verify with `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
+- The qualified `xai/grok-*` API selections use Ocean's Chat Completions
+  tool loop and preserve the xAI route in session pins. Verify the routing and
+  native admission guard with `cargo test --locked -p ocean-agent --lib xai_`.
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
 - Agent passes the daemon-approved structural edit gate to the per-turn
   capability registry before tool discovery and allowlist filtering.

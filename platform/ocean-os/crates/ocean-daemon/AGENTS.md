@@ -10,6 +10,10 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+- `GET /v1/models` exposes qualified xAI ids in `models` and `routes`. Verify
+  auth-file readiness, folder-agent selection, and the streamed tool round
+  trip with `cargo test --locked -p ocean-daemon --bin ocean-daemon xai_`.
+
 ## Trusted project commands (#725, #726)
 
 `GET /v1/agent/project-commands?cwd=...` resolves current operator grants off

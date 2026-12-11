@@ -89,6 +89,11 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Readiness catalog responses include additive model-specific `effort_levels`;
   advertise max only where Ocean's encoder supports the provider vocabulary.
 - Every public catalog id resolves back to the same wire id and provider.
+- The xAI chat catalog exposes `xai/<wire-id>` in both picker lists so bare
+  Grok CLI ids retain their existing route. Readiness and voice share the
+  `XAI_API_KEY` then Ocean auth-file `xai` key resolver. The default chat
+  endpoint is `https://api.x.ai/v1`. `OCEAN_XAI_BASE_URL` explicitly redirects
+  chat requests and their bearer credential to an operator-selected endpoint.
   Credential readiness remains separate from account entitlement and live inference.
 - Claude Code credential precedence is explicit environment, valid Ocean OAuth,
   then native login. Default macOS discovery reads `Claude Code-credentials`

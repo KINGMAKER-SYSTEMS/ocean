@@ -45,6 +45,13 @@ const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
 // generous reply budget that leaves ~936k for context.
 const DEEPSEEK_CONTEXT_WINDOW: u32 = 1_000_000;
 const DEEPSEEK_MAX_OUTPUT_TOKENS: u32 = 65_536;
+const XAI_BASE_URL: &str = "https://api.x.ai/v1";
+const XAI_MODELS: [(&str, &str, u32); 4] = [
+    ("grok-4.7", "Grok 4.7", 500_000),
+    ("grok-4.6", "Grok 4.6", 500_000),
+    ("grok-4.5", "Grok 4.5", 500_000),
+    ("grok-4.3", "Grok 4.3", 1_000_000),
+];
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -104,6 +111,8 @@ pub enum ProviderId {
     Glm,
     /// Google Generative AI (Gemini family; v1beta generativelanguage API).
     Google,
+    /// xAI Grok via Chat Completions.
+    Xai,
     /// Grok subscription CLI; authentication remains CLI-owned.
     Grok,
     /// Cursor subscription CLI; authentication remains CLI-owned.
@@ -128,6 +137,7 @@ impl ProviderId {
             Self::KimiCoding => "kimi-coding",
             Self::Glm => "glm",
             Self::Google => "google",
+            Self::Xai => "xai",
             Self::Grok => "grok",
             Self::Cursor => "cursor",
             Self::OpenAiCompatible => "openai-compatible",
@@ -158,6 +168,7 @@ impl ProviderId {
                 "ZHIPUAI_API_KEY",
                 "BIGMODEL_API_KEY",
             ],
+            Self::Xai => &["XAI_API_KEY"],
             // `GEMINI_API_KEY` is Google's own canonical env var (their SDKs
             // default to it). The GoogleProvider in ocean-protocol reads both
             // GOOGLE_API_KEY and GEMINI_API_KEY, so the registry's readiness
@@ -798,19 +809,10 @@ pub fn resolve_credential_origin(
 /// custom `OCEAN_AUTH_FILE` is honored. Resolved per-request so key rotation
 /// needs no daemon restart.
 pub fn resolve_xai_api_key() -> Option<String> {
-    // 1. Env var.
-    if let Ok(key) = std::env::var("XAI_API_KEY") {
-        let trimmed = key.trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    // 2. Auth file xai block — reuse the same ProviderEnv path as
-    //    resolve_credential so OCEAN_AUTH_FILE overrides work.
-    let env = ProviderEnv::from_process();
-    let path = env.auth_file?;
-    let json = read_auth_json(&path).ok()?;
-    auth_file_key(&json, "xai").map(str::to_string)
+    resolve_credential(&ProviderEnv::from_process(), &ProviderId::Xai)
+        .ok()
+        .flatten()
+        .map(|credential| credential.secret.expose().to_owned())
 }
 
 /// Resolve the API key dedicated to OpenAI Realtime voice. This intentionally
@@ -1237,6 +1239,14 @@ pub struct ReadyModel {
 /// sends no effort parameter gets an empty list, which clients render as no
 /// effort control. `off` appears only where the encoder can turn thinking off.
 pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
+    match id {
+        "xai/grok-4.7" | "xai/grok-4.6" => {
+            return &["low", "medium", "high", "xhigh"];
+        }
+        "xai/grok-4.5" => return &["low", "medium", "high"],
+        "xai/grok-4.3" => return &["off", "low", "medium"],
+        _ => {}
+    }
     if matches!(
         id,
         "auto" | "grok-4.7" | "grok-4.7-build-fast" | "grok-4.6" | "grok-4.5"
@@ -1300,6 +1310,11 @@ pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
     let mut by_provider: BTreeMap<String, (bool, Option<CredentialSource>)> = BTreeMap::new();
     known_models()
         .into_iter()
+        .chain(XAI_MODELS.map(|(id, label, _)| KnownModel {
+            id: format!("xai/{id}"),
+            provider: "xai".into(),
+            label: label.into(),
+        }))
         .map(|m| {
             let (ready, credential_source) = by_provider
                 .entry(m.provider.clone())
@@ -1415,6 +1430,21 @@ pub fn model_routes() -> Vec<ModelRoute> {
             model_id: model.id,
             provider: api_provider.into(),
             label,
+            ready: false,
+            aliases: Vec::new(),
+        });
+    }
+    for (model_id, label, _) in XAI_MODELS {
+        let id = format!("xai/{model_id}");
+        routes.push(ModelRoute {
+            effort_levels: model_effort_levels(&id)
+                .iter()
+                .map(|level| (*level).into())
+                .collect(),
+            id,
+            model_id: model_id.into(),
+            provider: "xai".into(),
+            label: label.into(),
             ready: false,
             aliases: Vec::new(),
         });
@@ -2257,6 +2287,20 @@ fn model_for_explicit_provider(
     }
 
     match provider {
+        "xai" => XAI_MODELS
+            .iter()
+            .find(|(id, _, _)| *id == model)
+            .map(|(_, _, context)| {
+                let base_url = env
+                    .get("OCEAN_XAI_BASE_URL")
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .unwrap_or(XAI_BASE_URL);
+                model_selection(ProviderId::Xai, model, base_url, *context, 128_000)
+            })
+            .ok_or_else(|| ProviderConfigError::UnknownModel {
+                model: format!("xai/{model}"),
+            }),
         "deepseek" => Ok(model_selection(
             ProviderId::DeepSeek,
             if DEEPSEEK_FLASH_ALIASES.contains(&model) {
@@ -2459,7 +2503,13 @@ fn resolve_credential(
 
     // 1. Plain API keys and provider-specific env credentials.
     for name in provider.credential_env_names() {
-        if let Some(secret) = env.get(name).and_then(SecretString::new) {
+        let value = env.get(name);
+        let value = if *provider == ProviderId::Xai {
+            value.map(str::trim)
+        } else {
+            value
+        };
+        if let Some(secret) = value.and_then(SecretString::new) {
             let kind = if matches!(provider, ProviderId::ClaudeCode) {
                 CredentialKind::OAuthBearer
             } else {
@@ -2791,6 +2841,33 @@ mod tests {
         // The retired 2.0 id stays routable for pinned sessions.
         let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", "gemini-2.0-flash")])).unwrap();
         assert_eq!(legacy.model, "gemini-2.0-flash");
+    }
+
+    #[test]
+    fn xai_api_key_uses_the_shared_auth_file_and_env_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("auth.json");
+        let mut env = env(&[("OCEAN_MODEL", "xai/grok-4.7"), ("XAI_API_KEY", "  ")]);
+        env.auth_file = Some(path.clone());
+
+        assert!(resolve_provider_config(&env).unwrap().credential.is_none());
+        std::fs::write(
+            &path,
+            r#"{"providers":{"xai":{"api_key":"synthetic-file-key"}}}"#,
+        )
+        .unwrap();
+        let file = resolve_provider_config(&env).unwrap().credential.unwrap();
+        assert!(matches!(
+            file.source,
+            CredentialSource::OceanAuthFile { .. }
+        ));
+        assert!(file.secret.expose() == "synthetic-file-key");
+
+        env.vars
+            .insert("XAI_API_KEY".into(), " synthetic-env-key ".into());
+        let env_key = resolve_provider_config(&env).unwrap().credential.unwrap();
+        assert!(matches!(env_key.source, CredentialSource::Env { .. }));
+        assert!(env_key.secret.expose() == "synthetic-env-key");
     }
 
     #[test]
@@ -3256,7 +3333,7 @@ mod tests {
         // not, and the flat serde shape keeps id/provider/label at top level.
         let env = env(&[("DEEPSEEK_API_KEY", "sk-test")]);
         let listed = known_models_with_readiness(&env);
-        assert_eq!(listed.len(), known_models().len());
+        assert_eq!(listed.len(), known_models().len() + XAI_MODELS.len());
         for entry in &listed {
             let expect = entry.model.provider == "deepseek";
             assert_eq!(

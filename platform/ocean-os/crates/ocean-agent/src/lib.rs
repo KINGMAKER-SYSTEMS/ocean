@@ -876,10 +876,13 @@ impl AgentRuntime {
     fn refreshed_global_snapshot(&self, env: &ProviderEnv) -> RuntimeState {
         let stored = self.snapshot();
         let mut probe = env.clone();
-        probe.vars.insert(
-            "OCEAN_MODEL".to_string(),
-            stored.provider_config.selection.model.clone(),
-        );
+        let selection = &stored.provider_config.selection;
+        let model_spec = if selection.provider == ProviderId::Xai {
+            stored.backend_name.clone()
+        } else {
+            selection.model.clone()
+        };
+        probe.vars.insert("OCEAN_MODEL".to_string(), model_spec);
         let fresh = match resolve_provider_config(&probe) {
             Ok(config) if config.selection == stored.provider_config.selection => config,
             _ => return stored,
@@ -5032,7 +5035,7 @@ fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> 
             model.api = "native-cli".into();
             Ok(model)
         }
-        ProviderId::Glm => {
+        ProviderId::Glm | ProviderId::Xai => {
             let mut model = Model::openai_compat(
                 selection.provider.as_str(),
                 selection.model.clone(),
@@ -5040,7 +5043,9 @@ fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> 
                 selection.context_window,
                 selection.max_output_tokens,
             );
-            model.supports_images = selection.model == "glm-5.3-flash";
+            model.supports_images =
+                selection.provider == ProviderId::Xai || selection.model == "glm-5.3-flash";
+            model.reasoning = selection.provider == ProviderId::Xai;
             Ok(model)
         }
         ProviderId::DeepSeek
@@ -13930,6 +13935,37 @@ mod native_cli_tests {
         c.tool_allowlist = Some(vec!["read".into()]);
         assert!(validate_native_cli_control(&model(), &c, "/tmp").is_err());
     }
+    #[test]
+    fn xai_model_id_selects_chat_transport_for_restricted_turn() {
+        let mut env = ProviderEnv::default();
+        env.vars
+            .insert("XAI_API_KEY".into(), "synthetic-key".into());
+        let control =
+            PromptControl::new(Arc::new(SkipAll)).with_tool_allowlist(vec!["read".into()]);
+        for (id, provider, api) in [
+            ("xai/grok-4.7", ProviderId::Xai, "openai-completions"),
+            ("grok-4.7", ProviderId::Grok, "native-cli"),
+            ("grok/grok-4.7", ProviderId::Grok, "native-cli"),
+        ] {
+            env.vars.insert("OCEAN_MODEL".into(), id.into());
+            let resolved = resolve_provider_config(&env).unwrap();
+            assert_eq!(resolved.selection.provider, provider);
+            assert_eq!(resolved.selection.model, "grok-4.7");
+            let model = model_from_provider_config(&resolved).unwrap();
+            assert_eq!(model.api, api);
+            let result = validate_native_cli_control(&model, &control, "/tmp");
+            if provider == ProviderId::Xai {
+                assert_eq!(model.base_url, "https://api.x.ai/v1");
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "native_cli_restricted_context_unsupported"
+                );
+            }
+        }
+    }
+
     #[test]
     fn native_cli_room_memory_is_rejected_even_with_skip_all() {
         struct Admission;

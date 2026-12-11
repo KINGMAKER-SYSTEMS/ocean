@@ -16540,6 +16540,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn xai_catalog_id_completes_a_folder_agent_tool_turn() {
+        if run_isolated_model_catalog_fixture(
+            "tests::xai_catalog_id_completes_a_folder_agent_tool_turn",
+        ) {
+            return;
+        }
+
+        const FIXTURE_KEY: &str = "synthetic-xai-key";
+        const FIXTURE_TEXT: &str = "result-from-ocean-read";
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("fixture.txt"), FIXTURE_TEXT).unwrap();
+        let agents = workspace.path().join("agents");
+        write_agent_fixture(&agents, "reader", "tools = ['read']", None);
+        std::env::set_var("OCEAN_AGENTS_DIR", agents);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        // Keep HTTPS traffic in the fixture even if the chat override regresses.
+        std::env::set_var("HTTPS_PROXY", &origin);
+        std::env::set_var("OCEAN_XAI_BASE_URL", format!("{origin}/v1"));
+        let fake = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(request): Json<Value>| async move {
+                assert!(headers
+                    .get(header::AUTHORIZATION)
+                    .is_some_and(|value| value == format!("Bearer {FIXTURE_KEY}").as_str()));
+                assert_eq!(request["model"], "grok-4.7");
+                assert_eq!(request["stream"], true);
+                assert_eq!(request["reasoning_effort"], "xhigh");
+                let tools = request["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0]["function"]["name"], "read");
+
+                let result = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|message| message["role"] == "tool");
+                let (delta, finish_reason) = if let Some(result) = result {
+                    assert_eq!(result["tool_call_id"], "call_read");
+                    assert!(result["content"].as_str().unwrap().contains(FIXTURE_TEXT));
+                    (json!({"content": "Read complete."}), "stop")
+                } else {
+                    (json!({"tool_calls": [{
+                        "index": 0,
+                        "id": "call_read",
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{\"path\":\"fixture.txt\"}"}
+                    }]}), "tool_calls")
+                };
+                let chunk = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]});
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+        let state = permission_test_state();
+        let mut events = state.agent_events.subscribe_with_replay(None).1;
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+        let auth_path = std::env::var_os("OCEAN_AUTH_FILE").unwrap();
+        let mut selected = None;
+        for ready in [false, true] {
+            if ready {
+                std::fs::write(
+                    &auth_path,
+                    json!({"xai": {"api_key": FIXTURE_KEY}}).to_string(),
+                )
+                .unwrap();
+            }
+            let (status, raw) =
+                session_config_http_request(app.clone(), Method::GET, "/v1/models".into(), None)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!raw.contains(FIXTURE_KEY));
+            let body: Value = serde_json::from_str(&raw).unwrap();
+            for list in ["models", "routes"] {
+                let entry = body[list]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["id"] == "xai/grok-4.7")
+                    .unwrap();
+                assert_eq!(entry["provider"], "xai");
+                assert_eq!(entry["label"], "Grok 4.7");
+                assert_eq!(entry["ready"], ready);
+                assert_eq!(
+                    entry["effort_levels"],
+                    json!(["low", "medium", "high", "xhigh"])
+                );
+                selected = entry["id"].as_str().map(str::to_owned);
+            }
+        }
+
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(workspace.path());
+        turn.agent = Some("reader".into());
+        turn.require_named_agent = true;
+        turn.model_id = selected;
+        turn.thinking_level = Some(ocean_agent_sdk::ThinkingLevel::Xhigh);
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(serde_json::to_value(turn).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{raw}");
+        let ack: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let detail = state
+            .runtime
+            .session_detail(ack.session_id.inner())
+            .unwrap();
+        assert_eq!(detail.provider, "xai");
+        assert_eq!(detail.model, "grok-4.7");
+        assert!(detail
+            .messages
+            .iter()
+            .any(|message| message.to_string().contains("Read complete.")));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn model_catalog_lists_discovered_tool_models_and_round_trips_selection() {
         if run_isolated_model_catalog_fixture(
             "tests::model_catalog_lists_discovered_tool_models_and_round_trips_selection",
