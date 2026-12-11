@@ -715,7 +715,9 @@ pub(crate) fn fetchable_url(raw: &str) -> Result<String, String> {
     let host = url.host_str().ok_or("`url` must name a host")?;
     let local_ip = match url_ip_host(&url) {
         Some(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_link_local(),
-        Some(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unicast_link_local(),
+        Some(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local()
+        }
         None => false,
     };
     if local_ip
@@ -854,7 +856,13 @@ fn strip_html(s: &str) -> String {
     for ch in s.chars() {
         match ch {
             '<' => in_tag = true,
-            '>' => in_tag = false,
+            '>' => {
+                in_tag = false;
+                if !last_ws {
+                    out.push(' ');
+                    last_ws = true;
+                }
+            }
             _ if in_tag => {}
             c if c.is_whitespace() => {
                 if !last_ws {
@@ -1060,6 +1068,7 @@ mod tests {
             "http://[fe80::1]/",
             "http://[fe80::1%25en0]/",
             "http://[fc00::1]/",
+            "http://[fd00::1]/",
         ] {
             assert!(fetchable_url(refused).is_err(), "{refused} must be refused");
         }
