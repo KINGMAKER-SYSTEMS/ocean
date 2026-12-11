@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod http;
+pub mod local_context;
 pub mod oauth;
 pub mod prompt_capture;
 pub mod providers;

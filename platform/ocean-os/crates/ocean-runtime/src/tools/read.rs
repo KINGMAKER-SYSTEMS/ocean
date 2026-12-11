@@ -5,8 +5,10 @@ use async_trait::async_trait;
 use ocean_hashline::SnapshotStore;
 use serde_json::{json, Value};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use crate::artifacts::SharedArtifacts;
+use crate::artifacts::MAX_DURABLE_ENTRY_BYTES;
 use crate::tools::artifact_resource::registry_for;
 use crate::tools::path::resolve_against_cwd;
 use crate::tools::resource_uri::{
@@ -76,6 +78,9 @@ pub struct ReadTool {
     /// falls through to the filesystem. `None` (no session store bound) keeps
     /// the classic behavior: `artifact://` is an ordinary, failing file read.
     resources: Option<ResourceRegistry>,
+    /// The concrete store is retained separately from the resolver so disk
+    /// reads can publish a verified, complete capture.
+    artifacts: Option<SharedArtifacts>,
     /// Byte cap per read; [`MAX_READ_BYTES`] in production, shrinkable in tests.
     max_bytes: u64,
 }
@@ -92,6 +97,7 @@ impl ReadTool {
             cwd: None,
             snapshots: None,
             resources: None,
+            artifacts: None,
             max_bytes: MAX_READ_BYTES,
         }
     }
@@ -101,6 +107,7 @@ impl ReadTool {
             cwd: Some(cwd),
             snapshots: None,
             resources: None,
+            artifacts: None,
             max_bytes: MAX_READ_BYTES,
         }
     }
@@ -112,6 +119,7 @@ impl ReadTool {
             cwd: Some(cwd),
             snapshots: Some(snapshots),
             resources: None,
+            artifacts: None,
             max_bytes: MAX_READ_BYTES,
         }
     }
@@ -121,7 +129,8 @@ impl ReadTool {
     /// with the hashline constructors. A no-op when never called — the classic
     /// read is unchanged.
     pub fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
-        self.resources = Some(registry_for(artifacts));
+        self.resources = Some(registry_for(artifacts.clone()));
+        self.artifacts = Some(artifacts);
         self
     }
 
@@ -129,6 +138,7 @@ impl ReadTool {
     /// [`with_artifacts`](Self::with_artifacts).
     pub fn with_resources(mut self, resources: ResourceRegistry) -> Self {
         self.resources = Some(resources);
+        self.artifacts = None;
         self
     }
 
@@ -372,110 +382,255 @@ impl AgentTool for ReadTool {
         let display_path = path.to_string();
         let path = resolve_against_cwd(self.cwd.as_deref(), path);
 
-        // Bounded read: load at most `max_bytes` — never the whole of an
-        // arbitrarily large file. `read_to_string` before this loaded multi-GB
-        // logs wholesale into daemon RAM (and the full content then rode the
-        // ToolExecutionEnd event onto the SSE bus).
-        let (text, file_len, byte_capped) = read_capped(&path, self.max_bytes)
-            .await
-            .map_err(|e| format!("read {display_path}: {e}"))?;
-        let lines: Vec<&str> = text.lines().collect();
-        // Clamp start to the line count: a model-supplied `offset` past EOF must
-        // yield an empty read, not a `start > end` slice panic that tears down
-        // the turn. `saturating_add` guards a huge `limit` from overflowing usize.
-        let start = offset
-            .map(|o| o.saturating_sub(1))
-            .unwrap_or(0)
-            .min(lines.len());
-        // No explicit `limit` defaults to a bounded window, not the whole file.
-        let end = std::cmp::min(
-            start.saturating_add(limit.unwrap_or(DEFAULT_LINE_LIMIT)),
-            lines.len(),
-        );
+        let requested_start = offset.map(|o| o.saturating_sub(1)).unwrap_or(0);
+        let requested_limit = limit.unwrap_or(DEFAULT_LINE_LIMIT);
+        // Scan the original opened handle to EOF. Memory remains bounded by the
+        // requested preview plus the artifact custody ceiling; unlike the old
+        // prefix read, line offsets can therefore advance through the file.
+        let read = read_capped(
+            &path,
+            requested_start,
+            requested_limit,
+            self.max_bytes,
+            self.artifacts.is_some() || self.snapshots.is_some(),
+        )
+        .await
+        .map_err(|e| format!("read {display_path}: {e}"))?;
+        let start = requested_start.min(read.total_lines);
+        let end = start + read.lines.len();
 
         let mut buf = String::new();
         // Hashline harness: prefix a `[path#HASH]` content tag and record the
         // snapshot so `hashline_edit` can validate/recover against exactly what
-        // the model saw. The hash is over the WHOLE file (not the shown slice);
-        // `seen_lines` records the slice actually surfaced. A byte-capped read
-        // did NOT see the whole file, so recording a whole-file snapshot would
-        // be a lie the recovery path later trips over — skip it.
-        if !byte_capped {
-            if let Some(store) = &self.snapshots {
-                if let Ok(mut store) = store.lock() {
-                    // record() computes the hash; use it for the header too.
-                    let hash =
-                        store.record(&display_path, &text, [(start + 1, end.max(start + 1))]);
+        // the model saw. Only a complete, unchanged, valid-UTF-8 capture can
+        // become a snapshot: its hash and provenance then describe the exact
+        // source version and actual displayed lines.
+        if read.unchanged {
+            if let (Some(store), Some(capture)) = (&self.snapshots, read.capture.as_deref()) {
+                if let (Ok(text), Ok(mut store)) = (std::str::from_utf8(capture), store.lock()) {
+                    let seen = (end > start).then_some((start + 1, end));
+                    let hash = store.record(&display_path, text, seen);
                     buf.push_str(&format!("[{display_path}#{hash}]\n"));
                 }
             }
         }
-        for (i, line) in lines[start..end].iter().enumerate() {
-            let shown: std::borrow::Cow<'_, str> = clip_line(line);
-            buf.push_str(&format!("{:>5}\t{}\n", start + i + 1, shown));
+        for (i, line) in read.lines.iter().enumerate() {
+            buf.push_str(&format!("{:>5}\t{}\n", start + i + 1, line.text));
         }
         // Say when there is more than what was shown, so the model paginates
         // instead of concluding the file ends here.
-        if end < lines.len() {
+        let bounded = start > 0 || end < read.total_lines || read.lines.iter().any(|l| l.clipped);
+        if bounded {
+            let recovery = if !read.unchanged {
+                "full output unavailable (file_changed)".to_string()
+            } else if let Some(store) = &self.artifacts {
+                if read.capture.is_none() {
+                    "full output unavailable (capture_quota)".to_string()
+                } else {
+                    read.capture
+                        .clone()
+                        .and_then(|bytes| store.lock().ok()?.put_capture("read", bytes))
+                        .map_or_else(
+                            || "full output unavailable (store_unavailable)".to_string(),
+                            |id| format!("full output: read artifact://{id}"),
+                        )
+                }
+            } else {
+                "full output unavailable (artifacts disabled)".to_string()
+            };
+            let clipped = if read.lines.iter().any(|line| line.clipped) {
+                "; lines clipped"
+            } else {
+                ""
+            };
             buf.push_str(&format!(
-                "[showing lines {}-{} of {}; continue with offset={}]\n",
+                "[lines {}..{} (1-based, end exclusive) of {}; {recovery}{clipped}{}]\n",
                 start + 1,
-                end,
-                lines.len(),
-                end + 1
-            ));
-        }
-        if byte_capped {
-            buf.push_str(&format!(
-                "[file read capped at {} of {} bytes; content beyond this point not shown]\n",
-                self.max_bytes, file_len
+                end + 1,
+                read.total_lines,
+                if end < read.total_lines {
+                    format!("; continue with offset={}", end + 1)
+                } else {
+                    String::new()
+                }
             ));
         }
         Ok(AgentToolResult::text(buf))
     }
 }
 
-/// Read at most `max_bytes` of the file at `path`. Returns the decoded text,
-/// the file's TOTAL length on disk, and whether the read stopped at the cap.
-///
-/// A capped read can cut mid-way through a multibyte UTF-8 char; the partial
-/// trailing char is dropped. An *uncapped* read of invalid UTF-8 stays an error
-/// (same contract as the old `read_to_string`).
-async fn read_capped(
-    path: &std::path::Path,
-    max_bytes: u64,
-) -> Result<(String, u64, bool), String> {
-    use tokio::io::AsyncReadExt;
-    let meta = fs::metadata(path).await.map_err(|e| e.to_string())?;
-    let file_len = meta.len();
-    let file = fs::File::open(path).await.map_err(|e| e.to_string())?;
-    let mut bytes = Vec::with_capacity(std::cmp::min(file_len, max_bytes) as usize);
-    file.take(max_bytes)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    let capped = file_len > max_bytes;
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(e) if capped => {
-            // The cap split a multibyte char at the very end — drop the partial.
-            let valid = e.utf8_error().valid_up_to();
-            let mut bytes = e.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())?
-        }
-        Err(_) => return Err("stream did not contain valid UTF-8".to_string()),
-    };
-    Ok((text, file_len, capped))
+#[derive(Debug)]
+struct ShownLine {
+    text: String,
+    clipped: bool,
 }
 
-/// Clip a single line to [`MAX_LINE_CHARS`] chars with an explicit marker, so
-/// one minified-bundle line can't put 100 KB into a single result row.
-fn clip_line(line: &str) -> std::borrow::Cow<'_, str> {
-    match line.char_indices().nth(MAX_LINE_CHARS) {
-        Some((cut, _)) => std::borrow::Cow::Owned(format!("{}… [line clipped]", &line[..cut])),
-        None => std::borrow::Cow::Borrowed(line),
+#[derive(Debug)]
+struct CappedRead {
+    lines: Vec<ShownLine>,
+    total_lines: usize,
+    capture: Option<Vec<u8>>,
+    unchanged: bool,
+}
+
+/// Stream one opened file to EOF, retaining only a bounded line window and an
+/// optional exact capture. `preview_bytes` limits each displayed line without
+/// limiting how far the scanner can advance.
+async fn read_capped(
+    path: &std::path::Path,
+    start: usize,
+    limit: usize,
+    preview_bytes: u64,
+    capture_enabled: bool,
+) -> Result<CappedRead, String> {
+    let mut file = fs::File::open(path).await.map_err(|e| e.to_string())?;
+    let before = file.metadata().await.map_err(|e| e.to_string())?;
+    let mut capture = capture_enabled
+        .then(|| Vec::with_capacity(before.len().min(MAX_DURABLE_ENTRY_BYTES as u64) as usize));
+    let mut chunk = [0_u8; 64 * 1024];
+    let mut line = Vec::new();
+    let mut line_overflow = false;
+    let mut lines = Vec::with_capacity(limit.min(DEFAULT_LINE_LIMIT));
+    let mut shown_bytes = 0usize;
+    let mut preview_blocked = false;
+    let mut total_lines = 0usize;
+    let mut saw_bytes = false;
+    let mut last_was_newline = false;
+    let preview_cap = preview_bytes.min((MAX_LINE_CHARS * 4 + 1) as u64) as usize;
+
+    loop {
+        let count = file.read(&mut chunk).await.map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        if let Some(bytes) = &mut capture {
+            if count <= MAX_DURABLE_ENTRY_BYTES.saturating_sub(bytes.len()) {
+                bytes.extend_from_slice(&chunk[..count]);
+            } else {
+                capture = None;
+            }
+        }
+        for &byte in &chunk[..count] {
+            saw_bytes = true;
+            last_was_newline = byte == b'\n';
+            if byte == b'\n' {
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                finish_line(
+                    &mut lines,
+                    &line,
+                    line_overflow,
+                    total_lines,
+                    (start, limit),
+                    (
+                        &mut shown_bytes,
+                        preview_bytes as usize,
+                        &mut preview_blocked,
+                    ),
+                );
+                total_lines = total_lines.saturating_add(1);
+                line.clear();
+                line_overflow = false;
+            } else if line.len() < preview_cap {
+                line.push(byte);
+            } else {
+                line_overflow = true;
+            }
+        }
     }
+    // Match `str::lines`: an empty file and the empty tail after a final LF do
+    // not create records; every other tail is one line.
+    if saw_bytes && !last_was_newline {
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        finish_line(
+            &mut lines,
+            &line,
+            line_overflow,
+            total_lines,
+            (start, limit),
+            (
+                &mut shown_bytes,
+                preview_bytes as usize,
+                &mut preview_blocked,
+            ),
+        );
+        total_lines = total_lines.saturating_add(1);
+    }
+    let after = file.metadata().await.map_err(|e| e.to_string())?;
+    let path_after = fs::metadata(path).await.ok();
+    Ok(CappedRead {
+        lines,
+        total_lines,
+        capture,
+        unchanged: same_file_version(&before, &after)
+            && path_after
+                .as_ref()
+                .is_some_and(|meta| same_file_version(&before, meta)),
+    })
+}
+
+fn finish_line(
+    out: &mut Vec<ShownLine>,
+    bytes: &[u8],
+    overflow: bool,
+    index: usize,
+    window: (usize, usize),
+    budget: (&mut usize, usize, &mut bool),
+) {
+    let (start, limit) = window;
+    let (shown_bytes, shown_cap, blocked) = budget;
+    if index < start || out.len() >= limit || *blocked {
+        return;
+    }
+    let shown = clip_line(bytes, overflow);
+    let needed = shown.text.len().saturating_add(16);
+    if needed <= shown_cap.saturating_sub(*shown_bytes) {
+        *shown_bytes += needed;
+        out.push(shown);
+    } else {
+        *blocked = true;
+    }
+}
+
+fn clip_line(bytes: &[u8], overflow: bool) -> ShownLine {
+    let decoded = String::from_utf8_lossy(bytes);
+    match decoded.char_indices().nth(MAX_LINE_CHARS) {
+        Some((cut, _)) => ShownLine {
+            text: format!(
+                "{}… [line clipped] [chars 1..{}]",
+                &decoded[..cut],
+                MAX_LINE_CHARS + 1
+            ),
+            clipped: true,
+        },
+        None if overflow => ShownLine {
+            text: format!("{decoded}… [line clipped] [bytes 0..{}]", bytes.len()),
+            clipped: true,
+        },
+        None => ShownLine {
+            text: decoded.into_owned(),
+            clipped: false,
+        },
+    }
+}
+
+fn same_file_version(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 #[cfg(test)]
@@ -505,7 +660,10 @@ mod tests {
             )
             .await
             .expect("must not error");
-        assert_eq!(body(&r).trim(), "", "past-EOF offset → empty");
+        assert!(
+            body(&r).contains("lines 4..4"),
+            "actual empty range reported"
+        );
 
         // offset past EOF WITH a limit (end clamps below start without the fix)
         let r = tool
@@ -515,7 +673,10 @@ mod tests {
             )
             .await
             .expect("must not error");
-        assert_eq!(body(&r).trim(), "", "past-EOF offset+limit → empty");
+        assert!(
+            body(&r).contains("lines 4..4"),
+            "actual empty range reported"
+        );
 
         // sanity: a normal in-range read still works
         let r = tool
@@ -563,10 +724,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir).await;
     }
 
-    /// A file larger than the byte cap is read only up to the cap, with an
-    /// explicit note. Pre-fix, the whole file was loaded into memory.
+    /// A line offset beyond the former byte prefix still reaches the requested
+    /// page; the scanner does not retain the intervening file body.
     #[tokio::test]
-    async fn oversized_file_is_byte_capped_with_note() {
+    async fn offset_advances_beyond_old_byte_cap() {
         let dir = tmp_dir("bytecap");
         let _ = fs::create_dir_all(&dir).await;
         let file = dir.join("huge.txt");
@@ -579,17 +740,86 @@ mod tests {
         let mut tool = ReadTool::new();
         tool.max_bytes = 16 * 1024;
         let r = tool
-            .execute("1", json!({ "path": file.to_string_lossy() }))
+            .execute(
+                "1",
+                json!({ "path": file.to_string_lossy(), "offset": 3000, "limit": 2 }),
+            )
             .await
-            .expect("capped read succeeds");
+            .expect("distant page succeeds");
         let text = body(&r);
-        assert!(
-            text.contains("file read capped at 16384"),
-            "cap note present: …{}",
-            &text[text.len().saturating_sub(200)..]
-        );
-        assert!(text.contains("row-00001"), "head of file shown");
-        assert!(!text.contains("row-04096"), "tail beyond cap not shown");
+        assert!(text.contains("row-03000") && text.contains("row-03001"));
+        assert!(text.contains("lines 3000..3002"));
+        assert!(!text.contains("row-00001"));
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn head_middle_tail_and_exact_recovery_use_the_opened_file_bytes() {
+        let dir = tmp_dir("pages");
+        let _ = fs::create_dir_all(&dir).await;
+        let file = dir.join("pages.bin");
+        let bytes = b"head\nmid-\xff\ntail\n".to_vec();
+        fs::write(&file, &bytes).await.unwrap();
+        let store = crate::artifacts::new_shared();
+        let tool = ReadTool::new().with_artifacts(store.clone());
+
+        for (offset, expected, range) in [
+            (1, "head", "lines 1..2"),
+            (2, "mid-\u{fffd}", "lines 2..3"),
+            (3, "tail", "lines 3..4"),
+        ] {
+            let shown = tool
+                .execute(
+                    "p",
+                    json!({"path": file.to_string_lossy(), "offset": offset, "limit": 1}),
+                )
+                .await
+                .unwrap();
+            let text = body(&shown);
+            assert!(text.contains(expected) && text.contains(range));
+            let id = text
+                .split("artifact://")
+                .nth(1)
+                .unwrap()
+                .split([';', ']'])
+                .next()
+                .unwrap();
+            let recovered = tool
+                .execute("a", json!({"path": format!("artifact://{id}"), "byte_offset": 0, "byte_limit": 1000}))
+                .await
+                .unwrap();
+            let encoded = body(&recovered).split_once('\n').unwrap().1;
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap(),
+                bytes
+            );
+        }
+        let eof = tool
+            .execute(
+                "e",
+                json!({"path": file.to_string_lossy(), "offset": 99, "limit": 2}),
+            )
+            .await
+            .unwrap();
+        assert!(body(&eof).contains("lines 4..4"));
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn unicode_line_clip_reports_actual_character_range() {
+        let dir = tmp_dir("unicode-clip");
+        let _ = fs::create_dir_all(&dir).await;
+        let file = dir.join("unicode.txt");
+        fs::write(&file, format!("{}\n", "🌊".repeat(MAX_LINE_CHARS + 5)))
+            .await
+            .unwrap();
+        let shown = ReadTool::new()
+            .execute("u", json!({"path": file.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(body(&shown).contains(&format!("[chars 1..{}]", MAX_LINE_CHARS + 1)));
         let _ = fs::remove_dir_all(&dir).await;
     }
 

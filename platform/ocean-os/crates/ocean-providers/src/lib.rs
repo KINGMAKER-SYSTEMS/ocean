@@ -2111,7 +2111,8 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             ProviderId::OpenAiCompatible,
             other,
             env.get("OCEAN_OPENAI_BASE_URL").unwrap_or(OPENAI_BASE_URL),
-            128_000,
+            configured_local_context_window(env, "openai-compatible", other, 16_384)
+                .unwrap_or(128_000),
             16_384,
         )),
         other => Err(ProviderConfigError::UnknownModel {
@@ -2212,6 +2213,25 @@ fn explicit_claude_limits(model: &str) -> (u32, u32) {
     }
 }
 
+/// Explicit context for an exact provider-qualified local or compatible route.
+pub fn configured_local_context_window(
+    env: &ProviderEnv,
+    provider: &str,
+    model: &str,
+    max_output_tokens: u32,
+) -> Option<u32> {
+    if !matches!(provider, "ollama" | "llama-cpp" | "openai-compatible") {
+        return None;
+    }
+    let windows: serde_json::Value =
+        serde_json::from_str(env.get("OCEAN_LOCAL_CONTEXT_WINDOWS")?).ok()?;
+    windows
+        .get(format!("{provider}/{model}"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|window| u32::try_from(window).ok())
+        .filter(|window| *window > max_output_tokens)
+}
+
 fn model_for_explicit_provider(
     provider: &str,
     model: &str,
@@ -2231,7 +2251,9 @@ fn model_for_explicit_provider(
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .unwrap_or(default_url);
-        return Ok(model_selection(id, model, url, 16_384, 2_048));
+        let context_window =
+            configured_local_context_window(env, provider, model, 2_048).unwrap_or(16_384);
+        return Ok(model_selection(id, model, url, context_window, 2_048));
     }
 
     match provider {
@@ -2367,7 +2389,7 @@ fn model_for_explicit_provider(
                 ProviderId::OpenAiCompatible,
                 model,
                 base,
-                128_000,
+                configured_local_context_window(env, provider, model, 16_384).unwrap_or(128_000),
                 16_384,
             ))
         }
@@ -3636,6 +3658,43 @@ mod tests {
             assert!(config.credential.is_none());
             assert!(fallback_candidates(&env, &config.selection.provider).is_empty());
         }
+    }
+
+    #[test]
+    fn local_context_overrides_are_scoped_to_exact_routes() {
+        let mut env = env(&[
+            ("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:11434/v1"),
+            (
+                "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                r#"{"ollama/Qwen:tag":1048576,"openai-compatible/qwen:tag":262144,"llama-cpp/seatC":32768,"ollama/bad":2048}"#,
+            ),
+        ]);
+        for (model, window, output) in [
+            ("ollama/Qwen:tag", 1_048_576, 2_048),
+            ("llama-cpp/seatC", 32_768, 2_048),
+            ("qwen:tag", 262_144, 16_384),
+            ("ollama/Qwen:other", 16_384, 2_048),
+            ("ollama/bad", 16_384, 2_048),
+        ] {
+            env.vars.insert("OCEAN_MODEL".into(), model.into());
+            let route = resolve_model_selection(&env).unwrap();
+            assert_eq!(route.context_window, window, "{model}");
+            assert_eq!(route.max_output_tokens, output, "{model}");
+        }
+        env.vars.insert("OCEAN_MODEL".into(), "qwen:tag".into());
+        env.vars
+            .insert("OCEAN_PROVIDER".into(), "openai-compatible".into());
+        assert_eq!(
+            resolve_model_selection(&env).unwrap().context_window,
+            262_144
+        );
+
+        env.vars
+            .insert("OCEAN_LOCAL_CONTEXT_WINDOWS".into(), "{".into());
+        assert_eq!(
+            resolve_model_selection(&env).unwrap().context_window,
+            128_000
+        );
     }
 
     #[test]

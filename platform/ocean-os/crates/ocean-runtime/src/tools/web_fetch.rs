@@ -1,13 +1,13 @@
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{redirect, Client, StatusCode, Url};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{redirect, Client, StatusCode, Url};
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::output_meta::{CaptureFailure, OutputMeta};
 use crate::types::{AgentTool, AgentToolResult};
 
 /// Total wall-clock deadline for one fetch — connect + headers + body. The turn
@@ -17,15 +17,19 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connect-phase deadline (DNS + TCP + TLS), tighter than the total.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Max response-body bytes buffered in memory. The body is streamed chunk by
-/// chunk and reading STOPS at the cap — a multi-GB file or an endless streaming
-/// endpoint can no longer grow daemon RAM without bound. 2 MiB is orders of
+/// chunk, stopping at the cap when overflow is known — a multi-GB file or an
+/// endless stream can no longer grow daemon RAM without bound. 2 MiB is orders of
 /// magnitude above the default 8 KB excerpt actually returned to the model.
 const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+// Leave room for both range/capture notes and the runtime metadata footer
+// below the 32 KiB transcript cap.
+const PREVIEW_BYTES: usize = 30 * 1024;
 
 // Reqwest's historical default follows up to ten HTTP(S) redirects, including
 // relative Location values and changes of host or scheme. Keep that limit
-// explicit for both scopes; legacy also retains system proxy/DNS behavior.
-const MAX_REDIRECTS: usize = 10;
+// explicit for legacy; new public-document callers allow at most five hops.
+const LEGACY_MAX_REDIRECTS: usize = 10;
+const PUBLIC_MAX_REDIRECTS: usize = 5;
 
 #[derive(Clone, Copy)]
 enum DestinationPolicy {
@@ -41,7 +45,7 @@ pub struct BoundedFetch {
     pub final_url: Url,
     pub status: StatusCode,
     pub body: Vec<u8>,
-    pub capped: bool,
+    pub capture_status: &'static str,
 }
 
 /// Transport for future public-document extraction tools. Like the legacy
@@ -147,7 +151,9 @@ fn client_builder(policy: DestinationPolicy, limits: &WebFetchTool) -> reqwest::
         .timeout(limits.timeout)
         .connect_timeout(limits.connect_timeout);
     match policy {
-        DestinationPolicy::Legacy => builder.redirect(redirect::Policy::limited(MAX_REDIRECTS)),
+        DestinationPolicy::Legacy => {
+            builder.redirect(redirect::Policy::limited(LEGACY_MAX_REDIRECTS))
+        }
         DestinationPolicy::PublicDocument => builder
             // A proxy could resolve or route destinations outside our control.
             .no_proxy()
@@ -157,7 +163,7 @@ fn client_builder(policy: DestinationPolicy, limits: &WebFetchTool) -> reqwest::
                 if let Err(error) = validate_public_url(attempt.url()) {
                     return attempt.error(error);
                 }
-                redirect::Policy::limited(MAX_REDIRECTS).redirect(attempt)
+                redirect::Policy::limited(PUBLIC_MAX_REDIRECTS).redirect(attempt)
             })),
     }
 }
@@ -192,38 +198,41 @@ async fn fetch_with_client(
     let status = resp.status();
     let final_url = resp.url().clone();
 
-    // Only the terminal response body is read; intermediate redirects are
-    // handled by Reqwest without accumulating their bodies in our buffer.
-    let mut body = Vec::new();
-    let mut capped = false;
-    loop {
+    // The decoded length may be unknown (e.g. chunked or decompressed).
+    // At equality, a known oversized response needs no further read;
+    // otherwise we must distinguish EOF, another byte and a read error.
+    let known_oversize = resp
+        .content_length()
+        .is_some_and(|len| len > max_body_bytes as u64);
+    let mut body: Vec<u8> = Vec::new();
+    let capture_status = loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
                 let room = max_body_bytes - body.len();
-                if chunk.len() >= room {
-                    body.extend_from_slice(&chunk[..room]);
-                    capped = true;
-                    break;
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if chunk.len() > room || (known_oversize && body.len() == max_body_bytes) {
+                    break "over_cap";
                 }
-                body.extend_from_slice(&chunk);
             }
-            Ok(None) => break,
+            Ok(None) => break "complete",
             Err(e) => {
-                // Retain the historical partial-body behavior on timeout/reset.
+                // Body errors after some bytes arrived (timeout mid-body,
+                // reset): surface what we have rather than discarding it —
+                // the model usually only needs the head anyway.
                 if body.is_empty() {
                     return Err(format!("fetch {url}: reading body: {e}"));
                 }
-                capped = true;
-                break;
+                break "interrupted";
             }
         }
-    }
+    };
+    drop(resp); // Do not drain an oversized response.
     Ok(BoundedFetch {
         requested_url,
         final_url,
         status,
         body,
-        capped,
+        capture_status,
     })
 }
 
@@ -298,21 +307,53 @@ impl AgentTool for WebFetchTool {
 
         let fetched = fetch_bounded(&url, DestinationPolicy::Legacy, self).await?;
         let status = fetched.status;
-        let capped = fetched.capped;
-        let text = String::from_utf8_lossy(&fetched.body);
+        let body = fetched.body;
+        let capture_status = fetched.capture_status;
+        let text = String::from_utf8_lossy(&body);
         let stripped = strip_html(&text);
-        let truncated = truncate_to_budget(stripped, max_chars);
-        let cap_note = if capped {
-            format!(
-                "\n...(body capped at {} bytes; page continues)",
-                self.max_body_bytes
-            )
+        let shown_url = truncate_to_budget(&url, PREVIEW_BYTES - 128);
+        let url_note = if shown_url.len() < url.len() {
+            "..."
         } else {
-            String::new()
+            ""
         };
-        Ok(AgentToolResult::text(format!(
-            "GET {url} [{status}]\n{truncated}{cap_note}"
-        )))
+        let header = format!("GET {shown_url}{url_note} [{status}]\n");
+        let excerpt = truncate_to_budget(&stripped, max_chars.min(PREVIEW_BYTES - header.len()));
+        let shown = excerpt.len();
+        let rendered = stripped.len();
+        let captured = body.len();
+        let capture_complete = capture_status == "complete";
+        let reason = if capture_complete {
+            "store_unavailable"
+        } else {
+            "capture_failed"
+        };
+        let mut result = AgentToolResult::text(format!(
+            "{header}{excerpt}\n[rendered text bytes 0..{shown} (end exclusive) of {rendered} \
+             from captured prefix; decoded body: {captured} bytes captured ({capture_status}); \
+             full body recovery unavailable ({reason})]"
+        ));
+        // The generic metadata's truncation ranges count lines, not bytes.
+        // Keep the rendered byte window separate from raw-body capture truth.
+        result.details = json!({
+            "body": {
+                "captured_bytes": captured,
+                "capture_status": capture_status,
+                "recovery": {"status": "unavailable", "reason": reason},
+            },
+            "excerpt": {
+                "unit": "rendered_text_bytes",
+                "shown": {"start": 0, "end": shown},
+                "total_bytes": rendered,
+            }
+        });
+        Ok(result.with_output_meta(OutputMeta {
+            complete: capture_complete && shown == rendered,
+            truncation: None,
+            capture_failure: (!capture_complete).then(|| CaptureFailure {
+                reason: capture_status.into(),
+            }),
+        }))
     }
 }
 
@@ -348,26 +389,20 @@ fn strip_html(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Truncate `s` to roughly `max_chars` BYTES, appending a "(truncated, N chars
-/// total)" note. `max_chars` is a byte budget but `&str[..n]` panics if `n`
-/// splits a multibyte UTF-8 char — common on any non-ASCII page — so we walk
-/// back to the nearest char boundary at or below the budget.
-fn truncate_to_budget(s: String, max_chars: usize) -> String {
-    if s.len() <= max_chars {
-        return s;
-    }
-    let mut cut = max_chars;
-    while cut > 0 && !s.is_char_boundary(cut) {
+/// Interpret `max_chars` as a byte budget, backing up to a UTF-8 boundary.
+fn truncate_to_budget(s: &str, max_chars: usize) -> &str {
+    let mut cut = max_chars.min(s.len());
+    while !s.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{}\n...(truncated, {} chars total)", &s[..cut], s.len())
+    &s[..cut]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     #[test]
@@ -563,7 +598,7 @@ mod tests {
         assert_eq!(result.requested_url.as_str(), url);
         assert_eq!(result.final_url.as_str(), final_url);
         assert_eq!(result.body, b"docu");
-        assert!(result.capped);
+        assert_eq!(result.capture_status, "over_cap");
         assert_eq!(result.status, StatusCode::OK);
     }
 
@@ -600,7 +635,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_redirects_to_loopback_and_keeps_ten_hop_limit() {
-        for redirects in [MAX_REDIRECTS, MAX_REDIRECTS + 1] {
+        for redirects in [LEGACY_MAX_REDIRECTS, LEGACY_MAX_REDIRECTS + 1] {
             let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/start", source.local_addr().unwrap());
             let limits = WebFetchTool::default();
@@ -608,7 +643,7 @@ mod tests {
                 for _ in 0..redirects {
                     fixture_response(&source, REDIRECT).await;
                 }
-                if redirects == MAX_REDIRECTS {
+                if redirects == LEGACY_MAX_REDIRECTS {
                     fixture_response(&source, OK).await;
                 }
             };
@@ -617,14 +652,55 @@ mod tests {
             })
             .await
             .unwrap();
-            if redirects == MAX_REDIRECTS {
+            if redirects == LEGACY_MAX_REDIRECTS {
                 let result = result.unwrap();
-                assert_eq!(
-                    result.content[0].as_text().unwrap(),
-                    format!("GET {url} [200 OK]\ndocument")
-                );
+                assert!(result.content[0]
+                    .as_text()
+                    .unwrap()
+                    .starts_with(&format!("GET {url} [200 OK]\n")));
+                assert_preview(&result, "complete", 8, 8, "document");
             } else {
                 assert!(result.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_redirect_limit_allows_five_but_refuses_sixth_hop() {
+        for redirects in [5, 6] {
+            let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = source.local_addr().unwrap();
+            let url = format!("http://documents.example:{}/start", addr.port());
+            let limits = WebFetchTool::default();
+            let client = public_fixture_client(&limits, addr, addr);
+            let server = async {
+                for _ in 0..redirects {
+                    fixture_response(&source, REDIRECT).await;
+                }
+                if redirects == 5 {
+                    fixture_response(&source, OK).await;
+                }
+            };
+            let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    server,
+                    fetch_with_client(&url, DestinationPolicy::PublicDocument, 16, client)
+                )
+            })
+            .await
+            .expect("redirect rejection must not open a seventh connection");
+            if redirects == 5 {
+                let result = result.unwrap();
+                assert_eq!(result.body, b"document");
+                assert_eq!(result.capture_status, "complete");
+            } else {
+                assert!(result.is_err(), "sixth redirect must be refused");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), source.accept())
+                        .await
+                        .is_err(),
+                    "refused redirect must not connect"
+                );
             }
         }
     }
@@ -634,13 +710,11 @@ mod tests {
         // 20 bytes of 'é' (2 bytes each); a byte budget of 5 lands mid-char.
         // Pre-fix this panicked; now it walks back to byte 4.
         let s = "é".repeat(10);
-        let out = truncate_to_budget(s.clone(), 5);
-        assert!(out.starts_with("éé"), "kept whole chars: {out}");
-        assert!(out.contains("truncated"));
+        assert_eq!(truncate_to_budget(&s, 5), "éé");
         // under budget → returned untouched
-        assert_eq!(truncate_to_budget("hi".to_string(), 100), "hi");
+        assert_eq!(truncate_to_budget("hi", 100), "hi");
         // ASCII at an exact boundary still works
-        assert!(truncate_to_budget("abcdef".to_string(), 3).starts_with("abc"));
+        assert_eq!(truncate_to_budget("abcdef", 3), "abc");
     }
 
     /// A server that accepts and then never responds must NOT hang the turn:
@@ -689,6 +763,12 @@ mod tests {
     /// endless stream grew daemon RAM without bound).
     #[tokio::test]
     async fn oversized_body_is_capped_not_buffered_whole() {
+        assert_early_stop(false, true).await;
+        assert_early_stop(false, false).await; // Known overflow without another byte.
+        assert_early_stop(true, true).await;
+    }
+
+    async fn assert_early_stop(chunked: bool, send_sentinel: bool) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cap = 16 * 1024;
@@ -702,13 +782,24 @@ mod tests {
 
         let server = async {
             let (mut sock, _) = listener.accept().await.unwrap();
-            let body = format!("{prefix}{sentinel}");
-            // Leave one advertised byte unsent: even a reader that discards
-            // excess bytes cannot finish by reaching EOF/content-length.
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\n\r\n{body}",
-                body.len() + 1
-            );
+            // Leave one advertised byte (or the terminating chunk) unsent:
+            // even a reader that discards excess bytes cannot reach EOF.
+            let response = if chunked {
+                format!(
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{cap:x}\r\n{prefix}\r\n{:x}\r\n{sentinel}\r\n",
+                    sentinel.len()
+                )
+            } else {
+                let body = if send_sentinel {
+                    format!("{prefix}{sentinel}")
+                } else {
+                    prefix.clone()
+                };
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\n\r\n{body}",
+                    body.len() + 1
+                )
+            };
             sock.write_all(response.as_bytes()).await.unwrap();
             ready_tx.send(()).unwrap();
             // Keep the response incomplete until the fetch has returned.
@@ -719,7 +810,7 @@ mod tests {
                 tool.execute("t", json!({ "url": url, "max_chars": cap * 2 })),
                 ready_rx,
             );
-            ready.expect("server must supply the cap-sized prefix and sentinel");
+            ready.expect("server must supply the cap-sized prefix");
             release_tx.send(()).unwrap();
             result
         };
@@ -736,11 +827,183 @@ mod tests {
             !text.contains(sentinel),
             "over-cap bytes must not be retained"
         );
+        assert!(text.starts_with(&format!("GET {url} [200 OK]\n")));
+        assert_preview(&res, "over_cap", cap, cap, &prefix);
+    }
+
+    fn assert_preview(
+        res: &AgentToolResult,
+        status: &str,
+        captured: usize,
+        rendered: usize,
+        excerpt: &str,
+    ) {
+        let shown = excerpt.len();
+        let complete = status == "complete";
+        let reason = if complete {
+            "store_unavailable"
+        } else {
+            "capture_failed"
+        };
+        let text = res.content[0].as_text().unwrap();
         assert_eq!(
-            text,
+            text.split_once('\n').unwrap().1,
             format!(
-                "GET {url} [200 OK]\n{prefix}\n...(body capped at {cap} bytes; page continues)"
+                "{excerpt}\n[rendered text bytes 0..{shown} (end exclusive) of {rendered} \
+                 from captured prefix; decoded body: {captured} bytes captured ({status}); \
+                 full body recovery unavailable ({reason})]"
             )
         );
+        assert_eq!(
+            res.details["body"],
+            json!({
+                "captured_bytes": captured,
+                "capture_status": status,
+                "recovery": {"status": "unavailable", "reason": reason}
+            })
+        );
+        assert_eq!(
+            res.details["excerpt"],
+            json!({
+                "unit": "rendered_text_bytes",
+                "shown": {"start": 0, "end": shown},
+                "total_bytes": rendered
+            })
+        );
+        assert!(res.is_bounded_by_producer());
+        let meta = res.output_meta().unwrap();
+        assert_eq!(meta.complete, complete && shown == rendered);
+        assert_eq!(
+            meta.capture_failure
+                .as_ref()
+                .map(|failure| failure.reason.as_str()),
+            (!complete).then_some(status)
+        );
+        assert!(meta.truncation.is_none(), "not a line-based window");
+        assert!(text.len() + meta.footer().map_or(0, |s| s.len() + 2) <= 32 * 1024);
+    }
+
+    async fn fetch_response(
+        framing: &str,
+        body: &[u8],
+        cap: usize,
+        max_chars: usize,
+        hang: bool,
+    ) -> Result<AgentToolResult, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let timeout = if hang {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(5)
+        };
+        let tool = WebFetchTool::with_limits(timeout, timeout, cap);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read the GET headers so closing a short response produces EOF.
+            let mut reader = BufReader::new(&mut sock);
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            sock.write_all(format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(body).await.unwrap();
+            if hang {
+                let _ = release_rx.await;
+            }
+        };
+        let fetch = async {
+            let result = tool
+                .execute("t", json!({"url": url, "max_chars": max_chars}))
+                .await;
+            let _ = release_tx.send(());
+            result
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(server, fetch)
+        })
+        .await
+        .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn exact_cap_is_complete_for_known_length_and_chunked() {
+        for (framing, body) in [
+            ("content-length: 4", &b"abcd"[..]),
+            ("transfer-encoding: chunked", &b"4\r\nabcd\r\n0\r\n\r\n"[..]),
+        ] {
+            let result = fetch_response(framing, body, 4, 8, false).await.unwrap();
+            assert_preview(&result, "complete", 4, 4, "abcd");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_body_retains_partial_prefix() {
+        for (framing, body) in [
+            ("content-length: 8", &b"abc"[..]),
+            ("transfer-encoding: chunked", &b"3\r\nabc\r\n"[..]),
+        ] {
+            let result = fetch_response(framing, body, 4, 8, false).await.unwrap();
+            assert_preview(&result, "interrupted", 3, 3, "abc");
+        }
+        // No body bytes means an ordinary tool error, not a partial result.
+        let err = fetch_response("content-length: 8", b"", 4, 8, false)
+            .await
+            .unwrap_err();
+        assert!(err.contains("reading body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn interrupted_chunked_body_at_equality() {
+        for hang in [false, true] {
+            let result = fetch_response("transfer-encoding: chunked", b"4\r\nabcd\r\n", 4, 8, hang)
+                .await
+                .unwrap();
+            assert_preview(&result, "interrupted", 4, 4, "abcd");
+        }
+    }
+
+    #[tokio::test]
+    async fn unicode_html_ranges_count_rendered_bytes_not_body_bytes() {
+        let body = b"<p>  a\xc3\xa9\xe2\x82\xac  \xff </p>";
+        let result = fetch_response(
+            &format!("content-length: {}", body.len()),
+            body,
+            body.len(),
+            4,
+            false,
+        )
+        .await
+        .unwrap();
+        // Rendered: "aé€ �" (10 bytes). The requested byte 4 splits '€'.
+        assert_preview(&result, "complete", body.len(), 10, "aé");
+        let result = fetch_response("content-length: 999", body, body.len(), 4, false)
+            .await
+            .unwrap();
+        assert_preview(&result, "over_cap", body.len(), 10, "aé");
+    }
+
+    #[tokio::test]
+    async fn large_excerpt_leaves_room_for_metadata() {
+        let body = "a".repeat(64 * 1024);
+        let res = fetch_response(
+            &format!("content-length: {}", body.len()),
+            body.as_bytes(),
+            body.len(),
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        let shown = res.details["excerpt"]["shown"]["end"].as_u64().unwrap() as usize;
+        assert!(shown > 0 && shown < body.len());
+        assert_preview(&res, "complete", body.len(), body.len(), &body[..shown]);
     }
 }
