@@ -6744,6 +6744,7 @@ impl App {
                 }
             };
             let req = AgentTurnRequest {
+                project_command: None,
                 session_id: Some(session_id),
                 prompt: prompt.clone(),
                 cwd: workspace,

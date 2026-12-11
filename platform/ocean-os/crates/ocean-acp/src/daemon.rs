@@ -238,6 +238,7 @@ impl DaemonClient {
         decision_token: Option<String>,
     ) -> Result<AgentTurnResponse> {
         let body = AgentTurnRequest {
+            project_command: None,
             session_id: session_id
                 .as_deref()
                 .map(parse_session_id)

@@ -2,7 +2,9 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{bail, ensure, Context, Result};
-use ocean_agent_sdk::{ProjectCommandCatalog, ProjectCommandEntry, NATIVE_SLASH_NAMES};
+use ocean_agent_sdk::{
+    ProjectCommandCatalog, ProjectCommandEntry, ProjectCommandIntent, NATIVE_SLASH_NAMES,
+};
 
 use crate::{
     config::{DaemonConfig, ProjectCompatibility, ProjectSource},
@@ -11,19 +13,66 @@ use crate::{
 
 const MAX_FILES: usize = 128;
 const MAX_TEMPLATE: usize = 16 * 1024;
+const MAX_ARGUMENTS: usize = 16 * 1024;
+const MAX_EXPANSION: usize = 64 * 1024;
 
 pub fn catalog(cwd: &Path, config_dir: &Path) -> Result<ProjectCommandCatalog> {
     let grants = DaemonConfig::load(config_dir)?.project_compatibility;
-    load(cwd, &grants)
+    Ok(load(cwd, &grants)?.0)
 }
 
-fn load(cwd: &Path, grants: &[ProjectCompatibility]) -> Result<ProjectCommandCatalog> {
+/// Reload trust, workspace identity and templates on every invocation. A catalog
+/// is not a grant, and a previously valid entry is not an execution capability.
+pub fn expand(cwd: &Path, config_dir: &Path, intent: &ProjectCommandIntent) -> Result<String> {
+    let grants = DaemonConfig::load(config_dir)?.project_compatibility;
+    expand_with_grants(cwd, &grants, intent)
+}
+
+fn expand_with_grants(
+    cwd: &Path,
+    grants: &[ProjectCompatibility],
+    intent: &ProjectCommandIntent,
+) -> Result<String> {
+    ensure!(
+        intent.arguments.len() <= MAX_ARGUMENTS,
+        "project command arguments exceed byte limit"
+    );
+    let (catalog, bodies) = load(cwd, grants)?;
+    ensure!(
+        catalog.root == intent.root,
+        "project command workspace changed; refresh catalog"
+    );
+    let body = bodies.get(&intent.name).with_context(|| {
+        format!(
+            "project command {} unavailable or untrusted: {}",
+            intent.name,
+            catalog.diagnostics.join("; ")
+        )
+    })?;
+    // Replacement is literal and single-pass: argument text is never parsed.
+    let count = body.matches("$ARGUMENTS").count();
+    let size = body
+        .len()
+        .saturating_sub(count * "$ARGUMENTS".len())
+        .saturating_add(count.saturating_mul(intent.arguments.len()));
+    ensure!(
+        size <= MAX_EXPANSION,
+        "project command expansion exceeds byte limit"
+    );
+    Ok(body.replace("$ARGUMENTS", &intent.arguments))
+}
+
+fn load(
+    cwd: &Path,
+    grants: &[ProjectCompatibility],
+) -> Result<(ProjectCommandCatalog, BTreeMap<String, String>)> {
     let project = ProjectInstructions::resolve(cwd, grants)?;
     let mut catalog = ProjectCommandCatalog {
         root: project.root.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let mut candidates: BTreeMap<String, Vec<(ProjectCommandEntry, Result<()>)>> = BTreeMap::new();
+    let mut candidates: BTreeMap<String, Vec<(ProjectCommandEntry, Result<String>)>> =
+        BTreeMap::new();
     for (source, relative, label) in [
         (ProjectSource::Claude, ".claude/commands", "Claude"),
         (ProjectSource::OpenCode, ".opencode/commands", "OpenCode"),
@@ -103,8 +152,8 @@ fn load(cwd: &Path, grants: &[ProjectCompatibility]) -> Result<ProjectCommandCat
                 ensure!(!truncated, "template exceeds {MAX_TEMPLATE} bytes");
                 parse(&text.replace("\r\n", "\n"))
             })();
-            let (description, validation) = match parsed {
-                Ok(desc) => (desc, Ok(())),
+            let (description, body) = match parsed {
+                Ok((desc, body)) => (desc, Ok(body)),
                 Err(error) => (String::new(), Err(error)),
             };
             candidates.entry(name.clone()).or_default().push((
@@ -113,10 +162,11 @@ fn load(cwd: &Path, grants: &[ProjectCompatibility]) -> Result<ProjectCommandCat
                     source: origin,
                     description,
                 },
-                validation,
+                body,
             ));
         }
     }
+    let mut bodies = BTreeMap::new();
     for (name, entries) in candidates {
         if entries.len() != 1 {
             catalog.diagnostics.push(format!(
@@ -131,17 +181,20 @@ fn load(cwd: &Path, grants: &[ProjectCompatibility]) -> Result<ProjectCommandCat
         }
         for (entry, result) in entries {
             match result {
-                Ok(()) => catalog.commands.push(entry),
+                Ok(body) => {
+                    bodies.insert(name.clone(), body);
+                    catalog.commands.push(entry);
+                }
                 Err(error) => catalog
                     .diagnostics
                     .push(format!("{}: {error:#}", entry.source)),
             }
         }
     }
-    Ok(catalog)
+    Ok((catalog, bodies))
 }
 
-fn parse(text: &str) -> Result<String> {
+fn parse(text: &str) -> Result<(String, String)> {
     let (description, body) = if let Some(rest) = text.strip_prefix("---\n") {
         let (metadata, body) = rest
             .split_once("\n---\n")
@@ -189,5 +242,5 @@ fn parse(text: &str) -> Result<String> {
         !without_arguments.contains('$'),
         "only literal $ARGUMENTS substitution is supported"
     );
-    Ok(description)
+    Ok((description, body.to_owned()))
 }
