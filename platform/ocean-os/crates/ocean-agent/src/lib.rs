@@ -429,6 +429,7 @@ impl RuntimeState {
 pub struct SessionOperationLease {
     id: SessionId,
     _guard: tokio::sync::OwnedMutexGuard<()>,
+    admitted_request: std::sync::Mutex<Option<RequestId>>,
 }
 
 #[derive(Debug)]
@@ -480,6 +481,14 @@ impl Drop for SteeringRegistration {
 }
 
 impl SessionOperationLease {
+    fn new(id: SessionId, guard: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        Self {
+            id,
+            _guard: guard,
+            admitted_request: Default::default(),
+        }
+    }
+
     pub fn session_id(&self) -> SessionId {
         self.id
     }
@@ -772,10 +781,7 @@ impl AgentRuntime {
 
     /// Acquire the shared mutation lane for a durable queued internal operation.
     pub async fn session_operation(&self, id: SessionId) -> SessionOperationLease {
-        SessionOperationLease {
-            id,
-            _guard: self.session_lock(id).lock_owned().await,
-        }
+        SessionOperationLease::new(id, self.session_lock(id).lock_owned().await)
     }
 
     /// Open a steering inbox for the operator turn about to run on
@@ -831,7 +837,7 @@ impl AgentRuntime {
     ) -> Result<SessionOperationLease, SessionOperationBusy> {
         self.session_lock(id)
             .try_lock_owned()
-            .map(|guard| SessionOperationLease { id, _guard: guard })
+            .map(|guard| SessionOperationLease::new(id, guard))
             .map_err(|_| SessionOperationBusy)
     }
 
@@ -1096,10 +1102,7 @@ impl AgentRuntime {
 
     pub async fn prompt(&self, req: PromptRequest, control: PromptControl) -> PromptResponse {
         let id = req.session_id.unwrap_or_else(SessionId::new_v4);
-        let lease = SessionOperationLease {
-            id,
-            _guard: self.session_lock(id).lock_owned().await,
-        };
+        let lease = self.session_operation(id).await;
         self.prompt_with_lease(req, control, &lease).await
     }
 
@@ -1281,7 +1284,16 @@ impl AgentRuntime {
         // sessions acquire their marker at their first transcript checkpoint.
         let admission = (|| -> anyhow::Result<()> {
             if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
-                self.admit_turn(session, request_id, &req.prompt)?;
+                // The daemon may compose advisory context after recording the
+                // original prompt. Only the lease that recorded it can do so.
+                let admitted = *lease.admitted_request.lock().unwrap() == Some(request_id);
+                let prompt = session
+                    .durable_turn
+                    .as_ref()
+                    .filter(|turn| admitted && turn.request_id == request_id)
+                    .map_or(req.prompt.as_str(), |turn| turn.prompt.as_str())
+                    .to_owned();
+                self.admit_turn(session, request_id, &prompt)?;
             }
             Ok(())
         })();
@@ -2111,10 +2123,7 @@ impl AgentRuntime {
         id: SessionId,
         text: String,
     ) -> anyhow::Result<bool> {
-        let lease = SessionOperationLease {
-            id,
-            _guard: self.session_lock(id).lock_owned().await,
-        };
+        let lease = self.session_operation(id).await;
         self.append_session_message_with_lease(&lease, text)
     }
 
@@ -2146,10 +2155,7 @@ impl AgentRuntime {
         model: String,
         provider: String,
     ) -> anyhow::Result<Option<SessionDetail>> {
-        let lease = SessionOperationLease {
-            id,
-            _guard: self.session_lock(id).lock_owned().await,
-        };
+        let lease = self.session_operation(id).await;
         self.set_session_model_with_lease(&lease, model, provider)
     }
 
@@ -2175,10 +2181,7 @@ impl AgentRuntime {
         &self,
         id: SessionId,
     ) -> anyhow::Result<Option<ocean_core::SessionSyncSnapshot>> {
-        let lease = SessionOperationLease {
-            id,
-            _guard: self.session_lock(id).lock_owned().await,
-        };
+        let lease = self.session_operation(id).await;
         self.sync_session_with_lease(&lease)
     }
 
@@ -2191,7 +2194,31 @@ impl AgentRuntime {
     ) -> anyhow::Result<()> {
         let session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
-        self.admit_turn(session, request_id, prompt)
+        self.admit_turn(session, request_id, prompt)?;
+        *lease.admitted_request.lock().unwrap() = Some(request_id);
+        Ok(())
+    }
+
+    /// Persist a first admission under the caller's reserved session identity.
+    /// The dispatch path supplies the model route once provider selection runs.
+    pub fn record_new_turn_started_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        request_id: RequestId,
+        prompt: &str,
+        cwd: &str,
+        client_type: Option<String>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.session_exists_with_lease(lease)?,
+            "session already exists"
+        );
+        let mut session = session::Session::new_with_route(lease.id, String::new(), String::new());
+        session.bind_workspace(Path::new(cwd));
+        session.client_type = client_type;
+        self.admit_turn(session, request_id, prompt)?;
+        *lease.admitted_request.lock().unwrap() = Some(request_id);
+        Ok(())
     }
 
     fn admit_turn(
@@ -2340,7 +2367,7 @@ impl AgentRuntime {
         id: SessionId,
     ) -> anyhow::Result<ocean_core::CompactResponse> {
         let guard = self.session_lock(id).lock_owned().await;
-        let lease = SessionOperationLease { id, _guard: guard };
+        let lease = SessionOperationLease::new(id, guard);
         self.compact_session_with_lease(&lease).await
     }
 
@@ -2675,6 +2702,23 @@ impl AgentRuntime {
         ))
     }
 
+    fn initialize_admitted_route(
+        session: &mut session::Session,
+        control: &PromptControl,
+        snapshot: &RuntimeState,
+    ) {
+        // A daemon-created admission has no route until dispatch selects one.
+        // Preserve the requested route on failover, just as for direct creation.
+        if session.model.is_empty() && session.provider.is_empty() && session.durable_turn.is_some()
+        {
+            session.model = control
+                .requested_model
+                .clone()
+                .unwrap_or_else(|| snapshot.model.id.clone());
+            session.provider = requested_provider_route(snapshot, control);
+        }
+    }
+
     async fn run_fake_prompt(
         &self,
         req: PromptRequest,
@@ -2723,6 +2767,7 @@ impl AgentRuntime {
             },
             None => anyhow::bail!("session not found: {session_id}"),
         };
+        Self::initialize_admitted_route(&mut session, &control, snapshot);
         if let Some(request_id) = req.request_id {
             Self::mark_turn_started(&mut session, request_id, &req.prompt);
         }
@@ -2909,6 +2954,7 @@ impl AgentRuntime {
                  pass create_if_missing to start a new one with this id)"
             ),
         };
+        Self::initialize_admitted_route(&mut session, &control, snapshot);
         if let Some(request_id) = req.request_id {
             Self::mark_turn_started(&mut session, request_id, &req.prompt);
         }

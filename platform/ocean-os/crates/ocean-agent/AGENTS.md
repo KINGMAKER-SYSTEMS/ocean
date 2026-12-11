@@ -496,3 +496,8 @@ No child boundaries defined within `ocean-agent/` at this time.
   not wired into daemon composition. Validate with
   `cargo test --locked -p ocean-agent --lib project_skill` and
   `cargo test --locked -p ocean-agent --lib project_instruction`.
+
+Issue #655 allows first-turn admission under a reserved session lease before
+provider selection. Dispatch fills the inherited model route when it first
+checkpoints the transcript. That same admission lease lets the daemon compose
+execution context while retaining the original durable prompt.

@@ -20,7 +20,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use ocean_agent::{AgentRuntime, PromptControl};
+use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease};
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
     AgentSessionResponse, AgentSessionSummary, AgentSessionsResponse, AgentTurn, AgentTurnEvent,
@@ -2478,6 +2478,17 @@ async fn prompt(
         },
         None => unreachable!("legacy prompt session id pinned above"),
     };
+    let lease = session_lease.as_ref().expect("pinned session lease");
+    let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
+    let durable = match DurableTurnGuard::admit(&state.runtime, lease, &req) {
+        Ok(durable) => durable,
+        Err(reason) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(turn_failure(request_id, lease.session_id(), reason)),
+            );
+        }
+    };
     emit_session_changed(
         &state.agent_events,
         AgentSessionId(req.session_id.expect("pinned session id")),
@@ -2493,6 +2504,7 @@ async fn prompt(
     // Arm before any further await, including advisory preparation.
     let mut terminal_guard =
         LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
+    terminal_guard.durable = Some(durable);
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
@@ -2556,6 +2568,7 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
+    terminal_guard.durable.as_mut().unwrap().finish(lease, &res);
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -2627,6 +2640,20 @@ async fn create_request(
         },
         None => unreachable!("legacy request session id pinned above"),
     };
+    let lease = session_lease.as_ref().expect("pinned session lease");
+    let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
+    let durable = match DurableTurnGuard::admit(&state.runtime, lease, &req) {
+        Ok(durable) => durable,
+        Err(reason) => {
+            return Json(RequestCreateResponse {
+                ok: false,
+                request_id,
+                session_id: req.session_id,
+                state: RequestState::Errored,
+                message: reason.into(),
+            });
+        }
+    };
     emit_session_changed(
         &state.agent_events,
         AgentSessionId(req.session_id.expect("pinned session id")),
@@ -2640,8 +2667,9 @@ async fn create_request(
     )
     .await;
     // Arm before any further await, including advisory preparation.
-    let terminal_guard =
+    let mut terminal_guard =
         LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
+    terminal_guard.durable = Some(durable);
     let session_id = req.session_id;
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
     let permission_mode = resolve_request_permission_mode(req.yolo);
@@ -2681,6 +2709,11 @@ async fn create_request(
             }
             None => task_state.runtime.prompt(req, control).await,
         };
+        terminal_guard
+            .durable
+            .as_mut()
+            .unwrap()
+            .finish(session_lease.as_ref().unwrap(), &res);
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result_for_registration(
             &task_state,
@@ -6456,13 +6489,136 @@ async fn terminate_orphaned_turn(
 
 const LEGACY_ORPHANED_PROMPT_ERROR: &str = "legacy prompt dropped or panicked before completing";
 
-/// Registry-only counterpart to `TurnTerminalGuard` for legacy prompt routes.
+const TURN_ADMISSION_FAILED: &str = "turn_admission_persistence_failed";
+
+fn turn_failure(
+    request_id: RequestId,
+    session_id: SessionId,
+    reason: &str,
+) -> ocean_core::PromptResponse {
+    ocean_core::PromptResponse {
+        ok: false,
+        request_id: Some(request_id),
+        session_id: Some(session_id),
+        code: Some(500),
+        stop_reason: reason.into(),
+        wall_ms: 0,
+        stdout: String::new(),
+        stderr: reason.into(),
+        cwd: String::new(),
+        usage: Default::default(),
+        tool_activity: String::new(),
+    }
+}
+
+async fn persist_abandoned_session_turn(
+    runtime: Arc<AgentRuntime>,
+    session_id: SessionId,
+    request_id: RequestId,
+) {
+    let lease = runtime.session_operation(session_id).await;
+    persist_session_turn_result(
+        &runtime,
+        &lease,
+        &turn_failure(request_id, session_id, "interrupted"),
+    );
+}
+
+fn persist_session_turn_result(
+    runtime: &AgentRuntime,
+    lease: &SessionOperationLease,
+    result: &ocean_core::PromptResponse,
+) -> bool {
+    match runtime.record_turn_completed_with_lease(lease, result) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(request_id = ?result.request_id, %error, "could not persist turn outcome");
+            false
+        }
+    }
+}
+
+/// Owns the durable marker from admission through the terminal callback.
+struct DurableTurnGuard {
+    runtime: Arc<AgentRuntime>,
+    session_id: SessionId,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl DurableTurnGuard {
+    fn admit(
+        runtime: &Arc<AgentRuntime>,
+        lease: &SessionOperationLease,
+        req: &PromptRequest,
+    ) -> Result<Self, &'static str> {
+        let request_id = req
+            .request_id
+            .expect("request id reserved before admission");
+        let result = if req.create_if_missing {
+            runtime.session_exists_with_lease(lease).and_then(|exists| {
+                if exists {
+                    runtime.record_turn_started_with_lease(lease, request_id, &req.prompt)
+                } else {
+                    runtime.record_new_turn_started_with_lease(
+                        lease,
+                        request_id,
+                        &req.prompt,
+                        &req.cwd,
+                        req.client_type.clone(),
+                    )
+                }
+            })
+        } else {
+            runtime.record_turn_started_with_lease(lease, request_id, &req.prompt)
+        };
+        result.map_err(|error| {
+            tracing::warn!(%request_id, %error, "could not persist turn admission");
+            TURN_ADMISSION_FAILED
+        })?;
+        Ok(Self {
+            runtime: runtime.clone(),
+            session_id: lease.session_id(),
+            request_id,
+            armed: true,
+        })
+    }
+
+    async fn abandon(mut self) {
+        if self.armed {
+            self.armed = false;
+            persist_abandoned_session_turn(self.runtime.clone(), self.session_id, self.request_id)
+                .await;
+        }
+    }
+
+    fn finish(&mut self, lease: &SessionOperationLease, result: &ocean_core::PromptResponse) {
+        self.armed = !persist_session_turn_result(&self.runtime, lease, result);
+    }
+}
+
+impl Drop for DurableTurnGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(persist_abandoned_session_turn(
+                    self.runtime.clone(),
+                    self.session_id,
+                    self.request_id,
+                ));
+            }
+        }
+    }
+}
+
+/// Terminal guard for legacy prompt routes.
 /// These routes have no agent turn identity and must not fabricate agent-bus
 /// terminal frames. Arm immediately after registration and move into an async
 /// request's task before its first poll. Registration identity fences every
 /// cleanup from a replacement reusing the caller's request ID. Disarm after
 /// checked result recording; a superseded result is intentionally ignored.
 struct LegacyPromptTerminalGuard {
+    durable: Option<DurableTurnGuard>,
     requests: RequestRegistry,
     request_id: RequestId,
     registration: Uuid,
@@ -6475,6 +6631,7 @@ impl LegacyPromptTerminalGuard {
             requests,
             request_id,
             registration,
+            durable: None,
             armed: true,
         }
     }
@@ -6537,6 +6694,7 @@ impl Drop for LegacyPromptTerminalGuard {
 /// process itself exiting) would find none, in which case the lingering entry
 /// dies with the process anyway.
 struct TurnTerminalGuard {
+    durable: Option<DurableTurnGuard>,
     armed: bool,
     requests: RequestRegistry,
     events: EventBus,
@@ -6559,6 +6717,7 @@ impl TurnTerminalGuard {
     ) -> Self {
         Self {
             armed: true,
+            durable: None,
             requests,
             events,
             agent_events,
@@ -6580,6 +6739,7 @@ impl TurnTerminalGuard {
     ) -> Self {
         Self {
             armed: true,
+            durable: None,
             requests,
             events,
             agent_events,
@@ -7220,6 +7380,47 @@ async fn agent_turn_admission(
         Some(request_id),
         None,
     );
+    let mut prompt_req = PromptRequest {
+        prompt: prompt.clone(),
+        images,
+        request_id: Some(request_id),
+        session_id: Some(core_sid(session_id)),
+        // New session → allow creating under the freshly-minted id. Resume
+        // (client supplied the id) → strict: error if that session is gone,
+        // rather than silently forking a fresh transcript under the same id.
+        create_if_missing: is_new_session,
+        max_turns: None,
+        yolo: permission_mode == PermissionMode::SkipAll,
+        cwd: cwd.clone(),
+        project_id,
+        client_type,
+        // OCEAN-185: carry the submitter's per-turn secret onto the internal
+        // PromptRequest so register_running_request binds the gate to it.
+        decision_token: decision_token.clone(),
+    };
+
+    let mut durable = match DurableTurnGuard::admit(&state.runtime, &session_lease, &prompt_req) {
+        Ok(durable) => durable,
+        Err(reason) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(AgentTurnResponse {
+                    ok: false,
+                    turn_id,
+                    session_id,
+                    status: AgentTurnStatus::Failed,
+                    event_id_prefix: String::new(),
+                    error: Some(reason.into()),
+                    output_tokens: None,
+                    input_tokens: None,
+                    cache_read_tokens: None,
+                    tokens_per_second: None,
+                    context_usage: None,
+                    wall_ms: None,
+                }),
+            )
+        }
+    };
     // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
     // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
     // prompt against the CACHED local skill libraries (off the hot path via
@@ -7238,7 +7439,7 @@ async fn agent_turn_admission(
     // wired for `surface-extension` (the surface that ships its own tab state);
     // every other `client_type` and every client that omits `client_context`
     // leaves `guided_prompt` untouched. Purely additive prompt layering.
-    let guided_prompt = if client_type.as_deref() == Some("surface-extension") {
+    let guided_prompt = if prompt_req.client_type.as_deref() == Some("surface-extension") {
         apply_browser_context(
             &guided_prompt,
             client_context.as_ref().and_then(|c| c.browser.as_ref()),
@@ -7247,24 +7448,7 @@ async fn agent_turn_admission(
         guided_prompt
     };
 
-    let mut prompt_req = PromptRequest {
-        prompt: guided_prompt,
-        images,
-        request_id: Some(request_id),
-        session_id: Some(core_sid(session_id)),
-        // New session → allow creating under the freshly-minted id. Resume
-        // (client supplied the id) → strict: error if that session is gone,
-        // rather than silently forking a fresh transcript under the same id.
-        create_if_missing: is_new_session,
-        max_turns: None,
-        yolo: permission_mode == PermissionMode::SkipAll,
-        cwd,
-        project_id,
-        client_type,
-        // OCEAN-185: carry the submitter's per-turn secret onto the internal
-        // PromptRequest so register_running_request binds the gate to it.
-        decision_token: decision_token.clone(),
-    };
+    prompt_req.prompt = guided_prompt;
 
     // Register the turn in the request map so it's cancellable via
     // POST /v1/requests/{turn_id}/cancel (the turn_id IS the request_id). The
@@ -7287,6 +7471,10 @@ async fn agent_turn_admission(
         state.extension_lifecycle.register_request(lifecycle_scope)
     else {
         let message = "lifecycle terminal bookkeeping unavailable; turn was not admitted";
+        durable.finish(
+            &session_lease,
+            &turn_failure(request_id, core_sid(session_id), "lifecycle_unavailable"),
+        );
         let _ = update_request_finished(
             &state.requests,
             request_id,
@@ -7334,6 +7522,8 @@ async fn agent_turn_admission(
         turn_id,
         lifecycle_terminal.clone(),
     );
+    let mut turn_guard = turn_guard;
+    turn_guard.durable = Some(durable);
     state
         .extension_lifecycle
         .publish(LifecycleSource::OrdinaryTurnAdmission {
@@ -7871,6 +8061,11 @@ async fn agent_turn_admission(
             .prompt_with_lease(prompt_req, control, &session_lease)
             .instrument(turn_span)
             .await;
+        turn_guard
+            .durable
+            .as_mut()
+            .unwrap()
+            .finish(&session_lease, &res);
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and
         // post-processing so the gauge reflects only executing turns, then fold
@@ -16774,6 +16969,111 @@ mod tests {
             client_context: None,
             advisor: None,
         }
+    }
+
+    #[tokio::test]
+    async fn durable_daemon_admission_and_exact_cleanup() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        let cwd = canonical_test_workspace(tmp.path());
+        let mut turn = sample_agent_turn();
+        turn.cwd = cwd.clone();
+        turn.guidance = Some(vec!["Be brief.".into()]);
+        let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
+        let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let session = core_sid(ack.session_id);
+        let marker = state
+            .runtime
+            .session_detail(session)
+            .unwrap()
+            .durable_turn
+            .unwrap();
+        assert_eq!(marker.request_id, ack.turn_id.0);
+        assert_eq!(marker.prompt, "ping");
+        assert!(marker.finished_ms.is_none());
+        let lease = state.runtime.session_operation(session).await;
+        let detail = state.runtime.session_detail(session).unwrap();
+        assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+        drop(lease);
+
+        let req: PromptRequest =
+            serde_json::from_value(json!({"cwd": cwd, "prompt": "legacy"})).unwrap();
+        let Json(legacy) = create_request(State(state.clone()), Json(req.clone())).await;
+        assert!(legacy.ok);
+        let session = legacy.session_id.unwrap();
+        let marker = state
+            .runtime
+            .session_detail(session)
+            .unwrap()
+            .durable_turn
+            .unwrap();
+        assert_eq!(marker.request_id, legacy.request_id);
+        assert!(marker.finished_ms.is_none());
+        let handle = state
+            .requests
+            .write()
+            .await
+            .get_mut(&legacy.request_id)
+            .unwrap()
+            .handle
+            .take()
+            .unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let detail = state.runtime.session_detail(session).unwrap();
+                if detail.durable_turn.unwrap().finished_ms.is_some() {
+                    assert_eq!(detail.last_turn_error.as_deref(), Some("interrupted"));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let lease = state.runtime.session_operation(session).await;
+        let successor = RequestId::new_v4();
+        state
+            .runtime
+            .record_turn_started_with_lease(&lease, successor, "successor")
+            .unwrap();
+        let expected = state.runtime.session_detail(session).unwrap();
+        drop(lease);
+        persist_abandoned_session_turn(state.runtime.clone(), session, legacy.request_id).await;
+        assert_eq!(state.runtime.session_detail(session).unwrap(), expected);
+
+        let (_, Json(result)) = prompt(State(state.clone()), Json(req.clone())).await;
+        assert!(result.ok, "{}", result.stderr);
+        let marker = state
+            .runtime
+            .session_detail(result.session_id.unwrap())
+            .unwrap()
+            .durable_turn
+            .unwrap();
+        assert_eq!(Some(marker.request_id), result.request_id);
+        assert!(marker.finished_ms.is_some());
+
+        let sessions = state.runtime.config_dir().join("sessions");
+        std::fs::rename(&sessions, sessions.with_extension("saved")).unwrap();
+        std::fs::write(sessions, b"not a directory").unwrap();
+        let count = state.requests.read().await.len();
+        let Json(refused) = create_request(State(state.clone()), Json(req)).await;
+        assert!(!refused.ok);
+        assert_eq!(refused.message, TURN_ADMISSION_FAILED);
+        assert_eq!(state.requests.read().await.len(), count);
     }
 
     #[tokio::test]
