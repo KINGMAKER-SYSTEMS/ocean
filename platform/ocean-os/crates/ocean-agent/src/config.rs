@@ -319,6 +319,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opencode_project_source_keeps_its_wire_name() {
+        let grant: ProjectCompatibility =
+            toml::from_str("root = '/project'\nsources = ['opencode']").unwrap();
+        assert_eq!(grant.sources, vec![ProjectSource::OpenCode]);
+        let encoded = toml::to_string(&grant).unwrap();
+        assert!(encoded.contains("\"opencode\""));
+        assert!(!encoded.contains("open_code"));
+    }
+
+    #[test]
     fn missing_config_is_default_builtins_only() {
         let dir = std::env::temp_dir().join(format!("ocean-cfg-none-{}", uuid::Uuid::new_v4()));
         let cfg = DaemonConfig::load(&dir).unwrap();

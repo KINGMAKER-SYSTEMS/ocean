@@ -10,6 +10,13 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+## Trusted project command catalog (#725)
+
+`GET /v1/agent/project-commands?cwd=...` resolves current operator grants off
+the async executor and returns metadata, canonical root and diagnostics only.
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
+and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
+
 ## Device action registry validation (#588, #599, #597)
 
 `src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
