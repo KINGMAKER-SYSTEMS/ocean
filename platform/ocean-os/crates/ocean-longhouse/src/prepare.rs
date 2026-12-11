@@ -118,7 +118,7 @@ impl TurnBrief {
 
 /// Where a loaded skill came from — useful for the daemon to fetch the full body
 /// later and for debugging which library a brief was sourced from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillSource {
     /// `~/.config/ocean-rs/skills/**` — Ocean's own user library (either format).
@@ -129,6 +129,9 @@ pub enum SkillSource {
     Codex,
     /// Repo-local `./skills/**`
     Repo,
+    ProjectCodex,
+    ProjectOpenCode,
+    ProjectClaude,
 }
 
 /// A *compact* skill brief: name + one-line when-to-use, plus where the full
@@ -244,6 +247,8 @@ pub struct SkillRoots {
     pub codex: Option<PathBuf>,
     /// Repo-local `./skills` (relative to a cwd, if provided).
     pub repo: Option<PathBuf>,
+    /// Confined, bounded project manifests supplied by the operator resolver.
+    pub project: Vec<(SkillSource, PathBuf, String)>,
 }
 
 impl Default for SkillRoots {
@@ -256,6 +261,7 @@ impl Default for SkillRoots {
             // Repo-local skills are cwd-relative and the daemon supplies the cwd
             // per-turn; the global default index does not assume one.
             repo: None,
+            project: Vec::new(),
         }
     }
 }
@@ -294,6 +300,7 @@ fn ocean_root_from(env_override: Option<std::ffi::OsString>) -> Option<PathBuf> 
 #[derive(Debug, Clone, Default)]
 pub struct SkillIndex {
     skills: Vec<SkillBrief>,
+    diagnostics: Vec<String>,
     /// Lowercase terms so common across the library's descriptions that a
     /// description-only hit on them says nothing about fit (see
     /// [`generic_description_terms`]).
@@ -329,7 +336,78 @@ impl SkillIndex {
         }
 
         tracing::debug!(count = skills.len(), "longhouse skill index loaded");
-        Self::from_briefs(skills)
+        let mut diagnostics = Vec::new();
+        #[derive(Deserialize)]
+        struct ProjectMetadata {
+            name: serde_json::Value,
+            description: serde_json::Value,
+        }
+        let mut foreign = Vec::new();
+        for (source, path, text) in &roots.project {
+            let parsed = extract_frontmatter(text)
+                .and_then(|block| serde_yaml_ng::from_str::<ProjectMetadata>(&block).ok())
+                .and_then(|fields| {
+                    let name = fields.name.as_str()?.trim();
+                    let description = fields.description.as_str()?.trim();
+                    if name.is_empty() || description.is_empty() {
+                        return None;
+                    }
+                    Some(SkillBrief {
+                        name: name.to_owned(),
+                        description: description.to_owned(),
+                        source_path: path.clone(),
+                        source: *source,
+                    })
+                });
+            if let Some(brief) = parsed {
+                foreign.push(brief);
+            } else {
+                diagnostics.push(format!("{source:?} {path:?}: invalid SKILL.md metadata"));
+            }
+        }
+        // Identity is the trimmed, case-insensitive frontmatter name.
+        // Native definitions win; ambiguous imported names are all excluded.
+        let identities: std::collections::HashSet<_> =
+            foreign.iter().map(|s| s.name.to_lowercase()).collect();
+        skills.append(&mut foreign);
+        let mut counts = HashMap::new();
+        for skill in &skills {
+            let identity = skill.name.trim().to_lowercase();
+            if identities.contains(&identity) {
+                let (native, foreign) = counts.entry(identity).or_insert((false, 0));
+                if matches!(skill.source, SkillSource::Ocean | SkillSource::Repo) {
+                    *native = true;
+                } else {
+                    *foreign += 1;
+                }
+            }
+        }
+        skills.retain(|skill| {
+            if matches!(skill.source, SkillSource::Ocean | SkillSource::Repo) {
+                return true;
+            }
+            match counts.get(&skill.name.trim().to_lowercase()) {
+                Some((true, _)) => false,
+                Some((false, count)) if *count > 1 => {
+                    diagnostics.push(format!(
+                        "{:?} {:?}: ambiguous foreign skill name",
+                        skill.source, skill.source_path
+                    ));
+                    false
+                }
+                _ => true,
+            }
+        });
+        for diagnostic in &diagnostics {
+            tracing::warn!("{diagnostic}");
+        }
+        let mut index = Self::from_briefs(skills);
+        index.diagnostics = diagnostics;
+        index
+    }
+
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
     }
 
     /// Build an index directly from already-parsed briefs (test/embed helper).
@@ -337,6 +415,7 @@ impl SkillIndex {
         let generic_terms = generic_description_terms(&skills);
         Self {
             skills,
+            diagnostics: Vec::new(),
             generic_terms,
         }
     }
@@ -603,8 +682,9 @@ fn cache_ttl() -> Duration {
 pub fn cached_index_for(roots: &SkillRoots) -> std::sync::Arc<SkillIndex> {
     let ttl = cache_ttl();
 
-    // TTL == 0 → caching disabled: always load fresh, don't touch the map.
-    if ttl.is_zero() {
+    // Imported manifests are a current-request snapshot, not cached authority.
+    // TTL == 0 also disables caching.
+    if ttl.is_zero() || !roots.project.is_empty() {
         return std::sync::Arc::new(SkillIndex::load_from(roots));
     }
 
@@ -1684,6 +1764,7 @@ mod tests {
             spawner: Some(spawner),
             codex: Some(codex),
             repo: None,
+            project: Vec::new(),
         };
         let index = SkillIndex::load_from(&roots);
         assert_eq!(index.len(), 2, "both skills should parse");
@@ -1712,6 +1793,7 @@ mod tests {
             spawner: Some(PathBuf::from("/nonexistent/spawner/skills/xyz")),
             codex: Some(PathBuf::from("/nonexistent/codex/skills/xyz")),
             repo: Some(PathBuf::from("/nonexistent/repo/skills")),
+            project: Vec::new(),
         };
         let index = SkillIndex::load_from(&roots);
         assert!(index.is_empty());
@@ -1738,6 +1820,7 @@ mod tests {
             spawner: Some(root),
             codex: None,
             repo: None,
+            project: Vec::new(),
         };
         let index = SkillIndex::load_from(&roots);
         assert_eq!(index.len(), 1, "only the well-formed skill loads");
@@ -1758,6 +1841,7 @@ mod tests {
             spawner: None,
             codex: Some(root),
             repo: None,
+            project: Vec::new(),
         };
         let index = SkillIndex::load_from(&roots);
         assert_eq!(index.len(), 1);
@@ -1785,6 +1869,7 @@ mod tests {
             spawner: None,
             codex: None,
             repo: roots.repo,
+            project: Vec::new(),
         });
         assert_eq!(index.len(), 2);
         assert!(index.skills().iter().all(|s| s.source == SkillSource::Repo));
@@ -1815,6 +1900,7 @@ mod tests {
             spawner: Some(spawner),
             codex: None,
             repo: None,
+            project: Vec::new(),
         });
         assert_eq!(index.len(), 3);
         // Ocean's native library leads the index; the foreign library follows.
@@ -1882,6 +1968,7 @@ mod tests {
             spawner: Some(spawner),
             codex: Some(codex),
             repo: None,
+            project: Vec::new(),
         });
         assert_eq!(index.len(), 3, "every block-scalar skill should parse");
 
@@ -1925,6 +2012,7 @@ mod tests {
             spawner: None,
             codex: None,
             repo: Some(tmp.path().join("skills")),
+            project: Vec::new(),
         });
         // Description-only evidence selects through the role ranking (the
         // per-turn consult additionally requires the prompt to name the skill).
@@ -2099,6 +2187,7 @@ mod tests {
             spawner: Some(tmp.path().to_path_buf()),
             codex: None,
             repo: None,
+            project: Vec::new(),
         });
         assert_eq!(index.len(), 1, "a body error must not drop the skill");
         assert_eq!(
@@ -2550,6 +2639,7 @@ mod tests {
             spawner: None,
             codex: None,
             repo: Some(repo.join("skills")),
+            project: Vec::new(),
         };
 
         // Default TTL (60s) → cache is live across calls.
@@ -2601,6 +2691,7 @@ mod tests {
             spawner: None,
             codex: None,
             repo: Some(repo.join("skills")),
+            project: Vec::new(),
         };
 
         let a = cached_index_for(&roots);

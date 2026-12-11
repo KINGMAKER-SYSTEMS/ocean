@@ -454,3 +454,10 @@ transcripts by session id.
 ## Child devlog Index
 
 No child boundaries defined within `ocean-agent/` at this time.
+
+- Project skill discovery uses the same exact-root grant resolver. Sources
+  `codex`, `opencode`, and `claude` enable respectively
+  `.agents/skills`, `.opencode/skills`, and `.claude/skills` under the
+  granted root. Only direct skill-directory `SKILL.md` manifests, regular
+  unlinked UTF-8 files of at most 64 KiB, are read. No scripts or foreign
+  settings are loaded. See the operator guide's project instructions section.

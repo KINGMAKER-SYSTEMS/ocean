@@ -71,6 +71,8 @@ pub struct ProjectCompatibility {
 pub enum ProjectSource {
     Codex,
     Claude,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl DaemonConfig {

@@ -294,7 +294,7 @@ pub(super) async fn longhouse_prep_for_turn(
         let roots = if cwd.is_empty() {
             ocean_longhouse::SkillRoots::default()
         } else {
-            ocean_longhouse::SkillRoots::for_cwd(&cwd)
+            super::project_skill_roots(&cwd)
         };
         // Cached: at most one disk walk per TTL window per root-set, NOT per turn.
         let index = ocean_longhouse::cached_index_for(&roots);
