@@ -3,14 +3,17 @@
 //! This module never reads CLI auth/config files. Readiness executes only the
 //! provider's non-inference status/catalog command with a fixed deadline and
 //! bounded output; it never sends a prompt or starts a paid model turn.
+//! A probe's result is reused for [`STATUS_FRESH_FOR`] per provider,
+//! executable and home, so a model catalog that asks several times per
+//! request (or on every picker open) runs the CLI at most once a minute.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +22,20 @@ use crate::{home_dir_with, ProviderId};
 
 const STATUS_DEADLINE: Duration = Duration::from_secs(5);
 const STATUS_OUTPUT_LIMIT: u64 = 32 * 1024;
+/// How long a probe's result stands. Some CLIs reach their service to answer
+/// (`grok models` takes seconds on a slow link), and the catalog asks once
+/// per provider several times per request. Signing in or out through the CLI
+/// shows up within this window.
+const STATUS_FRESH_FOR: Duration = Duration::from_secs(60);
+
+/// (provider, executable, HOME) -> when probed, what it said.
+type StatusCache =
+    Mutex<HashMap<(&'static str, PathBuf, Option<String>), (Instant, NativeCliStatus)>>;
+
+fn status_cache() -> &'static StatusCache {
+    static CACHE: OnceLock<StatusCache> = OnceLock::new();
+    CACHE.get_or_init(StatusCache::default)
+}
 
 /// Non-secret native CLI readiness. Authentication remains entirely CLI-owned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +84,15 @@ pub(crate) fn native_cli_status_with(
     provider: &ProviderId,
     vars: &BTreeMap<String, String>,
 ) -> NativeCliStatus {
+    native_cli_status_within(provider, vars, STATUS_FRESH_FOR)
+}
+
+/// [`native_cli_status_with`], reusing a probe no older than `fresh_for`.
+fn native_cli_status_within(
+    provider: &ProviderId,
+    vars: &BTreeMap<String, String>,
+    fresh_for: Duration,
+) -> NativeCliStatus {
     if !cfg!(unix) {
         return NativeCliStatus::Unavailable;
     }
@@ -86,7 +112,26 @@ pub(crate) fn native_cli_status_with(
         ProviderId::Cursor => &["status"],
         _ => return NativeCliStatus::Unavailable,
     };
-    let Some((success, output)) = bounded_status_output(&executable, args) else {
+    let key = (provider.as_str(), executable, vars.get("HOME").cloned());
+    let cached = status_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .filter(|(probed_at, _)| probed_at.elapsed() < fresh_for)
+        .map(|&(_, status)| status);
+    if let Some(status) = cached {
+        return status;
+    }
+    let status = probe_status(&key.1, args);
+    status_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, (Instant::now(), status));
+    status
+}
+
+fn probe_status(executable: &Path, args: &[&str]) -> NativeCliStatus {
+    let Some((success, output)) = bounded_status_output(executable, args) else {
         return NativeCliStatus::Unavailable;
     };
     let output = output.to_ascii_lowercase();
@@ -266,6 +311,49 @@ mod tests {
         assert_eq!(
             native_cli_status_with(&ProviderId::Cursor, &vars),
             NativeCliStatus::Unauthenticated
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_is_reused_while_fresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let calls = temp.path().join("calls");
+        script(
+            &bin.join("grok"),
+            &format!("echo probed >> '{}'\necho grok-4.6", calls.display()),
+        );
+        let vars = BTreeMap::from([("PATH".into(), bin.to_string_lossy().into_owned())]);
+        let probes = || {
+            fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        for _ in 0..3 {
+            assert_eq!(
+                native_cli_status_with(&ProviderId::Grok, &vars),
+                NativeCliStatus::Ready
+            );
+        }
+        assert_eq!(probes(), 1, "one probe answers repeated asks");
+
+        script(
+            &bin.join("grok"),
+            "echo 'You are not authenticated.' >&2\nexit 1",
+        );
+        assert_eq!(
+            native_cli_status_within(&ProviderId::Grok, &vars, Duration::ZERO),
+            NativeCliStatus::Unauthenticated,
+            "a stale result is probed again"
+        );
+        assert_eq!(
+            native_cli_status_with(&ProviderId::Grok, &vars),
+            NativeCliStatus::Unauthenticated,
+            "...and the new result is what is reused"
         );
     }
 

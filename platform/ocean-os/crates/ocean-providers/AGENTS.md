@@ -42,6 +42,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Ocean credential. Discover `grok` / `cursor-agent` on PATH, then selected-home
   `.local/bin`. Readiness may run only bounded, output-capped `grok models` or
   `cursor-agent status`; never read their credential files or send a prompt.
+  A probe's result stands for 60 s per provider, executable and HOME
+  (`STATUS_FRESH_FOR`): the catalog asks several times per `/v1/models`, and
+  `grok models` can take seconds where it reaches xAI. Signing in or out
+  through the CLI shows within that window.
   Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
   `grok-4.6` and `grok-4.5`; Cursor uses
   its CLI-owned `auto` model until its safe status surface reports model ids.
