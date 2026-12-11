@@ -1963,6 +1963,7 @@ mod tests {
 
         let client = DaemonClient::new(&format!("http://{address}")).expect("client");
         let request = AgentTurnRequest {
+            project_command: None,
             session_id: Some(session_id),
             prompt: "second prompt".into(),
             cwd: "/tmp".into(),
@@ -2035,6 +2036,7 @@ mod tests {
 
         let client = DaemonClient::new(&format!("http://{address}")).expect("client");
         let request = AgentTurnRequest {
+            project_command: None,
             session_id: Some(session_id),
             prompt: "ack test".into(),
             cwd: "/tmp".into(),
@@ -2151,6 +2153,7 @@ mod tests {
         let _stream = client.spawn_event_stream(sess.session_id, tx, true, None, 1, 1);
 
         let req = AgentTurnRequest {
+            project_command: None,
             session_id: Some(sess.session_id),
             prompt: "reply with exactly: ok".into(),
             cwd: ws.into(),

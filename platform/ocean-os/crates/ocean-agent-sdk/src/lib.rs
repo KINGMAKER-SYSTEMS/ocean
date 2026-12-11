@@ -323,6 +323,9 @@ pub struct AgentTurnRequest {
     pub session_id: Option<AgentSessionId>,
     /// The operator's instruction.
     pub prompt: String,
+    /// Explicit trusted project-command intent; plain prompt text is never parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_command: Option<ProjectCommandIntent>,
     /// Working directory for the turn.  Required.
     pub cwd: String,
     /// Optional guidance hints passed to the agent (e.g. "focus on tests").
@@ -1612,6 +1615,7 @@ mod tests {
     #[test]
     fn agent_turn_request_serde() {
         let req = AgentTurnRequest {
+            project_command: None,
             session_id: None,
             prompt: "list the src directory".into(),
             cwd: "/home/user/project".into(),
@@ -1636,6 +1640,33 @@ mod tests {
         let back: AgentTurnRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.prompt, "list the src directory");
         assert_eq!(back.thinking_level, Some(ThinkingLevel::High));
+    }
+
+    #[test]
+    fn project_command_intent_round_trip_and_strict_fields() {
+        let mut req: AgentTurnRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "/review", "cwd": "/tmp"
+        }))
+        .unwrap();
+        assert!(req.project_command.is_none());
+        assert!(serde_json::to_value(&req)
+            .unwrap()
+            .get("project_command")
+            .is_none());
+        let intent = serde_json::json!({"root": "/tmp", "name": "/review", "arguments": "  $ARGUMENTS @literal"});
+        req.project_command = Some(serde_json::from_value(intent.clone()).unwrap());
+        let encoded = serde_json::to_value(&req).unwrap();
+        let back: AgentTurnRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            serde_json::to_value(back.project_command.unwrap()).unwrap(),
+            intent
+        );
+        let mut unknown = intent.clone();
+        unknown["model"] = "untrusted".into();
+        assert!(serde_json::from_value::<ProjectCommandIntent>(unknown).is_err());
+        let mut missing = intent;
+        missing.as_object_mut().unwrap().remove("arguments");
+        assert!(serde_json::from_value::<ProjectCommandIntent>(missing).is_err());
     }
 
     #[test]
@@ -1667,6 +1698,7 @@ mod tests {
         // The per-turn override is optional; when unset the field must not
         // appear on the wire, so existing clients are unaffected.
         let req = AgentTurnRequest {
+            project_command: None,
             session_id: None,
             prompt: "hi".into(),
             cwd: "/tmp".into(),
@@ -1718,6 +1750,7 @@ mod tests {
         // must survive a serialize → deserialize round-trip with every field
         // intact, and the flat `client_type` selector must remain alongside it.
         let req = AgentTurnRequest {
+            project_command: None,
             session_id: None,
             prompt: "summarize this tab".into(),
             cwd: "/home/user/project".into(),
@@ -1871,4 +1904,13 @@ pub struct ProjectCommandEntry {
     pub name: String,
     pub source: String,
     pub description: String,
+}
+
+/// Explicit invocation using the canonical root returned by the catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCommandIntent {
+    pub root: String,
+    pub name: String,
+    pub arguments: String,
 }
