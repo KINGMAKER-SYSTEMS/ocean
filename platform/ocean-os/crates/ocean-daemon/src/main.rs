@@ -16502,9 +16502,33 @@ mod tests {
             "OCEAN_OPENAI_BASE_URL",
             "OCEAN_OPENAI_API_KEY",
             "OPENAI_API_KEY",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_OLLAMA_MODELS",
+            "OCEAN_OLLAMA_BASE_URL",
+            "OCEAN_LLAMA_CPP_MODELS",
+            "OCEAN_LLAMA_CPP_BASE_URL",
+            "NO_PROXY",
+            "no_proxy",
         ]);
         let tmp = tempfile::tempdir().unwrap();
-        let state = fake_convene_state(&tmp);
+        // Construct the fake runtime before applying the local seat pin, and
+        // discover only the fixture endpoint, not the runner's local catalogs.
+        for name in [
+            "OCEAN_PROVIDER",
+            "OCEAN_OPENAI_BASE_URL",
+            "OCEAN_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            "OCEAN_OLLAMA_MODELS",
+            "OCEAN_OLLAMA_BASE_URL",
+            "OCEAN_LLAMA_CPP_MODELS",
+            "OCEAN_LLAMA_CPP_BASE_URL",
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        std::env::set_var("no_proxy", "127.0.0.1");
+        let state = isolated_room_fixture_state(&tmp);
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         use_local_endpoint(&stub.base_url);
         std::env::set_var("OCEAN_PROVIDER", "openai-compatible");
@@ -16518,12 +16542,12 @@ mod tests {
 
         // Ground truth for the scenario: the bare id alone would be sent to the
         // local endpoint, and that endpoint does not list it.
-        assert!(matches!(
-            model_catalog::unserved_local_selection("gpt-4o").await,
-            Some(_)
-        ));
+        assert!(model_catalog::unserved_local_selection("gpt-4o")
+            .await
+            .is_some());
+        assert!(stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0);
 
-        for (requested, provider) in [("gpt-4o", "openai"), ("openai/gpt-4o", "openai")] {
+        for (requested, revision) in [("gpt-4o", 1), ("openai/gpt-4o", 2)] {
             let (status, raw) = session_config_http_request(
                 app.clone(),
                 Method::PATCH,
@@ -16533,13 +16557,18 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{requested}: {raw}");
             let body = session_config_response_json(&raw);
-            assert_eq!(body["ok"], true);
+            // Success is the session-config projection (not an ok envelope).
+            assert_eq!(body["session_id"], json!(sdk_sid(session_id)));
             assert_eq!(body["model"], "gpt-4o", "{requested}");
-            assert_eq!(body["provider"], provider, "{requested}");
+            assert_eq!(body["provider"], "openai", "{requested}");
+            assert_eq!(body["model_source"], "session");
+            assert_eq!(body["config_revision"], revision);
+            assert!(body.get("ok").is_none(), "{raw}");
         }
         let pinned = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(pinned.model, "gpt-4o");
         assert_eq!(pinned.provider, "openai");
+        assert_eq!(pinned.config_revision, 2);
 
         // The pin itself is still refused when it is the local route: a
         // qualified id this endpoint answered about and does not serve.
@@ -16555,6 +16584,16 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {raw}");
+            let body = session_config_response_json(&raw);
+            assert_eq!(body["ok"], false);
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("is not a tool-capable model served by"));
+            let unchanged = state.runtime.session_detail(session_id).unwrap();
+            assert_eq!(unchanged.model, "gpt-4o");
+            assert_eq!(unchanged.provider, "openai");
+            assert_eq!(unchanged.config_revision, 2);
         }
         // A served model still pins, so the veto is about the endpoint's list.
         let (status, raw) = session_config_http_request(
@@ -16568,6 +16607,7 @@ mod tests {
         let pinned = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(pinned.model, "qwen3.8:27b-nvfp4");
         assert_eq!(pinned.provider, "openai-compatible");
+        assert_eq!(pinned.config_revision, 3);
     }
 
     // --- OCEAN-304: turn-intake backpressure ---------------------------------

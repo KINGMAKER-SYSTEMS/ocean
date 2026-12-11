@@ -204,7 +204,12 @@ target.
   cached, time-bounded and advisory: a dead endpoint adds nothing and never
   fails the listing. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
-  listing they resolve as before.
+  listing they resolve as before. Session-config PATCH checks the catalog pair
+  it persists, not the ambient routing of a bare hosted id. Issue #695's
+  isolated loopback fixture verifies the successful config projection (no
+  `ok` field), local refusal without mutation, and a served-local pin with
+  disposable auth paths and only the stub catalog configured. Verify with
+  `cargo test --locked -p ocean-daemon tests::session_config_http_keeps_a_hosted_bare_id_selectable_beside_a_local_pin`.
 - ChatGPT-plan choices are account-specific: query public `/v1/models` with
   the `openai-chatgpt` bearer token, preserve the response's listed order and
   `display_name`, and expose only `models[]` entries with
