@@ -11,8 +11,9 @@
 //! recreated against the same state after all handles are gone recovers the
 //! exact UTF-8 text bytes — NUL, multibyte characters, CRLF and trailing newlines
 //! included — while the same URI in another session, a legacy id and an expired
-//! body are refused. These are text spills, not arbitrary-byte insertion tests;
-//! byte ranges may split UTF-8 characters and are reversibly base64-encoded.
+//! body are refused. Echo fixtures cover text spills; registered web-fetch
+//! fixtures additionally retain arbitrary bytes. Ranges may split UTF-8
+//! characters and are reversibly base64-encoded.
 
 use std::sync::Arc;
 
@@ -1052,6 +1053,108 @@ async fn filesystem_record_windows_refuse_partial_capture() {
     );
     assert!(body(&result).contains("capture incomplete"));
     assert!(!body(&result).contains("artifact://"));
+}
+
+async fn registered_web_fetch(
+    registry: &CapabilityRegistry,
+    ctx: &SessionContext,
+    bytes: &[u8],
+) -> AgentToolResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        socket
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", bytes.len()).as_bytes(),
+            )
+            .await
+            .unwrap();
+        socket.write_all(bytes).await.unwrap();
+    };
+    let fetch = tool_named(registry, ctx, "web_fetch").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (_, result) = tokio::join!(
+            server,
+            fetch.execute("fetch", json!({"url": url, "max_chars": usize::MAX}))
+        );
+        result.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn web_fetch_exact_body_roundtrips_registered_read_after_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = spill_ctx("web-body");
+    let bytes = b"\xff\0<p>a\xe2\x82\xac</p>\r\n".repeat(4096);
+    let registry = durable_registry(state.path(), "");
+    let result = registered_web_fetch(&registry, &ctx, &bytes).await;
+    assert_eq!(result.details["body"]["capture_status"], "complete");
+    assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+    let id = result.details["body"]["recovery"]["id"]
+        .as_str()
+        .expect("retained body id");
+    let uri = format!("artifact://{id}");
+    assert!(body(&result).contains(&format!("read {uri} with byte_offset=0")));
+    assert!(body(&result).contains("raw decoded bytes"));
+    assert!(body(&result).len() > SPILL_THRESHOLD_BYTES);
+    assert!(body(&result).len() < 32 * 1024);
+    assert!(!body(&result).contains("full output: read artifact://"));
+    let read = tool_named(&registry, &ctx, "read").await;
+    assert_eq!(read_bytes(&read, &uri).await, bytes);
+    drop(read);
+    drop(registry);
+    let restarted = durable_registry(state.path(), "");
+    let read = tool_named(&restarted, &ctx, "read").await;
+    assert_eq!(read_bytes(&read, &uri).await, bytes);
+    for offset in [0, 1, 7] {
+        let page = read
+            .execute(
+                "page",
+                json!({"path": uri, "byte_offset": offset, "byte_limit": 7}),
+            )
+            .await
+            .unwrap();
+        let text = body(&page);
+        assert!(text.contains("content_encoding: base64"));
+        assert_eq!(
+            decode_range(&text),
+            (offset, bytes[offset..offset + 7].to_vec())
+        );
+    }
+}
+
+#[tokio::test]
+async fn web_fetch_disabled_unbound_and_unavailable_stores_never_claim_recovery() {
+    let state = tempfile::tempdir().unwrap();
+    let blocker = state.path().join("file");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    for (enabled, bound, root) in [
+        (false, true, state.path()),
+        (true, false, state.path()),
+        (true, true, blocker.as_path()),
+    ] {
+        let registry = durable_registry(root, "");
+        let mut ctx = spill_ctx("unavailable-web-body");
+        ctx.artifacts = enabled;
+        if !bound {
+            ctx.session_id = None;
+        }
+        let result = registered_web_fetch(&registry, &ctx, b"complete").await;
+        assert_eq!(result.details["body"]["recovery"]["status"], "unavailable");
+        assert!(!body(&result).contains("artifact://"));
+    }
 }
 
 // Fixture requests have a bounded header reader; callers bound the whole exchange.
