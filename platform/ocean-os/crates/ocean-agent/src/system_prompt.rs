@@ -987,7 +987,8 @@ mod tests {
         let alias = base.join("alias");
         let outside = base.join("outside");
         fs::create_dir_all(root.join(".git")).unwrap();
-        fs::create_dir(&outside).unwrap();
+        // Isolate the fixture even when TMPDIR lives inside a checkout.
+        fs::create_dir_all(outside.join(".git")).unwrap();
         fs::write(outside.join("CLAUDE.md"), "outside body").unwrap();
         fs::write(root.join("CLAUDE.md"), "authorized body").unwrap();
         symlink(&root, &alias).unwrap();

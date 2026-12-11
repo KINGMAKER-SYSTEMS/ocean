@@ -805,6 +805,10 @@ fn app_router(
             get(canvas_fulfillment_get).post(canvas_fulfillment_post),
         )
         .route(
+            "/v1/agent/project-commands",
+            get(project_compat_command_catalog),
+        )
+        .route(
             "/v1/agent/sessions",
             get(agent_sessions).post(agent_sessions_create),
         )
@@ -1795,6 +1799,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/extensions/{id}/doctor",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
+        "GET /v1/agent/project-commands",
         "POST /v1/agent/sessions",
         "GET /v1/agent/sessions",
         "GET /v1/agent/sessions/{id}",
@@ -1964,6 +1969,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/extensions/{id}/doctor",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
+            "GET /v1/agent/project-commands",
             "POST /v1/agent/sessions",
             "GET /v1/agent/sessions",
             "GET /v1/agent/sessions/{id}",
@@ -3261,6 +3267,33 @@ impl SessionListQuery {
         }
         None
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ProjectCommandQuery {
+    cwd: String,
+}
+
+async fn project_compat_command_catalog(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectCommandQuery>,
+) -> Result<Json<ocean_agent_sdk::ProjectCommandCatalog>, (StatusCode, String)> {
+    let runtime = state.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        ocean_agent::project_command::catalog(
+            std::path::Path::new(&query.cwd),
+            runtime.config_dir(),
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "command catalog task failed".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))
 }
 
 /// Optional workspace scope for `GET /v1/agent/sessions/{id}`. The session LIST
@@ -6725,6 +6758,7 @@ async fn agent_voice(
     }
 
     let turn = AgentTurnRequest {
+        project_command: None,
         session_id: req.session_id,
         prompt: req.transcript,
         cwd: req.cwd,
@@ -6885,6 +6919,7 @@ async fn agent_turn_admission(
     _turn_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
     let AgentTurnRequest {
+        project_command,
         session_id,
         prompt,
         cwd,
@@ -6915,10 +6950,29 @@ async fn agent_turn_admission(
     // workspace_root; else an explicit error — never the daemon's own launch
     // dir. This is the fix for "every session reverts to ocean-os".
     let runtime = state.runtime.clone();
-    let cwd = tokio::task::spawn_blocking(move || runtime.resolve_cwd_for_turn(project_id, &cwd))
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace resolution failed")));
-    let cwd = match cwd {
+    let cwd = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut cwd = runtime.resolve_cwd_for_turn(project_id, &cwd)?;
+        let prompt = match project_command {
+            Some(intent) => {
+                // Keep the invocation on the same canonical cwd used for the
+                // identity check, even if a client-supplied alias is retargeted.
+                cwd = std::path::Path::new(&cwd)
+                    .canonicalize()?
+                    .to_string_lossy()
+                    .into_owned();
+                ocean_agent::project_command::expand(
+                    std::path::Path::new(&cwd),
+                    runtime.config_dir(),
+                    &intent,
+                )?
+            }
+            None => prompt,
+        };
+        Ok((cwd, prompt))
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("workspace resolution failed")));
+    let (cwd, prompt) = match cwd {
         Ok(resolved) => resolved,
         Err(error) => {
             return (
@@ -16260,8 +16314,53 @@ mod tests {
         std::env::set_var("OCEAN_OPENAI_API_KEY", "stub-endpoint-key");
     }
 
+    // The live handlers read process-global credentials/routing and share a
+    // discovery cache (including negative entries for closed loopback ports).
+    // A fresh child keeps the fixture independent of sibling tests and the
+    // runner's provider configuration, even if an ephemeral port is reused.
+    fn run_isolated_model_catalog_fixture(test: &str) -> bool {
+        const CHILD_ENV: &str = "OCEAN_TEST_MODEL_CATALOG_CHILD";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+        let root = tempfile::tempdir().expect("model catalog fixture environment");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD_ENV, test)
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("OCEAN_CONFIG_DIR", root.path().join("config"))
+            .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
+            .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        // Preserve the platform's temporary-file and system directory settings.
+        for name in ["TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .output()
+            .expect("run isolated model catalog fixture");
+        assert!(
+            output.status.success(),
+            "{test} failed in isolated environment:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn model_catalog_lists_discovered_tool_models_and_round_trips_selection() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_discovered_tool_models_and_round_trips_selection",
+        ) {
+            return;
+        }
         use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&LOCAL_ENDPOINT_ENV);
@@ -16270,6 +16369,10 @@ mod tests {
         use_local_endpoint(&stub.base_url);
 
         let Json(body) = models_list(State(state.clone())).await;
+        assert!(
+            stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the catalog must query this fixture, not a previous endpoint cache entry"
+        );
 
         // The static catalog is still there, in order, ahead of the additions.
         let expected_static = tokio::task::spawn_blocking(|| {
@@ -16393,6 +16496,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_keeps_the_static_list_when_the_local_endpoint_is_down() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_keeps_the_static_list_when_the_local_endpoint_is_down",
+        ) {
+            return;
+        }
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&LOCAL_ENDPOINT_ENV);
         let state = permission_test_state();
@@ -16659,6 +16767,7 @@ mod tests {
     /// the daemon refuses an empty cwd with no project to bind to.
     fn sample_agent_turn() -> AgentTurnRequest {
         AgentTurnRequest {
+            project_command: None,
             session_id: None,
             prompt: "ping".to_string(),
             cwd: env!("CARGO_MANIFEST_DIR").to_string(),
@@ -28973,6 +29082,386 @@ mod tests {
         assert_eq!(livekit.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
+    fn project_compat_command_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        for (relative, content) in [
+            (
+                ".claude/commands/review.md",
+                include_str!("../tests/fixtures/project_commands/claude/review.md"),
+            ),
+            (
+                ".opencode/commands/explain.md",
+                include_str!("../tests/fixtures/project_commands/opencode/explain.md"),
+            ),
+        ] {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        std::fs::write(
+            config.path().join("ocean.toml"),
+            format!(
+                "[[project_compatibility]]\nroot = {:?}\nsources = ['claude', 'opencode']\n",
+                root.path().canonicalize().unwrap()
+            ),
+        )
+        .unwrap();
+        (root, config)
+    }
+
+    #[tokio::test]
+    async fn project_compat_command_catalog_arguments_trust_and_workspace() {
+        use ocean_agent::project_command::{catalog, expand};
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let (root, config) = project_compat_command_fixture();
+        let Json(c) = project_compat_command_catalog(
+            State(isolated_room_fixture_state(&config)),
+            Query(ProjectCommandQuery {
+                cwd: root.path().to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.commands.len(), 2);
+        assert!(c.diagnostics.is_empty());
+        assert_eq!(c.commands[0].name, "/explain");
+        assert_eq!(c.commands[0].description, "Explain selected code");
+        assert_eq!(c.commands[1].source, "Claude .claude/commands/review.md");
+        assert_eq!(
+            c.root,
+            root.path().canonicalize().unwrap().to_string_lossy()
+        );
+        assert!(!serde_json::to_string(&c).unwrap().contains("$ARGUMENTS"));
+        let mut intent = ocean_agent_sdk::ProjectCommandIntent {
+            root: c.root,
+            name: "/review".into(),
+            arguments: "  a  b $ARGUMENTS $(shell) ${var} !`shell` @literal\n".into(),
+        };
+        let expected = include_str!("../tests/fixtures/project_commands/claude/review.md")
+            .split_once("\n---\n")
+            .unwrap()
+            .1;
+        assert_eq!(
+            expand(root.path(), config.path(), &intent).unwrap(),
+            expected.trim_end().replace("$ARGUMENTS", &intent.arguments)
+        );
+        intent.arguments.clear();
+        assert_eq!(
+            expand(root.path(), config.path(), &intent).unwrap(),
+            expected.trim_end().replace("$ARGUMENTS", "")
+        );
+        assert!(expand(config.path(), config.path(), &intent).is_err());
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(catalog(&nested, config.path()).unwrap().commands.len(), 2);
+        assert!(expand(&nested, config.path(), &intent).is_ok());
+        std::fs::create_dir(nested.join(".git")).unwrap();
+        assert!(expand(&nested, config.path(), &intent).is_err());
+        assert!(catalog(&nested, config.path()).unwrap().commands.is_empty());
+        let config_file = config.path().join("ocean.toml");
+        std::fs::write(
+            &config_file,
+            format!(
+                "[[project_compatibility]]\nroot = {:?}\nsources = ['codex']\n",
+                root.path().canonicalize().unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(catalog(root.path(), config.path())
+            .unwrap()
+            .commands
+            .is_empty());
+        assert!(expand(root.path(), config.path(), &intent).is_err());
+        std::fs::write(config_file, "").unwrap();
+        assert!(expand(root.path(), config.path(), &intent).is_err());
+        assert!(catalog(root.path(), config.path())
+            .unwrap()
+            .commands
+            .is_empty());
+    }
+
+    #[test]
+    fn project_compat_command_native_duplicates_malformed_and_bounds() {
+        use ocean_agent::project_command::{catalog, expand};
+        let (root, config) = project_compat_command_fixture();
+        let write = |name: &str, text: &str| std::fs::write(root.path().join(name), text).unwrap();
+        for name in ocean_agent_sdk::NATIVE_SLASH_NAMES {
+            write(&format!(".claude/commands{name}.md"), "native must win");
+        }
+        write(".claude/commands/Upper.md", "invalid name");
+        write(".opencode/commands/review.md", "duplicate");
+        write(
+            ".claude/commands/shell.md",
+            include_str!("../tests/fixtures/project_commands/claude/shell.md"),
+        );
+        write(
+            ".opencode/commands/agent.md",
+            include_str!("../tests/fixtures/project_commands/opencode/agent.md"),
+        );
+        write(".claude/commands/include.md", "Read @src/main.rs");
+        write(".claude/commands/large.md", &"x".repeat(16385));
+        write(".claude/commands/positional.md", "Review $1");
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert_eq!(
+            c.commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["/explain"]
+        );
+        for name in [
+            "/help",
+            "/review",
+            "/shell",
+            "/agent",
+            "/include",
+            "/large",
+            "/positional",
+            "/Upper",
+            "/absent",
+        ] {
+            let intent = ocean_agent_sdk::ProjectCommandIntent {
+                root: c.root.clone(),
+                name: name.into(),
+                arguments: String::new(),
+            };
+            assert!(
+                expand(root.path(), config.path(), &intent).is_err(),
+                "{name}"
+            );
+        }
+        let diagnostics = c.diagnostics.join("\n");
+        for expected in [
+            "duplicate project command /review",
+            "Claude .claude/commands/review.md",
+            "OpenCode .opencode/commands/review.md",
+            "shell.md",
+            "agent.md",
+            "include.md",
+            "large.md",
+            "positional.md",
+            "Upper.md",
+        ] {
+            assert!(diagnostics.contains(expected), "{diagnostics}");
+        }
+        for text in [
+            "---\ndescription: |\n---\nprompt",
+            "---\ndescription: one\ndescription: two\n---\nprompt",
+            "---\ndescription: missing delimiter",
+            "---\ndescription: empty body\n---\n",
+            "   ",
+            "Inspect $(command)",
+            "Inspect ${variable}",
+        ] {
+            write(".claude/commands/malformed.md", text);
+            assert!(catalog(root.path(), config.path())
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("Claude .claude/commands/malformed.md")));
+        }
+        // Every authority-affecting metadata key is independently refused.
+        for key in ["agent", "model", "tools", "allowed-tools", "subtask"] {
+            write(
+                ".claude/commands/metadata.md",
+                &format!("---\n{key}: value\n---\nprompt"),
+            );
+            assert!(catalog(root.path(), config.path())
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("metadata.md")));
+        }
+    }
+
+    #[test]
+    fn project_compat_command_source_and_expansion_budgets() {
+        use ocean_agent::project_command::{catalog, expand};
+        let (root, config) = project_compat_command_fixture();
+        let path = root.path().join(".claude/commands/review.md");
+        std::fs::write(&path, "$ARGUMENTS$ARGUMENTS$ARGUMENTS$ARGUMENTS").unwrap();
+        let c = catalog(root.path(), config.path()).unwrap();
+        let mut intent = ocean_agent_sdk::ProjectCommandIntent {
+            root: c.root,
+            name: "/review".into(),
+            arguments: "x".repeat(16384),
+        };
+        assert_eq!(
+            expand(root.path(), config.path(), &intent).unwrap().len(),
+            65536
+        );
+        intent.arguments.push('x');
+        assert!(expand(root.path(), config.path(), &intent).is_err());
+        intent.arguments.pop();
+        std::fs::write(&path, "$ARGUMENTS$ARGUMENTS$ARGUMENTS$ARGUMENTS!").unwrap();
+        assert!(expand(root.path(), config.path(), &intent).is_err());
+    }
+
+    #[test]
+    fn project_compat_command_source_and_template_budgets() {
+        use ocean_agent::project_command::catalog;
+        let (root, config) = project_compat_command_fixture();
+        std::fs::write(
+            root.path().join(".claude/commands/review.md"),
+            "x".repeat(16384),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog(root.path(), config.path()).unwrap().commands.len(),
+            2
+        );
+        for i in 0..128 {
+            std::fs::write(
+                root.path().join(format!(".claude/commands/filler-{i}.md")),
+                "prompt",
+            )
+            .unwrap();
+        }
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert!(!c.commands.iter().any(|entry| entry.name == "/review"));
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Claude .claude/commands") && d.contains("128")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_compat_command_refuses_linked_templates_and_directories() {
+        use ocean_agent::project_command::catalog;
+        use std::os::unix::fs::symlink;
+        let (root, config) = project_compat_command_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("outside.md");
+        std::fs::write(&file, "must not import this").unwrap();
+        symlink(&file, root.path().join(".claude/commands/linked.md")).unwrap();
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert!(!c.commands.iter().any(|entry| entry.name == "/linked"));
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Claude .claude/commands/linked.md")));
+        std::fs::remove_dir_all(root.path().join(".claude/commands")).unwrap();
+        symlink(outside.path(), root.path().join(".claude/commands")).unwrap();
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Claude .claude/commands") && d.contains("unlinked")));
+    }
+
+    #[tokio::test]
+    async fn project_compat_command_admission_expands_before_user_turn_and_refuses_stale_intent() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_MODEL",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_YOLO",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let (root, config) = project_compat_command_fixture();
+        let state = isolated_room_fixture_state(&config);
+        let Json(catalog) = project_compat_command_catalog(
+            State(state.clone()),
+            Query(ProjectCommandQuery {
+                cwd: root.path().to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut req = sample_agent_turn();
+        req.cwd = root.path().to_string_lossy().into_owned();
+        req.prompt = "/review src/lib.rs".into();
+        req.project_command = Some(ocean_agent_sdk::ProjectCommandIntent {
+            root: catalog.root,
+            name: "/review".into(),
+            arguments: "src/lib.rs".into(),
+        });
+        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{:?}", response.error);
+        assert!(response.ok, "{:?}", response.error);
+        let wait_for_turn = |response: AgentTurnResponse| {
+            let state = state.clone();
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if let Ok(detail) =
+                            state.runtime.session_detail(core_sid(response.session_id))
+                        {
+                            if detail
+                                .durable_turn
+                                .as_ref()
+                                .is_some_and(|turn| turn.request_id == response.turn_id.0)
+                                && detail.last_turn_status.as_deref() == Some("completed")
+                                && state
+                                    .runtime
+                                    .try_session_operation(core_sid(response.session_id))
+                                    .is_ok()
+                            {
+                                break detail;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("fake turn completes")
+            }
+        };
+        let history = wait_for_turn(response.0.clone()).await;
+        let canonical = root.path().canonicalize().unwrap();
+        assert_eq!(history.cwd.as_deref(), canonical.to_str());
+        req.session_id = Some(response.session_id);
+        assert_eq!(
+            history.transcript[0].text,
+            "Review these changes: src/lib.rs\nKeep the review focused on correctness."
+        );
+        let admitted_session = response.session_id;
+        req.cwd = config.path().to_string_lossy().into_owned();
+        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(response
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("workspace changed"));
+        req.cwd = root.path().to_string_lossy().into_owned();
+        std::fs::write(config.path().join("ocean.toml"), "").unwrap();
+        let (status, _) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(core_sid(admitted_session))
+                .unwrap(),
+            history
+        );
+        // Slash-looking text without explicit intent is an ordinary user turn.
+        req.project_command = None;
+        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let plain = wait_for_turn(response.0).await;
+        assert_eq!(
+            plain
+                .transcript
+                .iter()
+                .rfind(|row| row.role == "user")
+                .unwrap()
+                .text,
+            req.prompt
+        );
+    }
+
     // OCEAN-333 — banner route-list integrity guards
     // -----------------------------------------------
 
@@ -29227,11 +29716,10 @@ mod tests {
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 152 -> 153: GET /v1/host, the FLOW rail host card (load, memory and
-        // swap of the daemon's own box from /proc; credential-free).
+        // 153 -> 154: read-only trusted project command discovery (#725).
         assert_eq!(
             banner.len(),
-            153,
+            154,
             "route baseline changed; review the manifest"
         );
 
