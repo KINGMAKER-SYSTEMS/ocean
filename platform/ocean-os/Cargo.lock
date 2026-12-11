@@ -3365,6 +3365,7 @@ dependencies = [
  "chrono",
  "fs2",
  "futures",
+ "ocean-agent-sdk",
  "ocean-context",
  "ocean-core",
  "ocean-hooks",

@@ -1819,3 +1819,56 @@ mod tests {
         assert_eq!(s.len(), 36); // standard UUID string
     }
 }
+
+/// Ocean-native names are reserved even when a foreign template uses that name.
+pub const NATIVE_SLASH_NAMES: &[&str] = &[
+    "/new",
+    "/stop",
+    "/abort",
+    "/resume",
+    "/sessions",
+    "/web",
+    "/desk",
+    "/beam",
+    "/models",
+    "/model",
+    "/thinking",
+    "/advisor",
+    "/login",
+    "/cd",
+    "/files",
+    "/graph",
+    "/board",
+    "/terminal",
+    "/settings",
+    "/permissions",
+    "/image",
+    "/providers",
+    "/copy",
+    "/clear",
+    "/pinned",
+    "/help",
+    "/quit",
+    "/compact",
+    "/context",
+    "/diff",
+    "/lsp",
+    "/rules",
+    "/memory",
+    "/goal",
+    "/handoff",
+];
+
+/// Display-only catalog. Template bodies remain under Ocean OS authority.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ProjectCommandCatalog {
+    pub root: String,
+    pub commands: Vec<ProjectCommandEntry>,
+    pub diagnostics: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCommandEntry {
+    pub name: String,
+    pub source: String,
+    pub description: String,
+}

@@ -9,9 +9,9 @@ use anyhow::{Context, Result};
 use crate::config::{ProjectCompatibility, ProjectSource};
 
 pub(crate) struct ProjectInstructions<'a> {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     cwd: PathBuf,
-    sources: &'a [ProjectSource],
+    pub(crate) sources: &'a [ProjectSource],
 }
 
 impl<'a> ProjectInstructions<'a> {
