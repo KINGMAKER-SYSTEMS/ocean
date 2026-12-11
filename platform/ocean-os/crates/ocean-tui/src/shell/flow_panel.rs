@@ -661,7 +661,9 @@ mod tests {
         assert!(joined.contains("load 19.9/4"), "{joined}");
         assert!(joined.contains("mem 7.0/7.5G"), "{joined}");
         assert!(joined.contains("swap 3.0/4.0G"), "{joined}");
-        assert!(joined.contains("16w 56ci 44q 350you"), "{joined}");
+        // 26 cells takes the third wording; the terse one is for narrower rails.
+        assert!(joined.contains("16 work 56 ci 44 q 350 you"), "{joined}");
+        assert_eq!(factory_text(factory, 20), "16w 56ci 44q 350you");
     }
 
     #[test]
