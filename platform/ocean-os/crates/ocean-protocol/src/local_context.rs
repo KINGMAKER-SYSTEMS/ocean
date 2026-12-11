@@ -11,7 +11,9 @@ const MAX_METADATA_BYTES: usize = 1024 * 1024;
 /// Return the serving context for the selected route when the backend reports
 /// one. Training context metadata alone does not describe the loaded runner.
 pub async fn backend_context_window(model: &Model) -> Option<u32> {
-    if !matches!(model.provider.as_str(), "ollama" | "llama-cpp") {
+    // A mesh peer is read like Ollama, the server the mesh routes to today;
+    // any other server answers `api/show` with an error and keeps the default.
+    if !matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh") {
         return None;
     }
     let mut root = Url::parse(&model.base_url).ok()?;

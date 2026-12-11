@@ -114,6 +114,33 @@ export OCEAN_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
 export OCEAN_LLAMA_CPP_BASE_URL=http://127.0.0.1:8103/v1
 ```
 
+### Models on another machine (mesh)
+
+`OCEAN_MESH_PEERS` names model servers on other machines of the tailnet, as
+comma-separated `name=url` pairs. Each URL is the server's OpenAI-compatible
+base; for Ollama that is `http://<tailnet IP>:11434/v1`. Ollama refuses a
+MagicDNS host name in the `Host` header, so use the machine's tailnet IP.
+
+```sh
+export OCEAN_MESH_PEERS=studio=http://100.x.y.z:11434/v1
+```
+
+- Each peer is discovered like a local endpoint, so its tool-capable models
+  appear in the picker as `mesh/<model>@<peer>` (or `<model>@<peer>`). The turn
+  runs here, with this machine's tools; only the model calls go to the peer.
+- The routes are keyless. The peer must already be reachable from this machine
+  over the tailnet: the tailnet is the trust boundary. A daemon never sends an
+  API key to a peer.
+- This daemon sends one request at a time to each peer model. Extra requests
+  wait their turn in arrival order.
+- A peer that goes offline keeps its models in the picker, marked not ready.
+  A peer this daemon has never reached lists nothing. Neither makes the picker
+  fail.
+- A mesh session never fails over to a hosted model.
+- `OCEAN_LOCAL_CONTEXT_WINDOWS` keys for mesh routes look like
+  `"mesh/<model>@<peer>"`.
+- A malformed entry stops the daemon at boot and names the entry.
+
 ## Run from source
 
 From the Ocean OS component directory, run `./ocean` to build missing local

@@ -924,10 +924,54 @@ fn resolve_api_key(
             return Ok(Some(key));
         }
     }
-    if matches!(provider, "ollama" | "llama-cpp") {
+    if matches!(provider, "ollama" | "llama-cpp" | "mesh") {
         return Ok(None);
     }
     Err(Error::MissingApiKey(provider.to_string()))
+}
+
+/// The gate that admits one request at a time to one model on one mesh peer,
+/// shared by every turn in this process.
+///
+/// A mesh peer is another machine whose model servers run inside a fixed
+/// resource reservation. A second concurrent request to the same model would
+/// only queue there, or make the server hold a second copy of its context, so
+/// requests from this daemon wait here instead, in arrival order.
+fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    type Gates = Mutex<HashMap<(String, String), Arc<tokio::sync::Semaphore>>>;
+    static GATES: OnceLock<Gates> = OnceLock::new();
+    let mut gates = GATES
+        .get_or_init(Gates::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    gates
+        .entry((
+            base_url.trim_end_matches('/').to_string(),
+            model.to_string(),
+        ))
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
+
+/// Wait for the mesh gate of `model` at `base_url`; `Err(Cancelled)` when the
+/// turn is cancelled while waiting.
+async fn acquire_mesh_gate(
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    let acquire = mesh_gate(base_url, model).acquire_owned();
+    let permit = match cancel {
+        Some(cancel) => tokio::select! {
+            permit = acquire => permit,
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+        },
+        None => acquire.await,
+    };
+    // The semaphore is never closed.
+    permit.map_err(|_| Error::Cancelled)
 }
 
 #[async_trait]
@@ -959,6 +1003,12 @@ impl Provider for OpenAiProvider {
         crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
+        // Held until the response stream ends or is dropped.
+        let mesh_permit = if model.provider == "mesh" {
+            Some(acquire_mesh_gate(&base_url, &model.id, cancel.as_ref()).await?)
+        } else {
+            None
+        };
 
         let resp = with_retry_observed(
             retry_config(),
@@ -1030,6 +1080,7 @@ impl Provider for OpenAiProvider {
         let cancel_for_stream = cancel.clone();
 
         let s = stream! {
+            let _mesh_permit = mesh_permit;
             yield Ok(AssistantMessageEvent::Start);
 
             let mut sse = resp.bytes_stream().eventsource();
@@ -3127,9 +3178,142 @@ mod tests {
         }
     }
 
+    /// Serve `connections` chat completions, each held open for a while, and
+    /// return the most requests that were ever in flight at once.
+    async fn serve_held_completions(
+        listener: tokio::net::TcpListener,
+        connections: usize,
+    ) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let mut handlers = Vec::new();
+        for _ in 0..connections {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (active, most) = (active.clone(), most.clone());
+            handlers.push(tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let expected = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&bytes[..end]).to_string();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
+                        break end + 4 + length;
+                    }
+                };
+                while bytes.len() < expected {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+                    events.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }));
+        }
+        for handler in handlers {
+            handler.await.unwrap();
+        }
+        most.load(Ordering::SeqCst)
+    }
+
+    /// Run two turns against `provider` at once and return the most requests
+    /// the server saw in flight together.
+    async fn concurrent_requests_seen(provider: &str, model_id: &str) -> usize {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_held_completions(listener, 2));
+        let model = Model::openai_compat(
+            provider,
+            model_id,
+            format!("http://{address}/v1"),
+            16_384,
+            2_048,
+        );
+        let context = Context {
+            messages: vec![Message::user_text("hello")],
+            ..Default::default()
+        };
+        let turn = || async {
+            let mut stream = OpenAiProvider::new()
+                .stream(&model, &context, &StreamOptions::default())
+                .await
+                .unwrap();
+            let mut done = false;
+            while let Some(event) = stream.next().await {
+                done |= matches!(event.unwrap(), AssistantMessageEvent::Done { .. });
+            }
+            assert!(done, "each turn completes");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(turn(), turn());
+            server.await.unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_mesh_peer_model_gets_one_request_at_a_time() {
+        assert_eq!(
+            concurrent_requests_seen("mesh", "qwen-gate-test:27b").await,
+            1
+        );
+        // The same server without the gate sees both at once, so the count
+        // above is the gate's doing, not the stub's.
+        assert_eq!(
+            concurrent_requests_seen("ollama", "qwen-gate-test:27b").await,
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mesh_gate_is_per_model_and_released_when_a_turn_is_cancelled() {
+        let base = "http://mesh-gate-test.invalid/v1";
+        let held = acquire_mesh_gate(base, "model-a", None).await.unwrap();
+        // Another model on the same peer is not blocked.
+        let other = acquire_mesh_gate(base, "model-b", None).await.unwrap();
+        drop(other);
+        // A waiting turn that is cancelled gives up instead of waiting forever.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            acquire_mesh_gate(base, "model-a", Some(&cancel)).await,
+            Err(Error::Cancelled)
+        ));
+        // Releasing the held permit admits the next request.
+        drop(held);
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            acquire_mesh_gate(base, "model-a", None),
+        )
+        .await;
+        assert!(matches!(next, Ok(Ok(_))));
+    }
+
     #[test]
     fn keyless_local_routes_do_not_inherit_openai_auth() {
-        for provider in ["ollama", "llama-cpp"] {
+        for provider in ["ollama", "llama-cpp", "mesh"] {
             assert_eq!(
                 resolve_api_key(provider, None, Some("synthetic-key".into())).unwrap(),
                 None

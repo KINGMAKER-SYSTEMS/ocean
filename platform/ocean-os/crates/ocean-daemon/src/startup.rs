@@ -75,6 +75,7 @@ pub fn validate_startup_config() -> anyhow::Result<StartupConfig> {
     let longhouse_mode = validate_longhouse(&mut errors);
     validate_longhouse_prepare(&mut errors);
     validate_allowed_hosts(&mut errors);
+    validate_mesh_peers(&mut errors);
     validate_livekit_url(&mut errors);
     validate_caller_number(&mut errors);
     validate_u64_envs(&mut errors);
@@ -187,6 +188,24 @@ fn validate_allowed_hosts(errors: &mut Vec<ConfigError>) {
                 reason,
             });
         }
+    }
+}
+
+/// `OCEAN_MESH_PEERS`, when set, must be comma-separated `name=url` entries
+/// with a lowercase slug name, a plain http(s) URL and no repeated name. A bad
+/// entry would otherwise silently drop that peer's models from the picker.
+fn validate_mesh_peers(errors: &mut Vec<ConfigError>) {
+    let Some(raw) = opt(ocean_providers::MESH_PEERS_ENV) else {
+        return;
+    };
+    for entry in ocean_providers::parse_mesh_peers(&raw).1 {
+        errors.push(ConfigError {
+            var: ocean_providers::MESH_PEERS_ENV,
+            value: entry,
+            reason: "must be name=http(s)://host[:port]/path, with a lowercase \
+                     [a-z0-9_-] name used once and no user info in the URL"
+                .to_string(),
+        });
     }
 }
 

@@ -16670,6 +16670,98 @@ mod tests {
         server.abort();
     }
 
+    const MESH_ENDPOINT_ENV: [&str; 6] = [
+        "OCEAN_MODEL",
+        "OCEAN_PROVIDER",
+        "OCEAN_OPENAI_BASE_URL",
+        "OCEAN_OPENAI_API_KEY",
+        "OPENAI_API_KEY",
+        ocean_providers::MESH_PEERS_ENV,
+    ];
+
+    #[tokio::test]
+    async fn model_catalog_lists_mesh_peer_models_and_selects_them_with_their_peer() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_mesh_peer_models_and_selects_them_with_their_peer",
+        ) {
+            return;
+        }
+        use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&MESH_ENDPOINT_ENV);
+        let state = permission_test_state();
+        let studio = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let offline = format!("http://{}/v1", closed.local_addr().unwrap());
+        drop(closed);
+        for name in ["OCEAN_PROVIDER", "OCEAN_OPENAI_BASE_URL", "OPENAI_API_KEY"] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var(
+            ocean_providers::MESH_PEERS_ENV,
+            format!("studio={},air={offline}", studio.base_url),
+        );
+
+        // Both peers are asked; the one that is offline adds nothing and the
+        // catalog still answers.
+        let Json(body) = models_list(State(state.clone())).await;
+        assert_eq!(body["ok"], true);
+        let mesh: Vec<_> = body["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|route| route["provider"] == "mesh")
+            .collect();
+        let ids: Vec<_> = mesh
+            .iter()
+            .map(|route| route["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "mesh/qwen3.8:27b-nvfp4@studio",
+                "mesh/mimo-v2.6:9b-nvfp4@studio"
+            ]
+        );
+        assert!(mesh.iter().all(|route| route["ready"] == true));
+        assert!(!body.to_string().contains("@air"));
+
+        // A mesh route selects as listed and keeps its peer through get and list.
+        let Json(set) = model_set(
+            State(state.clone()),
+            Json(ModelSetRequest {
+                model: "mesh/qwen3.8:27b-nvfp4@studio".into(),
+            }),
+        )
+        .await;
+        let selected = json!({"ok": true, "provider": "mesh", "model": "qwen3.8:27b-nvfp4@studio"});
+        assert_eq!(set, selected);
+        let Json(got) = model_get(State(state.clone())).await;
+        assert_eq!(got, selected);
+        let Json(body) = models_list(State(state.clone())).await;
+        assert_eq!(body["current"]["route"], "mesh/qwen3.8:27b-nvfp4@studio");
+
+        // A model the peer serves without tools is refused, naming the peer.
+        let before = state.runtime.current_model();
+        let Json(body) = model_set(
+            State(state.clone()),
+            Json(ModelSetRequest {
+                model: "mesh/embeddinggemma-2:740m@studio".into(),
+            }),
+        )
+        .await;
+        assert_eq!(body["ok"], false, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(&format!(
+                "served by the mesh endpoint at {}",
+                studio.base_url
+            )),
+            "{body}"
+        );
+        assert_eq!(state.runtime.current_model(), before);
+        studio.stop();
+    }
+
     #[tokio::test]
     async fn model_catalog_lists_discovered_tool_models_and_round_trips_selection() {
         if run_isolated_model_catalog_fixture(
