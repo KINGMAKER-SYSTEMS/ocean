@@ -1069,6 +1069,23 @@ pub struct MemoryResponse {
 }
 
 impl DaemonClient {
+    /// Fetch trusted command metadata for the daemon-resolved project root.
+    pub async fn project_commands(
+        &self,
+        cwd: &str,
+    ) -> Result<ocean_agent_sdk::ProjectCommandCatalog, String> {
+        self.http
+            .get(format!("{}/v1/agent/project-commands", self.base))
+            .query(&[("cwd", cwd)])
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// `GET /v1/models` — the registry with per-model readiness, for the
     /// `/models` picker overlay.
     pub async fn models(&self) -> Result<ModelsResponse, String> {

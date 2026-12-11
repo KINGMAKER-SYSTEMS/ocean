@@ -12,6 +12,17 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Local Contracts
 
+- Project slash commands are daemon catalog metadata, fetched on initial daemon health/recovery and
+  workspace changes with workspace/generation fencing. `chat::{slash_matches,
+  run_slash}` preserve native precedence and emit explicit root/name/arguments
+  intent; the app submits it without reading or expanding templates locally.
+  Imported commands currently require an idle composer (no delayed expansion
+  of queued commands); ordinary prompt queueing is unchanged. A workspace
+  change clears entries immediately. Definite pre-execution command rejection
+  clears obsolete stop/uncertainty barriers while preserving a pending model
+  save; a busy rejection retains its unsettled barrier. A supporting daemon is required.
+  Verify: `cargo test --locked -p ocean-tui project_compat_command`.
+
 - Every TUI behavior change must compile and test on its feature branch; the
   production-install provenance rule is never a reason to defer a build.
   Before finishing, run `cargo check -p ocean-tui`, focused tests, and
