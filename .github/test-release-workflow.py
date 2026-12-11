@@ -184,4 +184,19 @@ require("if: github.event_name == 'workflow_dispatch' && inputs.desktop_candidat
 require("contents: read" in desktop_job and ": write" not in desktop_job, "Desktop candidate cannot publish a release")
 require("build_desktop.py" in desktop_job and "if-no-files-found: error" in desktop_job, "Only checked installer outputs become candidate artifacts")
 require("macos-15-intel" in desktop_job and "aarch64-apple-darwin" in desktop_job and "x86_64-pc-windows-msvc" in desktop_job, "Candidate covers both Mac architectures and Windows x64")
+
+linux_job = source[source.index("  validate-linux:") : source.index("  publish:")]
+require("runs-on: ubuntu-22.04" in linux_job, "Linux release leg builds on a glibc 2.35 (Ubuntu 22.04) baseline")
+require("if: github.event_name == 'push' || (!inputs.windows_probe && !inputs.windows_surface_probe && !inputs.windows_native_probe && !inputs.desktop_candidate)" in linux_job, "Linux leg mirrors the macOS packaging gate")
+require("contents: read" in linux_job and ": write" not in linux_job, "Linux validation job remains read-only")
+require("cargo build --locked --release -p ocean-tui -p ocean-daemon" in linux_job, "Linux leg compiles the same release binaries as macOS")
+require("ocean-linux-x86_64.tar.gz" in linux_job, "Linux leg assembles the linux-x86_64 tarball")
+require("tar -czf release-staging/ocean-linux-x86_64.tar.gz" in linux_job, "Linux tarball is staged under release-staging")
+require("shasum -a 256 ocean-linux-x86_64.tar.gz > ocean-linux-x86_64.tar.gz.sha256" in linux_job, "Linux tarball ships a companion sha256")
+require("OCEAN_LICENSE_TARGET: x86_64-unknown-linux-gnu" in linux_job, "Linux license inventory names its dependency target")
+require("x86_64-unknown-linux-musl.tar.gz" in linux_job, "Linux leg uses the x86_64 cargo-about build")
+publish_job = source[source.index("  publish:") :]
+require("needs: [validate, validate-linux]" in publish_job, "publish waits on both validated artifacts")
+require("platform/ocean-os/release-staging/ocean-linux-x86_64.tar.gz" in publish_job, "linux tarball is attached to the GitHub Release")
+require("platform/ocean-os/release-staging/ocean-linux-x86_64.tar.gz.sha256" in publish_job, "linux sha256 is attached to the GitHub Release")
 print("Ocean release workflow root/path/security contract: PASS")

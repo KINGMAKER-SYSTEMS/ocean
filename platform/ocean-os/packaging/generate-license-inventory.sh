@@ -106,13 +106,17 @@ grep -q "livekit-protocol 0.7.8 — protocol/NOTICE" "$tmp_dir/upstream-notices.
 grep -q "Copyright 2023 LiveKit, Inc." "$tmp_dir/upstream-notices.txt"
 
 {
-  cat <<'HEADER'
+  # Distribution label and dependency target, overridable per release leg. The
+  # macOS arm64 leg relies on the defaults, so its inventory stays byte-identical.
+  dist="${OCEAN_LICENSE_DIST:-macOS arm64}"
+  target="${OCEAN_LICENSE_TARGET:-aarch64-apple-darwin}"
+  cat <<HEADER
 THIRD-PARTY SOFTWARE LICENSES
 
-This inventory accompanies the Ocean macOS arm64 binary distribution. It was
+This inventory accompanies the Ocean ${dist} binary distribution. It was
 generated from the locked Rust dependency graphs with cargo-about 0.9.1.
 Development-only dependencies are excluded; normal, build, and transitive
-dependencies for aarch64-apple-darwin are included. Applicable upstream NOTICE
+dependencies for ${target} are included. Applicable upstream NOTICE
 files discovered in those graphs are reproduced verbatim at the end. This
 inventory supplements the project LICENSE and NOTICE files shipped beside it.
 
