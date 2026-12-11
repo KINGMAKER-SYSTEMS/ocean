@@ -46,6 +46,12 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
+- Persist the latest admitted turn identity and accepted-user boundary under the
+  session operation lease; only its matching unfinished identity can terminalize.
+  The startup-only `interrupt_unfinished_turns` library API marks explicit running
+  unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
+  No daemon startup wiring or continuation is enabled here. Verify with
+  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget. Store the failure classification (including the terminal HTTP status,
