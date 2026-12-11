@@ -16526,9 +16526,33 @@ mod tests {
             "OCEAN_OPENAI_BASE_URL",
             "OCEAN_OPENAI_API_KEY",
             "OPENAI_API_KEY",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_OLLAMA_MODELS",
+            "OCEAN_OLLAMA_BASE_URL",
+            "OCEAN_LLAMA_CPP_MODELS",
+            "OCEAN_LLAMA_CPP_BASE_URL",
+            "NO_PROXY",
+            "no_proxy",
         ]);
         let tmp = tempfile::tempdir().unwrap();
-        let state = fake_convene_state(&tmp);
+        // Construct the fake runtime before applying the local seat pin, and
+        // discover only the fixture endpoint, not the runner's local catalogs.
+        for name in [
+            "OCEAN_PROVIDER",
+            "OCEAN_OPENAI_BASE_URL",
+            "OCEAN_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            "OCEAN_OLLAMA_MODELS",
+            "OCEAN_OLLAMA_BASE_URL",
+            "OCEAN_LLAMA_CPP_MODELS",
+            "OCEAN_LLAMA_CPP_BASE_URL",
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        std::env::set_var("no_proxy", "127.0.0.1");
+        let state = isolated_room_fixture_state(&tmp);
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         use_local_endpoint(&stub.base_url);
         std::env::set_var("OCEAN_PROVIDER", "openai-compatible");
@@ -16542,12 +16566,12 @@ mod tests {
 
         // Ground truth for the scenario: the bare id alone would be sent to the
         // local endpoint, and that endpoint does not list it.
-        assert!(matches!(
-            model_catalog::unserved_local_selection("gpt-4o").await,
-            Some(_)
-        ));
+        assert!(model_catalog::unserved_local_selection("gpt-4o")
+            .await
+            .is_some());
+        assert!(stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0);
 
-        for (requested, provider) in [("gpt-4o", "openai"), ("openai/gpt-4o", "openai")] {
+        for (requested, revision) in [("gpt-4o", 1), ("openai/gpt-4o", 2)] {
             let (status, raw) = session_config_http_request(
                 app.clone(),
                 Method::PATCH,
@@ -16557,13 +16581,18 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{requested}: {raw}");
             let body = session_config_response_json(&raw);
-            assert_eq!(body["ok"], true);
+            // Success is the session-config projection (not an ok envelope).
+            assert_eq!(body["session_id"], json!(sdk_sid(session_id)));
             assert_eq!(body["model"], "gpt-4o", "{requested}");
-            assert_eq!(body["provider"], provider, "{requested}");
+            assert_eq!(body["provider"], "openai", "{requested}");
+            assert_eq!(body["model_source"], "session");
+            assert_eq!(body["config_revision"], revision);
+            assert!(body.get("ok").is_none(), "{raw}");
         }
         let pinned = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(pinned.model, "gpt-4o");
         assert_eq!(pinned.provider, "openai");
+        assert_eq!(pinned.config_revision, 2);
 
         // The pin itself is still refused when it is the local route: a
         // qualified id this endpoint answered about and does not serve.
@@ -16579,6 +16608,16 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {raw}");
+            let body = session_config_response_json(&raw);
+            assert_eq!(body["ok"], false);
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("is not a tool-capable model served by"));
+            let unchanged = state.runtime.session_detail(session_id).unwrap();
+            assert_eq!(unchanged.model, "gpt-4o");
+            assert_eq!(unchanged.provider, "openai");
+            assert_eq!(unchanged.config_revision, 2);
         }
         // A served model still pins, so the veto is about the endpoint's list.
         let (status, raw) = session_config_http_request(
@@ -16592,6 +16631,7 @@ mod tests {
         let pinned = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(pinned.model, "qwen3.8:27b-nvfp4");
         assert_eq!(pinned.provider, "openai-compatible");
+        assert_eq!(pinned.config_revision, 3);
     }
 
     // --- OCEAN-304: turn-intake backpressure ---------------------------------
@@ -27623,20 +27663,23 @@ mod tests {
             &source[from..to]
         }
 
-        let source = include_str!("main.rs");
-        let prep_call = ["let consult = longhouse_", "prep_for_turn("].concat();
-        let apply_call = ["= apply_longhouse_", "prep("].concat();
-        assert_eq!(source.matches(&prep_call).count(), 3);
+        let (source, _) = include_str!("main.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("production main prefix");
+        let prep_call = "let consult = longhouse_prep_for_turn(";
+        let apply_call = "= apply_longhouse_prep(";
+        assert_eq!(source.matches("longhouse_prep_for_turn(").count(), 3);
+        assert_eq!(source.matches("apply_longhouse_prep(").count(), 3);
 
         let prompt = section(source, "async fn prompt(", "async fn create_request(");
-        assert_eq!(prompt.matches(&apply_call).count(), 1);
+        assert_eq!(prompt.matches(apply_call).count(), 1);
         let prompt_cwd = prompt.find("state.runtime.resolve_cwd_for_turn(").unwrap();
         let prompt_registration = prompt
             .find("register_running_request_with_registration(")
             .unwrap();
         let prompt_user_event = prompt.find("emit_user_message(&state.events").unwrap();
-        let prompt_prep = prompt.find(&prep_call).unwrap();
-        let prompt_apply = prompt.find(&apply_call).unwrap();
+        let prompt_prep = prompt.find(prep_call).unwrap();
+        let prompt_apply = prompt.find(apply_call).unwrap();
         let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
         let prompt_runtime = prompt
             .find("state.runtime.prompt_with_lease(req, control, lease).await")
@@ -27659,21 +27702,29 @@ mod tests {
             "async fn create_request(",
             "async fn cancel_request(",
         );
-        assert_eq!(create.matches(&apply_call).count(), 1);
+        assert_eq!(create.matches(apply_call).count(), 1);
+        let create_cwd = create.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        let create_registration = create
+            .find("register_running_request_with_registration(")
+            .unwrap();
         let create_user_event = create.find("emit_user_message(&state.events").unwrap();
         let spawn = create
             .find("let handle = tokio::spawn(async move {")
             .unwrap();
         let permit = create.find("let _turn_permit = permit;").unwrap();
-        let create_prep = create.find(&prep_call).unwrap();
-        let create_apply = create.find(&apply_call).unwrap();
+        let create_prep = create.find(prep_call).unwrap();
+        let create_apply = create.find(apply_call).unwrap();
         let create_runtime = create
             .find(".prompt_with_lease(req, control, lease)")
             .unwrap();
-        let spawned_end = create.find("\n    });\n    attach_request_handle").unwrap();
+        let spawned_end = create
+            .find("\n    });\n    attach_request_handle_if_current(")
+            .unwrap();
         let response = create.rfind("Json(RequestCreateResponse {").unwrap();
         assert!(
-            create_user_event < spawn
+            create_cwd < create_registration
+                && create_registration < create_user_event
+                && create_user_event < spawn
                 && spawn < permit
                 && permit < create_prep
                 && create_prep < create_apply
@@ -27687,16 +27738,21 @@ mod tests {
         );
 
         let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
-        assert_eq!(agent.matches(&apply_call).count(), 1);
+        assert_eq!(agent.matches(apply_call).count(), 1);
         let agent_cwd = agent
             .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
             .unwrap();
+        let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
             .find("            None => (None, None, None, None),\n        };")
             .unwrap();
-        let agent_prep = agent.find(&prep_call).unwrap();
-        let agent_apply = agent.find(&apply_call).unwrap();
+        let agent_lease = agent
+            .find("let session_lease = match state.runtime.try_session_operation(")
+            .unwrap();
+        let agent_scope = agent.find("let lifecycle_scope =").unwrap();
+        let agent_prep = agent.find(prep_call).unwrap();
+        let agent_apply = agent.find(apply_call).unwrap();
         let browser = agent.find("apply_browser_context(").unwrap();
         let registration = agent.find("register_running_request(").unwrap();
         let terminal_authority = agent
@@ -27709,8 +27765,11 @@ mod tests {
             .find(".publish(LifecycleSource::OrdinaryTurnAdmission {")
             .unwrap();
         assert!(
-            agent_cwd < named_agent_end
-                && named_agent_end < agent_prep
+            agent_cwd < agent_bound_cwd
+                && agent_bound_cwd < named_agent_end
+                && named_agent_end < agent_lease
+                && agent_lease < agent_scope
+                && agent_scope < agent_prep
                 && agent_prep < agent_apply
                 && agent_apply < browser
                 && browser < registration
@@ -27737,8 +27796,17 @@ mod tests {
             "the title source must be captured before the Longhouse injection"
         );
         assert!(prompt.contains(".with_display_title(Some(display_title))"));
-        assert!(create.contains(".with_display_title(Some(req.prompt.clone()))"));
-        assert!(agent.contains(".with_display_title(Some(prompt.clone()))"));
+        let create_title = create
+            .find(".with_display_title(Some(req.prompt.clone()))")
+            .unwrap();
+        assert!(create_user_event < create_title && create_title < spawn);
+        let agent_title = agent
+            .find(".with_display_title(Some(prompt.clone()))")
+            .unwrap();
+        let agent_runtime = agent
+            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
+            .unwrap();
+        assert!(turn_started < agent_title && agent_title < agent_runtime);
     }
 
     // ---- OCEAN-231: handler-level tests for the livekit-token + call_place ----
