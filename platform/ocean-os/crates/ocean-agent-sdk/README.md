@@ -30,6 +30,14 @@ HTTP, this is the wrong crate — look at `ocean-runtime` / `ocean-agent`.
 The daemon binds to `127.0.0.1:4780` by default (`OCEAN_BIND` to override). All
 routes below are on that host.
 
+Explicit project commands use `project_command: { root, name, arguments }` on
+`POST /v1/agent/turns`, with `root` copied from the catalog's canonical root and
+`name` including `/`. The daemon reloads operator grants and templates before
+admission; cached metadata grants no execution authority. Arguments substitute
+`$ARGUMENTS` literally once (16 KiB argument / 64 KiB expanded-text limits).
+Invalid or stale intent is rejected. Omit the field for ordinary prompts,
+including slash-looking text. TUI invocation is not exposed yet.
+
 ### 1. (Optional) create a session — `POST /v1/agent/sessions`
 
 You can mint a session up front, or skip this and let the first turn create one
@@ -144,6 +152,7 @@ async fn main() -> anyhow::Result<()> {
     // 1. Submit a turn. Omit `session_id` to let the daemon create a session;
     //    the response (and a `session_created` event) tells you the new id.
     let req = AgentTurnRequest {
+        project_command: None,
         session_id: None,
         prompt: "list the files in src/".into(),
         cwd: "/path/to/your/repo".into(),

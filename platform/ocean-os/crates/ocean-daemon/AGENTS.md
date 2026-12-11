@@ -10,10 +10,15 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
-## Trusted project command catalog (#725)
+## Trusted project commands (#725, #726)
 
 `GET /v1/agent/project-commands?cwd=...` resolves current operator grants off
 the async executor and returns metadata, canonical root and diagnostics only.
+Explicit `AgentTurnRequest.project_command` expands against fresh grants/templates
+before user-turn admission or persistence, retaining the canonical resolved cwd.
+Invalid/stale intent fails closed; plain slash-looking prompts remain ordinary
+text. Named-agent, permission, model and session policies still apply. TUI
+invocation remains deferred; catalog metadata grants no execution authority.
 Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
 and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
 
@@ -215,7 +220,12 @@ target.
   it persists, not the ambient routing of a bare hosted id. Issue #695's
   isolated loopback fixture verifies the successful config projection (no
   `ok` field), local refusal without mutation, and a served-local pin with
-  disposable auth paths and only the stub catalog configured. Verify with
+  disposable auth paths and only the stub catalog configured. The model-catalog
+  round-trip and unavailable-endpoint fixtures run in separate test processes
+  with disposable homes, auth paths, and discovery caches (#740), so closed
+  loopback ports and process-global routing cannot contaminate the assertions.
+  Verify those fixtures with `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_`.
+  Verify the session fixture with
   `cargo test --locked -p ocean-daemon tests::session_config_http_keeps_a_hosted_bare_id_selectable_beside_a_local_pin`.
 - ChatGPT-plan choices are account-specific: query public `/v1/models` with
   the `openai-chatgpt` bearer token, preserve the response's listed order and
