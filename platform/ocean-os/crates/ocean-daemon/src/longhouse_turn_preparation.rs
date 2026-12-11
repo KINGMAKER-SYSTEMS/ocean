@@ -147,7 +147,7 @@ pub(super) fn render_longhouse_prep(prep: &ocean_longhouse::TurnPrep) -> Option<
         let desc = skill.description.trim();
         if !desc.is_empty() {
             block.push_str(" — ");
-            block.push_str(desc);
+            push_one_line(&mut block, desc);
         }
     }
     for sop in &prep.sops {
@@ -156,7 +156,7 @@ pub(super) fn render_longhouse_prep(prep: &ocean_longhouse::TurnPrep) -> Option<
         let desc = sop.description.trim();
         if !desc.is_empty() {
             block.push_str(" — ");
-            block.push_str(desc);
+            push_one_line(&mut block, desc);
         }
     }
     for wf in &prep.workflows {
@@ -165,10 +165,46 @@ pub(super) fn render_longhouse_prep(prep: &ocean_longhouse::TurnPrep) -> Option<
         let desc = wf.description.trim();
         if !desc.is_empty() {
             block.push_str(" — ");
-            block.push_str(desc);
+            push_one_line(&mut block, desc);
         }
     }
     Some(block)
+}
+
+/// Longest description a consult bullet carries, in characters. Skill
+/// descriptions are often several paragraphs; the brief only needs the
+/// when-to-use gist.
+const CONSULT_DESCRIPTION_MAX_CHARS: usize = 240;
+
+/// Append `text` as ONE line: every whitespace run (newlines, blank lines,
+/// tabs) collapses to a single space, and the result is capped at
+/// [`CONSULT_DESCRIPTION_MAX_CHARS`] with an ellipsis.
+///
+/// Load-bearing for display: the block is prepended as `{block}\n\n{prompt}`
+/// and the read-side transcript strip (`strip_longhouse_block` in ocean-agent)
+/// peels it through the FIRST blank line. A multi-paragraph description put a
+/// blank line inside the block, so the rest of the brief leaked into the user's
+/// own bubble and into chat-rollover summaries as the user's words.
+fn push_one_line(block: &mut String, text: &str) {
+    let mut written = 0usize;
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            if written + 1 > CONSULT_DESCRIPTION_MAX_CHARS {
+                block.push('…');
+                return;
+            }
+            block.push(' ');
+            written += 1;
+        }
+        for ch in word.chars() {
+            if written >= CONSULT_DESCRIPTION_MAX_CHARS {
+                block.push('…');
+                return;
+            }
+            block.push(ch);
+            written += 1;
+        }
+    }
 }
 
 /// Layer a Longhouse consult brief on top of an already-composed turn prompt.

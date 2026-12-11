@@ -528,6 +528,7 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
+GET    /v1/agent/project-commands         trusted project command catalog; ?cwd=<path>
 POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, ... }
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session

@@ -55,9 +55,37 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   final comparison and rename. Cancellation before publication drops the staged
   file. Validate with `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests`
   and `cargo test --locked -p ocean-runtime --test agent_loop_e2e ast_edit_uses_the_current_turn_and_exact_operator_approval`.
-- Grep and glob blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls blocking walks share an async-owner drop guard and a 30-second wall-clock budget. Check cancellation/deadline for every filesystem entry (and every grep line); glob must also check non-matching entries, not just yielded matches. In-flight OS calls remain non-interruptible.
+- Grep, glob and ls own their bounded record windows in
+  `src/tools/result_window.rs`. Ranges are 1-based, half-open records (not
+  physical lines); next offsets repeat the tool with the same query, while
+  byte paging through `read artifact://<id>` recovers the exact original
+  traversal without rerunning it. Preview rows are bounded separately from
+  capture (grep recovery keeps unclipped rows). Only complete captures within
+  the artifact quota receive a full-output link. Walk failures and exhausted
+  sorting/capture quotas report incomplete output; grep's original ignored,
+  binary and oversized-file exclusions still define its search scope.
+  Validate `cargo test --locked -p ocean-runtime --lib tools::grep`,
+  `--lib tools::glob_tool`, `--lib tools::ls` and
+  `--test artifact_spill_wiring filesystem_record_windows`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
+- Web fetch keeps at most 2 MiB of decoded body, distinguishing complete,
+  over-cap and interrupted captures (including unknown-length exact fits).
+  Its producer-bounded result reports the UTF-8 rendered excerpt's half-open
+  byte range and captured-prefix rendered total separately from captured body
+  bytes/status. Full body recovery is unavailable; never spill the excerpt.
+  Loopback regressions: `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
+- Bash drains stdout and stderr independently, retaining exact bytes up to
+  the artifact entry quota (or the legacy cap when unbound); login-PATH
+  probes keep their own cap. Bounded results describe each stream's byte
+  range, known total, continuation and recovery independently of exit status.
+  Only EOF-complete streams with successful store publication receive artifact
+  links; never spill or minimize a bounded preview. Small complete UTF-8
+  results retain the existing provider-only minimization envelope. Validate
+  with `cargo test --locked -p ocean-runtime --test tools_smoke bash`,
+  `--lib tools::bash::tests`, `--lib output_economy`,
+  `--test artifact_spill_wiring bash` and `--test m2b_command_minimization`.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `LazyBrowser` (legacy-chromium feature only) startup remains mutex-single-flight: one caller probes/launches while peers wait. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while cancellation/launch timeout must cache nothing partial and leave the slot retryable. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`; never let a default build launch or probe a browser.
 - Tool-using turns must reserve a final synthesis path: do not let repeated tool
@@ -165,6 +193,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - When command-output minimization is enabled, `BashTool` accepts `argv` only for the six bare names `cargo`, `git`, `gh`, `npm`, `npx`, and `pytest`. Resolve those names through login-shell `PATH` starting at the turn cwd; fail closed on lookup errors. Startup output is not lookup evidence: two complete, independently dispatched NUL-framed probes must return the same absolute executable path and post-profile `PATH` before direct spawn. Use that verified `PATH` for the direct child so executable shebang helpers resolve under the same environment. Relative PATH entries resolve against the shell's post-startup cwd for executable selection and are made absolute for direct-child shebang lookup, since the child runs from the turn cwd; an empty PATH resolves to that profile cwd. If relative PATH semantics cannot be encoded faithfully (such as a colon in the profile cwd), resolution fails closed. Both probes share the caller's `timeout_ms` budget by subtracting elapsed time rather than constructing a fallible absolute deadline, so the full accepted `u64` millisecond range cannot panic. Probes run in the tool's owned process group and must be killed with their ordinary descendants on timeout or future cancellation.
 
 ## Verification
+
+- Issue #518: disk reads stream the opened file to EOF with bounded preview and
+  capture memory, so 1-based line windows can advance beyond the old byte
+  prefix. Bounded windows report their actual half-open line range and clipped
+  lines report their exact shown character/byte prefix. Only an EOF-complete,
+  quota-fitting, unchanged exact capture may publish a full-output artifact;
+  binary and newline bytes remain recoverable through artifact byte paging.
+  Validate with `cargo test --locked -p ocean-runtime --lib tools::read::tests`
+  and `cargo test --locked -p ocean-runtime --test hashline_wiring`.
 
 - Issue #624: `tests/artifact_spill_wiring.rs` characterizes registered UTF-8
   text spills (NUL, Euro sign, CRLF and trailing newline), not arbitrary-byte

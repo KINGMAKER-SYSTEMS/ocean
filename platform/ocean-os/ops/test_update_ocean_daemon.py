@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SOURCE = Path(__file__).with_name("update-ocean-daemon.sh")
@@ -28,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 home = Path(os.environ["OCEAN_UPDATE_FIXTURE_HOME"])
 libexec = home / ".local/libexec/ocean-daemon"
@@ -50,27 +52,93 @@ elif name == "cargo":
     dest.write_text("#!/bin/sh\nprintf '%s\\n' 111111111111\n")
     dest.chmod(0o755)
 elif name == "launchctl":
-    if args[0] == "kickstart":
-        mode = fixture["promotion"] if selected.startswith("1") else fixture["recovery"]
-        if mode == "kickstart":
+    label = "dev.risingtides.ocean-daemon"
+    domain = f"gui/{os.getuid()}"
+    job = home / "job"
+    state = job.read_text()
+
+    def require(condition):
+        if not condition:
+            (home / "violation").write_text(str(args))
+            sys.exit(98)
+
+    require((libexec / ".install-lock").is_dir())
+    if args[0] == "print-disabled":
+        require(args == ["print-disabled", domain])
+        override = fixture["override"]
+        if override == "error":
+            sys.exit(17)
+        print('disabled services = {')
+        if override != "absent":
+            print(f'    "{label}" => {override}')
+        print('}')
+    elif args[0] == "bootout":
+        require(args == ["bootout", f"{domain}/{label}"])
+        if state in ("absent", "proven-absent"):
+            sys.exit(113)
+        state = fixture["unload"]
+        job.write_text(state)
+        if state == "absent":
             running.write_text("")
+        if state == "unloading":
             sys.exit(23)
+    elif args[0] == "print":
+        require(args == ["print", f"{domain}/{label}"])
+        if state == "unknown":
+            sys.exit(5)
+        if state in ("absent", "proven-absent"):
+            job.write_text("proven-absent")
+            sys.exit(113)
+        if state == "unloading":
+            # Still loaded on the first observation; only the next print proves absence.
+            job.write_text("absent")
+            running.write_text("")
+    elif args[0] == "bootstrap":
+        require(args == ["bootstrap", domain,
+                         str(home / "Library/LaunchAgents" / (label + ".plist"))])
+        require(state == "proven-absent" and not running.read_text())
+        attempt = home / ("attempts-" + selected)
+        count = int(attempt.read_text()) + 1 if attempt.exists() else 1
+        attempt.write_text(str(count))
+        mode = fixture["promotion"] if selected.startswith("1") else fixture["recovery"]
+        job.write_text("absent")  # invalidate the previous absence proof
+        if mode == "bootstrap" or (mode == "transient" and count == 1):
+            sys.exit(23)
+        if mode == "bootstrap-unknown":
+            job.write_text("unknown")
+            sys.exit(23)
+        job.write_text("loaded")
         running.write_text(selected[:12])
-        if mode == "kickstart-serving":
+        if mode == "bootstrap-serving":
             sys.exit(23)
-    elif args[0] != "print":
-        sys.exit(98)
+    else:
+        require(False)
 elif name == "curl":
     url = args[-1]
     if url.startswith("https://api.github.com/") and url.endswith(
         "/commits/" + "1" * 40 + "/check-runs?per_page=100"
     ):
         print(json.dumps({"check_runs": fixture["checks"]}))
-    elif url.endswith("/metrics"):
-        print("ocean_turns_in_flight 0")
-    elif url.endswith("/v1/requests"):
-        print(json.dumps({"ok": True, "requests": []}))
+    elif url.endswith(("/metrics", "/v1/requests")):
+        endpoint = "metrics" if url.endswith("/metrics") else "requests"
+        polls = sum(call[-1].endswith("/metrics") for call in
+                    map(json.loads, (home / "calls").read_text().splitlines()))
+        phase = "locked" if (libexec / ".install-lock").exists() else str(polls)
+        observation = fixture["activity"].get(phase, fixture["activity"].get("default", {}))
+        delay = observation.get(endpoint + "_delay", 0)
+        limit = float(args[args.index("-m") + 1])
+        time.sleep(min(delay, limit))
+        if delay >= limit:
+            sys.exit(28)
+        value = observation.get(endpoint, "ocean_turns_in_flight 0" if endpoint == "metrics"
+                                else json.dumps({"ok": True, "requests": []}))
+        if value is None:
+            sys.exit(22)
+        print(value, end="\n" + str(observation.get(endpoint + "_status", 200)))
     elif url.endswith(("/health", "/ready")):
+        if not (libexec / ".install-lock").is_dir():
+            (home / "violation").write_text("health probe without installer lock")
+            sys.exit(98)
         rev = running.read_text()
         if not rev:
             sys.exit(22)
@@ -87,7 +155,8 @@ else:
 
 
 class UpdaterFixture(unittest.TestCase):
-    def run_update(self, checks, promotion="success", recovery="success"):
+    def run_update(self, checks, promotion="success", recovery="success",
+                   activity=None, idle_wait=5, unload="absent", override="false"):
         with tempfile.TemporaryDirectory(prefix="ocean-daemon-update-") as tmp:
             home = Path(tmp)
             script = home / SOURCE.name
@@ -104,8 +173,14 @@ class UpdaterFixture(unittest.TestCase):
             current = libexec / "current"
             current.symlink_to(previous_bin.name)
             (home / "running").write_text(PREVIOUS[:12])
+            (home / "job").write_text("loaded")
+            plist = home / "Library/LaunchAgents/dev.risingtides.ocean-daemon.plist"
+            plist.parent.mkdir(parents=True)
+            plist.touch()
             (home / "fixture.json").write_text(json.dumps({
                 "checks": checks, "promotion": promotion, "recovery": recovery,
+                "activity": activity or {},
+                "unload": unload, "override": override,
             }))
             mocks = home / ".cargo/bin"
             mocks.mkdir(parents=True)
@@ -121,14 +196,22 @@ class UpdaterFixture(unittest.TestCase):
                    if not key.startswith("OCEAN_UPDATE_") and key != "GITHUB_TOKEN"}
             env["OCEAN_UPDATE_FIXTURE_HOME"] = str(home)
             env["OCEAN_UPDATE_HEALTH_TIMEOUT"] = "2"
-            env["OCEAN_UPDATE_IDLE_MAX_WAIT"] = "0"
+            env["OCEAN_UPDATE_IDLE_MAX_WAIT"] = str(idle_wait)
+            env["OCEAN_UPDATE_UNLOAD_TIMEOUT"] = "3"
+            env["OCEAN_UPDATE_BOOTSTRAP_TIMEOUT"] = "3"
+            started = time.monotonic()
             completed = subprocess.run(
-                ["/bin/bash", str(script)], env=env, capture_output=True, text=True, timeout=20
+                ["/bin/bash", str(script)], env=env, capture_output=True, text=True, timeout=30
             )
+            self.elapsed = time.monotonic() - started
+            self.running = (home / "running").read_text()
             self.calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
             self.status = json.loads((libexec / "update/state.json").read_text())
             self.selected = current.resolve().name
             self.rejected = (libexec / "update/rejected" / TARGET).exists()
+            self.assertFalse((home / "violation").exists(), completed.stderr)
+            for action in ("kickstart", "enable", "disable"):
+                self.assertFalse(self.launch_calls(action))
             self.assertTrue(previous_bin.exists())
             self.assertFalse((libexec / ".install-lock").exists())
             self.assertFalse((libexec / "update/.lock").exists())
@@ -152,29 +235,153 @@ class UpdaterFixture(unittest.TestCase):
                 self.assertEqual(self.status["reason"], "checks-failed")
                 self.assertFalse(any(call[0] in ("cargo", "launchctl") for call in self.calls))
 
+    def launch_calls(self, action):
+        return [call for call in self.calls if call[:1] == ["launchctl"] and call[2] == action]
+
     def test_successful_and_skipped_required_checks_allow_promotion(self):
-        result = self.run_update([BUILD_SCOPE, BUILD_OCEAN, BUILD_SURFACE])
+        for unload, override in (("absent", "absent"), ("unloading", "false")):
+            with self.subTest(unload=unload):
+                result = self.run_update([BUILD_SCOPE, BUILD_OCEAN, BUILD_SURFACE],
+                                         unload=unload, override=override)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.status["result"], "installed")
+                self.assertEqual(self.selected, f"ocean-daemon-{TARGET}")
+                self.assertEqual(len(self.launch_calls("bootstrap")), 1)
+                self.assertEqual([call[1] for call in self.launch_calls("bootout")], [PREVIOUS])
+
+    def test_transient_bootstrap_failure_is_retried(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], promotion="transient", override="enabled")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.status["result"], "installed")
-        self.assertEqual(self.selected, f"ocean-daemon-{TARGET}")
+        self.assertEqual(len(self.launch_calls("bootstrap")), 2)
+        self.assertEqual(len(self.launch_calls("bootout")), 1)
+
+    def test_unknown_or_stuck_unload_never_bootstraps(self):
+        for unload in ("unknown", "loaded"):
+            with self.subTest(unload=unload):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], unload=unload)
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+                self.assertTrue(self.rejected)
+                self.assertIn("rollback-recovery-unproven", self.status["reason"])
+                self.assertFalse(self.launch_calls("bootstrap"))
+
+    def test_disabled_or_unknown_override_prevents_restart(self):
+        for override in ("true", "disabled", "trueXYZ", "error"):
+            with self.subTest(override=override):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], override=override)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+                self.assertEqual(self.status["reason"], "label-disabled-or-unknown")
+                self.assertFalse(self.launch_calls("bootout"))
+                self.assertFalse(self.launch_calls("bootstrap"))
+
+    @staticmethod
+    def requests(*states):
+        return json.dumps({"ok": True, "requests": [
+            {"request_id": f"request-{i}", "state": state,
+             **({"session_id": "session-a"} if i == 0 else {})}
+            for i, state in enumerate(states)
+        ]})
+
+    def assert_idle_skip(self, activity, reason="busy-after-wait", idle_wait=1):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE],
+                                 activity=activity, idle_wait=idle_wait)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["reason"], reason)
+        self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+        self.assertEqual(self.running, PREVIOUS[:12])
+        self.assertFalse(self.rejected)
+        self.assertFalse(any(call[0] == "launchctl" and call[2] not in ("print", "print-disabled")
+                             for call in self.calls))
+        return result
+
+    def test_busy_requests_progress_to_terminal_before_restart(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], activity={
+            "1": {"requests": self.requests("queued", "running", "waiting_for_permission", "cancelling")},
+            "default": {"requests": self.requests("cancelled", "completed", "errored")},
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["result"], "installed")
+        self.assertIn('executing=0 nonterminal=4 sessions=["session-a"] missing_session_id=3', result.stderr)
+        probes = [call for call in self.calls if call[-1].endswith(("/metrics", "/v1/requests"))]
+        self.assertEqual(len(probes), 6)
+        self.assertTrue(all(call[1] == PREVIOUS for call in probes))
+        restart = next(i for i, call in enumerate(self.calls) if call[:3] == ["launchctl", PREVIOUS, "bootout"])
+        self.assertLess(max(i for i, call in enumerate(self.calls) if call in probes), restart)
+        self.assertEqual(self.running, TARGET[:12])
+
+    def test_permanently_busy(self):
+        for state in ("queued", "running", "waiting_for_permission", "cancelling"):
+            with self.subTest(state=state):
+                result = self.assert_idle_skip({"default": {"requests": self.requests(state)}})
+                self.assertIn('executing=0 nonterminal=1 sessions=["session-a"]', result.stderr)
+        result = self.assert_idle_skip({"default": {"metrics": "ocean_turns_in_flight 2"}})
+        self.assertIn("executing=2 nonterminal=0", result.stderr)
+
+    def test_unavailable_or_invalid_activity(self):
+        for endpoint, payloads in (
+            ("metrics", (None, "", "ocean_turns_in_flight NaN", "ocean_turns_in_flight -1", "ocean_turns_in_flight 1e-999",
+                         "ocean_turns_in_flight 0 extra", "ocean_turns_in_flight 0\nocean_turns_in_flight 0")),
+            ("requests", (None, "{", "[]", '{"ok":true}', '{"ok":false,"requests":[]}',
+                          '{"ok":true,"requests":[null]}', self.requests("unknown"), '{"ok":true,"requests":[{"state":"completed"}]}')),
+        ):
+            for payload in payloads:
+                with self.subTest(endpoint=endpoint, payload=payload):
+                    result = self.assert_idle_skip({"default": {endpoint: payload}})
+                    self.assertIn("Activity observation unavailable", result.stderr)
+
+    def test_non_success_http_status_blocks_even_valid_payload(self):
+        for endpoint in ("metrics", "requests"):
+            with self.subTest(endpoint=endpoint):
+                self.assert_idle_skip({"default": {endpoint + "_status": 302}})
+
+    def test_slow_observations_share_wait_budget(self):
+        result = self.assert_idle_skip({"default": {"metrics_delay": 0.6, "requests_delay": 5}})
+        self.assertIn("Activity observation unavailable", result.stderr)
+        limits = [float(call[call.index("-m") + 1]) for call in self.calls
+                  if call[-1].endswith(("/metrics", "/v1/requests"))]
+        self.assertEqual(len(limits), 2)
+        self.assertLessEqual(limits[0], 1)
+        self.assertLess(limits[1], 0.4)
+        self.assertLess(self.elapsed, 4)
+
+    def test_lock_held_recheck_blocks_changed_activity(self):
+        for observation in ({"metrics": "ocean_turns_in_flight 1"},
+                            {"requests": self.requests("running")},
+                            {"metrics": None}, {"requests": None}):
+            with self.subTest(observation=observation):
+                self.assert_idle_skip({"locked": observation}, "busy-at-promotion", idle_wait=5)
 
     def assert_rollback(self, promotion, recovery, reason, verified):
-        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], promotion, recovery)
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], promotion, recovery,
+                                 unload="unloading" if promotion == "ready" and verified else "absent")
         self.assertEqual(result.returncode, 70, result.stderr)
         self.assertEqual(self.status["result"], "error")
         self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
         self.assertEqual(self.status["installed_sha"], PREVIOUS)
         self.assertTrue(self.rejected)
-        restarts = [call[1] for call in self.calls
-                    if call[0] == "launchctl" and call[2] == "kickstart"]
-        self.assertEqual(restarts, [TARGET, PREVIOUS], result.stderr)
+        self.assertEqual([call[1] for call in self.launch_calls("bootout")], [PREVIOUS, TARGET])
+        restarts = [call[1] for call in self.launch_calls("bootstrap")]
+        self.assertIn(TARGET, restarts)
+        self.assertIn(PREVIOUS, restarts)
+        self.assertEqual(restarts, sorted(restarts), result.stderr)
+        for rev, mode in ((TARGET, promotion), (PREVIOUS, recovery)):
+            attempts = restarts.count(rev)
+            if mode == "bootstrap":
+                self.assertIn("bootstrap retry deadline", result.stderr)
+                self.assertGreaterEqual(attempts, 1)
+                self.assertLessEqual(attempts, 3)
+            else:
+                self.assertEqual(attempts, 1, result.stderr)
         recovery_probes = [
             call[-1] for call in self.calls if call[:2] == ["curl", PREVIOUS]
         ]
         self.assertIn("http://127.0.0.1:4780/health", recovery_probes)
+        if verified or recovery in ("bootstrap-serving", "ready", "stale-ready"):
+            self.assertIn("http://127.0.0.1:4780/ready", recovery_probes)
         if verified:
             self.assertEqual(self.status["reason"], reason)
-            self.assertIn("http://127.0.0.1:4780/ready", recovery_probes)
             self.assertIn("restored " + PREVIOUS[:12], result.stderr)
         else:
             self.assertEqual(self.status["reason"], reason + " rollback-recovery-unproven")
@@ -182,17 +389,20 @@ class UpdaterFixture(unittest.TestCase):
             self.assertNotIn("restored " + PREVIOUS[:12], result.stderr)
 
     def test_failed_promotion_verifies_previous_health_and_readiness(self):
-        for promotion, reason in (("kickstart", "kickstart-failed"), ("ready", "health-check-failed")):
+        for promotion, reason in (("bootstrap", "restart-failed"),
+                                  ("bootstrap-serving", "restart-failed"),
+                                  ("bootstrap-unknown", "restart-failed"),
+                                  ("ready", "health-check-failed")):
             with self.subTest(promotion=promotion):
                 self.assert_rollback(promotion, "success", reason, verified=True)
 
     def test_failed_rollback_is_reported_for_both_promotion_failures(self):
         for promotion, recovery, reason in (
-            ("ready", "kickstart", "health-check-failed"),
-            ("kickstart", "kickstart-serving", "kickstart-failed"),
-            ("kickstart", "stale-health", "kickstart-failed"),
-            ("kickstart", "ready", "kickstart-failed"),
-            ("kickstart", "stale-ready", "kickstart-failed"),
+            ("ready", "bootstrap", "health-check-failed"),
+            ("bootstrap-serving", "bootstrap-serving", "restart-failed"),
+            ("bootstrap-serving", "stale-health", "restart-failed"),
+            ("bootstrap-serving", "ready", "restart-failed"),
+            ("bootstrap-serving", "stale-ready", "restart-failed"),
         ):
             with self.subTest(promotion=promotion, recovery=recovery):
                 self.assert_rollback(promotion, recovery, reason, verified=False)

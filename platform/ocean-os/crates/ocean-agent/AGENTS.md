@@ -33,6 +33,18 @@ transcripts by session id.
   native names remain reserved. No foreign agent/model/tool policy is applied.
   Verify through daemon `project_compat_command` tests and source fixtures.
 
+- Named folder-agent turns through `/v1/agent/turns` receive the daemon's
+  resolved `instructions.md` via `PromptControl::agent_instructions` /
+  `with_agent_instructions`. `run_prompt` rebuilds the system prompt every turn
+  and `system_prompt::append_folder_agent_instructions` appends one unchanged
+  rules copy inside `[folder-agent instructions]` / `[end folder-agent instructions]`.
+  This layer is never added to user messages or persisted transcripts; it applies
+  on the first turn, after session rollover and after compaction. The daemon
+  resolves the file anew each turn, so edits replace the next turn's system layer.
+  Non-agent turns carry no layer. Persistent-room convene intentionally retains
+  user-prompt composition in the daemon, including admitted package skills and
+  room settings; `strip_folder_agent_block` still handles legacy transcript display.
+  Verify with `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
 - Agent passes the daemon-approved structural edit gate to the per-turn
   capability registry before tool discovery and allowlist filtering.
@@ -48,8 +60,18 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
-- Persist the latest terminal turn outcome under the same session operation lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round budget. Store the failure classification without retaining raw provider error text. Verify with `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
-- A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
+- Persist the latest terminal turn outcome under the same session operation
+  lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
+  budget. Store the failure classification (including the terminal HTTP status,
+  even when wrapped by exhausted provider retries) without retaining raw provider
+  error text. Verify with
+  `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
+- A terminal provider failure returns streamed partial output and accumulated
+  checkpoint usage without replaying the turn. The failed prompt response keeps
+  the terminal error in stderr, with a fixed fallback only if no error text was
+  supplied. The daemon projects this text in the errored request and live
+  session detail; durable session storage keeps a body-free classification.
+  See the daemon's `terminal_provider_error` integration test.
 - Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
 - OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
 - Turn-time OAuth refresh performs network work without auth-file custody, then
@@ -104,6 +126,10 @@ transcripts by session id.
   The daemon must take the label from that mark, never from the turn's `ok`.
 - `AgentRuntime::model_is_routable` delegates to the turn resolver and wire-model construction without mutating selection or contacting a provider. Routability is not readiness, entitlement, or successful inference.
 - Persist local model selections as a provider and exact wire ID, and resolve the qualified route on every resumed turn.
+- Refresh the selected local route's context budget before provider history
+  shaping and manual compaction. Keep the agent and provider selection budgets
+  equal. Context overrides are scoped to exact routes and take precedence over
+  advisory backend metadata.
 - Preserve session compatibility unless a migration is documented.
 - Every advertised catalog model must construct a runtime wire model with the
   same id and limits. Current Opus/Sonnet 5.5 constructors use 1M/128K;

@@ -4013,6 +4013,11 @@ impl Component for ChatComponent {
             }
             self.project_command_submission = None;
             self.busy = busy;
+            if !busy {
+                // Definite refusal leaves no turn to settle a pre-ACK stop.
+                // A separately pending model save still owns its barrier.
+                self.clear_non_model_queue_pause();
+            }
             if self.input.is_empty() {
                 self.input = prompt.clone();
                 self.cursor = None;
@@ -5847,6 +5852,7 @@ mod tests {
             else {
                 panic!("command");
             };
+            chat.update(&Action::InterruptTurn);
             let action = if busy {
                 Action::TurnSessionBusy {
                     submission_id,
@@ -5863,8 +5869,54 @@ mod tests {
                 }
             };
             chat.update(&action);
+            assert_eq!(chat.busy, busy);
+            assert_eq!(
+                chat.queued_prompts_pause_owner,
+                if busy {
+                    QueuePauseOwner::Interrupt
+                } else {
+                    QueuePauseOwner::None
+                }
+            );
             assert!(chat.queued_prompts.is_empty());
             assert_eq!(chat.input, "/review x");
+        }
+    }
+
+    #[test]
+    fn project_compat_command_rejection_after_interrupt_preserves_only_model_barrier() {
+        for pending_model in [false, true] {
+            let mut chat = chat_with("/review x");
+            chat.set_project_commands(project_compat_command_catalog());
+            let Some(Action::SubmitProjectCommand {
+                submission_id,
+                prompt,
+                ..
+            }) = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            else {
+                panic!("command");
+            };
+            let generation = pending_model.then(|| chat.pause_queued_prompts_for_model());
+            chat.update(&Action::InterruptTurn);
+            assert_eq!(chat.queued_prompts_pause_owner, QueuePauseOwner::Interrupt);
+            chat.update(&Action::TurnSendFailed {
+                submission_id,
+                prompt,
+                err: "project trust revoked".into(),
+            });
+            assert!(!chat.busy);
+            assert_eq!(chat.queued_prompts_pause_owner, QueuePauseOwner::None);
+            assert_eq!(chat.queued_prompts_model_generation, generation);
+            assert_eq!(chat.queued_prompts_paused, pending_model);
+            assert!(chat.queued_prompts.is_empty());
+            assert_eq!(chat.input, "/review x");
+            if let Some(generation) = generation {
+                assert!(chat.release_model_queued_prompt(generation).is_none());
+            }
+            assert!(matches!(
+                chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                Some(Action::SubmitProjectCommand { .. })
+            ));
         }
     }
 

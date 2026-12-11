@@ -537,7 +537,7 @@ async fn bash_output_capture_is_capped() {
         .expect("flooding command still completes");
     let text = res.content[0].as_text().unwrap();
     assert!(
-        text.contains("[stdout capped at 2MiB"),
+        text.contains("[stdout: bytes 0..10000 of 8388609; full stream unavailable"),
         "cap notice must be present"
     );
     assert!(

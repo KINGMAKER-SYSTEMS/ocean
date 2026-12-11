@@ -734,7 +734,7 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     let second = dir.join("second.txt");
     let mut permissions = std::fs::metadata(&second).unwrap().permissions();
     permissions.set_readonly(true);
-    std::fs::set_permissions(&second, permissions).unwrap();
+    std::fs::set_permissions(&second, permissions.clone()).unwrap();
     if running_as_root() {
         // Root writes through mode bits, so this failure cannot be induced
         // here; the scenario needs an ordinary user.

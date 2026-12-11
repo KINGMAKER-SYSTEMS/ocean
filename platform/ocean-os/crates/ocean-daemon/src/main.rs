@@ -5695,6 +5695,11 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
     } else if let Some(latest) = matching.first() {
         session.state = session_run_state(latest.state);
         session.resumable = true;
+        // Expose the terminal detail while the request is retained, without
+        // writing the potentially sensitive provider body to session storage.
+        if latest.state == RequestState::Errored && latest.error.is_some() {
+            session.last_turn_error = latest.error.clone();
+        }
     }
 
     // Session→project binding (OCEAN-228): map the session's bound
@@ -7009,21 +7014,21 @@ async fn agent_turn_admission(
             );
         }
     };
-    let (guided_prompt, agent_tool_allowlist, agent_model, agent_capabilities) =
+    // A named agent's `instructions.md` is NOT prepended to the user message:
+    // it travels on the turn control and the runtime puts it in this turn's
+    // system prompt. That prompt is rebuilt for every turn, so the rules hold on
+    // the first turn of every session, after a rollover and after compaction,
+    // and an edited file lands on the next turn — without one ~9 KB copy per
+    // user message piling up in the persisted transcript.
+    let (agent_instructions, agent_tool_allowlist, agent_model, agent_capabilities) =
         match resolved_agent {
-            Some(resolved) => {
-                let prompt = match resolved.instructions_layer {
-                    Some(instr) => compose_folder_agent_prompt(&instr, &guided_prompt),
-                    None => guided_prompt,
-                };
-                (
-                    prompt,
-                    resolved.tool_allowlist,
-                    resolved.model,
-                    resolved.subprocess_caps,
-                )
-            }
-            None => (guided_prompt, None, None, None),
+            Some(resolved) => (
+                resolved.instructions_layer,
+                resolved.tool_allowlist,
+                resolved.model,
+                resolved.subprocess_caps,
+            ),
+            None => (None, None, None, None),
         };
 
     // Resolve the complete model precedence only after folder-as-agent lookup,
@@ -7699,6 +7704,9 @@ async fn agent_turn_admission(
         None => control,
     };
     let control = control.with_agent_model(model_resolution.agent_model);
+    // Folder-as-agent rules as system-level context (see `agent_instructions`
+    // above). No-op for every non-agent turn.
+    let control = control.with_agent_instructions(agent_instructions);
     // A2 — bind the named agent's tier-1 subprocess capabilities for this turn
     // (no-op for every non-agent turn and every data-only agent).
     let control = match agent_capabilities {
@@ -8013,8 +8021,9 @@ const FOLDER_AGENT_FOOTER: &str = "[end folder-agent instructions]";
 /// steering layer (see [`FOLDER_AGENT_HEADER`]). `instructions` is the trimmed
 /// `instructions.md`; the header/footer lines bound it so a display projection can
 /// strip the layer deterministically even when the instructions body contains its
-/// own blank lines. The single source of truth for the folder-as-agent frame,
-/// shared by `agent_turn` and the persistent-room convene path.
+/// own blank lines. Used by the persistent-room convene path; `agent_turn` now
+/// delivers a named agent's instructions as system-level context instead
+/// (`PromptControl::with_agent_instructions`), with the same sentinel frame.
 fn compose_folder_agent_prompt(instructions: &str, prompt: &str) -> String {
     format!("{FOLDER_AGENT_HEADER}\n{instructions}\n{FOLDER_AGENT_FOOTER}\n\n{prompt}")
 }
@@ -10594,6 +10603,7 @@ mod tests {
                 state,
                 permission_id: None,
                 message: None,
+                error: None,
                 started_at: Some(Utc::now()),
                 updated_at: Some(Utc::now()),
                 finished_at: None,
@@ -10636,6 +10646,7 @@ mod tests {
                 state,
                 permission_id: None,
                 message: None,
+                error: None,
                 started_at: Some(finished_at),
                 updated_at: Some(finished_at),
                 finished_at: Some(finished_at),
@@ -13096,6 +13107,7 @@ mod tests {
         let requests = requests.read().await;
         let control = requests.get(&request_id).unwrap();
         assert_eq!(control.status.state, RequestState::Cancelled);
+        assert_eq!(control.status.error, None);
         assert_eq!(control.status.session_id, Some(replacement_session));
         assert_eq!(
             control.status.message.as_deref(),
@@ -13231,6 +13243,8 @@ mod tests {
         assert_eq!(errored.status.state, RequestState::Errored);
         assert_eq!(errored.status.session_id, Some(replacement_error_session));
         assert_eq!(errored.status.message.as_deref(), Some("errored exactly"));
+        assert_eq!(errored.status.error.as_deref(), Some("errored exactly"));
+        assert_eq!(completed.status.error, None);
         assert!(errored.status.updated_at.unwrap() > previous_update);
         assert!(errored.status.finished_at.unwrap() > previous_update);
         assert!(errored.status.updated_at <= errored.status.finished_at);
@@ -13636,6 +13650,7 @@ mod tests {
             state,
             permission_id: None,
             message: None,
+            error: None,
             started_at: Some(Utc::now()),
             updated_at: Some(Utc::now()),
             finished_at: None,
@@ -25481,7 +25496,9 @@ mod tests {
         plant_repo_skill(cwd, "c", "Zorpquok Charlie", "a zorpquok skill charlie");
 
         let req = LonghousePrepareRequest {
-            prompt: "zorpquok please".to_string(),
+            // The consult selects only skills the prompt names (a majority of
+            // the name's words), so each planted skill is named in full.
+            prompt: "zorpquok alpha bravo charlie please".to_string(),
             session_id: None,
             cwd: Some(cwd.to_string_lossy().into_owned()),
             client_type: None,
@@ -26049,7 +26066,9 @@ mod tests {
         .expect("workflow");
 
         let req = LonghousePrepareRequest {
-            prompt: format!("{prompt_secret} inspectnonce alpha"),
+            // Names both planted skills and the workflow: the consult only
+            // selects candidates the prompt names.
+            prompt: format!("{prompt_secret} inspectnonce alpha bravo workflow"),
             session_id: Some("private-session-id".to_string()),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             client_type: Some("test-client".to_string()),
@@ -26835,6 +26854,51 @@ mod tests {
         );
     }
 
+    /// A multi-paragraph skill description must not put a blank line inside the
+    /// consult block: the transcript strip peels the block through the first
+    /// blank line, so one inside it leaked the rest of the brief into the user's
+    /// own message (factory-console Foreman chat).
+    #[test]
+    fn render_longhouse_prep_keeps_each_bullet_on_one_line() {
+        let long = "word ".repeat(200);
+        let prep = ocean_longhouse::TurnPrep {
+            skills: vec![
+                ocean_longhouse::SkillBrief {
+                    name: "Agent Memory Systems".to_string(),
+                    description:
+                        "Memory is the cornerstone.\n\nKey insight: retrieval.\n\tTabs too."
+                            .to_string(),
+                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
+                    source: ocean_longhouse::SkillSource::Repo,
+                },
+                ocean_longhouse::SkillBrief {
+                    name: "Long".to_string(),
+                    description: long,
+                    source_path: std::path::PathBuf::from("/nonexistent/SKILL.md"),
+                    source: ocean_longhouse::SkillSource::Repo,
+                },
+            ],
+            ..Default::default()
+        };
+        let block = render_longhouse_prep(&prep).expect("renders");
+        assert!(
+            !block.contains("\n\n"),
+            "no blank line inside the block:\n{block}"
+        );
+        assert!(block.contains(
+            "\n- Agent Memory Systems — Memory is the cornerstone. Key insight: retrieval. Tabs too."
+        ));
+        let long_line = block.lines().last().unwrap();
+        assert!(
+            long_line.ends_with('…'),
+            "long description is capped: {long_line}"
+        );
+        assert!(long_line.chars().count() <= "- Long — ".chars().count() + 241);
+        let applied = apply_longhouse_prep("what john typed", Some(&prep));
+        assert!(applied.ends_with("\n\nwhat john typed"));
+        assert_eq!(applied.matches("\n\n").count(), 1);
+    }
+
     #[test]
     fn longhouse_turn_preparation_rendering_and_application_are_exact() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -26869,7 +26933,7 @@ mod tests {
                 source_path: workflow_path.clone(),
             }],
         };
-        let expected = "Longhouse consult (advisory — relevant skills/SOPs for this turn; recommendations only, not granted capabilities; you still route every action through the normal permission gates):\n- Skill Ω — Use first\nline two\n- Deploy SOP — Follow the checklist\n- Blank SOP\n- Nightly workflow — Run nightly";
+        let expected = "Longhouse consult (advisory — relevant skills/SOPs for this turn; recommendations only, not granted capabilities; you still route every action through the normal permission gates):\n- Skill Ω — Use first line two\n- Deploy SOP — Follow the checklist\n- Blank SOP\n- Nightly workflow — Run nightly";
         let rendered = render_longhouse_prep(&prep).expect("mixed prep renders");
         assert_eq!(rendered, expected);
         for private in [
@@ -27603,9 +27667,10 @@ mod tests {
                         || line.starts_with("pub(super) async fn ")
                 })
                 .count();
-            // 5 = the original 4 + prep_permit(), the TASK-21 single-flight
-            // accessor that bounds detached blocking work.
-            assert_eq!(definitions, 5, "private owner gained an extra function");
+            // 6 = the original 4 + prep_permit(), the TASK-21 single-flight
+            // accessor that bounds detached blocking work, + push_one_line(),
+            // the pure renderer helper that keeps each consult bullet on one line.
+            assert_eq!(definitions, 6, "private owner gained an extra function");
             assert_eq!(source.matches(&deadline_prefix).count(), 1);
             assert!(!source.contains("\nstruct "));
             assert!(!source.contains("\nenum "));
@@ -27686,7 +27751,7 @@ mod tests {
         let agent_cwd = agent.find("state.runtime.resolve_cwd_for_turn(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
-            .find("            (guided_prompt, None, None, None)\n        }\n    };")
+            .find("            None => (None, None, None, None),\n        };")
             .unwrap();
         let agent_prep = agent.find(&prep_call).unwrap();
         let agent_apply = agent.find(&apply_call).unwrap();
@@ -29024,7 +29089,7 @@ mod tests {
         assert_eq!(admission_routes, expected_admission_routes);
         assert_eq!(
             banner.len(),
-            152,
+            153,
             "route baseline changed; review the manifest"
         );
 
