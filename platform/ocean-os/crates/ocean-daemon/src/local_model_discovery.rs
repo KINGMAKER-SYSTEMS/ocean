@@ -10,8 +10,9 @@
 //! A mesh peer (`OCEAN_MESH_PEERS`) is the exception: its last good listing is
 //! kept for the life of the process and reported with `reachable: false`, so a
 //! peer that goes offline shows its models as unavailable instead of dropping
-//! them from the picker. Reachable means the peer answered its listing: a busy
-//! peer whose capability lookups run late keeps its last good listing and stays
+//! them from the picker. Reachable means the peer answered its listing within
+//! the last [`OFFLINE_AFTER`]: a busy peer whose capability lookups run late,
+//! or whose listing misses one refresh, keeps its last good listing and stays
 //! reachable. Each model's capabilities are remembered per endpoint and listed
 //! `created` stamp, so a refresh asks only about models it has not seen.
 
@@ -32,14 +33,19 @@ const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
 /// How long the last good listing outlives a failing endpoint, so a restart
 /// or a dropped request does not empty the picker.
 const KEEP_LAST_GOOD_FOR: Duration = Duration::from_secs(300);
+/// How long an endpoint may go without answering its listing before a mesh
+/// peer's models are reported unavailable. A busy peer can miss a refresh
+/// (the Studio's Ollama sometimes takes seconds to answer while it loads a
+/// model); one miss must not flip the picker.
+const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
 
 struct Entry {
     checked_at: Instant,
     refresh_failed: bool,
-    /// The latest refresh reached the endpoint (its listing answered).
-    answered: bool,
+    /// When the endpoint last answered its listing.
+    last_answered: Option<Instant>,
     last_good: Option<(Instant, Vec<String>)>,
 }
 
@@ -69,6 +75,7 @@ pub(super) struct LocalModelDiscovery {
     fresh_for: Duration,
     retry_after_failure: Duration,
     keep_last_good_for: Duration,
+    offline_after: Duration,
 }
 
 /// The daemon's process-wide discovery cache.
@@ -95,7 +102,15 @@ impl LocalModelDiscovery {
             fresh_for,
             retry_after_failure,
             keep_last_good_for,
+            offline_after: OFFLINE_AFTER,
         }
+    }
+
+    /// Report an endpoint unreachable once it has not answered for `after`.
+    #[cfg(test)]
+    fn with_offline_after(mut self, after: Duration) -> Self {
+        self.offline_after = after;
+        self
     }
 
     /// Tool-capable models per source, refreshing any source whose cached
@@ -156,12 +171,14 @@ impl LocalModelDiscovery {
         let entry = entries.entry(key(source)).or_insert(Entry {
             checked_at: now,
             refresh_failed: false,
-            answered: false,
+            last_answered: None,
             last_good: None,
         });
         entry.checked_at = now;
         entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
-        entry.answered = !matches!(refresh, Refresh::Unreachable);
+        if !matches!(refresh, Refresh::Unreachable) {
+            entry.last_answered = Some(now);
+        }
         match refresh {
             Refresh::Listed(models) => entry.last_good = Some((now, models)),
             Refresh::Unverified => tracing::debug!(
@@ -177,15 +194,18 @@ impl LocalModelDiscovery {
         }
     }
 
-    /// The listing to serve for `source` and whether its latest refresh
-    /// reached it. A mesh peer's last good listing never expires.
+    /// The listing to serve for `source` and whether it answered within
+    /// [`OFFLINE_AFTER`]. A mesh peer's last good listing never expires.
     fn usable(&self, source: &LocalModelSource) -> Option<(Vec<String>, bool)> {
         let entries = self.entries.lock().expect("discovery cache poisoned");
         let entry = entries.get(&key(source))?;
         let (listed_at, models) = entry.last_good.as_ref()?;
         let keep =
             source.provider == ProviderId::Mesh || listed_at.elapsed() <= self.keep_last_good_for;
-        keep.then(|| (models.clone(), entry.answered))
+        let reachable = entry
+            .last_answered
+            .is_some_and(|at| at.elapsed() <= self.offline_after);
+        keep.then(|| (models.clone(), reachable))
     }
 }
 
@@ -597,7 +617,8 @@ pub(super) mod tests {
         // A keep window this short drops a local endpoint's listing (below);
         // a mesh peer's listing outlives it.
         let discovery =
-            LocalModelDiscovery::new(Duration::ZERO, Duration::ZERO, Duration::from_millis(100));
+            LocalModelDiscovery::new(Duration::ZERO, Duration::ZERO, Duration::from_millis(100))
+                .with_offline_after(Duration::from_millis(200));
         let up = discovery.discovered(&sources).await;
         assert_eq!(
             up,
@@ -684,6 +705,32 @@ pub(super) mod tests {
             busy.show_requests.load(Ordering::SeqCst),
             1,
             "only the unseen model is asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_misses_a_refresh_stays_ready_until_the_grace_ends() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let discovery = cache(Duration::ZERO).with_offline_after(Duration::from_millis(600));
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].reachable);
+
+        stub.stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let missed = discovery.discovered(&sources).await;
+        assert_eq!(missed[0].models, up[0].models);
+        assert!(
+            missed[0].reachable,
+            "one missed listing does not flip the peer"
+        );
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let gone = discovery.discovered(&sources).await;
+        assert_eq!(gone[0].models, up[0].models);
+        assert!(
+            !gone[0].reachable,
+            "a peer silent past the grace is unavailable"
         );
     }
 
