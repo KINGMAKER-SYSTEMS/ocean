@@ -242,6 +242,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   live `ToolStarted`/`ToolFinished`/`PermissionWaiting`/`PermissionResolved`/
   `ModelRerouted` events; a snapshot carries none of them, and Observatory
   carries no tool arguments or round counts, so the rail never shows either.
+  Overlapping tool calls are tracked by correlation ID; the newest outstanding
+  call is displayed, while legacy events without an ID retain name-based
+  single-call behavior. Authoritative execution completion clears live tool and
+  permission state.
   Below the list a `HOST` card shows load against cores, memory and swap of the
   daemon's box from `GET /v1/host` (polled every 5 s; red when load exceeds
   cores or under a tenth of memory is available), and an optional `FACTORY`
