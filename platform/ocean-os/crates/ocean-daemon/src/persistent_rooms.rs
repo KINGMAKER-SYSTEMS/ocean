@@ -15223,6 +15223,7 @@ argv = ["status", "--requester", "{requester}"]
         let sources = [
             include_str!("../../ocean-store/src/lib.rs"),
             include_str!("../../ocean-store/src/room_connection.rs"),
+            include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),
