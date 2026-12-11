@@ -437,7 +437,15 @@ async fn argv_validation_and_direct_execution(h: &Harness) {
             "provide exactly one of 'command' or 'argv', not both",
         ),
         (json!({}), "provide exactly one of 'command' or 'argv'"),
-        (json!({"argv": []}), "'argv' must not be empty"),
+        // An empty placeholder counts as absent, so these select nothing.
+        (
+            json!({"argv": []}),
+            "provide exactly one of 'command' or 'argv'",
+        ),
+        (
+            json!({"command": "  ", "argv": []}),
+            "provide exactly one of 'command' or 'argv'",
+        ),
         (json!({"argv": [""]}), "'argv' executable must not be empty"),
         (
             json!({"argv": ["touch", 1]}),
@@ -467,6 +475,32 @@ async fn argv_validation_and_direct_execution(h: &Harness) {
         .await
         .unwrap();
     assert_eq!(text(&out.content), "$HOME|*|a;b|\n\n[exit 0]");
+
+    // Codex-family models fill in every schema property, so the unused field
+    // arrives as an empty placeholder. That must run, not be refused as "both".
+    h.restore_runner("git");
+    h.script("git", "argv-selected\n", 0);
+    let out = bash
+        .execute(
+            "c",
+            json!({"argv": ["git", "status"], "command": "", "timeout_ms": 120000}),
+        )
+        .await
+        .expect("empty command beside argv selects argv");
+    let shown = text(&out.content);
+    assert!(
+        shown.starts_with("argv-selected") && shown.ends_with("[exit 0]"),
+        "{shown}"
+    );
+    let out = bash
+        .execute("c", json!({"command": "printf ran", "argv": []}))
+        .await
+        .expect("empty argv beside command selects command");
+    let shown = text(&out.content);
+    assert!(
+        shown.starts_with("ran") && shown.ends_with("[exit 0]"),
+        "{shown}"
+    );
 
     // Same envelope, cwd, and exit contract as command mode.
     let argv = bash

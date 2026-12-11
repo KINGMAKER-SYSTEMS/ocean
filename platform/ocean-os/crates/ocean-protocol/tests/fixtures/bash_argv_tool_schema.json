@@ -3,12 +3,12 @@
   "properties": {
     "command": {
       "type": "string",
-      "description": "Shell source run via `bash -lc`. Provide exactly one of `command` or `argv`."
+      "description": "Shell source run via `bash -lc`. Provide exactly one of `command` or `argv`; omit the other or leave it empty."
     },
     "argv": {
       "type": "array",
       "items": {"type": "string"},
-      "description": "Program and arguments executed directly without a shell: no aliases, functions, expansion, redirection, or pipes. Provide exactly one of `command` or `argv`."
+      "description": "Program and arguments executed directly without a shell: no aliases, functions, expansion, redirection, or pipes. Provide exactly one of `command` or `argv`; omit the other or leave it empty."
     },
     "timeout_ms": {"type": "integer", "default": 120000}
   }
