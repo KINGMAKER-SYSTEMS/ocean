@@ -13513,8 +13513,8 @@ done
 }
 
 pub mod project_command;
-mod project_instruction;
-pub use config::ProjectSource;
+pub mod project_instruction;
+pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
 mod system_prompt;
 

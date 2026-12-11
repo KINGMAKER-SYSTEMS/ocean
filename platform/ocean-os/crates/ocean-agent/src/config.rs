@@ -72,7 +72,13 @@ pub enum ProjectSource {
     Codex,
     Claude,
     #[serde(rename = "opencode")]
-    OpenCode,
+    Opencode,
+}
+
+impl ProjectSource {
+    /// Compatibility spelling for existing command and daemon consumers.
+    #[allow(non_upper_case_globals)]
+    pub const OpenCode: Self = Self::Opencode;
 }
 
 impl DaemonConfig {
