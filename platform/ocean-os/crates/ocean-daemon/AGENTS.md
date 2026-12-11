@@ -399,6 +399,9 @@ target.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition, call persistence/retries and LiveKit authorization in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
+- The room audit writer scan includes every top-level ocean-store source,
+  including `room_mail_drafts.rs` (which writes no transcript audit types).
+  Verify with `cargo test --locked -p ocean-daemon persistent_rooms::tests::every_store_audit_writer_has_a_render_rule`.
 - `room_mail_dispatch.rs` is the daemon-only mail send seam. It registers no
   model tool or route. Connector sending is disabled by default, requires a
   configured transport, and delegates exact-version/current-authority,
@@ -1007,3 +1010,12 @@ against its baseline (which includes join markers), count the initial post
 toward the daily cap, and expect an empty effective device grant array after
 registry removal. The six named tests in #692 are the narrow validation;
 #682 skip-list removal remains with the authorized workflow change.
+
+Issue #696: the Longhouse cap, query-to-fetch, and cwd workflow-match fixtures
+run their exact named test in a child test process with disposable home/native
+skill and config roots, fresh cwd, and caching disabled. This avoids changing
+HOME in the parallel parent harness. Prompts explicitly name the candidates
+under Longhouse's strict-majority name gate. Check each individually via
+`cargo test --locked -p ocean-daemon tests::<test_name>` with
+`skills_query_honors_top_n_cap`, `skills_fetch_returns_full_body_for_a_queried_id`,
+and `workflows_prepare_returns_matching_workflows_from_cwd`.
