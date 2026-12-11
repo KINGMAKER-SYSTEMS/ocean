@@ -981,3 +981,9 @@ Issue #672 keeps the `room_tools.rs` fixtures aligned with the scheduler's
 optional trigger/thread sequences and requires owned Axum fixture captures.
 Verify test-target compilation with
 `cargo test --locked -p ocean-daemon --no-run`.
+
+Issue #693 keeps `room_tools.rs` outbound URL validation platform-independent:
+`web_fetch` refuses the full IPv6 unique-local range, alongside the existing
+loopback and link-local checks. The existing private IPv4 allowance remains.
+HTML tag removal retains word separation, matching the builtin fetch tool.
+Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url_and_argument_policy`.
