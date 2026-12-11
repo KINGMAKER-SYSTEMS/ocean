@@ -167,7 +167,7 @@ transcripts by session id.
   reads for the read-only Claude/OpenCode command catalog; bounded top-level
   Markdown imports expose metadata only, reserving native names and rejecting
   duplicates and unsupported syntax. Commands and skills share
-  `ProjectSource::OpenCode` with the `opencode` configuration spelling.
+  `ProjectSource::Opencode` (`OpenCode` compatibility alias) with the `opencode` configuration spelling.
   No invocation authority is added.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
@@ -473,3 +473,13 @@ No child boundaries defined within `ocean-agent/` at this time.
   granted root. Only direct skill-directory `SKILL.md` manifests, regular
   unlinked UTF-8 files of at most 64 KiB, are read. No scripts or foreign
   settings are loaded. See the operator guide's project instructions section.
+
+- `project_instruction::project_skill_files(cwd, grants)` is the independently
+  testable snapshot API: exact checkout grants, 256 entries per source (no
+  partial overflow), and 64 KiB nontruncated UTF-8 Markdown without forbidden
+  controls. Results carry source/path and text or fixed safe errors. It reuses
+  the instruction resolver and no-follow regular/single-link reads; it loads
+  no config or home settings and grants no execution authority. This API is
+  not wired into daemon composition. Validate with
+  `cargo test --locked -p ocean-agent --lib project_skill` and
+  `cargo test --locked -p ocean-agent --lib project_instruction`.
