@@ -25,6 +25,7 @@ async-trait.workspace = true
 sha2.workspace = true
 chrono.workspace = true
 ocean-core.workspace = true
+ocean-agent-sdk.workspace = true
 ocean-providers.workspace = true
 ocean-runtime.workspace = true
 ocean-mcp.workspace = true

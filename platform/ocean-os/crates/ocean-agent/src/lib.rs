@@ -13512,6 +13512,7 @@ done
     }
 }
 
+pub mod project_command;
 mod project_instruction;
 pub use config::ProjectSource;
 pub use project_instruction::project_skill_markdown;
