@@ -233,6 +233,7 @@ class Agent:
         self.lock = threading.Lock()
         self.stopping = False
         self.last_beat = 0.0
+        self.delivery_error = None
 
     def log(self, *a):
         print(iso(), *a, flush=True)
@@ -252,7 +253,26 @@ class Agent:
         self.last_beat = time.time()
 
     def finish(self, day, mid, claim, fields):
-        self.bedrock.put(f"results/{day}/{mid}.json", dict(claim, finished=iso(), **fields))
+        result = dict(claim, finished=iso(), **fields)
+        # Retry the same result, never the seat invocation. Each HTTP call has a timeout.
+        for attempt in range(3):
+            try:
+                self.bedrock.put(f"results/{day}/{mid}.json", result)
+                return
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(0.1)
+
+    def claim_failed(self, day, mid, claim):
+        """Reconcile an unacknowledged claim without ever dispatching it."""
+        existing = self.bedrock.get(f"results/{day}/{mid}.json")
+        if existing is None:
+            self.handled.discard(mid)  # confirmed absent: a later poll may claim it
+        elif existing == claim:
+            self.finish(day, mid, claim, {"status": "error",
+                        "error": "claim acknowledgement failed; no seat worker was started"})
+        # Foreign claims and unreadable outcomes stay handled; no overwrite or replay.
 
     def work(self, day, mid, msg, claim, seat_name):
         try:
@@ -262,12 +282,17 @@ class Agent:
         with self.lock:
             if self.stopping:
                 return  # stop() already wrote this turn's result
-            self.busy.pop(seat_name, None)
         try:
             self.finish(day, mid, claim, fields)
             self.log(f"{mid} {fields['status']} on {seat_name}")
         except Exception as e:
-            self.log(f"{mid} result write failed: {e}")
+            error = f"{mid} result write failed after 3 attempts: {e}"
+            with self.lock:
+                self.delivery_error = error
+            self.log(error)
+        finally:
+            with self.lock:
+                self.busy.pop(seat_name, None)
 
     def recover(self):
         """Close turns a previous agent on this device claimed and never finished.
@@ -330,7 +355,18 @@ class Agent:
                         continue  # one turn per seat at a time; picked up on a later poll
                     self.busy[seat_name] = (day, mid, claim)
                 self.handled.add(mid)
-                if not self.bedrock.put(f"results/{day}/{mid}.json", claim, create_only=True):
+                try:
+                    claimed = self.bedrock.put(f"results/{day}/{mid}.json", claim, create_only=True)
+                except Exception as error:
+                    try:
+                        self.claim_failed(day, mid, claim)
+                    except Exception as reconcile_error:
+                        self.log(f"{mid} claim outcome unresolved; not replaying: {reconcile_error}")
+                    finally:
+                        with self.lock:
+                            self.busy.pop(seat_name, None)
+                    raise MeshError(f"{mid} claim failed; no worker started: {error}") from error
+                if not claimed:
                     with self.lock:
                         self.busy.pop(seat_name, None)
                     continue
@@ -357,9 +393,13 @@ class Agent:
                     self.handled = {m for m in self.handled if m.startswith(days)}
                 except Exception as e:
                     self.log(f"poll error: {type(e).__name__}: {e}")
+                    if once:
+                        self.delivery_error = str(e)
                 if once:
                     while self.busy:
                         time.sleep(0.5)
+                    if self.delivery_error:
+                        raise MeshError(self.delivery_error)
                     return
                 time.sleep(self.cfg["poll_seconds"])
         finally:

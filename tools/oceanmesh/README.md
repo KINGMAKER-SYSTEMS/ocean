@@ -64,6 +64,9 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.risingtides.ocean-me
 - **Agent stopped cleanly (SIGTERM, Ctrl-C):** every running turn is marked as an error before the agent exits.
 - **No working directory:** the Ocean daemon refuses a turn without one. The agent sends the message's `--cwd`, else the seat's `cwd` from the config, else `default_cwd` (default `~/.local/share/ocean-mesh/work`). A `--cwd` that doesn't exist on the target device is an error.
 
+- **Claim write fails:** the agent reads back the result before releasing its local reservation. A confirmed absent claim can be retried on a later poll; an unacknowledged claim belonging to this attempt is closed without executing it. Foreign or unreadable claims are not replayed. `agent --once` reports the failed poll instead of waiting on a nonexistent worker.
+- **Result write fails:** the worker retries the same result up to three times (each request has the existing 30-second timeout), holding its seat until persistence finishes or fails. It never repeats the seat invocation. Exhaustion is logged and makes `agent --once` fail; a still-claimed result is left for conservative startup recovery or operator inspection. `--once` waits for final persistence before exiting.
+
 ## Not done yet
 
 - Only the Studio is on the mesh. It was verified against the live Bedrock on 2026-11-20 (heartbeat, a real turn on `local-mimo@studio`, a rejected bad address) with token `mesh-studio`, a contributor scoped to `/shared/mesh`. Kill and restart recovery were tested against `fake_bedrock.py` only.
