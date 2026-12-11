@@ -30,6 +30,8 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 
 - `factory_jobs` ties one job to a committed human message; exact retries are idempotent, conflicting retries fail. An immediate transaction claims a queued job once and records an attempt; only its assigned node can settle it. Unavailable attempts return to the queue; uncertain running claims remain held across restart. Job creation, claim and settlement atomically append `ocean-board` card events to the ordered room transcript under the synthetic bot author `ocean-factory`; results are included as bounded card comments. The ordering-node `submit_factory_message` atomically writes a roster-checked human transcript row, idempotent submission receipt and job; it requires the daemon to authenticate the source and enforce repo/harness policy. Existing `create_factory_job` is a separate operation; a recovery scan is not implemented.
 
+- `factory_jobs.rs` also stores an optional finished-job merge lease. A lease is accepted only for a `done` result, with a nonzero SQLite-signed-range PR number and exactly 40 hexadecimal characters for each expected head/base OID; invalid leases refuse before any job, attempt or transcript write. Plain completions keep their existing behavior. Legacy stores gain nullable lease columns before the merge-pending index is created, preserving existing jobs on reopen. The store records gate results but does not authenticate GitHub evidence or dispatch a merge; the factory gate remains unwired.
+
 - Worker result summaries are bounded to `MAX_FACTORY_RESULT_BYTES` UTF-8 bytes before any settlement; an oversized result leaves the claim and attempt running and appends no board event. Future transports must additionally bound responses before deserialization and enforce room-visible content policy.
 
 - `src/room_connection.rs` owns the singleton initial team-service origin.
@@ -274,6 +276,7 @@ participant retirement. One database file (`rooms.db`), one owning crate.
 ## Verification
 
 - `cargo test -p ocean-store`
+- Lease/schema recovery: `cargo test -p ocean-store factory_jobs::tests -- --test-threads=1` covers disposable fresh/legacy stores, reopen, lease bounds and refusal without writes.
 - `cargo clippy -p ocean-store --all-targets -- -D warnings`
 - Workspace impact: `cargo check --workspace` (daemon matches
   `RoomStoreError` exhaustively).

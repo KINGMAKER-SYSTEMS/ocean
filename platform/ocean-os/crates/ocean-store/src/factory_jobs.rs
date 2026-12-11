@@ -25,8 +25,7 @@ CREATE TABLE IF NOT EXISTS factory_attempts (
  id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL REFERENCES factory_jobs(id) ON DELETE CASCADE,
  node TEXT NOT NULL, state TEXT NOT NULL, result TEXT
 );
-CREATE TABLE IF NOT EXISTS factory_jobs_state ON factory_jobs(state);
-CREATE INDEX IF NOT EXISTS factory_jobs_merge_pending ON factory_jobs(state, pr);
+CREATE INDEX IF NOT EXISTS factory_jobs_state ON factory_jobs(state);
 "#;
 
 /// The compare-and-swap merge lease a finished git job must still satisfy.
@@ -78,7 +77,9 @@ pub struct FactoryAttempt {
 fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<FactoryJob> {
     let merge = match (r.get::<_, Option<i64>>(10)?, r.get(11)?, r.get(12)?) {
         (Some(pr), Some(head), Some(base)) => Some(FactoryMergeLease {
-            u64::try_from(pr).map_err(|_| rusqlite::Error::InvalidColumnType(10, "pr".into(), rusqlite::types::Type::Integer))?,
+            pr: u64::try_from(pr).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(10, "pr".into(), rusqlite::types::Type::Integer)
+            })?,
             expected_head: head,
             expected_base: base,
         }),
@@ -114,9 +115,16 @@ pub(crate) fn migrate_factory_jobs(conn: &rusqlite::Connection) -> Result<()> {
         ("expected_base", "TEXT"),
     ] {
         if !columns.contains(name) {
-            conn.execute(&format!("ALTER TABLE factory_jobs ADD COLUMN {name} {decl}"), [])?;
+            conn.execute(
+                &format!("ALTER TABLE factory_jobs ADD COLUMN {name} {decl}"),
+                [],
+            )?;
         }
     }
+    // Legacy tables gain the lease columns before an index can reference them.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS factory_jobs_merge_pending ON factory_jobs(state, pr);",
+    )?;
     Ok(())
 }
 
@@ -520,8 +528,8 @@ impl SqliteRoomStore {
 
     /// Settle a worker result. A finished git job carries its compare-and-swap
     /// lease into the `merge_pending` state instead of `done`; the job is done
-    /// only after the gate pushes the exact tested head. The lease is ignored
-    /// for any other outcome so an unavailable or failed run cannot merge.
+    /// only after the gate pushes the exact tested head. Non-done outcomes and
+    /// invalid leases are refused before any durable mutation.
     pub fn settle_factory_job_with_merge(
         &mut self,
         id: &str,
@@ -552,6 +560,18 @@ impl SqliteRoomStore {
             }
             (_, None) => None,
         };
+        let lease_pr = merge
+            .map(|lease| {
+                if lease.pr == 0
+                    || !valid_oid(&lease.expected_head)
+                    || !valid_oid(&lease.expected_base)
+                {
+                    return Err(RoomStoreError::Encode("invalid factory merge lease".into()));
+                }
+                i64::try_from(lease.pr)
+                    .map_err(|_| RoomStoreError::Encode("factory merge PR exceeds range".into()))
+            })
+            .transpose()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -562,7 +582,6 @@ impl SqliteRoomStore {
         } else {
             outcome
         };
-        let lease_pr = merge.map(|l| l.pr as i64);
         let lease_head = merge.as_ref().map(|l| l.expected_head.as_str());
         let lease_base = merge.as_ref().map(|l| l.expected_base.as_str());
         let changed = tx.execute("UPDATE factory_jobs SET state=?3, result=?4, pr=?5, expected_head=?6, expected_base=?7, assigned_node=CASE WHEN ?3='queued' THEN NULL ELSE assigned_node END WHERE id=?1 AND assigned_node=?2 AND state='running' AND EXISTS (SELECT 1 FROM rooms WHERE rooms.id=factory_jobs.room_id AND rooms.closed_at IS NULL)",params![id,node,state,result,lease_pr,lease_head,lease_base])?;
@@ -625,11 +644,7 @@ impl SqliteRoomStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE factory_jobs SET state=?2, result=?3 WHERE id=?1 AND state='merge_pending'",
-            params![
-                id,
-                if merged { "merged" } else { "merge_refused" },
-                detail
-            ],
+            params![id, if merged { "merged" } else { "merge_refused" }, detail],
         )?;
         if changed == 1 {
             let job = tx.query_row(&format!("{SELECT_JOB} WHERE id=?1"), [id], read_job)?;
@@ -992,7 +1007,9 @@ mod tests {
         assert!(!store
             .settle_factory_job_with_merge("j", "peer-a", "done", "twice", Some(&lease()))
             .unwrap());
-        assert!(store.settle_factory_merge("j", true, "merged b..a").unwrap());
+        assert!(store
+            .settle_factory_merge("j", true, "merged b..a")
+            .unwrap());
         let merged = store.factory_job("j").unwrap().unwrap();
         assert_eq!(merged.state, "merged");
         assert_eq!(merged.result.as_deref(), Some("merged b..a"));
@@ -1014,7 +1031,9 @@ mod tests {
         store
             .settle_factory_job_with_merge("j", "peer-a", "done", "opened PR 42", Some(&lease()))
             .unwrap();
-        assert!(store.settle_factory_merge("j", false, "base moved").unwrap());
+        assert!(store
+            .settle_factory_merge("j", false, "base moved")
+            .unwrap());
         let job = store.factory_job("j").unwrap().unwrap();
         assert_eq!(job.state, "merge_refused");
         assert_eq!(job.result.as_deref(), Some("base moved"));
@@ -1032,26 +1051,71 @@ mod tests {
                 .settle_factory_job_with_merge("j", "peer-a", outcome, "x", Some(&lease()))
                 .is_err());
             // The claim is untouched by the refused settlement.
-            assert_eq!(
-                store.factory_job("j").unwrap().unwrap().state,
-                "running"
-            );
+            assert_eq!(store.factory_job("j").unwrap().unwrap().state, "running");
         }
-        let mut bad = lease();
-        bad.expected_head = "not-an-oid".into();
-        assert!(store
-            .settle_factory_job_with_merge("j", "peer-a", "done", "x", Some(&bad))
-            .is_err());
+        let before = store.factory_job("j").unwrap();
+        let attempts = store.factory_attempts("j").unwrap();
+        let changes = store.conn.total_changes();
+        for oid in [
+            "".to_string(),
+            "a".repeat(39),
+            "b".repeat(41),
+            "g".repeat(40),
+        ] {
+            for head in [true, false] {
+                let mut bad = lease();
+                if head {
+                    bad.expected_head = oid.clone();
+                } else {
+                    bad.expected_base = oid.clone();
+                }
+                assert!(store
+                    .settle_factory_job_with_merge("j", "peer-a", "done", "x", Some(&bad))
+                    .is_err());
+                assert_eq!(store.factory_job("j").unwrap(), before);
+                assert_eq!(store.factory_attempts("j").unwrap(), attempts);
+                assert_eq!(store.conn.total_changes(), changes, "no durable mutation");
+            }
+        }
         assert!(store.pending_factory_merges().unwrap().is_empty());
         // Without a lease the legacy done settlement is unchanged.
         assert!(store
             .settle_factory_job("j", "peer-a", "done", "plain done")
             .unwrap());
-        assert_eq!(
-            store.factory_job("j").unwrap().unwrap().state,
-            "done"
-        );
+        assert_eq!(store.factory_job("j").unwrap().unwrap().state, "done");
         assert_eq!(store.factory_job("j").unwrap().unwrap().merge, None);
+    }
+    #[test]
+    fn merge_lease_pr_bounds_are_checked_before_mutation() {
+        let mut store = fixture();
+        store.create_factory_job(&input()).unwrap();
+        store.claim_factory_job("j", "peer-a").unwrap();
+        let before = store.factory_job("j").unwrap();
+        let attempts = store.factory_attempts("j").unwrap();
+        let changes = store.conn.total_changes();
+        for pr in [0, i64::MAX as u64 + 1, u64::MAX] {
+            let mut bad = lease();
+            bad.pr = pr;
+            assert!(
+                store
+                    .settle_factory_job_with_merge("j", "peer-a", "done", "x", Some(&bad))
+                    .is_err(),
+                "invalid PR {pr}"
+            );
+            assert_eq!(store.factory_job("j").unwrap(), before);
+            assert_eq!(store.factory_attempts("j").unwrap(), attempts);
+            assert_eq!(store.conn.total_changes(), changes, "no durable mutation");
+        }
+        let mut boundary = lease();
+        boundary.pr = i64::MAX as u64;
+        boundary.expected_head = "A".repeat(40);
+        assert!(store
+            .settle_factory_job_with_merge("j", "peer-a", "done", "valid", Some(&boundary))
+            .unwrap());
+        assert_eq!(
+            store.factory_job("j").unwrap().unwrap().merge,
+            Some(boundary)
+        );
     }
     #[test]
     fn merge_columns_are_added_to_a_preexisting_store() {
@@ -1070,19 +1134,25 @@ mod tests {
  UNIQUE(room_id, message_seq),
  FOREIGN KEY(room_id, message_seq) REFERENCES messages(room_id, seq) ON DELETE CASCADE
 );
-DROP INDEX IF EXISTS factory_jobs_merge_pending;",
+DROP INDEX IF EXISTS factory_jobs_merge_pending;
+INSERT INTO rooms(id,name,created_at,updated_at) VALUES('r','r','now','now');
+INSERT INTO messages(room_id,seq,author_id,author_kind,kind,body,created_at)
+ VALUES('r',0,'alice','human','message','do work','now');
+INSERT INTO factory_jobs(id,room_id,message_seq,requested_by,prompt,repo,harness,state)
+ VALUES('j','r',0,'alice','do work','org/repo','ocean','queued');",
                 )
                 .unwrap();
         }
         let mut reopened = SqliteRoomStore::open(&db).unwrap();
-        reopened
-            .conn
-            .execute(
-                "INSERT INTO rooms(id,name,created_at,updated_at) VALUES('r','r','now','now')",
-                [],
-            )
-            .unwrap();
-        reopened.conn.execute("INSERT INTO messages(room_id,seq,author_id,author_kind,kind,body,created_at) VALUES('r',0,'alice','human','message','do work','now')",[]).unwrap();
+        let legacy = reopened.factory_job("j").unwrap().unwrap();
+        assert_eq!(legacy.state, "queued");
+        assert_eq!(legacy.prompt, "do work");
+        assert_eq!(legacy.merge, None);
+        let index: String = reopened.conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='factory_jobs_merge_pending'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(index.contains("factory_jobs(state, pr)"));
         reopened.create_factory_job(&input()).unwrap();
         assert!(reopened.claim_factory_job("j", "peer-a").unwrap());
         assert!(reopened
@@ -1106,13 +1176,18 @@ DROP INDEX IF EXISTS factory_jobs_merge_pending;",
             .unwrap()
             .collect::<std::result::Result<_, _>>()
             .unwrap();
-        let board = ocean_board::project(events.into_iter().map(|(seq, author, body)| {
+        let board = ocean_board::project(events.iter().map(|(seq, author, body)| {
             ocean_board::BoardEvent {
-                clock: ocean_board::EventClock::Pending(seq),
+                clock: ocean_board::EventClock::Pending(*seq),
                 author_id: author,
                 body,
             }
         }));
-        board.cards.get(&format!("factory:{job}")).unwrap().column.clone()
+        board
+            .cards
+            .get(&format!("factory:{job}"))
+            .unwrap()
+            .column
+            .clone()
     }
 }
