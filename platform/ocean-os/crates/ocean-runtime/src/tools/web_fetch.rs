@@ -1,3 +1,5 @@
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::{redirect, Client, StatusCode, Url};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,19 +111,10 @@ with byte_offset (0 or a later offset) to page raw decoded bytes — never rende
             .and_then(|v| v.as_u64())
             .unwrap_or(8000) as usize;
 
-        let FetchedBody {
-            status,
-            body,
-            capture_status,
-            ..
-        } = bounded_fetch(
-            &url,
-            FetchPolicy::Legacy,
-            self.timeout,
-            self.connect_timeout,
-            self.max_body_bytes,
-        )
-        .await?;
+        let fetched = fetch_bounded(&url, DestinationPolicy::Legacy, self).await?;
+        let status = fetched.status;
+        let body = fetched.body;
+        let capture_status = fetched.capture_status;
         let capture_complete = capture_status == "complete";
         // Publish only a COMPLETE capture: the exact decoded body bytes of this
         // same GET, unchanged (never lossy UTF-8, stripped text or an excerpt)
@@ -193,65 +186,87 @@ with byte_offset (0 or a later offset) to page raw decoded bytes — never rende
     }
 }
 
-/// Transport scope, selected by the permission-gated tool implementation,
-/// never by model-supplied arguments.
+// Reqwest's historical default follows up to ten HTTP(S) redirects, including
+// relative Location values and changes of host or scheme. Keep that limit
+// explicit for legacy; new public-document callers allow at most five hops.
+const LEGACY_MAX_REDIRECTS: usize = 10;
+const PUBLIC_MAX_REDIRECTS: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FetchPolicy {
-    /// Existing runtime tool: Reqwest's default redirects (up to ten),
-    /// system proxy configuration and local destinations remain permitted.
+enum DestinationPolicy {
     Legacy,
-    /// Direct HTTP(S) connections to public destinations only. Every redirect
-    /// and DNS result is checked; proxies cannot substitute a destination.
     PublicDocument,
 }
 
-/// Bounded decoded response, including both URLs for citation via SourceCitation.
-pub struct FetchedBody {
-    pub requested_url: String,
-    pub final_url: reqwest::Url,
-    pub status: reqwest::StatusCode,
+/// Raw transport result. Use SourceCitation to project URL metadata into
+/// user-visible citations (rather than exposing query credentials).
+#[derive(Debug)]
+pub struct BoundedFetch {
+    pub requested_url: Url,
+    pub final_url: Url,
+    pub status: StatusCode,
     pub body: Vec<u8>,
     pub capture_status: &'static str,
 }
 
-fn fetch_client_builder(
-    policy: FetchPolicy,
-    timeout: Duration,
-    connect_timeout: Duration,
-) -> reqwest::ClientBuilder {
-    // The client-level timeout is a TOTAL deadline: it keeps counting while
-    // the body streams, so a slow-drip body can't extend the fetch forever.
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::limited(10));
-    if policy == FetchPolicy::PublicDocument {
-        builder = builder
-            .referer(false)
-            .no_proxy()
-            .dns_resolver(Arc::new(PublicResolver))
-            .redirect(public_redirect_policy());
-    }
-    builder
+/// Transport for future public-document extraction tools. Like the legacy
+/// transport, this must be called only after normal tool dispatch/approval.
+/// No new tool registration or permission authority is introduced here.
+pub async fn fetch_public_document(url: &str) -> Result<BoundedFetch, String> {
+    fetch_bounded(
+        url,
+        DestinationPolicy::PublicDocument,
+        &WebFetchTool::default(),
+    )
+    .await
 }
 
-/// Transport only; call behind the existing tool dispatch and approval gate.
-pub async fn bounded_fetch(
-    url: &str,
-    policy: FetchPolicy,
-    timeout: Duration,
-    connect_timeout: Duration,
-    max_body_bytes: usize,
-) -> Result<FetchedBody, String> {
-    if policy == FetchPolicy::PublicDocument {
-        validate_public_url(&reqwest::Url::parse(url).map_err(|e| e.to_string())?)?;
+fn client_builder(policy: DestinationPolicy, limits: &WebFetchTool) -> reqwest::ClientBuilder {
+    let builder = Client::builder()
+        // Reqwest's total timeout wraps the redirect chain and response body.
+        .timeout(limits.timeout)
+        .connect_timeout(limits.connect_timeout);
+    match policy {
+        DestinationPolicy::Legacy => {
+            builder.redirect(redirect::Policy::limited(LEGACY_MAX_REDIRECTS))
+        }
+        DestinationPolicy::PublicDocument => builder
+            // A proxy could resolve or route destinations outside our control.
+            .no_proxy()
+            .referer(false)
+            .dns_resolver(Arc::new(PublicResolver(SystemResolver)))
+            .redirect(redirect::Policy::custom(|attempt| {
+                if let Err(error) = validate_public_url(attempt.url()) {
+                    return attempt.error(error);
+                }
+                redirect::Policy::limited(PUBLIC_MAX_REDIRECTS).redirect(attempt)
+            })),
     }
-    let builder = fetch_client_builder(policy, timeout, connect_timeout);
-    let client = builder
+}
+
+async fn fetch_bounded(
+    url: &str,
+    policy: DestinationPolicy,
+    limits: &WebFetchTool,
+) -> Result<BoundedFetch, String> {
+    let client = client_builder(policy, limits)
         .build()
         .map_err(|e| format!("fetch {url}: building client: {e}"))?;
+    fetch_with_client(url, policy, limits.max_body_bytes, client).await
+}
+
+async fn fetch_with_client(
+    url: &str,
+    policy: DestinationPolicy,
+    max_body_bytes: usize,
+    client: Client,
+) -> Result<BoundedFetch, String> {
+    let requested_url = Url::parse(url).map_err(|e| format!("fetch {url}: {e}"))?;
+    if matches!(policy, DestinationPolicy::PublicDocument) {
+        validate_public_url(&requested_url).map_err(|e| format!("fetch {url}: {e}"))?;
+    }
     let mut resp = client
-        .get(url)
+        .get(requested_url.clone())
         .header("user-agent", "pi-coding-agent/1.0")
         .send()
         .await
@@ -288,8 +303,8 @@ pub async fn bounded_fetch(
         }
     };
     drop(resp); // Do not drain an oversized response.
-    Ok(FetchedBody {
-        requested_url: url.to_owned(),
+    Ok(BoundedFetch {
+        requested_url,
         final_url,
         status,
         body,
@@ -297,19 +312,7 @@ pub async fn bounded_fetch(
     })
 }
 
-fn public_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if let Err(error) = validate_public_url(attempt.url()) {
-            return attempt.error(error);
-        }
-        if attempt.previous().len() > 10 {
-            return attempt.error("too many redirects");
-        }
-        attempt.follow()
-    })
-}
-
-fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
+fn validate_public_url(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -322,7 +325,7 @@ fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
         return Err("public fetch requires a public host".into());
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        if !public_ip(ip) {
+        if !is_public_address(ip) {
             return Err("public fetch requires a public address".into());
         }
     }
@@ -330,7 +333,7 @@ fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
 }
 
 // Conservatively exclude special-purpose and non-unicast address space.
-fn public_ip(ip: IpAddr) -> bool {
+fn is_public_address(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
@@ -358,27 +361,34 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn verified_addresses(addresses: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
-    if addresses.is_empty() || addresses.iter().any(|addr| !public_ip(addr.ip())) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "public fetch requires exclusively public DNS addresses",
-        ));
-    }
-    Ok(addresses)
-}
+struct SystemResolver;
 
-struct PublicResolver;
-
-impl reqwest::dns::Resolve for PublicResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+impl Resolve for SystemResolver {
+    fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let addresses = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let verified = verified_addresses(addresses)?;
-            // The connector receives exactly these checked addresses (no
-            // second lookup), preserving the original hostname for TLS.
-            Ok(Box::new(verified.into_iter()) as reqwest::dns::Addrs)
+            let addresses = tokio::net::lookup_host((host, 0)).await?;
+            Ok(Box::new(addresses) as Addrs)
+        })
+    }
+}
+
+/// Validate the complete DNS answer inside Reqwest's actual connector instead
+/// of doing a separate preflight lookup. No unverified address is returned to
+/// the connector, even when the answer mixes public and nonpublic addresses.
+struct PublicResolver<R>(R);
+
+impl<R: Resolve> Resolve for PublicResolver<R> {
+    fn resolve(&self, name: Name) -> Resolving {
+        let pending = self.0.resolve(name);
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> = pending.await?.collect();
+            if addresses.is_empty() || addresses.iter().any(|addr| !is_public_address(addr.ip())) {
+                return Err(
+                    "public document DNS answer is empty or contains a nonpublic address".into(),
+                );
+            }
+            Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }
 }
@@ -428,51 +438,281 @@ fn truncate_to_budget(s: &str, max_chars: usize) -> &str {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     #[test]
-    fn public_document_url_and_resolution_policy() {
+    fn public_url_policy_accepts_only_public_http_destinations() {
         for url in [
-            "http://localhost/",
             "http://127.0.0.1/",
             "http://10.0.0.1/",
-            "http://192.168.1.1/",
+            "https://192.168.1.1/",
             "http://169.254.1.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://172.16.0.1/",
+            "http://192.0.2.1/",
+            "http://198.18.0.1/",
+            "http://224.0.0.1/",
+            "http://255.255.255.255/",
             "http://[::1]/",
             "http://[fc00::1]/",
             "http://[fe80::1]/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[2001:db8::1]/",
+            "http://[ff02::1]/",
+            "http://localhost./",
+            "http://name.local/",
             "file:///document",
+            "https://user:password@example.com/",
         ] {
             assert!(
-                validate_public_url(&reqwest::Url::parse(url).unwrap()).is_err(),
+                validate_public_url(&Url::parse(url).unwrap()).is_err(),
                 "{url}"
             );
         }
-        let start = reqwest::Url::parse("https://example.com/docs/start").unwrap();
-        for location in ["../next", "https://example.org/next"] {
-            assert!(validate_public_url(&start.join(location).unwrap()).is_ok());
+        for url in [
+            "http://example.com/",
+            "https://example.com/docs#section",
+            "https://8.8.8.8/",
+            "https://[2606:4700::1111]/",
+        ] {
+            assert!(
+                validate_public_url(&Url::parse(url).unwrap()).is_ok(),
+                "{url}"
+            );
         }
-        let public: SocketAddr = "8.8.8.8:80".parse().unwrap();
-        let private: SocketAddr = "10.0.0.1:80".parse().unwrap();
-        assert_eq!(verified_addresses(vec![public]).unwrap(), vec![public]);
-        assert!(verified_addresses(vec![public, private]).is_err());
-        assert!(verified_addresses(vec![]).is_err());
+    }
+
+    struct FixtureResolver(Vec<SocketAddr>);
+
+    impl Resolve for FixtureResolver {
+        fn resolve(&self, _: Name) -> Resolving {
+            let addresses = self.0.clone();
+            Box::pin(async move { Ok(Box::new(addresses.into_iter()) as Addrs) })
+        }
     }
 
     #[tokio::test]
-    async fn public_document_refuses_local_destination_before_connecting() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        assert!(bounded_fetch(
-            &url,
-            FetchPolicy::PublicDocument,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            16
+    async fn public_resolver_returns_only_the_verified_complete_answer() {
+        let public: Vec<SocketAddr> = ["8.8.8.8:0", "[2606:4700::1111]:0"]
+            .iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+        let name = || "documents.example".parse::<Name>().unwrap();
+        let resolved: Vec<_> = PublicResolver(FixtureResolver(public.clone()))
+            .resolve(name())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(resolved, public);
+        for local in ["127.0.0.1:0", "10.0.0.1:0", "[::1]:0", "[fc00::1]:0"] {
+            let addr = local.parse::<SocketAddr>().unwrap();
+            let mut mixed = public.clone();
+            mixed.push(addr);
+            for answer in [mixed, vec![addr]] {
+                assert!(PublicResolver(FixtureResolver(answer))
+                    .resolve(name())
+                    .await
+                    .is_err());
+            }
+        }
+        assert!(PublicResolver(FixtureResolver(vec![]))
+            .resolve(name())
+            .await
+            .is_err());
+    }
+
+    async fn fixture_response(listener: &TcpListener, response: &str) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        assert!(
+            !String::from_utf8_lossy(&request)
+                .to_ascii_lowercase()
+                .contains("\r\nreferer:"),
+            "public redirects must not forward Referer"
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    const REDIRECT: &str =
+        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ndocument";
+
+    // The socket is a test-only stand-in for the initial public origin.
+    // The real public client has no DNS overrides; every other name below
+    // passes through the same validating resolver used in production.
+    fn public_fixture_client(
+        limits: &WebFetchTool,
+        initial: SocketAddr,
+        nonpublic: SocketAddr,
+    ) -> Client {
+        client_builder(DestinationPolicy::PublicDocument, limits)
+            .resolve("documents.example", initial)
+            .dns_resolver(Arc::new(PublicResolver(FixtureResolver(vec![nonpublic]))))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_policy_refuses_direct_and_redirected_nonpublic_destinations() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let limits = WebFetchTool::with_limits(Duration::from_secs(1), Duration::from_secs(1), 16);
+        assert!(tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch_public_document(&format!("http://{target_addr}/")),
         )
         .await
+        .expect("direct loopback must be rejected immediately")
         .is_err());
+        for destination in [
+            format!("http://{target_addr}/"),
+            format!("http://private.example:{}/", target_addr.port()),
+        ] {
+            let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = public_fixture_client(&limits, source.local_addr().unwrap(), target_addr);
+            let initial = format!(
+                "http://documents.example:{}/",
+                source.local_addr().unwrap().port()
+            );
+            let response = format!("HTTP/1.1 302 Found\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            assert!(fetch_with_client(
+                &destination,
+                DestinationPolicy::PublicDocument,
+                16,
+                client.clone()
+            )
+            .await
+            .is_err());
+            let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    fixture_response(&source, &response),
+                    fetch_with_client(&initial, DestinationPolicy::PublicDocument, 16, client),
+                )
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_redirect_retains_requested_and_final_urls_and_caps_body() {
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = source.local_addr().unwrap();
+        let final_addr = target.local_addr().unwrap();
+        let limits = WebFetchTool::default();
+        // Both fixture origins stand in for public hosts; no external socket
+        // or system DNS is contacted by this test.
+        let client = client_builder(DestinationPolicy::PublicDocument, &limits)
+            .resolve("documents.example", addr)
+            .resolve("other.example", final_addr)
+            .build()
+            .unwrap();
+        let url = format!("http://documents.example:{}/start", addr.port());
+        let final_url = format!("http://other.example:{}/document", final_addr.port());
+        let redirect = format!("HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let server = async {
+            fixture_response(&source, REDIRECT).await;
+            fixture_response(&source, &redirect).await;
+            fixture_response(&target, OK).await;
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                server,
+                fetch_with_client(&url, DestinationPolicy::PublicDocument, 4, client)
+            )
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.requested_url.as_str(), url);
+        assert_eq!(result.final_url.as_str(), final_url);
+        assert_eq!(result.body, b"docu");
+        assert_eq!(result.capture_status, "over_cap");
+        assert_eq!(result.status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn redirect_chain_shares_one_deadline() {
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = source.local_addr().unwrap();
+        let limits =
+            WebFetchTool::with_limits(Duration::from_millis(400), Duration::from_secs(1), 16);
+        let client = public_fixture_client(&limits, addr, addr);
+        let url = format!("http://documents.example:{}/start", addr.port());
+        let server = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            fixture_response(&source, REDIRECT).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            // The second request may already have timed out; don't require a
+            // successful write to that closed connection.
+            let (mut socket, _) = source.accept().await.unwrap();
+            let _ = socket.write_all(OK.as_bytes()).await;
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                server,
+                fetch_with_client(&url, DestinationPolicy::PublicDocument, 16, client)
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            result.is_err(),
+            "redirect must not reset the fetch deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_redirect_limit_allows_five_but_refuses_sixth_hop() {
+        for redirects in [5, 6] {
+            let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = source.local_addr().unwrap();
+            let url = format!("http://documents.example:{}/start", addr.port());
+            let limits = WebFetchTool::default();
+            let client = public_fixture_client(&limits, addr, addr);
+            let server = async {
+                for _ in 0..redirects {
+                    fixture_response(&source, REDIRECT).await;
+                }
+                if redirects == 5 {
+                    fixture_response(&source, OK).await;
+                }
+            };
+            let (_, result) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    server,
+                    fetch_with_client(&url, DestinationPolicy::PublicDocument, 16, client)
+                )
+            })
+            .await
+            .expect("redirect rejection must not open a seventh connection");
+            if redirects == 5 {
+                let result = result.unwrap();
+                assert_eq!(result.body, b"document");
+                assert_eq!(result.capture_status, "complete");
+            } else {
+                assert!(result.is_err(), "sixth redirect must be refused");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), source.accept())
+                        .await
+                        .is_err(),
+                    "refused redirect must not connect"
+                );
+            }
+        }
     }
 
     async fn reply(listener: &TcpListener, response: &str) {
@@ -516,7 +756,7 @@ mod tests {
         // Distinct origins and synthetic query credentials only. Keep the actual
         // policy builder/redirect callback; override DNS for these fixture names
         // only, so no public network or production destination exception is used.
-        for policy in [FetchPolicy::Legacy, FetchPolicy::PublicDocument] {
+        for policy in [DestinationPolicy::Legacy, DestinationPolicy::PublicDocument] {
             let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let source_addr = source.local_addr().unwrap();
@@ -529,13 +769,14 @@ mod tests {
                 "http://destination.invalid:{}/document",
                 destination_addr.port()
             );
-            let client =
-                fetch_client_builder(policy, Duration::from_secs(2), Duration::from_secs(1))
-                    .no_proxy() // Keep Legacy's fixture independent of the host environment.
-                    .resolve("source.invalid", source_addr)
-                    .resolve("destination.invalid", destination_addr)
-                    .build()
-                    .unwrap();
+            let limits =
+                WebFetchTool::with_limits(Duration::from_secs(2), Duration::from_secs(1), 16);
+            let client = client_builder(policy, &limits)
+                .no_proxy() // Keep Legacy's fixture independent of the host environment.
+                .resolve("source.invalid", source_addr)
+                .resolve("destination.invalid", destination_addr)
+                .build()
+                .unwrap();
             let redirect = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -569,7 +810,7 @@ mod tests {
                 header(&redirected, "host"),
                 Some(format!("destination.invalid:{}", destination_addr.port()).as_str())
             );
-            let expected = (policy == FetchPolicy::Legacy).then_some(url.as_str());
+            let expected = (policy == DestinationPolicy::Legacy).then_some(url.as_str());
             assert_eq!(header(&redirected, "referer"), expected, "{policy:?}");
         }
     }
@@ -586,22 +827,17 @@ mod tests {
             )
             .await;
         };
+        let limits = WebFetchTool::with_limits(Duration::from_secs(2), Duration::from_secs(1), 4);
         let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
                 server,
-                bounded_fetch(
-                    &url,
-                    FetchPolicy::Legacy,
-                    Duration::from_secs(2),
-                    Duration::from_secs(1),
-                    4
-                )
+                fetch_bounded(&url, DestinationPolicy::Legacy, &limits)
             )
         })
         .await
         .unwrap();
         let result = result.unwrap();
-        assert_eq!(result.requested_url, url);
+        assert_eq!(result.requested_url.as_str(), url);
         assert_eq!(result.final_url.path(), "/end");
         assert_eq!(result.body, b"abcd");
         assert_eq!(result.capture_status, "over_cap");
@@ -617,13 +853,8 @@ mod tests {
             let (_socket, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(5)).await;
         };
-        let fetch = bounded_fetch(
-            &url,
-            FetchPolicy::Legacy,
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            16,
-        );
+        let limits = WebFetchTool::with_limits(Duration::from_secs(1), Duration::from_secs(2), 16);
+        let fetch = fetch_bounded(&url, DestinationPolicy::Legacy, &limits);
         let start = Instant::now();
         tokio::pin!(server);
         tokio::select! {
@@ -631,58 +862,6 @@ mod tests {
             _ = &mut server => panic!("fetch exceeded its deadline"),
         }
         assert!(start.elapsed() < Duration::from_millis(1400));
-    }
-
-    #[tokio::test]
-    async fn public_redirect_policy_refuses_non_public_location() {
-        // Exercise the actual Reqwest redirect callback in isolation. The
-        // fixture's initial socket is local; production additionally checks
-        // the initial URL before constructing a request.
-        for location in ["/end", "http://10.0.0.1/end"] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/start", listener.local_addr().unwrap());
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(2))
-                .redirect(public_redirect_policy())
-                .build()
-                .unwrap();
-            let response = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            let (_, result) = tokio::join!(reply(&listener, &response), client.get(url).send());
-            assert!(result.unwrap_err().is_redirect());
-        }
-    }
-
-    #[tokio::test]
-    async fn public_redirect_reaches_resolver_for_public_hostname() {
-        // Stop at the DNS boundary, without contacting an external host.
-        struct FixtureResolver(std::sync::atomic::AtomicBool);
-        impl reqwest::dns::Resolve for FixtureResolver {
-            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                assert_eq!(name.as_str(), "example.invalid");
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async {
-                    let addresses = verified_addresses(vec!["10.0.0.1:0".parse().unwrap()])?;
-                    Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
-                })
-            }
-        }
-        let resolver = Arc::new(FixtureResolver(std::sync::atomic::AtomicBool::new(false)));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/start", listener.local_addr().unwrap());
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .dns_resolver(resolver.clone())
-            .redirect(public_redirect_policy())
-            .build()
-            .unwrap();
-        let (_, result) = tokio::join!(
-            reply(&listener, "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
-            client.get(url).send()
-        );
-        assert!(result.is_err());
-        assert!(resolver.0.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
