@@ -74,7 +74,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   redirects and local/proxy access. The separate public-document policy checks
   initial and redirect URLs, rejects non-public literal addresses and mixed or
   empty DNS answers, and uses the checked resolver results directly with proxies
-  disabled. The Room fetch restriction intentionally allows private IPv4 and
+  disabled. Public-document redirects must not generate a Referer header: the
+  source path or query may carry credentials even between public origins. Legacy
+  retains its existing Referer behavior. The Room fetch restriction allows private IPv4 and
   remains daemon-owned and unchanged. Do not wire extraction callers until the
   new destination policy has received independent review. The helper returns
   requested and final URLs for the shared citation sanitizer.
