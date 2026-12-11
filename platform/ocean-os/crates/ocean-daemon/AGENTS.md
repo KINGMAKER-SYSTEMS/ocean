@@ -1048,8 +1048,8 @@ under Longhouse's strict-majority name gate. Check each individually via
 and `workflows_prepare_returns_matching_workflows_from_cwd`.
 
 Issue #531: turn consultation, skill query/fetch and prepare/inspect share
-operator-granted project skill snapshots. Fetch returns only a manifest
+operator-granted project skill snapshots via `longhouse_turn_preparation::skill_roots`. Fetch returns only a manifest
 discovered and validated for the current request; removed grants and links
 cannot reuse a cached import. Query diagnostics expose origin and error class,
-not malformed metadata text. Validate offline with
+not malformed metadata text; rejected indexed origins return 409. Validate offline with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
