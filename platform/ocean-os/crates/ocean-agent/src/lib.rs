@@ -1114,16 +1114,12 @@ impl AgentRuntime {
     ) -> PromptResponse {
         let mut req = req;
         let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
-        // Existing sessions are admitted before execution; fresh sessions
-        // acquire their marker at their first durable transcript checkpoint.
+        // Validate lease ownership without touching durable session state.
         let admission = (|| -> anyhow::Result<()> {
             anyhow::ensure!(
                 req.session_id.is_none_or(|id| id == lease.id),
                 "session operation lease does not match prompt session"
             );
-            if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
-                self.admit_turn(session, request_id, &req.prompt)?;
-            }
             Ok(())
         })();
         if let Err(error) = admission {
@@ -1141,11 +1137,7 @@ impl AgentRuntime {
                 tool_activity: String::new(),
             };
         }
-        let result = self.prompt_inner(req, control, lease).await;
-        if let Err(error) = self.record_turn_completed_with_lease(lease, &result) {
-            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
-        }
-        result
+        self.prompt_inner(req, control, lease).await
     }
 
     async fn prompt_inner(
@@ -1267,6 +1259,48 @@ impl AgentRuntime {
                 };
             }
         };
+        // Control refusals belong to the resolved route and must precede
+        // admission, including a repeated unfinished request identity.
+        if let Err(error) = validate_dispatch_control(&effective, &control, &req.cwd) {
+            let (code, stop_reason) = prompt_error_status(&error);
+            return PromptResponse {
+                ok: false,
+                request_id: Some(request_id),
+                session_id: req.session_id,
+                code: Some(code),
+                stop_reason: stop_reason.into(),
+                wall_ms: start.elapsed().as_millis() as u64,
+                stdout: String::new(),
+                stderr: error.to_string(),
+                cwd,
+                usage: TokenUsage::default(),
+                tool_activity: String::new(),
+            };
+        }
+        // Existing sessions are admitted only after pure preflight. Fresh
+        // sessions acquire their marker at their first transcript checkpoint.
+        let admission = (|| -> anyhow::Result<()> {
+            if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
+                self.admit_turn(session, request_id, &req.prompt)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = admission {
+            return PromptResponse {
+                ok: false,
+                request_id: Some(request_id),
+                session_id: req.session_id,
+                code: Some(409),
+                stop_reason: "invalid_request".into(),
+                wall_ms: start.elapsed().as_millis() as u64,
+                stdout: String::new(),
+                stderr: error.to_string(),
+                cwd,
+                usage: TokenUsage::default(),
+                tool_activity: String::new(),
+            };
+        }
+
         // OCEAN-275 honesty: selection-time failover keeps the turn alive, but
         // hiding it from an operator who pinned a model is lying — announce the
         // reroute on the event stream BEFORE any output, and record it on the
@@ -1311,7 +1345,7 @@ impl AgentRuntime {
             .run_turn_with_failover(req.clone(), control, effective, &env, lease, &mut failure)
             .await;
 
-        match result {
+        let response = match result {
             Ok((session_id, stdout, stderr, usage, stop_reason, activity)) => {
                 // Bounded view of the tool calls the completed turn made, for
                 // the daemon's post-turn advisor observer (OMP/AD01). Only a
@@ -1356,7 +1390,13 @@ impl AgentRuntime {
                     tool_activity: String::new(),
                 }
             }
+        };
+        // Publish only after the dispatch path, including terminal errors.
+        // The persistence helper still requires the matching unfinished identity.
+        if let Err(error) = self.record_turn_completed_with_lease(lease, &response) {
+            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
         }
+        response
     }
 
     /// Selection-time provider failover (OCEAN-275).
@@ -1741,25 +1781,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
     ) -> anyhow::Result<TurnOutcome> {
-        validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
-        // Validate before any provider attempt, persistence, or subprocess launch.
-        // A plain fixed error is deliberately ineligible for provider failover.
-        if control.strict_tool_allowlist.is_some() && !control.tools_disabled {
-            anyhow::ensure!(
-                control
-                    .agent_capabilities
-                    .as_ref()
-                    .is_none_or(|(_, caps)| caps.is_empty()),
-                "required_named_agent_subprocess_unsupported"
-            );
-            anyhow::ensure!(
-                control
-                    .strict_tool_allowlist
-                    .as_ref()
-                    .is_some_and(|tools| !tools.is_empty()),
-                "required_named_agent_tools_unavailable"
-            );
-        }
+        validate_dispatch_control(snapshot, &control, &req.cwd)?;
         #[cfg(test)]
         self.test_dispatch_attempts
             .lock()
@@ -1779,12 +1801,6 @@ impl AgentRuntime {
             && (snapshot.model.id == ocean_runtime::FAKE_TOOL_MODEL
                 || snapshot.model.id == ocean_runtime::FAKE_SURFACE_MODEL);
         if is_fake && !is_fake_real_loop {
-            // This diagnostic route has no tool assembly at all. It cannot
-            // establish a strict role's usable tool ceiling.
-            anyhow::ensure!(
-                control.strict_tool_allowlist.is_none() || control.tools_disabled,
-                "required_named_agent_tools_unavailable"
-            );
             self.run_fake_prompt(req, control, snapshot, reuse_accepted_user)
                 .await
         } else {
@@ -4883,6 +4899,41 @@ fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result
     })
 }
 
+// Reject unsupported controls before durable admission and on every provider attempt.
+fn validate_dispatch_control(
+    snapshot: &RuntimeState,
+    control: &PromptControl,
+    cwd: &str,
+) -> anyhow::Result<()> {
+    validate_native_cli_control(&snapshot.model, &control, cwd)?;
+    // Validate before any provider attempt, persistence, or subprocess launch.
+    // A plain fixed error is deliberately ineligible for provider failover.
+    if control.strict_tool_allowlist.is_some() && !control.tools_disabled {
+        anyhow::ensure!(
+            control
+                .agent_capabilities
+                .as_ref()
+                .is_none_or(|(_, caps)| caps.is_empty()),
+            "required_named_agent_subprocess_unsupported"
+        );
+        anyhow::ensure!(
+            control
+                .strict_tool_allowlist
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty()),
+            "required_named_agent_tools_unavailable"
+        );
+    }
+    let fake_text_only = snapshot.provider_config.selection.provider == ProviderId::Fake
+        && snapshot.model.id != ocean_runtime::FAKE_TOOL_MODEL
+        && snapshot.model.id != ocean_runtime::FAKE_SURFACE_MODEL;
+    anyhow::ensure!(
+        !fake_text_only || control.strict_tool_allowlist.is_none() || control.tools_disabled,
+        "required_named_agent_tools_unavailable"
+    );
+    Ok(())
+}
+
 // Native delegation is unrestricted host execution, not Ocean tool mediation.
 // Reject before accepting/persisting a user turn or spawning any subprocess.
 fn validate_native_cli_control(
@@ -7094,6 +7145,282 @@ mod tests {
                 round.into_iter().map(Ok).collect();
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    // Store the lifecycle marker as opaque JSON: this fixture requires no
+    // schema constructors or startup-recovery API. The repeated unfinished
+    // identity is intentional; a refusal must not terminalize someone else's
+    // already-admitted turn, even when its request id and prompt match.
+    fn refusal_session_fixture(
+        rt: &AgentRuntime,
+        unfinished: bool,
+    ) -> (SessionId, RequestId, std::path::PathBuf, Vec<u8>) {
+        let mut prior = session::Session::new(&rt.snapshot().model);
+        prior.last_turn_status = Some(if unfinished { "running" } else { "completed" }.into());
+        let path = session::save(&rt.config_dir, &prior).unwrap();
+        let prior_id = RequestId::new_v4();
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["durable_turn"] = serde_json::json!({
+            "request_id": prior_id,
+            "started_ms": 100,
+            "finished_ms": if unfinished { None } else { Some(123) },
+            "prompt": "must not be admitted",
+            "accepted_user_boundary": null
+        });
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&json).unwrap()).into_bytes();
+        std::fs::write(&path, &bytes).unwrap();
+        (
+            prior.id,
+            if unfinished {
+                prior_id
+            } else {
+                RequestId::new_v4()
+            },
+            path,
+            bytes,
+        )
+    }
+
+    #[tokio::test]
+    async fn native_cli_refusal_preserves_durable_session_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for provider in ["grok", "cursor"] {
+            for (restricted, unfinished) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                // Keep readiness hermetic: only the resolved execution model is
+                // native; the synthetic provider selection never probes a CLI.
+                let rt = runtime_with_env(
+                    dir.path().into(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(ProviderEnv::default()),
+                );
+                rt.state.write().unwrap().model.api = "native-cli".into();
+                rt.state.write().unwrap().model.provider = provider.into();
+                let (session_id, request_id, path, bytes) =
+                    refusal_session_fixture(&rt, unfinished);
+                let mut control = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+                control.tools_disabled = restricted;
+                let req = serde_json::from_value(serde_json::json!({
+                    "prompt": "must not be admitted", "cwd": dir.path(),
+                    "session_id": session_id, "request_id": request_id
+                }))
+                .unwrap();
+                let lease = rt.try_session_operation(session_id).unwrap();
+                let result = rt.prompt_with_lease(req, control, &lease).await;
+                assert!(!result.ok);
+                assert!(
+                    result.stderr.contains(if restricted {
+                        "restricted_context"
+                    } else {
+                        "skip_all"
+                    }),
+                    "{}",
+                    result.stderr
+                );
+                assert_eq!(result.code, Some(1));
+                assert_eq!(result.stop_reason, "runtime_error");
+                let unchanged = std::fs::read(&path).unwrap() == bytes;
+                let dispatched = rt.test_dispatch_attempts.lock().unwrap().len();
+                if !unchanged || dispatched != 0 {
+                    failures.push(format!(
+                        "unfinished={unfinished}, refusal={}, unchanged={unchanged}, dispatches={dispatched}",
+                        result.stderr
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn strict_refusal_preserves_durable_session_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut failures = Vec::new();
+        for case in 0..3 {
+            for unfinished in [false, true] {
+                let rt = runtime_with_env(
+                    dir.path().into(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(ProviderEnv::default()),
+                );
+                let (session_id, request_id, path, bytes) =
+                    refusal_session_fixture(&rt, unfinished);
+                let mut control = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+                control.strict_tool_allowlist = Some(if case == 0 {
+                    vec![]
+                } else {
+                    vec!["read".into()]
+                });
+                if case == 1 {
+                    control.agent_capabilities = Some((
+                        dir.path().into(),
+                        vec![agentdir::SubprocessCapability {
+                            name: None,
+                            command: "must-not-start".into(),
+                            args: vec![],
+                            cwd: None,
+                            env: Default::default(),
+                        }],
+                    ));
+                }
+                let req = serde_json::from_value(serde_json::json!({
+                    "prompt": "must not be admitted", "cwd": dir.path(),
+                    "session_id": session_id, "request_id": request_id
+                }))
+                .unwrap();
+                let lease = rt.try_session_operation(session_id).unwrap();
+                let result = rt.prompt_with_lease(req, control, &lease).await;
+                assert!(!result.ok);
+                assert!(
+                    result.stderr.contains(if case == 1 {
+                        "required_named_agent_subprocess_unsupported"
+                    } else {
+                        "required_named_agent_tools_unavailable"
+                    }),
+                    "{}",
+                    result.stderr
+                );
+                assert_eq!(result.code, Some(1));
+                assert_eq!(result.stop_reason, "runtime_error");
+                let unchanged = std::fs::read(&path).unwrap() == bytes;
+                let dispatched = rt.test_dispatch_attempts.lock().unwrap().len();
+                if !unchanged || dispatched != 0 {
+                    failures.push(format!(
+                        "unfinished={unfinished}, refusal={}, unchanged={unchanged}, dispatches={dispatched}",
+                        result.stderr
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn route_refusal_preserves_durable_session_bytes() {
+        for invalid_model in [false, true] {
+            for unfinished in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = if invalid_model {
+                    provider_config(ProviderId::Fake, "fake-ok", false)
+                } else {
+                    provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false)
+                };
+                let rt = runtime_with_env(dir.path().into(), config, Some(ProviderEnv::default()));
+                let (session_id, request_id, path, bytes) =
+                    refusal_session_fixture(&rt, unfinished);
+                let mut control = PromptControl::yolo(true);
+                if invalid_model {
+                    control.model_id = Some("not-a-real-ocean-route-715".into());
+                }
+                let req = serde_json::from_value(serde_json::json!({
+                    "prompt": "must not be admitted", "cwd": dir.path(),
+                    "session_id": session_id, "request_id": request_id
+                }))
+                .unwrap();
+                let lease = rt.try_session_operation(session_id).unwrap();
+                let response = rt.prompt_with_lease(req, control, &lease).await;
+                assert!(!response.ok);
+                assert_eq!(response.code, Some(if invalid_model { 400 } else { 503 }));
+                assert_eq!(
+                    response.stop_reason,
+                    if invalid_model {
+                        "invalid_request"
+                    } else {
+                        "provider_unavailable"
+                    }
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert!(rt.test_dispatch_attempts.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_named_agent_without_tools_still_completes_fake_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_with_env(
+            dir.path().into(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(ProviderEnv::default()),
+        );
+        let (session_id, request_id, _, _) = refusal_session_fixture(&rt, false);
+        let req = serde_json::from_value(serde_json::json!({
+            "prompt": "accepted without tools", "cwd": dir.path(),
+            "session_id": session_id, "request_id": request_id
+        }))
+        .unwrap();
+        let lease = rt.try_session_operation(session_id).unwrap();
+        let result = rt
+            .prompt_with_lease(
+                req,
+                PromptControl::yolo(true)
+                    .with_strict_tool_allowlist(vec![])
+                    .without_tools(),
+                &lease,
+            )
+            .await;
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(*rt.test_dispatch_attempts.lock().unwrap(), ["fake"]);
+        let stored = rt.session_detail(session_id).unwrap();
+        assert_eq!(stored.last_turn_status.as_deref(), Some("completed"));
+        let marker = stored.durable_turn.as_ref().unwrap();
+        assert_eq!(marker.request_id, request_id);
+        assert!(marker.finished_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn strict_named_agent_fallback_refusal_finishes_only_the_dispatched_identity() {
+        let mut rt = provider_refusal_runtime(
+            "strict-fallback-terminal",
+            provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
+        );
+        rt.test_dispatch_status
+            .insert(ProviderId::Google.as_str(), 503);
+        let (session_id, request_id, _, _) = refusal_session_fixture(&rt, true);
+        let req = serde_json::from_value(serde_json::json!({
+            "prompt": "must not be admitted", "cwd": rt.config_dir,
+            "session_id": session_id, "request_id": request_id
+        }))
+        .unwrap();
+        let lease = rt.try_session_operation(session_id).unwrap();
+        let result = rt
+            .prompt_with_lease(
+                req,
+                PromptControl::yolo(true).with_strict_tool_allowlist(vec!["read".into()]),
+                &lease,
+            )
+            .await;
+        assert!(!result.ok);
+        assert_eq!(result.code, Some(1));
+        assert_eq!(result.stop_reason, "runtime_error");
+        assert!(result
+            .stderr
+            .contains("required_named_agent_tools_unavailable"));
+        assert_eq!(
+            *rt.test_dispatch_attempts.lock().unwrap(),
+            [ProviderId::Google.as_str()]
+        );
+        let stored = rt.session_detail(session_id).unwrap();
+        assert_eq!(stored.last_turn_status.as_deref(), Some("failed"));
+        assert_eq!(stored.last_turn_error.as_deref(), Some("runtime_error"));
+        let marker = stored.durable_turn.as_ref().unwrap();
+        assert_eq!(marker.request_id, request_id);
+        assert_eq!(marker.started_ms, 100);
+        assert_eq!(marker.prompt, "must not be admitted");
+        assert_eq!(marker.accepted_user_boundary, Some(1));
+        assert!(marker.finished_ms.is_some());
+        assert_eq!(
+            stored
+                .transcript
+                .iter()
+                .filter(|entry| entry.role == "user")
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&rt.config_dir).unwrap();
     }
 
     #[tokio::test]
