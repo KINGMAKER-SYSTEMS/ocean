@@ -235,17 +235,27 @@ pub fn project_skill_markdown(
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 _ => {
                     tracing::warn!(?source, path = ?dir, "project skill root is not confined");
-                    continue;
+                    anyhow::bail!("incomplete project skill listing");
                 }
             }
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(_) => {
                     tracing::warn!(?source, path = ?dir, "cannot enumerate project skills");
-                    continue;
+                    anyhow::bail!("incomplete project skill listing");
                 }
             };
-            for entry in entries.flatten() {
+            // An unseen name can collide with any other granted source.
+            // Refuse the combined project set, never a partial prefix.
+            let entries = entries.take(257).collect::<io::Result<Vec<_>>>();
+            let entries = match entries {
+                Ok(entries) if entries.len() <= 256 => entries,
+                _ => {
+                    tracing::warn!(?source, path = ?dir, "project skill listing is incomplete or exceeds entry limit");
+                    anyhow::bail!("incomplete project skill listing");
+                }
+            };
+            for entry in entries {
                 let path = entry.path().join("SKILL.md");
                 // Only the manifest is opened, never scripts or adjacent files.
                 match workspace.open(Some(source), &path).and_then(|file| {

@@ -266,6 +266,7 @@ pub(super) const LONGHOUSE_PREP_DEADLINE: std::time::Duration =
 pub(super) async fn longhouse_prep_for_turn(
     prompt: String,
     cwd: String,
+    config_dir: std::path::PathBuf,
 ) -> Option<ocean_longhouse::TurnPrep> {
     if !longhouse_prepare_enabled() {
         return None;
@@ -294,7 +295,7 @@ pub(super) async fn longhouse_prep_for_turn(
         let roots = if cwd.is_empty() {
             ocean_longhouse::SkillRoots::default()
         } else {
-            super::project_skill_roots(&cwd)
+            super::project_skill_roots(&cwd, &config_dir)
         };
         // Cached: at most one disk walk per TTL window per root-set, NOT per turn.
         let index = ocean_longhouse::cached_index_for(&roots);
@@ -382,7 +383,8 @@ mod task21_tests {
     /// and would race the sibling test above under the parallel test harness.)
     #[tokio::test]
     async fn unrankable_turn_never_contends_for_the_permit() {
-        let prep = longhouse_prep_for_turn("   ".into(), String::new()).await;
+        let prep =
+            longhouse_prep_for_turn("   ".into(), String::new(), std::path::PathBuf::new()).await;
         assert!(prep.is_none(), "an empty prompt must inject nothing");
     }
 }

@@ -466,4 +466,7 @@ No child boundaries defined within `ocean-agent/` at this time.
   `.agents/skills`, `.opencode/skills`, and `.claude/skills` under the
   granted root. Only direct skill-directory `SKILL.md` manifests, regular
   unlinked UTF-8 files of at most 64 KiB, are read. No scripts or foreign
-  settings are loaded. See the operator guide's project instructions section.
+  settings are loaded. Each granted source listing is capped at 256 entries;
+  an unreadable, non-confined, or incomplete listing withholds the combined
+  project skill set because unseen names can collide across sources. Native
+  skills remain available. See the operator guide's project instructions section.
