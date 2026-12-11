@@ -74,14 +74,18 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   redirects and local/proxy access. The separate public-document policy checks
   initial and redirect URLs, rejects non-public literal addresses and mixed or
   empty DNS answers, and uses the checked resolver results directly with proxies
-  disabled. Public-document redirects must not generate a Referer header: the
-  source path or query may carry credentials even between public origins. Legacy
+  disabled. `PublicResolver<SystemResolver>` validates the connector's actual
+  answer: empty, mixed or private-only answers fail, and the connector receives
+  exactly the checked addresses. Public documents permit five redirects and
+  refuse the sixth before connecting; only credential-free HTTP(S) public URLs
+  pass, proxies and automatic Referer forwarding are off. Legacy
   retains its existing Referer behavior. The Room fetch restriction allows private IPv4 and
   remains daemon-owned and unchanged. Do not wire extraction callers until the
   new destination policy has received independent review. `client_builder`
   applies the destination policy and `fetch_bounded` checks the initial URL
   when required before delegating GET and capture to `fetch_with_client`.
-  `BoundedFetch` returns parsed requested and final URLs for citation.
+  `fetch_public_document` is the public entry with production limits and returns
+  `BoundedFetch`; project its requested and final URLs through `SourceCitation`.
   The `bounded_fetch` compatibility adapter preserves the original requested
   URL string in `FetchedBody`.
 - Web fetch keeps at most 2 MiB of decoded body, distinguishing complete,
