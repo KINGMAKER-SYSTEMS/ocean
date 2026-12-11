@@ -251,9 +251,7 @@ pub struct SkillRoots {
     pub project: Vec<ProjectSkill>,
 }
 
-/// Project skill identity is its exact, case-sensitive frontmatter `name`.
-/// Fetch identity remains the absolute discovered SKILL.md path. Native Ocean
-/// and repo definitions win; multiple foreign definitions of a name are denied.
+/// Project snapshots use exact name identity and discovered SKILL.md fetch paths.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProjectSkill {
     pub source_path: PathBuf,
@@ -391,28 +389,40 @@ impl SkillIndex {
                 }),
             }
         }
-        for brief in &foreign {
-            if self.skills.iter().any(|native| {
-                matches!(native.source, SkillSource::Ocean | SkillSource::Repo)
-                    && native.name == brief.name
-            }) {
-                continue;
-            }
-            if foreign
-                .iter()
-                .filter(|other| other.name == brief.name)
-                .count()
-                > 1
-            {
-                diagnostics.push(SkillDiagnostic {
-                    source_path: brief.source_path.clone(),
-                    source: brief.source,
-                    diagnostic: "ambiguous foreign skill name; no definition exposed".to_owned(),
-                });
-            } else {
-                self.skills.push(brief.clone());
+        // Filter every cached/home and project definition of supplied exact names.
+        let identities: std::collections::HashSet<_> =
+            foreign.iter().map(|s| s.name.clone()).collect();
+        self.skills.append(&mut foreign);
+        let mut counts = HashMap::new();
+        for skill in &self.skills {
+            let identity = skill.name.clone();
+            if identities.contains(&identity) {
+                let (native, foreign) = counts.entry(identity).or_insert((false, 0));
+                if matches!(skill.source, SkillSource::Ocean | SkillSource::Repo) {
+                    *native = true;
+                } else {
+                    *foreign += 1;
+                }
             }
         }
+        self.skills.retain(|skill| {
+            if matches!(skill.source, SkillSource::Ocean | SkillSource::Repo) {
+                return true;
+            }
+            match counts.get(&skill.name) {
+                Some((true, _)) => false,
+                Some((false, count)) if *count > 1 => {
+                    diagnostics.push(SkillDiagnostic {
+                        source_path: skill.source_path.clone(),
+                        source: skill.source,
+                        diagnostic: "ambiguous foreign skill name; no definition exposed"
+                            .to_owned(),
+                    });
+                    false
+                }
+                _ => true,
+            }
+        });
         for diagnostic in &diagnostics {
             tracing::warn!(path = ?diagnostic.source_path, source = ?diagnostic.source, diagnostic = %diagnostic.diagnostic, "project skill rejected");
         }
@@ -695,9 +705,7 @@ fn cache_ttl() -> Duration {
 /// and malformed files are skipped), and a poisoned cache lock is recovered, so
 /// a consult can always get *some* index back (an empty one at worst).
 pub fn cached_index_for(roots: &SkillRoots) -> std::sync::Arc<SkillIndex> {
-    // Project snapshots are refreshed on every request (including revocation)
-    // and must not accumulate full Markdown bodies as process-wide cache keys.
-    // Reuse the ordinary native/home TTL scan, then merge the fresh project set.
+    // Compose fresh project snapshots outside the native/home TTL cache keys.
     if !roots.project.is_empty() {
         let mut native = roots.clone();
         native.project.clear();
@@ -1769,7 +1777,7 @@ mod tests {
             source: SkillSource::ProjectCodex,
             source_path: PathBuf::from(format!("/project/{id}/SKILL.md")),
             markdown: Ok(format!(
-                "---\nname: {name:?}\ndescription: {description:?}\n---\n# Ignored heading"
+                "---\nname: {name:?}\ndescription: {description:?}\n---"
             )),
         }
     }
@@ -1782,6 +1790,22 @@ mod tests {
             repo: None,
             project,
         }
+    }
+
+    fn composed_indexes(native: Vec<SkillBrief>, roots: &SkillRoots) -> [SkillIndex; 2] {
+        let native = SkillIndex::from_briefs(native);
+        let mut cold = native.clone();
+        cold.add_project_skills(&roots.project);
+        let mut native_roots = roots.clone();
+        native_roots.project.clear();
+        index_cache().lock().unwrap().insert(
+            native_roots,
+            CacheEntry {
+                index: std::sync::Arc::new(native),
+                loaded_at: Instant::now(),
+            },
+        );
+        [cold, (*cached_index_for(roots)).clone()]
     }
 
     #[test]
@@ -1837,50 +1861,59 @@ mod tests {
 
     #[test]
     fn project_identity_is_exact_and_native_and_repo_win() {
-        let mut native = brief("Native", "native description");
-        native.source = SkillSource::Ocean;
-        let mut repo = brief("Repo", "repo description");
-        repo.source = SkillSource::Repo;
-        let mut index = SkillIndex::from_briefs(vec![native.clone(), repo.clone()]);
-        let mut files: Vec<_> = [
-            "Native",
-            "Repo",
-            "Duplicate",
-            "Duplicate",
-            "native",
-            "Case",
-            "case",
+        let _guard = ttl_env_guard();
+        let tmp = TempDir::new().unwrap();
+        let native: Vec<_> = [
+            ("Native", SkillSource::Ocean),
+            ("Repo", SkillSource::Repo),
+            ("Native", SkillSource::Codex),
+            ("Repo", SkillSource::Spawner),
+            ("HomeCodex", SkillSource::Codex),
+            ("HomeSpawner", SkillSource::Spawner),
+            ("HomeBoth", SkillSource::Codex),
+            ("HomeBoth", SkillSource::Spawner),
         ]
-        .iter()
-        .enumerate()
-        .map(|(i, name)| snapshot(name, "project description", i))
+        .into_iter()
+        .map(|(name, source)| SkillBrief {
+            source,
+            source_path: PathBuf::from(format!("/home/{source:?}/{name}")),
+            ..brief(name, "native description")
+        })
         .collect();
+        let mut files: Vec<_> =
+            "Native Repo Duplicate Duplicate native Case case HomeCodex HomeSpawner HomeBoth"
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, name)| snapshot(name, "project description", i))
+                .collect();
         files[3].source = SkillSource::ProjectClaude;
         files[6].source = SkillSource::ProjectOpencode;
-        index.add_project_skills(&files);
-        assert_eq!(
-            index.skills(),
-            &[
-                native,
-                repo,
-                brief_project(&files[4]),
-                brief_project(&files[5]),
-                brief_project(&files[6])
-            ]
-        );
-        assert_eq!(index.diagnostics().len(), 2);
-        for (diagnostic, file) in index.diagnostics().iter().zip(&files[2..4]) {
-            assert_eq!(diagnostic.source_path, file.source_path);
-            assert_eq!(diagnostic.source, file.source);
-            assert_eq!(
-                diagnostic.diagnostic,
-                "ambiguous foreign skill name; no definition exposed"
-            );
+        let mut roots = snapshot_roots(files.clone());
+        roots.ocean = Some(tmp.path().join("missing-native"));
+        for index in composed_indexes(native.clone(), &roots) {
+            assert_eq!(&index.skills()[..2], &native[..2]);
+            let names: Vec<_> = index.skills().iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["Native", "Repo", "native", "Case", "case"]);
+            let rejected = native[4..]
+                .iter()
+                .map(|s| (s.source, &s.source_path))
+                .chain([2, 3, 7, 8, 9].map(|i| (files[i].source, &files[i].source_path)))
+                .collect::<Vec<_>>();
+            assert_eq!(index.diagnostics().len(), rejected.len());
+            for (diagnostic, file) in index.diagnostics().iter().zip(rejected) {
+                assert_eq!((diagnostic.source, &diagnostic.source_path), file);
+                assert_eq!(
+                    diagnostic.diagnostic,
+                    "ambiguous foreign skill name; no definition exposed"
+                );
+            }
         }
-    }
-
-    fn brief_project(file: &ProjectSkill) -> SkillBrief {
-        SkillIndex::load_from(&snapshot_roots(vec![file.clone()])).skills()[0].clone()
+        roots.project = vec![snapshot("Replacement", "fresh metadata", 10)];
+        let replaced = cached_index_for(&roots);
+        assert_eq!(&replaced.skills()[..native.len()], &native);
+        assert!(replaced.diagnostics().is_empty());
+        roots.project.clear();
+        assert_eq!(cached_index_for(&roots).skills(), &native);
     }
 
     #[test]
@@ -1891,43 +1924,20 @@ mod tests {
             .iter()
             .map(|name| brief(name, "shared common guidance"))
             .collect();
-        let project: Vec<_> = [
-            "Release Notes",
-            "Epsilon Tool",
-            "Zeta Tool",
-            "Eta Tool",
-            "Theta Tool",
-        ]
-        .iter()
-        .enumerate()
-        .map(|(i, name)| snapshot(name, "shared common guidance", i))
-        .collect();
+        let project: Vec<_> = "Release Notes|Epsilon Tool|Zeta Tool|Eta Tool|Theta Tool"
+            .split('|')
+            .enumerate()
+            .map(|(i, name)| snapshot(name, "shared common guidance", i))
+            .collect();
         let mut roots = snapshot_roots(project);
         roots.ocean = Some(tmp.path().join("missing-native"));
-        // Seed only native metadata: the composed cold fixture and warm path
-        // use identical snapshots, without project discovery or home reads.
-        let native_index = SkillIndex::from_briefs(native);
-        let mut cold = native_index.clone();
-        cold.add_project_skills(&roots.project);
-        let mut native_roots = roots.clone();
-        native_roots.project.clear();
-        index_cache().lock().unwrap().insert(
-            native_roots.clone(),
-            CacheEntry {
-                index: std::sync::Arc::new(native_index),
-                loaded_at: Instant::now(),
-            },
-        );
-        let cached = cached_index_for(&roots);
-        for index in [&cold, cached.as_ref()] {
+        for index in composed_indexes(native, &roots) {
             assert_eq!(index.len(), 9);
             let inspection = index.inspect(&TurnBrief::from_prompt("release shared notes"));
             assert_eq!(inspection.selected_skills.len(), 1);
-            assert_eq!(inspection.selected_skills[0].brief.name, "Release Notes");
-            assert_eq!(
-                inspection.selected_skills[0].matched_prompt_terms,
-                ["release", "notes"]
-            );
+            let selected = &inspection.selected_skills[0];
+            assert_eq!(selected.brief.name, "Release Notes");
+            assert_eq!(selected.matched_prompt_terms, ["release", "notes"]);
             for prompt in ["shared common guidance", "release shared", "[folder-agent instructions]\nrelease notes\n[end folder-agent instructions]\nshared common guidance"] {
                 assert!(index.prepare(&TurnBrief::from_prompt(prompt)).skills.is_empty());
             }
@@ -1940,10 +1950,7 @@ mod tests {
         roots.project.clear();
         let removed = cached_index_for(&roots);
         assert_eq!(removed.len(), 4);
-        assert!(std::sync::Arc::ptr_eq(
-            &removed,
-            &cached_index_for(&native_roots)
-        ));
+        assert!(std::sync::Arc::ptr_eq(&removed, &cached_index_for(&roots)));
     }
 
     // ---- loader tests ----
