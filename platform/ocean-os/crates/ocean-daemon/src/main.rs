@@ -3701,6 +3701,26 @@ fn longhouse_routes(enabled: bool) -> Router<AppState> {
 // doc-comment) the documented handle for fetching the body later. `query`
 // returns it as `id` on each brief; `fetch` takes it back as `id`.
 
+/// Supply the same operator-granted manifests to the turn consult and librarian.
+fn project_skill_roots(cwd: &str) -> ocean_longhouse::SkillRoots {
+    let mut roots = ocean_longhouse::SkillRoots::for_cwd(cwd);
+    roots.project = ocean_agent::project_skill_markdown(
+        std::path::Path::new(cwd),
+        &ocean_agent::config_dir_from_env(),
+    )
+    .into_iter()
+    .map(|(source, path, body)| {
+        let source = match source {
+            ocean_agent::ProjectSource::Codex => ocean_longhouse::SkillSource::ProjectCodex,
+            ocean_agent::ProjectSource::OpenCode => ocean_longhouse::SkillSource::ProjectOpenCode,
+            ocean_agent::ProjectSource::Claude => ocean_longhouse::SkillSource::ProjectClaude,
+        };
+        (source, path, body)
+    })
+    .collect();
+    roots
+}
+
 /// Request body for `POST /v1/skills/query` — the skill-librarian prefilter.
 ///
 /// Carries the same inputs as [`LonghousePrepareRequest`] (a query/prompt, an
@@ -3758,7 +3778,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
         let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::cached_index_for(&roots);
@@ -3767,13 +3787,13 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
             Some(n) => index.prepare_top_n(&brief, n),
             None => index.prepare(&brief),
         };
-        (prep.skills, skills_indexed)
+        (prep.skills, skills_indexed, index.diagnostics().to_vec())
     })
     .await;
 
-    let (skills, skills_indexed) = result.unwrap_or_else(|err| {
+    let (skills, skills_indexed, diagnostics) = result.unwrap_or_else(|err| {
         tracing::warn!(error = %err, "skills query task failed; returning empty result");
-        (Vec::new(), 0)
+        (Vec::new(), 0, Vec::new())
     });
 
     // Shape each brief as a librarian record: a fetchable `id` (the source path)
@@ -3798,6 +3818,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
         // Diagnostic: distinguishes "no library on disk" from "library present,
         // nothing matched the query".
         "skills_indexed": skills_indexed,
+        "diagnostics": diagnostics,
         "skills": skills,
     }))
 }
@@ -3863,6 +3884,15 @@ fn read_skill_body_guarded(
     source_path: &std::path::Path,
     roots: &ocean_longhouse::SkillRoots,
 ) -> Result<String, String> {
+    // Imported manifests were already opened with the resolver's confined,
+    // bounded reader for this request. Return that snapshot, never reopen.
+    if let Some((_, _, body)) = roots
+        .project
+        .iter()
+        .find(|(_, path, _)| path == source_path)
+    {
+        return Ok(body.clone());
+    }
     use std::path::{Path, PathBuf};
     // (trusted_prefix, full_root). Home roots trust the whole root; the repo
     // root trusts only its parent (the operator cwd).
@@ -4010,7 +4040,7 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let roots = match cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::cached_index_for(&roots);
@@ -4201,7 +4231,7 @@ async fn subagent_spec(Json(req): Json<SubagentSpecRequest>) -> Json<serde_json:
     // assembled against an empty index, which is still a valid minimal spec.
     let spec = tokio::task::spawn_blocking(move || {
         let roots = match request.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::SkillIndex::load_from(&roots);
@@ -9917,6 +9947,7 @@ mod tests {
             spawner: None,
             codex: None,
             repo: Some(cwd.join("skills")),
+            project: Vec::new(),
         }
     }
 
@@ -26103,6 +26134,8 @@ mod tests {
             .env("HOME", home)
             .env("OCEAN_SKILLS_DIR", root.path().join("native-skills"))
             .env("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0")
+            .env("OCEAN_LONGHOUSE_PREPARE", "1")
+            .env_remove("OCEAN_LONGHOUSE_MODE")
             .env("OCEAN_CONFIG_DIR", root.path().join("config"))
             .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
             .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
@@ -26115,6 +26148,129 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[tokio::test]
+    async fn project_compat_skill_query_fetch_and_denials() {
+        if run_isolated_longhouse_fixture("tests::project_compat_skill_query_fetch_and_denials") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("trusted");
+        let other = root.join("other");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let config = ocean_agent::config_dir_from_env();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("ocean.toml"), format!(
+            "[[project_compatibility]]\nroot = {:?}\nsources = [\"codex\", \"opencode\", \"claude\"]\n",
+            cwd.to_string_lossy()
+        )).unwrap();
+        let write = |relative: &str, name: &str| {
+            let path = cwd.join(relative).join("SKILL.md");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("---\nname: {name}\ndescription: Fixture instructions\n---\nFixture body"),
+            )
+            .unwrap();
+            path
+        };
+        let codex = write(".agents/skills/alpha", "alpha");
+        let open = write(".opencode/skills/beta", "beta");
+        let claude = write(".claude/skills/gamma", "gamma");
+        let duplicate = write(".agents/skills/duplicate", "duplicate");
+        let duplicate_other = write(".claude/skills/duplicate", "Duplicate");
+        let shadowed = write(".opencode/skills/native", "native");
+        let native = write("skills/native", "native");
+        let invalid = write(".claude/skills/invalid", "invalid");
+        std::fs::write(
+            &invalid,
+            "---\nname: [invalid]\ndescription: SECRET_FIXTURE\n---\n# Invalid",
+        )
+        .unwrap();
+        let oversized = write(".agents/skills/large", "large");
+        std::fs::write(&oversized, "x".repeat(65_537)).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(cwd.join(".agents/skills/link")).unwrap();
+            std::os::unix::fs::symlink(&codex, cwd.join(".agents/skills/link/SKILL.md")).unwrap();
+        }
+        let scope = Some(cwd.to_string_lossy().into_owned());
+        for (name, path) in [
+            ("alpha", &codex),
+            ("beta", &open),
+            ("gamma", &claude),
+            ("native", &native),
+        ] {
+            let Json(q) = skills_query(Json(SkillQueryRequest {
+                query: name.into(),
+                cwd: scope.clone(),
+                top_n: Some(5),
+            }))
+            .await;
+            assert_eq!(q["skills"][0]["id"], path.to_string_lossy().as_ref());
+            let (status, Json(f)) = skills_fetch(Json(SkillFetchRequest {
+                id: path.to_string_lossy().into_owned(),
+                cwd: scope.clone(),
+            }))
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(f["skill"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Fixture body"));
+            let diagnostics = q["diagnostics"].to_string();
+            assert!(diagnostics.contains("ambiguous foreign skill name"));
+            assert!(diagnostics.contains("invalid SKILL.md metadata"));
+            assert!(!diagnostics.contains("SECRET_FIXTURE"));
+        }
+        let prep = longhouse_prep_for_turn("gamma".into(), scope.clone().unwrap())
+            .await
+            .expect("advisory turn preparation");
+        assert_eq!(prep.skills[0].source_path, claude);
+        for (path, scope) in [
+            (duplicate, scope.clone()),
+            (duplicate_other, scope.clone()),
+            (shadowed, scope.clone()),
+            (invalid, scope.clone()),
+            (oversized, scope.clone()),
+            (cwd.join(".agents/skills/link/SKILL.md"), scope.clone()),
+            (codex.clone(), Some(other.to_string_lossy().into_owned())),
+            (codex.clone(), None),
+        ] {
+            let (status, _) = skills_fetch(Json(SkillFetchRequest {
+                id: path.to_string_lossy().into_owned(),
+                cwd: scope,
+            }))
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        #[cfg(unix)]
+        {
+            // Swap a previously queried real manifest for a link. The next
+            // fetch must not reuse the old index or follow the replacement.
+            let saved = std::fs::read(&codex).unwrap();
+            std::fs::remove_file(&codex).unwrap();
+            std::os::unix::fs::symlink(&claude, &codex).unwrap();
+            let (status, _) = skills_fetch(Json(SkillFetchRequest {
+                id: codex.to_string_lossy().into_owned(),
+                cwd: scope.clone(),
+            }))
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            std::fs::remove_file(&codex).unwrap();
+            std::fs::write(&codex, saved).unwrap();
+        }
+        // Revocation takes effect on the next request.
+        std::fs::remove_file(config.join("ocean.toml")).unwrap();
+        let (status, _) = skills_fetch(Json(SkillFetchRequest {
+            id: codex.to_string_lossy().into_owned(),
+            cwd: scope,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -27505,9 +27661,7 @@ mod tests {
         let default_roots = prepare
             .find("ocean_longhouse::SkillRoots::default()")
             .unwrap();
-        let cwd_roots = prepare
-            .find("ocean_longhouse::SkillRoots::for_cwd(&cwd)")
-            .unwrap();
+        let cwd_roots = prepare.find("project_skill_roots(&cwd)").unwrap();
         let cache = prepare
             .find("ocean_longhouse::cached_index_for(&roots)")
             .unwrap();

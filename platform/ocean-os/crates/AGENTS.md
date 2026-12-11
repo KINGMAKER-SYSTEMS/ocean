@@ -189,3 +189,11 @@ The workspace currently contains 32 Rust packages.
 - `ocean-store/` — SQLite durable Rooms, federation, authority decisions, attachments, profiles/resources and retirement → `ocean-store/AGENTS.md`
 - `ocean-tui/` — terminal steering cockpit → `ocean-tui/AGENTS.md`
 - `ocean-walker/` — standalone native filesystem traversal and scan caching → `ocean-walker/AGENTS.md`
+
+- Project skill compatibility: `ocean-agent::project_skill_markdown` owns
+  grant resolution and bounded confined Markdown reads; daemon composition
+  supplies these snapshots to `ocean-longhouse::SkillRoots`. The index
+  requires nonempty string name/description frontmatter, matches identities by
+  trimmed lowercase name, prefers native definitions, and excludes ambiguous
+  foreign identities with origin diagnostics. Imported snapshots bypass the
+  TTL cache so trust changes apply at the next query, fetch or turn.

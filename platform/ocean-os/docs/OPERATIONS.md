@@ -117,6 +117,23 @@ including resumed sessions. Invalid daemon configuration disables
 compatibility imports while native guidance remains available. Project-local
 settings and project registration do not grant compatibility trust.
 
+The same grants enable project skill manifests: `codex` reads
+`.agents/skills/<skill>/SKILL.md`, `opencode` reads
+`.opencode/skills/<skill>/SKILL.md`, and `claude` reads
+`.claude/skills/<skill>/SKILL.md` at the granted checkout root. OpenCode
+has no instruction-file fallback. Imports require YAML frontmatter with
+nonempty string `name` and `description`; identity is the trimmed,
+case-insensitive name. Native Ocean and repo-local definitions win over
+imports. Ambiguous foreign identities are skipped rather than arbitrarily
+chosen. Query diagnostics identify the origin and error class without
+printing file contents. The fetch ID remains the indexed source path.
+
+Only regular, unlinked UTF-8 Markdown up to 64 KiB is imported; scripts,
+adjacent resources and foreign home settings are not imported by this
+mechanism. The existing home skill libraries are unchanged. The daemon
+re-resolves grants and reads current project manifests on every consultation,
+query and fetch.
+
 ## macOS supervised daemon
 
 The supported service is `dev.risingtides.ocean-daemon`.
