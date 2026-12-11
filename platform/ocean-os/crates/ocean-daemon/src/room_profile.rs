@@ -15,7 +15,8 @@
 //!    resolvers on THIS node and report a status. The value, when one exists,
 //!    is never read into this module — `env:` checks presence, `oauth:` checks
 //!    that a provider block exists in the daemon's own `auth.json` and whether
-//!    its `expires` is in the past. What the daemon serves is `resolved`,
+//!    its `expires` is in the past. `gh:github.com` checks GitHub CLI login
+//!    status by exit code. What the daemon serves is `resolved`,
 //!    `missing`, `expired`, or `resolver_not_open`; never the credential.
 //!
 //! # Phase 2b restrictions (manifest §2.1, ruling §11.1)
@@ -33,6 +34,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
+use std::process::Stdio;
+use std::time::Duration;
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
@@ -52,6 +55,14 @@ use crate::persistent_rooms::{publish_room_wake, with_rooms};
 use crate::room_agent_authority::{
     decision_digest, operator, validate_decision_id, validate_member_id, ApiError,
 };
+
+const GH_RESOLVER: &str = "gh:github.com";
+const GH_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_GH_EXECUTABLE: std::path::PathBuf;
+}
 
 const MAX_REPOS: usize = 32;
 const MAX_TOOLS: usize = 32;
@@ -187,8 +198,7 @@ fn repo_remote(raw: &str) -> Result<String, ApiError> {
     Ok(remote)
 }
 
-/// The resolver grammar. Accepts `oauth:<provider>`, `env:<NAME>`, and
-/// `keychain:<service>/<account>`; anything else is `invalid_resolver`.
+/// Validate the resolver grammar. GitHub CLI supports only `gh:github.com`.
 fn resolver(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     let Some((scheme, target)) = trimmed.split_once(':') else {
@@ -213,6 +223,7 @@ fn resolver(raw: &str) -> Result<String, ApiError> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_')
         }
+        "gh" => trimmed == GH_RESOLVER,
         "keychain" => target.split_once('/').is_some_and(|(service, account)| {
             !service.is_empty()
                 && !account.is_empty()
@@ -441,6 +452,32 @@ fn auth_blocks(config_dir: &FsPath) -> BTreeMap<String, Option<i64>> {
         .collect()
 }
 
+async fn probe_gh_login() -> Probe {
+    #[cfg(test)]
+    let executable = TEST_GH_EXECUTABLE.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let mut command =
+        tokio::process::Command::new(executable.as_deref().unwrap_or(FsPath::new("gh")));
+    #[cfg(not(test))]
+    let mut command = tokio::process::Command::new("gh");
+
+    command
+        .args(["auth", "status", "--hostname", "github.com"])
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_DEBUG")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(GH_STATUS_TIMEOUT, command.status()).await {
+        Ok(Ok(status)) if status.success() => Probe::Resolved,
+        _ => Probe::Missing,
+    }
+}
+
 fn probe(resolver: &str, auth: &BTreeMap<String, Option<i64>>, now_secs: i64) -> Probe {
     let Some((scheme, target)) = resolver.split_once(':') else {
         return Probe::Missing;
@@ -476,37 +513,42 @@ fn probe(resolver: &str, auth: &BTreeMap<String, Option<i64>>, now_secs: i64) ->
 /// wins; otherwise the slot reports the most informative failure it saw
 /// (`expired` over `resolver_not_open` over `missing`), so an operator learns
 /// "your token lapsed" before "keychain isn't wired yet".
-pub(super) fn resolve_slots(slots: &[CredentialSlot], config_dir: &FsPath) -> Vec<SlotStatus> {
+async fn resolve_slots(slots: &[CredentialSlot], config_dir: &FsPath) -> Vec<SlotStatus> {
     let auth = auth_blocks(config_dir);
     let now_secs = Utc::now().timestamp();
-    slots
-        .iter()
-        .map(|slot| {
-            let mut worst = Probe::Missing;
-            let mut resolved_by = None;
-            for resolver in &slot.resolvers {
-                match probe(resolver, &auth, now_secs) {
-                    Probe::Resolved => {
-                        resolved_by = Some(resolver.clone());
-                        break;
-                    }
-                    other => worst = worst.max(other),
-                }
-            }
-            let status = match (resolved_by.is_some(), worst) {
-                (true, _) => "resolved",
-                (false, Probe::Expired) => "expired",
-                (false, Probe::NotOpen) => "resolver_not_open",
-                (false, _) => "missing",
+    let gh_login = tokio::sync::OnceCell::new();
+    let mut statuses = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let mut worst = Probe::Missing;
+        let mut resolved_by = None;
+        for resolver in &slot.resolvers {
+            let result = if resolver == GH_RESOLVER {
+                *gh_login.get_or_init(probe_gh_login).await
+            } else {
+                probe(resolver, &auth, now_secs)
             };
-            SlotStatus {
-                name: slot.name.clone(),
-                required: slot.required,
-                status,
-                resolver: resolved_by,
+            match result {
+                Probe::Resolved => {
+                    resolved_by = Some(resolver.clone());
+                    break;
+                }
+                other => worst = worst.max(other),
             }
-        })
-        .collect()
+        }
+        let status = match (resolved_by.is_some(), worst) {
+            (true, _) => "resolved",
+            (false, Probe::Expired) => "expired",
+            (false, Probe::NotOpen) => "resolver_not_open",
+            (false, _) => "missing",
+        };
+        statuses.push(SlotStatus {
+            name: slot.name.clone(),
+            required: slot.required,
+            status,
+            resolver: resolved_by,
+        });
+    }
+    statuses
 }
 
 // ── Projection ────────────────────────────────────────────────────────────────
@@ -534,13 +576,10 @@ pub(super) fn profile_projection(profile: &RoomProfile) -> Value {
 
 /// The `{profile, credential_slots}` pair every profile-bearing response
 /// carries, so `GET`, `PUT`, and `inspect` cannot disagree on shape.
-pub(super) fn profile_with_slots(
-    state: &AppState,
-    profile: Option<&RoomProfile>,
-) -> (Value, Value) {
+async fn profile_with_slots(state: &AppState, profile: Option<&RoomProfile>) -> (Value, Value) {
     match profile {
         Some(profile) => {
-            let slots = resolve_slots(&profile.credential_slots, state.runtime.config_dir());
+            let slots = resolve_slots(&profile.credential_slots, state.runtime.config_dir()).await;
             (profile_projection(profile), json!(slots))
         }
         None => (Value::Null, json!([])),
@@ -559,7 +598,7 @@ pub(super) async fn room_profile_get(
     }
     match with_rooms(&state, |store| store.room_profile(&room)) {
         Ok(profile) => {
-            let (profile, slots) = profile_with_slots(&state, profile.as_ref());
+            let (profile, slots) = profile_with_slots(&state, profile.as_ref()).await;
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "profile": profile, "credential_slots": slots })),
@@ -575,7 +614,7 @@ pub(super) async fn room_profile_put(
     headers: HeaderMap,
     body: Result<Json<PutProfileBody>, JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
-    let result = (|| {
+    let result = async {
         let principal = operator(&state, &headers)?;
         let Json(body) = body.map_err(|_| ApiError::bad_request("invalid_request"))?;
         let room = RoomKey::new(key.trim());
@@ -621,7 +660,7 @@ pub(super) async fn room_profile_put(
         if let Some(audit) = audit.as_ref() {
             publish_room_wake(&state, &room, audit);
         }
-        let (projection, slots) = profile_with_slots(&state, Some(&profile));
+        let (projection, slots) = profile_with_slots(&state, Some(&profile)).await;
         Ok((
             if created_before && changed {
                 StatusCode::CREATED
@@ -635,7 +674,8 @@ pub(super) async fn room_profile_put(
                 "credential_slots": slots,
             }),
         ))
-    })();
+    }
+    .await;
     match result {
         Ok((status, body)) => (status, Json(body)),
         Err(error) => error.response(),
@@ -645,18 +685,20 @@ pub(super) async fn room_profile_put(
 /// Admission-time check (manifest §6): a required slot that does not resolve
 /// on this node refuses the turn. Returns the first blocking slot's name so
 /// the audit can say WHICH slot, never what it would have held.
-pub(super) fn blocking_slot(
-    store: &mut ocean_store::SqliteRoomStore,
+pub(super) async fn blocking_slot(
+    state: &AppState,
     room: &RoomKey,
-    config_dir: &FsPath,
 ) -> Result<Option<String>, RoomStoreError> {
-    let Some(profile) = store.room_profile(room)? else {
+    let Some(profile) = with_rooms(state, |store| store.room_profile(room))? else {
         return Ok(None);
     };
-    Ok(resolve_slots(&profile.credential_slots, config_dir)
-        .into_iter()
-        .find(SlotStatus::blocks_admission)
-        .map(|slot| slot.name))
+    Ok(
+        resolve_slots(&profile.credential_slots, state.runtime.config_dir())
+            .await
+            .into_iter()
+            .find(SlotStatus::blocks_admission)
+            .map(|slot| slot.name),
+    )
 }
 
 #[cfg(test)]
@@ -684,6 +726,105 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_route_reports_stored_gh_login_without_tokens() {
+        use crate::tests::{isolated_room_fixture_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+        use http_body_util::BodyExt;
+        use ocean_store::RoomStore;
+        use std::os::unix::fs::PermissionsExt;
+        use tower::ServiceExt;
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "GH_TOKEN",
+        ]);
+        std::env::remove_var("GH_TOKEN");
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let room = RoomKey::new("rt-hq");
+        with_rooms(&state, |store| {
+            store
+                .create(room.clone(), "GitHub login", None, Utc::now())
+                .unwrap();
+        });
+
+        let gh = tmp.path().join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+[ "$*" = 'auth status --hostname github.com' ] || exit 1
+[ -z "${GH_TOKEN+x}${GITHUB_TOKEN+x}${GH_DEBUG+x}" ] || exit 1
+[ "$GH_PROMPT_DISABLED" = '1' ] || exit 1
+printf '%s' fixture-secret
+printf '%s' fixture-secret >&2
+[ -f "$0.logged-in" ]
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let login = tmp.path().join("gh.logged-in");
+        std::fs::write(&login, "").unwrap();
+
+        TEST_GH_EXECUTABLE
+            .scope(gh, async {
+                let app = crate::room_routes().with_state(state.clone());
+                let (status, created) = put_profile_route(
+                    app.clone(),
+                    &room,
+                    json!({
+                        "decision_id": uuid::Uuid::new_v4().to_string(),
+                        "credential_slots": [{
+                            "name": "GH_TOKEN", "required": true, "resolvers": ["gh:github.com"]
+                        }]
+                    }),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+
+                let request_profile = || async {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::get("/v1/rooms/persistent/rt-hq/profile")
+                                .body(axum::body::Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                    assert!(!String::from_utf8_lossy(&bytes).contains("fixture-secret"));
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                };
+
+                let profile = request_profile().await;
+                assert_eq!(
+                    profile["credential_slots"],
+                    json!([{
+                        "name": "GH_TOKEN", "required": true, "status": "resolved"
+                    }])
+                );
+                assert_eq!(blocking_slot(&state, &room).await.unwrap(), None);
+
+                std::fs::remove_file(login).unwrap();
+                assert_eq!(
+                    request_profile().await["credential_slots"][0]["status"],
+                    "missing"
+                );
+                assert_eq!(
+                    blocking_slot(&state, &room).await.unwrap().as_deref(),
+                    Some("GH_TOKEN")
+                );
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -835,12 +976,13 @@ mod tests {
     }
 
     #[test]
-    fn resolver_grammar_is_three_schemes_and_nothing_else() {
+    fn resolver_grammar_accepts_only_supported_targets() {
         for ok in [
             "oauth:claude-code",
             "env:GH_TOKEN",
             "env:_X1",
             "keychain:ocean/GH_TOKEN",
+            "gh:github.com",
         ] {
             assert_eq!(resolver(ok).unwrap(), ok);
         }
@@ -853,6 +995,8 @@ mod tests {
             "keychain:noslash",
             "vault:secret/x",
             "keychain:a/b c",
+            "gh:example.com",
+            "gh:github.com --show-token",
         ] {
             assert_eq!(
                 resolver(bad).unwrap_err().code(),
@@ -862,8 +1006,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn env_resolver_reports_presence_only() {
+    #[tokio::test]
+    async fn env_resolver_reports_presence_only() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::env::set_var("OCEAN_TEST_SLOT_PRESENT", "not-a-real-secret");
         std::env::remove_var("OCEAN_TEST_SLOT_ABSENT");
@@ -878,7 +1022,8 @@ mod tests {
                 ),
             ],
             tmp.path(),
-        );
+        )
+        .await;
         assert_eq!(statuses[0].status, "resolved");
         assert_eq!(
             statuses[0].resolver.as_deref(),
@@ -897,8 +1042,8 @@ mod tests {
         std::env::remove_var("OCEAN_TEST_SLOT_PRESENT");
     }
 
-    #[test]
-    fn oauth_resolver_reads_block_presence_and_expiry_never_the_token() {
+    #[tokio::test]
+    async fn oauth_resolver_reads_block_presence_and_expiry_never_the_token() {
         let tmp = tempfile::TempDir::new().unwrap();
         let future_ms = (Utc::now().timestamp() + 3_600) * 1_000;
         let past_secs = Utc::now().timestamp() - 3_600;
@@ -933,7 +1078,8 @@ mod tests {
                 ),
             ],
             tmp.path(),
-        );
+        )
+        .await;
         let by_name: BTreeMap<_, _> = statuses.iter().map(|s| (s.name.as_str(), s)).collect();
         assert_eq!(by_name["FRESH"].status, "resolved");
         assert_eq!(by_name["LAPSED"].status, "expired");

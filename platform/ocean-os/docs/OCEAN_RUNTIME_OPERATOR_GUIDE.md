@@ -933,13 +933,21 @@ What is in source today, and what is not:
    room, agent member, and mailbox through private room configuration. The
    credential is a daemon-resolved reference, never a value: a credential
    slot on the room profile (`PUT /v1/rooms/persistent/<room>/profile`) whose
-   resolvers name where the daemon reads the secret (`env:<NAME>`,
-   `oauth:<provider>`, or `keychain:<service>/<account>`). Confirm with
+   resolvers check a credential source (`env:<NAME>`, `oauth:<provider>`,
+   `gh:github.com`, or deferred `keychain:<service>/<account>`). Confirm with
    `GET .../profile` that every required slot reports `resolved`; a slot that
    is `missing`, `expired`, or `resolver_not_open` refuses each of the
    agent's turns with `credential_slot_missing` before anything runs. The
    daemon never returns the value, and the reader must check current
    admission at use and keep secrets out of prompts, projections, and logs.
+
+   To use an existing GitHub CLI login, configure the room slot as
+   `{"name":"GH_TOKEN","required":true,"resolvers":["gh:github.com"]}`.
+   The daemon needs `gh` on its PATH and access to the same GitHub CLI
+   configuration and credential store as the user who ran `gh auth login`.
+   The resolver checks the exit status of `gh auth status --hostname github.com`
+   with token environment overrides removed. An unavailable, failed, or timed-out
+   check reports `missing`. This status check does not inject a token into turns.
 
 5. **History policy.** Authorize the binding with
    `context_policy: "room_history"` so the agent can page the room's durable

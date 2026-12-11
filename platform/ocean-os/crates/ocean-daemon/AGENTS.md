@@ -586,8 +586,12 @@ target.
   pure typed shape validation; the store transaction resolves consumed decisions
   before grant-reference validation and profile writes. Exact retries remain
   no-ops after revocation; mismatched/cross-ledger retries return 409, and new
-  missing/revoked references retain 400 `resource_not_found`. Slot projections
-  omit resolver strings and credential values. `room_resources.rs` owns
+  missing/revoked references retain 400 `resource_not_found`. The fixed
+  `gh:github.com` resolver checks GitHub CLI exit status asynchronously outside
+  the room-store lock and discards output. Slot status projections omit resolver
+  strings and credential values. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon room_profile::tests`.
+  `room_resources.rs` owns
   cwd/catalog selection plus scoped list/read authority and content-free audit
   callbacks. Return the stored canonical grant root unchanged to #24 descriptor
   I/O; catalog/handle issuance alone is not an in-flight operation proof. The
