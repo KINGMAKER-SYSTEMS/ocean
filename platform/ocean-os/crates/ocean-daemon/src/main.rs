@@ -27638,18 +27638,23 @@ mod tests {
             &source[from..to]
         }
 
-        let source = include_str!("main.rs");
-        let prep_call = ["let consult = longhouse_", "prep_for_turn("].concat();
-        let apply_call = ["= apply_longhouse_", "prep("].concat();
-        assert_eq!(source.matches(&prep_call).count(), 3);
+        let (source, _) = include_str!("main.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("production main prefix");
+        let prep_call = "let consult = longhouse_prep_for_turn(";
+        let apply_call = "= apply_longhouse_prep(";
+        assert_eq!(source.matches("longhouse_prep_for_turn(").count(), 3);
+        assert_eq!(source.matches("apply_longhouse_prep(").count(), 3);
 
         let prompt = section(source, "async fn prompt(", "async fn create_request(");
-        assert_eq!(prompt.matches(&apply_call).count(), 1);
+        assert_eq!(prompt.matches(apply_call).count(), 1);
         let prompt_cwd = prompt.find("state.runtime.resolve_cwd_for_turn(").unwrap();
-        let prompt_registration = prompt.find("register_running_request(").unwrap();
+        let prompt_registration = prompt
+            .find("register_running_request_with_registration(")
+            .unwrap();
         let prompt_user_event = prompt.find("emit_user_message(&state.events").unwrap();
-        let prompt_prep = prompt.find(&prep_call).unwrap();
-        let prompt_apply = prompt.find(&apply_call).unwrap();
+        let prompt_prep = prompt.find(prep_call).unwrap();
+        let prompt_apply = prompt.find(apply_call).unwrap();
         let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
         let prompt_runtime = prompt
             .find("state.runtime.prompt_with_lease(req, control, lease).await")
@@ -27672,21 +27677,29 @@ mod tests {
             "async fn create_request(",
             "async fn cancel_request(",
         );
-        assert_eq!(create.matches(&apply_call).count(), 1);
+        assert_eq!(create.matches(apply_call).count(), 1);
+        let create_cwd = create.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        let create_registration = create
+            .find("register_running_request_with_registration(")
+            .unwrap();
         let create_user_event = create.find("emit_user_message(&state.events").unwrap();
         let spawn = create
             .find("let handle = tokio::spawn(async move {")
             .unwrap();
         let permit = create.find("let _turn_permit = permit;").unwrap();
-        let create_prep = create.find(&prep_call).unwrap();
-        let create_apply = create.find(&apply_call).unwrap();
+        let create_prep = create.find(prep_call).unwrap();
+        let create_apply = create.find(apply_call).unwrap();
         let create_runtime = create
             .find(".prompt_with_lease(req, control, lease)")
             .unwrap();
-        let spawned_end = create.find("\n    });\n    attach_request_handle").unwrap();
+        let spawned_end = create
+            .find("\n    });\n    attach_request_handle_if_current(")
+            .unwrap();
         let response = create.rfind("Json(RequestCreateResponse {").unwrap();
         assert!(
-            create_user_event < spawn
+            create_cwd < create_registration
+                && create_registration < create_user_event
+                && create_user_event < spawn
                 && spawn < permit
                 && permit < create_prep
                 && create_prep < create_apply
@@ -27700,14 +27713,21 @@ mod tests {
         );
 
         let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
-        assert_eq!(agent.matches(&apply_call).count(), 1);
-        let agent_cwd = agent.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        assert_eq!(agent.matches(apply_call).count(), 1);
+        let agent_cwd = agent
+            .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
+            .unwrap();
+        let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
             .find("            None => (None, None, None, None),\n        };")
             .unwrap();
-        let agent_prep = agent.find(&prep_call).unwrap();
-        let agent_apply = agent.find(&apply_call).unwrap();
+        let agent_lease = agent
+            .find("let session_lease = match state.runtime.try_session_operation(")
+            .unwrap();
+        let agent_scope = agent.find("let lifecycle_scope =").unwrap();
+        let agent_prep = agent.find(prep_call).unwrap();
+        let agent_apply = agent.find(apply_call).unwrap();
         let browser = agent.find("apply_browser_context(").unwrap();
         let registration = agent.find("register_running_request(").unwrap();
         let terminal_authority = agent
@@ -27720,8 +27740,11 @@ mod tests {
             .find(".publish(LifecycleSource::OrdinaryTurnAdmission {")
             .unwrap();
         assert!(
-            agent_cwd < named_agent_end
-                && named_agent_end < agent_prep
+            agent_cwd < agent_bound_cwd
+                && agent_bound_cwd < named_agent_end
+                && named_agent_end < agent_lease
+                && agent_lease < agent_scope
+                && agent_scope < agent_prep
                 && agent_prep < agent_apply
                 && agent_apply < browser
                 && browser < registration
@@ -27748,8 +27771,17 @@ mod tests {
             "the title source must be captured before the Longhouse injection"
         );
         assert!(prompt.contains(".with_display_title(Some(display_title))"));
-        assert!(create.contains(".with_display_title(Some(req.prompt.clone()))"));
-        assert!(agent.contains(".with_display_title(Some(prompt.clone()))"));
+        let create_title = create
+            .find(".with_display_title(Some(req.prompt.clone()))")
+            .unwrap();
+        assert!(create_user_event < create_title && create_title < spawn);
+        let agent_title = agent
+            .find(".with_display_title(Some(prompt.clone()))")
+            .unwrap();
+        let agent_runtime = agent
+            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
+            .unwrap();
+        assert!(turn_started < agent_title && agent_title < agent_runtime);
     }
 
     // ---- OCEAN-231: handler-level tests for the livekit-token + call_place ----
