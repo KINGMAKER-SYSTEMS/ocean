@@ -38,7 +38,7 @@ jobs:
     needs: scope
     if: ${{ always() && (needs.scope.result != 'success' || needs.scope.outputs.ocean == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: platform/ocean-os
@@ -51,6 +51,10 @@ jobs:
         with:
           workspaces: platform/ocean-os -> target
       - run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp
+      # A green build alone never proves a change: run the daemon and TUI
+      # test suites in the same job, so they reuse its compiled dependencies.
+      - name: Test daemon and TUI
+        run: cargo test --locked -p ocean-daemon -p ocean-tui
 
   ocean-surface:
     name: Build Surface

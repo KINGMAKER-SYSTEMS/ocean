@@ -63,7 +63,10 @@ Root GitHub Actions builds for the public Ocean monorepo.
 ## Local Contracts
 
 - Keep root CI simple: one inexpensive scope job and two conditional build jobs, without separate test, lint, dependency
-  audit, MSRV, feature matrix or aggregate jobs.
+  audit, MSRV, feature matrix or aggregate jobs. `Build Ocean` also runs the
+  `ocean-daemon` and `ocean-tui` test suites as a step after its build, so a
+  green build is never the only proof of a runtime or TUI change (added
+  2026-12-11 after a FLOW rail change merged on build checks alone was close).
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.
