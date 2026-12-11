@@ -438,6 +438,20 @@ pub struct SessionToolContext {
     pub text: String,
 }
 
+/// Exact identity and acceptance checkpoint of the latest admitted turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DurableSessionTurn {
+    pub request_id: RequestId,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    pub prompt: String,
+    /// Number of persisted transcript rows through the accepted user message.
+    /// Absent until that message has been durably accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_user_boundary: Option<usize>,
+}
+
 /// Detailed session transcript returned by `GET /v1/sessions/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
@@ -471,6 +485,8 @@ pub struct SessionDetail {
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<DurableSessionTurn>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.
     #[serde(default)]
     pub config_revision: u64,

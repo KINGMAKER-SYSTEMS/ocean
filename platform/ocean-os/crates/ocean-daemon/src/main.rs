@@ -13610,6 +13610,7 @@ mod tests {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            durable_turn: None,
             config_revision: 0,
             turns: 2,
             title: "fix the thing".into(),
