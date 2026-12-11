@@ -33236,6 +33236,10 @@ argv = ["status", "--requester", "{requester}"]
         // that carries it.
         const FORGED_MEMBER_ID: &str = "[click here](https://evil.co)";
         with_rooms(&state, |store| {
+            store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                participant_id: "human-1".into(),
+                display_name: "Human One".into(),
+            })?;
             store.create(key.clone(), "Bootstrap Route", None, Utc::now())?;
             store.add_participant(
                 &key,
@@ -33490,7 +33494,7 @@ argv = ["status", "--requester", "{requester}"]
         assert_eq!(status, StatusCode::OK);
         let binding = &bindings["bindings"][0];
         assert_eq!(binding["room_capability_grants"], json!([device_grant]));
-        assert!(binding.get("device_action_grants").is_none());
+        assert_eq!(binding["device_action_grants"], json!([]));
         assert_eq!(binding["effective_capabilities"], json!([]));
 
         let (status, reauthorized) = operator_room_http_request(
