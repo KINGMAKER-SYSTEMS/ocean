@@ -34,6 +34,9 @@ all eight action contracts without transport or live device calls.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
 argv fixture also pins no-agent/no-multiplexing and normal host verification.
+The shell stub emits JSON through a constant `printf` format so the fixture is
+portable across `/bin/sh` implementations while retaining the complete argv
+assertion.
 Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
@@ -396,6 +399,9 @@ target.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition, call persistence/retries and LiveKit authorization in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
+- The room audit writer scan includes every top-level ocean-store source,
+  including `room_mail_drafts.rs` (which writes no transcript audit types).
+  Verify with `cargo test --locked -p ocean-daemon persistent_rooms::tests::every_store_audit_writer_has_a_render_rule`.
 - `room_mail_dispatch.rs` is the daemon-only mail send seam. It registers no
   model tool or route. Connector sending is disabled by default, requires a
   configured transport, and delegates exact-version/current-authority,
@@ -866,6 +872,11 @@ anchors as mentions or confusing ticks that share an anchor. Verify with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon room_prompt_distinguishes_scheduled_wakes_from_mentions -- --test-threads=1`.
 
 ## Verification
+
+- Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
+  packages from their own temporary agents root, never installed agents or
+  process-wide configuration. Run the two `skills_layer_` tests individually
+  with `cargo test --locked -p ocean-daemon room_agent_authority::tests::<test_name>`.
 
 - `room_agent_schedule.rs` persists a new schedule's initial deadline before
   evaluating its first tick. Polls and daemon restarts reuse that position;
