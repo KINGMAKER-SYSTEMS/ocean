@@ -118,7 +118,9 @@ pub use factory_canary::FactoryCanaryReceipt;
 pub use factory_worker::{
     FactoryWorkerReceipt, FactoryWorkerRequest, FactoryWorkerReservation, FactoryWorkerStatus,
 };
-pub use factory_jobs::{FactoryAttempt, FactoryJob, NewFactoryJob, MAX_FACTORY_RESULT_BYTES};
+pub use factory_jobs::{
+    FactoryAttempt, FactoryJob, FactoryMergeLease, NewFactoryJob, MAX_FACTORY_RESULT_BYTES,
+};
 pub use room_authority::AuthorityEnrollment;
 pub use room_client_status::{ReplicaClientReceipt, ReplicaClientStatus};
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
@@ -2457,6 +2459,7 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_authority::ROOM_AUTHORITY_DDL)?;
         self.conn.execute_batch(factory_jobs::FACTORY_JOBS_DDL)?;
+        factory_jobs::migrate_factory_jobs(&self.conn)?;
         self.conn
             .execute_batch(factory_canary::FACTORY_CANARY_DDL)?;
         self.conn.execute_batch(factory_worker::FACTORY_WORKER_DDL)?;

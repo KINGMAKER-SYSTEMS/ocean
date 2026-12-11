@@ -3064,6 +3064,7 @@ mod tests {
             state: "queued".into(),
             assigned_node: None,
             result: None,
+            merge: None,
         };
         assert!(store
             .confirm_replica_work(&room, &item, 1, &receipt)
