@@ -187,10 +187,7 @@ pub(super) async fn longhouse_prepare(
     // collapses to an empty prep — never a 500 — preserving the contract that
     // consulting Longhouse can't block a turn.
     let prep = tokio::task::spawn_blocking(move || {
-        let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => super::project_skill_roots(cwd),
-            _ => ocean_longhouse::SkillRoots::default(),
-        };
+        let roots = super::longhouse_turn_preparation::skill_roots(brief.cwd.as_deref());
         let index = ocean_longhouse::cached_index_for(&roots);
         let skills_indexed = index.len();
         let prep = match top_n {
@@ -240,10 +237,7 @@ pub(super) async fn longhouse_inspect(
     // native skills, granted project manifests and cwd workflows are considered;
     // source paths remain internal and are redacted from the response below.
     let inspection = tokio::task::spawn_blocking(move || {
-        let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => super::project_skill_roots(cwd),
-            _ => ocean_longhouse::SkillRoots::default(),
-        };
+        let roots = super::longhouse_turn_preparation::skill_roots(brief.cwd.as_deref());
         let index = ocean_longhouse::cached_index_for(&roots);
         match top_n {
             Some(n) => index.inspect_top_n(&brief, n),
@@ -319,10 +313,7 @@ pub(super) async fn workflows_prepare(
     // A missing dir returns an empty index (fail-open), and a JoinError (the
     // only way this can fail) collapses to workflows:[] — never a 500.
     let workflows = tokio::task::spawn_blocking(move || {
-        let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
-            _ => ocean_longhouse::SkillRoots::default(),
-        };
+        let roots = super::longhouse_turn_preparation::skill_roots(brief.cwd.as_deref());
         let index = ocean_longhouse::cached_index_for(&roots);
         let prep = match top_n {
             Some(n) => index.prepare_top_n(&brief, n),

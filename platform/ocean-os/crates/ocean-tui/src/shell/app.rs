@@ -485,6 +485,7 @@ struct PendingPermissionSubmit {
 
 pub struct App {
     client: DaemonClient,
+    project_commands_generation: u64,
     workspace_root: String,
     rail: SessionRailComponent,
     tree: FileTreeComponent,
@@ -773,6 +774,7 @@ impl App {
         let (actions_tx, actions_rx) = mpsc::unbounded_channel();
         let root = PathBuf::from(&workspace_root);
         let mut app = Self {
+            project_commands_generation: 0,
             client,
             workspace_root,
             rail: SessionRailComponent::new(root.clone()),
@@ -2106,7 +2108,12 @@ impl App {
             Action::HealthDegraded { source, condition } => {
                 self.health.degrade(*source, condition.clone())
             }
-            Action::HealthRecovered(source) => self.health.recover(*source),
+            Action::HealthRecovered(source) => {
+                self.health.recover(*source);
+                if *source == HealthSource::Daemon {
+                    self.request_project_commands();
+                }
+            }
             Action::ObservatorySnapshot(snapshot) => {
                 let became_active = self
                     .workflow_graph
@@ -3021,9 +3028,25 @@ impl App {
                     self.active_dictation_id = None;
                 }
             }
+            Action::ProjectCommandsLoaded {
+                workspace,
+                generation,
+                catalog,
+            } => {
+                if workspace == &self.workspace_root
+                    && *generation == self.project_commands_generation
+                {
+                    self.chat.set_project_commands(catalog.clone());
+                }
+            }
             Action::SubmitPrompt {
                 submission_id,
                 prompt,
+            }
+            | Action::SubmitProjectCommand {
+                submission_id,
+                prompt,
+                ..
             } => {
                 let synchronization_pending = self.session_id.is_some_and(|session_id| {
                     self.compacting_session == Some(session_id)
@@ -3040,7 +3063,11 @@ impl App {
                         err: "session synchronization is still in progress".into(),
                     });
                 } else {
-                    self.submit_turn(*submission_id, prompt.clone());
+                    let intent = match &action {
+                        Action::SubmitProjectCommand { intent, .. } => Some(intent.clone()),
+                        _ => None,
+                    };
+                    self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
             }
             Action::OpenFile(path) => {
@@ -4640,6 +4667,26 @@ impl App {
             .unwrap_or_else(|_| PathBuf::from("/tmp"))
     }
 
+    fn request_project_commands(&mut self) {
+        self.project_commands_generation = self.project_commands_generation.wrapping_add(1);
+        let generation = self.project_commands_generation;
+        let workspace = self.workspace_root.clone();
+        let client = self.client.clone();
+        let tx = self.actions_tx.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Ok(catalog) = client.project_commands(&workspace).await {
+                let _ = tx.send(Action::ProjectCommandsLoaded {
+                    workspace,
+                    generation,
+                    catalog,
+                });
+            }
+        });
+    }
+
     /// Re-root the active project: the cwd new turns mint against AND the roots
     /// of the file tree and graph, so the whole workbench follows when you pick
     /// or `+`-create a session in another worktree. The session rail stays (it
@@ -4655,6 +4702,8 @@ impl App {
             return false;
         }
         self.workspace_root = s;
+        self.chat.set_project_commands(Default::default());
+        self.request_project_commands();
         self.git_status = git::Status::default();
         self.git_status_generation += 1;
         self.tree.set_root(cwd.clone());
@@ -6674,7 +6723,12 @@ impl App {
         }
     }
 
-    fn submit_turn(&mut self, submission_id: u64, prompt: String) {
+    fn submit_turn(
+        &mut self,
+        submission_id: u64,
+        prompt: String,
+        project_command: Option<ocean_agent_sdk::ProjectCommandIntent>,
+    ) {
         // A pre-submit resume probe may have captured a fence before this turn.
         // Its later completion must never replace the optimistic/user-visible
         // row or the newly admitted stream.
@@ -6744,6 +6798,7 @@ impl App {
                 }
             };
             let req = AgentTurnRequest {
+                project_command,
                 session_id: Some(session_id),
                 prompt: prompt.clone(),
                 cwd: workspace,
@@ -12123,6 +12178,125 @@ mod tests {
             }),
         });
         assert!(app.chat.is_busy(), "post-fence replay re-establishes busy");
+    }
+
+    fn project_compat_command_test_catalog(root: &str) -> ocean_agent_sdk::ProjectCommandCatalog {
+        ocean_agent_sdk::ProjectCommandCatalog {
+            root: root.into(),
+            commands: vec![ocean_agent_sdk::ProjectCommandEntry {
+                name: "/review".into(),
+                source: "Claude .claude/commands/review.md".into(),
+                description: "Review".into(),
+            }],
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn project_compat_command_catalog_refreshes_after_daemon_startup_or_recovery() {
+        let mut app = offline_app();
+        let generation = app.project_commands_generation;
+        app.dispatch(Action::HealthRecovered(HealthSource::Daemon));
+        assert_eq!(app.project_commands_generation, generation + 1);
+        app.dispatch(Action::HealthRecovered(HealthSource::Sse));
+        assert_eq!(app.project_commands_generation, generation + 1);
+    }
+
+    #[tokio::test]
+    async fn project_compat_command_catalog_response_is_workspace_and_generation_fenced() {
+        use crossterm::event::KeyEvent;
+        let mut app = offline_app();
+        let workspace = app.workspace_root.clone();
+        app.project_commands_generation = 3;
+        for (response_workspace, generation) in
+            [("/another/workspace".to_owned(), 3), (workspace.clone(), 2)]
+        {
+            app.dispatch(Action::ProjectCommandsLoaded {
+                workspace: response_workspace,
+                generation,
+                catalog: project_compat_command_test_catalog("/stale"),
+            });
+        }
+        for c in "/review".chars() {
+            app.chat
+                .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            app.chat
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::Status(_))
+        ));
+        app.dispatch(Action::ProjectCommandsLoaded {
+            workspace,
+            generation: 3,
+            catalog: project_compat_command_test_catalog("/current"),
+        });
+        let Some(Action::SubmitProjectCommand { intent, .. }) = app
+            .chat
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected current catalog intent");
+        };
+        assert_eq!(intent.root, "/current");
+    }
+
+    #[tokio::test]
+    async fn project_compat_command_palette_to_turn_http_preserves_intent() {
+        use crossterm::event::KeyEvent;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0; 4096];
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(boundary) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..boundary]);
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if bytes.len() >= boundary + 4 + length {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[boundary + 4..boundary + 4 + length])
+                                .unwrap();
+                        assert!(headers.starts_with("POST /v1/agent/turns "));
+                        socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+                        return body;
+                    }
+                }
+            }
+        });
+        let mut app = offline_app();
+        app.client = DaemonClient::new(&format!("http://{address}")).unwrap();
+        app.session_id = Some(AgentSessionId(uuid::Uuid::from_u128(532)));
+        app.chat
+            .set_project_commands(project_compat_command_test_catalog("/bound/root"));
+        for c in "/review a  b $ARGUMENTS".chars() {
+            app.chat
+                .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let action = app
+            .chat
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        app.dispatch(action);
+        let body = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["project_command"]["root"], "/bound/root");
+        assert_eq!(body["project_command"]["name"], "/review");
+        assert_eq!(body["project_command"]["arguments"], "a  b $ARGUMENTS");
+        assert_eq!(body["prompt"], "/review a  b $ARGUMENTS");
     }
 
     #[tokio::test]

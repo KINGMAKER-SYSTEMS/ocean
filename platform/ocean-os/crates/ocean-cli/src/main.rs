@@ -869,6 +869,7 @@ mod tests {
             stdout: "out".into(),
             stderr: "boom".into(),
             cwd: String::new(),
+            tool_activity: String::new(),
             usage: TokenUsage {
                 input: 10,
                 output: 20,

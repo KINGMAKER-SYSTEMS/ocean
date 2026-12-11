@@ -1049,6 +1049,17 @@ mod tests {
         max_chars: usize,
         hang: bool,
     ) -> Result<AgentToolResult, String> {
+        fetch_response_with_store(framing, body, cap, max_chars, hang, None).await
+    }
+
+    async fn fetch_response_with_store(
+        framing: &str,
+        body: &[u8],
+        cap: usize,
+        max_chars: usize,
+        hang: bool,
+        artifacts: Option<SharedArtifacts>,
+    ) -> Result<AgentToolResult, String> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let timeout = if hang {
@@ -1056,7 +1067,8 @@ mod tests {
         } else {
             Duration::from_secs(5)
         };
-        let tool = WebFetchTool::with_limits(timeout, timeout, cap);
+        let mut tool = WebFetchTool::with_limits(timeout, timeout, cap);
+        tool.artifacts = artifacts;
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let server = async {
             let (mut sock, _) = listener.accept().await.unwrap();
@@ -1164,5 +1176,76 @@ mod tests {
         let shown = res.details["excerpt"]["shown"]["end"].as_u64().unwrap() as usize;
         assert!(shown > 0 && shown < body.len());
         assert_preview(&res, "complete", body.len(), body.len(), &body[..shown]);
+    }
+
+    #[tokio::test]
+    async fn complete_bodies_are_retained_exactly_and_eviction_refuses_stale_uri() {
+        for (framing, wire, expected) in [
+            ("content-length: 4", &b"\xff\0<>"[..], &b"\xff\0<>"[..]),
+            (
+                "transfer-encoding: chunked",
+                &b"4\r\nabcd\r\n0\r\n\r\n"[..],
+                &b"abcd"[..],
+            ),
+            ("content-length: 0", &b""[..], &b""[..]),
+        ] {
+            let store = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::artifacts::ArtifactStore::new(8, 1),
+            ));
+            let result = fetch_response_with_store(framing, wire, 4, 2, false, Some(store.clone()))
+                .await
+                .unwrap();
+            assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+            let id = result.details["body"]["recovery"]["id"].as_str().unwrap();
+            let uri = format!("artifact://{id}");
+            assert!(result.content[0].as_text().unwrap().contains(&uri));
+            assert!(result.is_bounded_by_producer());
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .get(uri.strip_prefix("artifact://").unwrap())
+                    .unwrap()
+                    .bytes,
+                expected
+            );
+            store
+                .lock()
+                .unwrap()
+                .put_bytes("replacement", b"later".to_vec());
+            let read = crate::tools::read::ReadTool::new().with_artifacts(store);
+            assert!(read
+                .execute("read", json!({"path": uri, "byte_offset": 0}))
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_and_unretained_bodies_never_advertise_artifacts() {
+        for (framing, wire, budget, entries, status) in [
+            ("content-length: 5", &b"abcde"[..], 8, 1, "over_cap"),
+            ("content-length: 5", &b"abc"[..], 8, 1, "interrupted"),
+            (
+                "transfer-encoding: chunked",
+                &b"4\r\nabcd\r\n"[..],
+                8,
+                1,
+                "interrupted",
+            ),
+            ("content-length: 4", &b"abcd"[..], 3, 1, "complete"),
+            ("content-length: 0", &b""[..], 8, 0, "complete"),
+        ] {
+            let store = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::artifacts::ArtifactStore::new(budget, entries),
+            ));
+            let result = fetch_response_with_store(framing, wire, 4, 4, false, Some(store.clone()))
+                .await
+                .unwrap();
+            assert_eq!(result.details["body"]["capture_status"], status);
+            assert_eq!(result.details["body"]["recovery"]["status"], "unavailable");
+            assert!(!result.content[0].as_text().unwrap().contains("artifact://"));
+            assert!(store.lock().unwrap().is_empty());
+        }
     }
 }

@@ -46,6 +46,16 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
+- Resolve the effective route and readiness, then validate native and strict
+  dispatch controls before durable admission. Invalid models, unavailable routes,
+  control refusals and admission conflicts must preserve prior session bytes,
+  including a repeated unfinished request ID. Revalidate on every dispatch attempt.
+  Publish terminal outcomes only after dispatch, including failed fallbacks, and
+  retain matching unfinished identity checks. The no-tools control remains stronger
+  than strict tool selection; no provider fallback may widen that ceiling.
+  Verify with `cargo test --locked -p ocean-agent --lib refusal_preserves_durable_session_bytes`,
+  the `native_cli` / `strict_named_agent` filters, and
+  `cargo check --locked -p ocean-daemon --tests`.
 - Persist the latest admitted turn identity and accepted-user boundary under the
   session operation lease; only its matching unfinished identity can terminalize.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
@@ -168,7 +178,10 @@ transcripts by session id.
   Markdown imports expose metadata only, reserving native names and rejecting
   duplicates and unsupported syntax. Commands and skills share
   `ProjectSource::Opencode` (`OpenCode` compatibility alias) with the `opencode` configuration spelling.
-  No invocation authority is added.
+  Explicit SDK intent reloads grants and templates on every invocation and
+  requires the catalog canonical root. Literal one-pass `$ARGUMENTS` expansion
+  accepts at most 16 KiB of arguments and 64 KiB of expanded user text.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
   When native guidance is absent, one opted-in fallback can supply the

@@ -10,10 +10,15 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
-## Trusted project command catalog (#725)
+## Trusted project commands (#725, #726)
 
 `GET /v1/agent/project-commands?cwd=...` resolves current operator grants off
 the async executor and returns metadata, canonical root and diagnostics only.
+Explicit `AgentTurnRequest.project_command` expands against fresh grants/templates
+before user-turn admission or persistence, retaining the canonical resolved cwd.
+Invalid/stale intent fails closed; plain slash-looking prompts remain ordinary
+text. Named-agent, permission, model and session policies still apply. TUI
+invocation remains deferred; catalog metadata grants no execution authority.
 Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
 and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
 
@@ -1043,8 +1048,8 @@ under Longhouse's strict-majority name gate. Check each individually via
 and `workflows_prepare_returns_matching_workflows_from_cwd`.
 
 Issue #531: turn consultation, skill query/fetch and prepare/inspect share
-operator-granted project skill snapshots. Fetch returns only a manifest
+operator-granted project skill snapshots via `longhouse_turn_preparation::skill_roots`. Fetch returns only a manifest
 discovered and validated for the current request; removed grants and links
 cannot reuse a cached import. Query diagnostics expose origin and error class,
-not malformed metadata text. Validate offline with
+not malformed metadata text; rejected indexed origins return 409. Validate offline with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
