@@ -142,11 +142,12 @@ The workspace currently contains 32 Rust packages.
   Its devlog lists narrow storage, read, session-pressure and spill-wiring tests;
   text minimizer pins retain their existing budgets/publication boundary.
 
-- `ocean-runtime/src/tools/web_fetch.rs` owns decoded-body capture status and
-  rendered-text byte windows plus complete exact-body session artifact recovery.
-  `capability.rs` binds the same enabled session store used by registered `read`.
-  See the runtime contract and `--lib tools::web_fetch::tests` /
-  `--test artifact_spill_wiring web_fetch_` targeted checks.
+- `ocean-runtime/src/tools/web_fetch.rs` owns bounded fetch transport policies,
+  decoded-body capture status, rendered-text byte windows and complete exact-body
+  session artifact recovery. `capability.rs` binds the same enabled session store
+  used by registered `read`. See the runtime contract and
+  `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests` /
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring web_fetch_`.
 
 - Plugin stdio payloads are capped at 16 MiB by bounded reads and defensive checks before extracting buffered or EOF-delimited frames. The LF delimiter is excluded from the byte cap. Validate with `cargo test --locked -p ocean-plugin`.
 

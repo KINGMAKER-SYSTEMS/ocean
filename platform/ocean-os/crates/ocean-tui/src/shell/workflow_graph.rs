@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
+
 use ocean_observatory::{
     EventEnvelope, EventPayload, ExecutionPhase, ObservatorySnapshot, Producer, SnapshotEdge,
     SnapshotNode, TruthProvenance,
@@ -22,6 +24,18 @@ pub struct WorkflowNode {
     pub truth: TruthProvenance,
     pub labels: Vec<String>,
     pub duration_millis: Option<u64>,
+    /// Model alias from the most recent tool start or reroute, when one was
+    /// observed live. A snapshot does not carry it.
+    pub model: Option<String>,
+    /// Tool that is running right now, from live `ToolStarted`/`ToolFinished`.
+    pub tool: Option<String>,
+    pub(super) outstanding_tools: HashMap<String, (u64, String)>,
+    pub(super) legacy_tool: Option<(u64, String)>,
+    pub(super) tool_sequence: u64,
+    /// True between `PermissionWaiting` and `PermissionResolved`.
+    pub waiting_permission: bool,
+    pub started_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<DateTime<Utc>>,
     pub x: f32,
     pub y: f32,
     pub z: f32,
@@ -38,6 +52,14 @@ impl WorkflowNode {
             truth: node.truth,
             labels: node.labels,
             duration_millis: node.duration_millis,
+            model: None,
+            tool: None,
+            outstanding_tools: HashMap::new(),
+            legacy_tool: None,
+            tool_sequence: 0,
+            waiting_permission: false,
+            started_at: parse_time(&node.started_at),
+            last_activity_at: parse_time(&node.last_activity_at),
             x,
             y,
             z,
@@ -49,6 +71,15 @@ impl WorkflowNode {
             self.phase,
             ExecutionPhase::Admitted | ExecutionPhase::Running
         )
+    }
+
+    fn refresh_tool(&mut self) {
+        self.tool = self
+            .outstanding_tools
+            .values()
+            .chain(self.legacy_tool.iter())
+            .max_by_key(|(sequence, _)| sequence)
+            .map(|(_, name)| name.clone());
     }
 
     pub fn title(&self) -> String {
@@ -193,6 +224,14 @@ impl WorkflowGraph {
                         truth: event.truth,
                         labels: labels.clone(),
                         duration_millis: None,
+                        model: None,
+                        tool: None,
+                        outstanding_tools: HashMap::new(),
+                        legacy_tool: None,
+                        tool_sequence: 0,
+                        waiting_permission: false,
+                        started_at: parse_time(&event.occurred_at),
+                        last_activity_at: None,
                         x,
                         y,
                         z,
@@ -216,8 +255,77 @@ impl WorkflowGraph {
                 ) => {
                     self.nodes[index].phase = *phase;
                     self.nodes[index].duration_millis = Some(*duration_millis);
+                    self.nodes[index].tool = None;
+                    self.nodes[index].outstanding_tools.clear();
+                    self.nodes[index].legacy_tool = None;
+                    self.nodes[index].waiting_permission = false;
+                }
+                (
+                    EventPayload::ToolStarted {
+                        tool_name,
+                        model_alias,
+                    },
+                    Some(index),
+                ) => {
+                    let node = &mut self.nodes[index];
+                    if !tool_name.trim().is_empty() {
+                        node.tool_sequence = node.tool_sequence.saturating_add(1);
+                        let call = (node.tool_sequence, tool_name.clone());
+                        if let Some(call_id) = event
+                            .correlation
+                            .tool_call_id
+                            .as_ref()
+                            .filter(|id| !id.trim().is_empty())
+                        {
+                            node.outstanding_tools.insert(call_id.clone(), call);
+                        } else {
+                            node.legacy_tool = Some(call);
+                        }
+                        node.refresh_tool();
+                    }
+                    if !model_alias.trim().is_empty() {
+                        node.model = Some(model_alias.clone());
+                    }
+                }
+                (EventPayload::ToolFinished { tool_name, .. }, Some(index)) => {
+                    let node = &mut self.nodes[index];
+                    if let Some(call_id) = event
+                        .correlation
+                        .tool_call_id
+                        .as_ref()
+                        .filter(|id| !id.trim().is_empty())
+                    {
+                        node.outstanding_tools.remove(call_id);
+                    } else if node
+                        .legacy_tool
+                        .as_ref()
+                        .is_some_and(|(_, name)| name == tool_name)
+                    {
+                        node.legacy_tool = None;
+                    }
+                    node.refresh_tool();
+                }
+                (EventPayload::PermissionWaiting { .. }, Some(index)) => {
+                    self.nodes[index].waiting_permission = true;
+                }
+                (EventPayload::PermissionResolved { .. }, Some(index)) => {
+                    self.nodes[index].waiting_permission = false;
+                }
+                (EventPayload::ModelRerouted { to_model, .. }, Some(index)) => {
+                    if !to_model.trim().is_empty() {
+                        self.nodes[index].model = Some(to_model.clone());
+                    }
                 }
                 _ => {}
+            }
+            if let Some(at) = parse_time(&event.occurred_at) {
+                if let Some(node) = self
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.execution_id == execution_id)
+                {
+                    node.last_activity_at = Some(at);
+                }
             }
 
             if let (Some(parent), Some(edge_id)) = (
@@ -365,6 +473,13 @@ pub enum ApplyEvent {
 
 /// Stable, bounded placement based only on immutable execution identity.
 /// Nodes never drift as siblings arrive; edges carry the topology.
+/// Observatory timestamps are RFC 3339; anything else is treated as unknown.
+fn parse_time(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
 fn stable_position(id: &str) -> (f32, f32, f32) {
     fn fnv(seed: u64, bytes: &[u8]) -> u64 {
         bytes.iter().fold(seed, |hash, byte| {
@@ -394,7 +509,9 @@ fn stable_position(id: &str) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ocean_observatory::{Correlation, Cursor, EventKind, ProducerKind, Topology, Visibility};
+    use ocean_observatory::{
+        Correlation, Cursor, EventKind, ProducerKind, ToolOutcome, Topology, Visibility,
+    };
 
     fn node(id: &str, phase: ExecutionPhase) -> SnapshotNode {
         SnapshotNode {
@@ -463,6 +580,115 @@ mod tests {
                 to_phase: phase,
             },
         }
+    }
+
+    fn tool_event(
+        cursor: u64,
+        call_id: Option<&str>,
+        tool_name: &str,
+        started: bool,
+    ) -> EventEnvelope {
+        let mut event = phase_event(cursor, "boot", ExecutionPhase::Running);
+        event.correlation.tool_call_id = call_id.map(str::to_owned);
+        event.payload = if started {
+            EventPayload::ToolStarted {
+                tool_name: tool_name.into(),
+                model_alias: String::new(),
+            }
+        } else {
+            EventPayload::ToolFinished {
+                tool_name: tool_name.into(),
+                duration_millis: 1,
+                outcome: ToolOutcome::Success,
+                byte_count: 0,
+            }
+        };
+        event
+    }
+
+    #[test]
+    fn overlapping_tool_calls_follow_identity_in_both_completion_orders() {
+        for (first_name, second_name) in [("bash", "bash"), ("read", "write")] {
+            for finish_newest_first in [false, true] {
+                let mut graph = WorkflowGraph::default();
+                graph.replace_snapshot(snapshot(vec![node("a", ExecutionPhase::Running)]));
+                graph.apply_event(tool_event(4, Some("call-1"), first_name, true));
+                graph.apply_event(tool_event(5, Some("call-2"), second_name, true));
+                assert_eq!(graph.nodes[0].tool.as_deref(), Some(second_name));
+
+                let (first_id, first_finished_name, remaining_name) = if finish_newest_first {
+                    ("call-2", second_name, first_name)
+                } else {
+                    ("call-1", first_name, second_name)
+                };
+                graph.apply_event(tool_event(6, Some(first_id), first_finished_name, false));
+                assert_eq!(graph.nodes[0].tool.as_deref(), Some(remaining_name));
+
+                let (second_id, second_finished_name) = if finish_newest_first {
+                    ("call-1", first_name)
+                } else {
+                    ("call-2", second_name)
+                };
+                graph.apply_event(tool_event(7, Some(second_id), second_finished_name, false));
+                assert_eq!(graph.nodes[0].tool, None);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_events_are_replay_safe_and_legacy_events_keep_the_fallback() {
+        let mut graph = WorkflowGraph::default();
+        graph.replace_snapshot(snapshot(vec![node("a", ExecutionPhase::Running)]));
+        graph.apply_event(tool_event(4, Some("call-1"), "read", true));
+        assert_eq!(
+            graph.apply_event(tool_event(4, Some("call-1"), "read", true)),
+            ApplyEvent::Ignored
+        );
+        graph.apply_event(tool_event(5, Some("call-1"), "write", true));
+        graph.apply_event(tool_event(6, Some("unknown"), "write", false));
+        assert_eq!(graph.nodes[0].tool.as_deref(), Some("write"));
+        graph.apply_event(tool_event(7, Some("call-1"), "write", false));
+        assert_eq!(graph.nodes[0].tool, None);
+
+        graph.apply_event(tool_event(8, None, "bash", true));
+        assert_eq!(graph.nodes[0].tool.as_deref(), Some("bash"));
+        graph.apply_event(tool_event(9, None, "bash", false));
+        assert_eq!(graph.nodes[0].tool, None);
+    }
+
+    #[test]
+    fn live_tool_and_permission_events_update_the_readable_row_state() {
+        let mut graph = WorkflowGraph::default();
+        graph.replace_snapshot(snapshot(vec![node("a", ExecutionPhase::Running)]));
+        let mut started = phase_event(4, "boot", ExecutionPhase::Running);
+        started.occurred_at = "2026-12-11T04:00:05Z".into();
+        started.payload = EventPayload::ToolStarted {
+            tool_name: "bash".into(),
+            model_alias: "opus".into(),
+        };
+        started.correlation.tool_call_id = Some("call-1".into());
+        graph.apply_event(started);
+        assert_eq!(graph.nodes[0].tool.as_deref(), Some("bash"));
+        assert_eq!(graph.nodes[0].model.as_deref(), Some("opus"));
+        assert!(graph.nodes[0].last_activity_at.is_some());
+
+        let mut waiting = phase_event(5, "boot", ExecutionPhase::Running);
+        waiting.payload = EventPayload::PermissionWaiting {
+            reason_code: "ask".into(),
+        };
+        graph.apply_event(waiting);
+        assert!(graph.nodes[0].waiting_permission);
+
+        let mut finished = phase_event(6, "boot", ExecutionPhase::Running);
+        finished.payload = EventPayload::ExecutionFinished {
+            phase: ExecutionPhase::Finished,
+            duration_millis: 1200,
+            error_classification: None,
+        };
+        graph.apply_event(finished);
+        assert_eq!(graph.nodes[0].tool, None);
+        assert!(graph.nodes[0].outstanding_tools.is_empty());
+        assert!(!graph.nodes[0].waiting_permission);
     }
 
     #[test]

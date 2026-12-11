@@ -238,10 +238,165 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  validate-linux:
+    name: validate package (linux-x86_64)
+    if: github.event_name == 'push' || (!inputs.windows_probe && !inputs.windows_surface_probe && !inputs.windows_native_probe && !inputs.desktop_candidate)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: platform/ocean-os
+    permissions:
+      contents: read
+    outputs:
+      release-artifact-id: ${{ steps.release-artifact.outputs.artifact-id }}
+      release-artifact-digest: ${{ steps.release-artifact.outputs.artifact-digest }}
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install repository-pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(awk -F '"' '/^channel = / { print $2; exit }' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal
+          export RUSTUP_TOOLCHAIN="$toolchain"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          test "$(rustc --version | awk '{ print $2 }')" = "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo + target
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      # cargo-about invokes Cargo metadata for workspace resolution. Fetch the
+      # locked sources before frozen generation, as the macOS leg does.
+      - name: Prefetch locked metadata sources
+        run: cargo fetch --locked
+
+      - name: Build release binaries
+        run: cargo build --locked --release -p ocean-tui -p ocean-daemon
+
+      - name: Stage linux-x86_64 binaries
+        run: |
+          mkdir -p packaging/npm/bin
+          cp target/release/ocean-tui packaging/npm/bin/ocean
+          cp target/release/ocean-daemon packaging/npm/bin/ocean-daemon
+          chmod +x packaging/npm/bin/ocean packaging/npm/bin/ocean-daemon
+          # x86_64 linux, not arm64; the ELF machine word confirms the arch.
+          test "$(uname -m)" = "x86_64"
+          readelf -h packaging/npm/bin/ocean | grep -q 'Machine:.*X86-64'
+          readelf -h packaging/npm/bin/ocean-daemon | grep -q 'Machine:.*X86-64'
+
+      - name: Install checksum-pinned cargo-about (linux x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CARGO_ABOUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$CARGO_ABOUT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          asset="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          asset_sha256="c0e7dc6f5d74b0beec5c0053d39ab24514c717d19acd91886907a22457ea9e98"
+          download_dir="$RUNNER_TEMP/cargo-about-download"
+          install_dir="$RUNNER_TEMP/cargo-about"
+          mkdir -p "$download_dir" "$install_dir"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            --output "$download_dir/$asset" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$asset"
+          actual_digest="$(sha256sum "$download_dir/$asset" | awk '{ print $1 }')"
+          test "$actual_digest" = "$asset_sha256"
+          tar -xzf "$download_dir/$asset" -C "$install_dir" --strip-components=1
+          cargo_about="$install_dir/cargo-about"
+          test -x "$cargo_about"
+          test "$("$cargo_about" --version)" = "cargo-about $CARGO_ABOUT_VERSION"
+          echo "CARGO_ABOUT=$cargo_about" >> "$GITHUB_ENV"
+
+      - name: Generate deterministic dependency-license inventory
+        shell: bash
+        env:
+          OCEAN_LICENSE_DIST: Linux x86_64 (glibc)
+          OCEAN_LICENSE_TARGET: x86_64-unknown-linux-gnu
+        run: |
+          set -euo pipefail
+          mkdir -p release-staging/generated
+          packaging/generate-license-inventory.sh \
+            "$CARGO_ABOUT" release-staging/generated/THIRD-PARTY-LICENSES.first.txt
+          packaging/generate-license-inventory.sh \
+            "$CARGO_ABOUT" release-staging/generated/THIRD-PARTY-LICENSES.second.txt
+          cmp \
+            release-staging/generated/THIRD-PARTY-LICENSES.first.txt \
+            release-staging/generated/THIRD-PARTY-LICENSES.second.txt
+          mv \
+            release-staging/generated/THIRD-PARTY-LICENSES.first.txt \
+            release-staging/generated/THIRD-PARTY-LICENSES.txt
+          rm release-staging/generated/THIRD-PARTY-LICENSES.second.txt
+
+      - name: Assemble and verify linux-x86_64 release artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          legal_files=(LICENSE LICENSE-APACHE LICENSE-MIT NOTICE.md CREDITS.md TRADEMARKS.md)
+          mkdir -p release-staging/binary
+          cp packaging/npm/bin/ocean packaging/npm/bin/ocean-daemon release-staging/binary/
+          for legal_file in "${legal_files[@]}"; do
+            cp "$legal_file" release-staging/binary/
+          done
+          cp release-staging/generated/THIRD-PARTY-LICENSES.txt release-staging/binary/
+          chmod +x release-staging/binary/ocean release-staging/binary/ocean-daemon
+
+          tar -czf release-staging/ocean-linux-x86_64.tar.gz \
+            -C release-staging/binary \
+            ocean ocean-daemon LICENSE LICENSE-APACHE LICENSE-MIT NOTICE.md \
+            CREDITS.md TRADEMARKS.md THIRD-PARTY-LICENSES.txt
+          actual_files="$(tar -tzf release-staging/ocean-linux-x86_64.tar.gz | sed '/\/$/d' | LC_ALL=C sort)"
+          expected_files="$(cat <<'FILES' | LC_ALL=C sort
+          CREDITS.md
+          LICENSE
+          LICENSE-APACHE
+          LICENSE-MIT
+          NOTICE.md
+          THIRD-PARTY-LICENSES.txt
+          TRADEMARKS.md
+          ocean
+          ocean-daemon
+          FILES
+          )"
+          if [[ "$actual_files" != "$expected_files" ]]; then
+            echo "error: linux binary release payload differs from the nine-file contract" >&2
+            diff -u <(printf '%s\n' "$expected_files") <(printf '%s\n' "$actual_files") || true
+            exit 1
+          fi
+
+          extract_dir="$RUNNER_TEMP/ocean-linux-release-smoke"
+          mkdir -p "$extract_dir"
+          tar -xzf release-staging/ocean-linux-x86_64.tar.gz -C "$extract_dir"
+          for legal_file in "${legal_files[@]}"; do
+            cmp "$legal_file" "$extract_dir/$legal_file"
+          done
+          cmp release-staging/generated/THIRD-PARTY-LICENSES.txt "$extract_dir/THIRD-PARTY-LICENSES.txt"
+          test -x "$extract_dir/ocean"
+          test -x "$extract_dir/ocean-daemon"
+          (cd release-staging && shasum -a 256 ocean-linux-x86_64.tar.gz > ocean-linux-x86_64.tar.gz.sha256)
+          (cd release-staging && shasum -a 256 -c ocean-linux-x86_64.tar.gz.sha256)
+          rm -rf release-staging/binary release-staging/generated
+
+      - name: Upload validated linux release artifact
+        id: release-artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ocean-release-linux-${{ github.sha }}
+          path: platform/ocean-os/release-staging/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: publish stable release
     if: github.event_name == 'push'
-    needs: validate
+    needs: [validate, validate-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -274,6 +429,26 @@ jobs:
           cd platform/ocean-os
           mkdir -p release-staging
           unzip -q "$RUNNER_TEMP/ocean-release.zip" -d release-staging
+
+      - name: Download and verify exact linux artifact
+        # Same digest-verified download for the linux-x86_64 leg; unzips beside
+        # the macOS tarball so the gh-release step below attaches both.
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_ID: ${{ needs.validate-linux.outputs.release-artifact-id }}
+          EXPECTED_DIGEST: ${{ needs.validate-linux.outputs.release-artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/ocean-release-linux.zip"
+          actual_digest="$(sha256sum "$RUNNER_TEMP/ocean-release-linux.zip" | awk '{ print $1 }')"
+          test "$actual_digest" = "$EXPECTED_DIGEST"
+          cd platform/ocean-os
+          # Do not clobber the npm/ directory populated by the macOS artifact.
+          unzip -q -o "$RUNNER_TEMP/ocean-release-linux.zip" -d release-staging
 
       - name: Restore executable modes
         run: chmod +x release-staging/npm/ocean-update.sh release-staging/npm/bin/ocean release-staging/npm/bin/ocean-daemon
@@ -391,6 +566,8 @@ jobs:
           files: |
             platform/ocean-os/release-staging/ocean-macos-arm64.tar.gz
             platform/ocean-os/release-staging/ocean-macos-arm64.tar.gz.sha256
+            platform/ocean-os/release-staging/ocean-linux-x86_64.tar.gz
+            platform/ocean-os/release-staging/ocean-linux-x86_64.tar.gz.sha256
           generate_release_notes: true
           draft: true
           prerelease: false

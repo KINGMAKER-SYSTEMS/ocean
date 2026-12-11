@@ -44,12 +44,12 @@ pub fn argv_mode_parameters() -> Value {
         "properties": {
             "command": {
                 "type": "string",
-                "description": "Shell source run via `bash -lc`. Provide exactly one of `command` or `argv`."
+                "description": "Shell source run via `bash -lc`. Provide exactly one of `command` or `argv`; omit the other or leave it empty."
             },
             "argv": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Program and arguments executed directly without a shell: no aliases, functions, expansion, redirection, or pipes. Provide exactly one of `command` or `argv`."
+                "description": "Program and arguments executed directly without a shell: no aliases, functions, expansion, redirection, or pipes. Provide exactly one of `command` or `argv`; omit the other or leave it empty."
             },
             "timeout_ms": {"type": "integer", "default": 120000}
         }
@@ -64,8 +64,16 @@ enum Invocation<'a> {
 
 /// Validate the argv-mode XOR contract before anything is spawned.
 fn parse_argv_mode_args(args: &Value) -> Result<Invocation<'_>, String> {
-    let command = args.get("command").filter(|v| !v.is_null());
-    let argv = args.get("argv").filter(|v| !v.is_null());
+    // Models that fill in every schema property (the Codex family) send the
+    // unused field as an empty placeholder: `"command": ""` beside a real
+    // `argv`, or `"argv": []` beside a real `command`. An empty value selects
+    // nothing, so it counts as absent, exactly like `null`.
+    let command = args
+        .get("command")
+        .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    let argv = args
+        .get("argv")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|items| !items.is_empty()));
     match (command, argv) {
         (Some(_), Some(_)) => Err("provide exactly one of 'command' or 'argv', not both".into()),
         (None, None) => Err("provide exactly one of 'command' or 'argv'".into()),

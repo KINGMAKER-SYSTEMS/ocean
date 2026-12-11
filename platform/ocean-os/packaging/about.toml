@@ -1,4 +1,4 @@
-# License selection for the macOS arm64 Ocean binary distribution.
+# License selection for Ocean binary distributions (default macOS arm64 target).
 # Keep this aligned with deny.toml; cargo-about fails closed on an unaccepted or
 # unresolved license instead of silently omitting it from the shipped inventory.
 accepted = [

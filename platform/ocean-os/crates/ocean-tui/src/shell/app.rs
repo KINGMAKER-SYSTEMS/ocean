@@ -1072,6 +1072,7 @@ impl App {
                 .spawn_global_event_stream(self.actions_tx.clone());
             self.client
                 .spawn_observatory_stream(self.actions_tx.clone());
+            self.client.spawn_flow_status_poll(self.actions_tx.clone());
         }
 
         // Render-on-demand: draw INSTANTLY in response to input (buttery scroll/
@@ -1613,7 +1614,13 @@ impl App {
                 None
             };
             if let Some(t) = target {
-                if matches!(m.kind, MouseEventKind::Down(_)) {
+                // A click on a side rail is handled by the rail but leaves the
+                // keyboard on the composer: clicking the workflow graph or the
+                // session list to look at it must not strand typing, Enter and
+                // Esc there. The rails stay keyboard-reachable with ⌃⌥1 / ⌃⌥2.
+                if matches!(m.kind, MouseEventKind::Down(_))
+                    && !matches!(t, Focus::Sessions | Focus::Tree)
+                {
                     self.focus_to(t);
                 }
                 let action = match t {
@@ -1739,9 +1746,14 @@ impl App {
                     Focus::Center
                         if self.center == Center::Board && self.board.has_open_input() => {}
                     // Editor/graph and the side rails → straight back to chat.
+                    // While a turn runs, the same Esc also stops it: Esc means
+                    // "stop" wherever the keyboard happens to be.
                     Focus::Center | Focus::Sessions | Focus::Tree => {
                         self.center = Center::Chat;
                         self.focus_to(Focus::Center);
+                        if self.chat.is_busy() {
+                            self.dispatch(Action::InterruptTurn);
+                        }
                         return;
                     }
                     // Terminal: a single Esc belongs to the shell, so leaving the
@@ -2131,6 +2143,12 @@ impl App {
             }
             Action::ObservatoryDisconnected => {
                 self.workflow_graph.graph.mark_disconnected();
+            }
+            Action::FlowHost(host) => {
+                self.workflow_graph.host = host.as_deref().cloned();
+            }
+            Action::FlowFactory(factory) => {
+                self.workflow_graph.factory = *factory;
             }
             Action::ExpandWorkflowGraph => {
                 // The expanded graph owns the center; restore Files in the
@@ -8080,6 +8098,74 @@ mod tests {
         assert_eq!(app.workflow_graph.graph.active_count(), 1);
     }
 
+    fn flow_host() -> crate::shell::flow_panel::HostStatus {
+        crate::shell::flow_panel::HostStatus {
+            available: true,
+            hostname: Some("daemon-box".into()),
+            cores: Some(4),
+            load1: Some(19.92),
+            mem_total_kb: Some(7_900_000),
+            mem_available_kb: Some(3_100_000),
+            swap_total_kb: Some(4_194_304),
+            swap_free_kb: Some(3_145_728),
+        }
+    }
+
+    #[test]
+    fn flow_rail_lists_executions_as_readable_rows_with_the_host_card() {
+        let mut app = offline_app();
+        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
+            ocean_observatory::ExecutionPhase::Running,
+        ))));
+        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
+        app.dispatch(Action::FlowFactory(Some(
+            crate::shell::flow_panel::FactoryCounts {
+                working: 16,
+                ci_wait: 56,
+                queued: 44,
+                needs_you: 8,
+            },
+        )));
+        assert!(app.right_rail_mode == RightRailMode::Workflow);
+
+        let rendered = render_app_to_string(&mut app, 140, 40);
+        assert!(rendered.contains("AGENTS"), "{rendered}");
+        assert!(rendered.contains("● implement workflow"), "{rendered}");
+        assert!(rendered.contains("working"), "{rendered}");
+        assert!(rendered.contains("HOST daemon-box"), "{rendered}");
+        assert!(rendered.contains("load 19.9/4"), "{rendered}");
+        assert!(rendered.contains("mem 4.6/7.5G"), "{rendered}");
+        assert!(rendered.contains("FACTORY"), "{rendered}");
+        assert!(
+            rendered.contains("16w 56ci 44q 8you") || rendered.contains("16 work"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("enter graph"), "{rendered}");
+    }
+
+    #[test]
+    fn empty_flow_rail_shows_the_host_and_hides_an_unreachable_factory() {
+        let mut app = offline_app();
+        app.dispatch(Action::ObservatorySnapshot(Box::new(observatory_snapshot(
+            ocean_observatory::ExecutionPhase::Running,
+        ))));
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            ocean_observatory::ObservatorySnapshot {
+                nodes: Vec::new(),
+                ..observatory_snapshot(ocean_observatory::ExecutionPhase::Finished)
+            },
+        )));
+        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
+        app.dispatch(Action::FlowFactory(None));
+        assert!(app.right_rail_mode == RightRailMode::Workflow);
+
+        let rendered = render_app_to_string(&mut app, 140, 40);
+        assert!(rendered.contains("none running"), "{rendered}");
+        assert!(rendered.contains("load 19.9/4"), "{rendered}");
+        assert!(!rendered.contains("waiting for execution"), "{rendered}");
+        assert!(!rendered.contains("FACTORY"), "{rendered}");
+    }
+
     #[test]
     fn explicit_right_rail_close_suppresses_workflow_auto_reveal() {
         let mut app = offline_app();
@@ -10224,6 +10310,67 @@ mod tests {
             Some(turn_id.0),
             "ordinary reconnect keeps the already-proven cancel target"
         );
+    }
+
+    fn esc_key() -> CrosstermEvent {
+        CrosstermEvent::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ))
+    }
+
+    #[test]
+    fn esc_from_a_side_rail_returns_to_chat_and_stops_the_running_turn() {
+        for focus in [Focus::Tree, Focus::Sessions] {
+            let mut app = offline_app();
+            app.chat.adopt_active_turn();
+            app.focus_to(focus);
+
+            app.on_crossterm(esc_key());
+
+            assert!(
+                app.focus == Focus::Center,
+                "Esc returns the keyboard to chat"
+            );
+            assert!(app.center == Center::Chat);
+            assert!(
+                app.interrupt_pending,
+                "the same Esc arms the interrupt while a turn runs"
+            );
+        }
+    }
+
+    #[test]
+    fn esc_from_a_side_rail_when_idle_only_returns_to_chat() {
+        let mut app = offline_app();
+        app.focus_to(Focus::Tree);
+
+        app.on_crossterm(esc_key());
+
+        assert!(app.focus == Focus::Center);
+        assert!(!app.interrupt_pending);
+        assert!(!app.status.contains("nothing is running"));
+    }
+
+    #[test]
+    fn clicking_a_side_rail_keeps_the_keyboard_on_the_composer() {
+        let mut app = offline_app();
+        app.focus_to(Focus::Center);
+        app.r_tree = Rect::new(100, 2, 30, 20);
+        app.r_sessions = Rect::new(0, 2, 20, 20);
+
+        for (column, row) in [(110, 5), (5, 5)] {
+            app.on_crossterm(CrosstermEvent::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert!(
+                app.focus == Focus::Center,
+                "a rail click at ({column},{row}) must not take keyboard focus"
+            );
+        }
     }
 
     #[test]

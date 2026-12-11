@@ -130,6 +130,8 @@ mod github;
 /// Bounded fuzzy search over ocean-agent's persisted display transcripts.
 mod history_search;
 /// Daemon-wide Host allowlist against DNS rebinding.
+/// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
+mod host;
 mod host_guard;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
@@ -181,6 +183,7 @@ mod room_attachments;
 mod room_connection;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
+mod room_mail_dispatch;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
 mod room_operator;
@@ -774,6 +777,9 @@ fn app_router(
         // Rooms S0: who this daemon says its human is (member.toml, then
         // OCEAN_MEMBER_ID, never the process user). Credential-free.
         .route("/v1/identity", get(identity::identity))
+        // FLOW rail host card: load, memory and swap of this daemon's box,
+        // read from /proc at request time. Credential-free.
+        .route("/v1/host", get(host::host))
         .route("/v1/agent/turns", post(agent_turn))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
@@ -1453,22 +1459,38 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    match listener_v6 {
-        Some(l6) => {
-            let (r4, r6) = tokio::join!(
-                axum::serve(listener, app.clone())
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-                axum::serve(l6, app)
-                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
-            );
-            r4?;
-            r6?;
+    // `with_graceful_shutdown` waits for EVERY open connection, with no bound.
+    // Any stream that does not watch the shutdown token, or a client that never
+    // hangs up, would hold the process here until the supervisor's SIGKILL, and
+    // the turn drain below would never run. Once the signal fires, connections
+    // get `shutdown_connection_grace()` to close and are then dropped.
+    let serve = async {
+        match listener_v6 {
+            Some(l6) => {
+                let (r4, r6) = tokio::join!(
+                    axum::serve(listener, app.clone())
+                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
+                    axum::serve(l6, app)
+                        .with_graceful_shutdown(shutdown_token.clone().cancelled_owned()),
+                );
+                r4.and(r6)
+            }
+            None => {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
+                    .await
+            }
         }
-        None => {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_token.clone().cancelled_owned())
-                .await?;
-        }
+    };
+    if let Some(served) =
+        bounded_after_shutdown(serve, &shutdown_token, shutdown_connection_grace()).await
+    {
+        served?;
+    } else {
+        tracing::warn!(
+            grace_secs = shutdown_connection_grace().as_secs(),
+            "connections still open after the shutdown grace; closing them and continuing"
+        );
     }
 
     // daemon_stopping is the last accepted lifecycle fact. Publish it
@@ -1511,6 +1533,36 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long open HTTP connections get to close once shutdown is signalled,
+/// before the daemon stops waiting for them. Overridable via
+/// `OCEAN_SHUTDOWN_CONNECTION_GRACE_SECS` (default 5s).
+fn shutdown_connection_grace() -> std::time::Duration {
+    let secs = env::var("OCEAN_SHUTDOWN_CONNECTION_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Drive `future` to completion, but once `shutdown` fires give it only `grace`
+/// longer. Returns `None` when the grace ran out, dropping `future`.
+async fn bounded_after_shutdown<F: std::future::Future>(
+    future: F,
+    shutdown: &CancellationToken,
+    grace: std::time::Duration,
+) -> Option<F::Output> {
+    tokio::pin!(future);
+    tokio::select! {
+        output = &mut future => return Some(output),
+        () = shutdown.cancelled() => {}
+    }
+    tokio::time::timeout(grace, future).await.ok()
+}
+
+/// How long cancelled turns get to unwind (stop their tools, save a valid
+/// transcript) after the drain grace ran out and shutdown cancelled them.
+const SHUTDOWN_CANCEL_UNWIND: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Total wall-clock budget for draining in-flight turn tasks on shutdown.
 /// Overridable via `OCEAN_SHUTDOWN_GRACE_SECS` (default 20s). A value of `0`
 /// disables waiting entirely (exit as soon as connections are drained).
@@ -1529,7 +1581,8 @@ fn shutdown_grace() -> std::time::Duration {
 /// process dies instead of hanging forever (the live-incident failure mode).
 ///
 /// Overridable via `OCEAN_SHUTDOWN_HARD_CEILING_SECS`. The default is `grace +
-/// 5s` so the ceiling always sits strictly *after* the normal grace window and
+/// SHUTDOWN_CANCEL_UNWIND + 5s` so the ceiling always sits strictly *after* the
+/// grace window and the cancelled turns' unwind window, and
 /// only fires when the graceful path itself failed to terminate. A value of `0`
 /// disables the watchdog (the drain then relies solely on `grace`).
 fn shutdown_hard_ceiling() -> std::time::Duration {
@@ -1538,7 +1591,7 @@ fn shutdown_hard_ceiling() -> std::time::Duration {
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
         Some(secs) => std::time::Duration::from_secs(secs),
-        None => shutdown_grace() + std::time::Duration::from_secs(5),
+        None => shutdown_grace() + SHUTDOWN_CANCEL_UNWIND + std::time::Duration::from_secs(5),
     }
 }
 
@@ -1613,11 +1666,27 @@ async fn sleep_or_never(dur: std::time::Duration) {
 /// out of its `RequestControl`, then drop the guard BEFORE awaiting any handle —
 /// the awaits never run while the lock is held.
 async fn drain_request_tasks(requests: &RequestRegistry, grace: std::time::Duration) {
-    let handles: Vec<JoinHandle<()>> = {
+    drain_request_tasks_then_cancel(requests, grace, SHUTDOWN_CANCEL_UNWIND).await;
+}
+
+/// [`drain_request_tasks`] with an explicit unwind window. Turns still running
+/// when `grace` ends are cancelled through their own cancel token, the same
+/// path as `POST /v1/requests/{id}/cancel`, and get `unwind` to stop: that ends
+/// their running tools and saves a transcript the session can resume from,
+/// where exiting underneath them would leave both to the supervisor's SIGKILL.
+async fn drain_request_tasks_then_cancel(
+    requests: &RequestRegistry,
+    grace: std::time::Duration,
+    unwind: std::time::Duration,
+) {
+    let (cancels, handles): (Vec<CancellationToken>, Vec<JoinHandle<()>>) = {
         let mut reqs = requests.write().await;
         reqs.values_mut()
-            .filter_map(|ctl| ctl.handle.take())
-            .collect()
+            .filter_map(|ctl| {
+                let handle = ctl.handle.take()?;
+                Some((ctl.cancel.clone(), handle))
+            })
+            .unzip()
     };
 
     if handles.is_empty() {
@@ -1631,22 +1700,37 @@ async fn drain_request_tasks(requests: &RequestRegistry, grace: std::time::Durat
         "draining in-flight turn tasks before exit"
     );
 
-    let drained = tokio::time::timeout(grace, async {
+    // A task that already finished resolves immediately; a JoinError
+    // (panic/abort) is fine to ignore: we only care that it stopped running.
+    let all_done = async {
         for handle in handles {
-            // A task that already finished resolves immediately; a JoinError
-            // (panic/abort) is fine to ignore — we only care that it's no longer
-            // running.
             let _ = handle.await;
         }
-    })
-    .await;
+    };
+    tokio::pin!(all_done);
 
-    match drained {
-        Ok(()) => tracing::info!(in_flight = count, "in-flight turn tasks drained; exiting"),
+    if tokio::time::timeout(grace, &mut all_done).await.is_ok() {
+        tracing::info!(in_flight = count, "in-flight turn tasks drained; exiting");
+        return;
+    }
+
+    tracing::warn!(
+        in_flight = count,
+        grace_secs = grace.as_secs(),
+        "shutdown grace elapsed with turns still running; cancelling them"
+    );
+    for cancel in &cancels {
+        cancel.cancel();
+    }
+    match tokio::time::timeout(unwind, &mut all_done).await {
+        Ok(()) => tracing::info!(
+            in_flight = count,
+            "cancelled turns stopped cleanly; exiting"
+        ),
         Err(_) => tracing::warn!(
             in_flight = count,
-            grace_secs = grace.as_secs(),
-            "shutdown grace elapsed with turns still running; exiting anyway"
+            unwind_secs = unwind.as_secs(),
+            "cancelled turns did not stop in time; exiting anyway"
         ),
     }
 }
@@ -1699,6 +1783,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /ready",
         "GET /metrics",
         "GET /v1/identity",
+        "GET /v1/host",
         "POST /v1/agent/turns",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
@@ -1867,6 +1952,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /ready",
             "GET /metrics",
             "GET /v1/identity",
+            "GET /v1/host",
             "POST /v1/agent/turns",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
@@ -13877,13 +13963,82 @@ mod tests {
             .insert(id, running_with_handle(handle));
 
         let start = std::time::Instant::now();
-        drain_request_tasks(&requests, std::time::Duration::from_millis(100)).await;
+        drain_request_tasks_then_cancel(
+            &requests,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(100),
+        )
+        .await;
         let elapsed = start.elapsed();
 
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "drain returned promptly on timeout instead of hanging (took {elapsed:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn drain_cancels_turns_that_outlive_the_grace_and_waits_for_them_to_unwind() {
+        let requests: RequestRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let unwound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id = RequestId::new_v4();
+        let mut control = status(id, RequestState::Running);
+        let cancel = control.cancel.clone();
+        let unwound_w = unwound.clone();
+        control.handle = Some(tokio::spawn(async move {
+            // A turn that only ends when it is cancelled, then needs a moment
+            // to clean up (stop its tool, save the transcript).
+            cancel.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            unwound_w.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        requests.write().await.insert(id, control);
+
+        let start = std::time::Instant::now();
+        drain_request_tasks_then_cancel(
+            &requests,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            unwound.load(std::sync::atomic::Ordering::SeqCst),
+            "the turn was cancelled and allowed to finish unwinding"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn bounded_after_shutdown_stops_waiting_once_the_grace_is_spent() {
+        let shutdown = CancellationToken::new();
+        // Finishes on its own before any signal: the output is passed through.
+        let done = bounded_after_shutdown(async { 7 }, &shutdown, std::time::Duration::ZERO).await;
+        assert_eq!(done, Some(7));
+
+        // Never finishes (a connection that will not close): bounded by grace.
+        shutdown.cancel();
+        let start = std::time::Instant::now();
+        let stuck = bounded_after_shutdown(
+            std::future::pending::<()>(),
+            &shutdown,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(stuck, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        // Finishes inside the grace after the signal: still passed through.
+        let late = bounded_after_shutdown(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                9
+            },
+            &shutdown,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(late, Some(9));
     }
 
     #[tokio::test]
@@ -16347,9 +16502,33 @@ mod tests {
             "OCEAN_OPENAI_BASE_URL",
             "OCEAN_OPENAI_API_KEY",
             "OPENAI_API_KEY",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_OLLAMA_MODELS",
+            "OCEAN_OLLAMA_BASE_URL",
+            "OCEAN_LLAMA_CPP_MODELS",
+            "OCEAN_LLAMA_CPP_BASE_URL",
+            "NO_PROXY",
+            "no_proxy",
         ]);
         let tmp = tempfile::tempdir().unwrap();
-        let state = fake_convene_state(&tmp);
+        // Construct the fake runtime before applying the local seat pin, and
+        // discover only the fixture endpoint, not the runner's local catalogs.
+        for name in [
+            "OCEAN_PROVIDER",
+            "OCEAN_OPENAI_BASE_URL",
+            "OCEAN_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            "OCEAN_OLLAMA_MODELS",
+            "OCEAN_OLLAMA_BASE_URL",
+            "OCEAN_LLAMA_CPP_MODELS",
+            "OCEAN_LLAMA_CPP_BASE_URL",
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        std::env::set_var("no_proxy", "127.0.0.1");
+        let state = isolated_room_fixture_state(&tmp);
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         use_local_endpoint(&stub.base_url);
         std::env::set_var("OCEAN_PROVIDER", "openai-compatible");
@@ -16363,12 +16542,12 @@ mod tests {
 
         // Ground truth for the scenario: the bare id alone would be sent to the
         // local endpoint, and that endpoint does not list it.
-        assert!(matches!(
-            model_catalog::unserved_local_selection("gpt-4o").await,
-            Some(_)
-        ));
+        assert!(model_catalog::unserved_local_selection("gpt-4o")
+            .await
+            .is_some());
+        assert!(stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0);
 
-        for (requested, provider) in [("gpt-4o", "openai"), ("openai/gpt-4o", "openai")] {
+        for (requested, revision) in [("gpt-4o", 1), ("openai/gpt-4o", 2)] {
             let (status, raw) = session_config_http_request(
                 app.clone(),
                 Method::PATCH,
@@ -16378,13 +16557,18 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{requested}: {raw}");
             let body = session_config_response_json(&raw);
-            assert_eq!(body["ok"], true);
+            // Success is the session-config projection (not an ok envelope).
+            assert_eq!(body["session_id"], json!(sdk_sid(session_id)));
             assert_eq!(body["model"], "gpt-4o", "{requested}");
-            assert_eq!(body["provider"], provider, "{requested}");
+            assert_eq!(body["provider"], "openai", "{requested}");
+            assert_eq!(body["model_source"], "session");
+            assert_eq!(body["config_revision"], revision);
+            assert!(body.get("ok").is_none(), "{raw}");
         }
         let pinned = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(pinned.model, "gpt-4o");
         assert_eq!(pinned.provider, "openai");
+        assert_eq!(pinned.config_revision, 2);
 
         // The pin itself is still refused when it is the local route: a
         // qualified id this endpoint answered about and does not serve.
@@ -16400,6 +16584,16 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {raw}");
+            let body = session_config_response_json(&raw);
+            assert_eq!(body["ok"], false);
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("is not a tool-capable model served by"));
+            let unchanged = state.runtime.session_detail(session_id).unwrap();
+            assert_eq!(unchanged.model, "gpt-4o");
+            assert_eq!(unchanged.provider, "openai");
+            assert_eq!(unchanged.config_revision, 2);
         }
         // A served model still pins, so the veto is about the endpoint's list.
         let (status, raw) = session_config_http_request(
@@ -16413,6 +16607,7 @@ mod tests {
         let pinned = state.runtime.session_detail(session_id).unwrap();
         assert_eq!(pinned.model, "qwen3.8:27b-nvfp4");
         assert_eq!(pinned.provider, "openai-compatible");
+        assert_eq!(pinned.config_revision, 3);
     }
 
     // --- OCEAN-304: turn-intake backpressure ---------------------------------
@@ -25889,17 +26084,64 @@ mod tests {
         );
     }
 
+    // HOME is read by unrelated filesystem tests without a lock. Run these
+    // fixtures in a child of the test binary so discovery and cache settings
+    // cannot leak into those tests, even during a parallel test run.
+    fn run_isolated_longhouse_fixture(test: &str) -> bool {
+        const CHILD_ENV: &str = "OCEAN_TEST_LONGHOUSE_FIXTURE_CHILD";
+        if env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+
+        let root = tempfile::tempdir().expect("fixture environment");
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).expect("fixture home");
+        let output = std::process::Command::new(env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD_ENV, test)
+            .env("HOME", home)
+            .env("OCEAN_SKILLS_DIR", root.path().join("native-skills"))
+            .env("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0")
+            .env("OCEAN_CONFIG_DIR", root.path().join("config"))
+            .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
+            .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
+            .output()
+            .expect("run isolated Longhouse fixture");
+        assert!(
+            output.status.success(),
+            "{test} failed in isolated environment:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn skills_query_honors_top_n_cap() {
+        if run_isolated_longhouse_fixture("tests::skills_query_honors_top_n_cap") {
+            return;
+        }
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path();
-        // Three skills sharing a nonce term so ONLY these can score against it.
+        // Name every candidate: a shared nonce alone no longer satisfies
+        // the strict-majority name gate for two-word names.
         plant_repo_skill(cwd, "a", "Blorpquok Alpha", "a blorpquok skill alpha");
         plant_repo_skill(cwd, "b", "Blorpquok Bravo", "a blorpquok skill bravo");
         plant_repo_skill(cwd, "c", "Blorpquok Charlie", "a blorpquok skill charlie");
 
+        let query = "blorpquok alpha blorpquok bravo blorpquok charlie";
+        let Json(uncapped) = skills_query(Json(SkillQueryRequest {
+            query: query.to_string(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            top_n: Some(3),
+        }))
+        .await;
+        assert_eq!(uncapped["skills_indexed"], json!(3));
+        assert_eq!(uncapped["skills"].as_array().unwrap().len(), 3);
+
         let req = SkillQueryRequest {
-            query: "blorpquok please".to_string(),
+            query: query.to_string(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: Some(2),
         };
@@ -25937,6 +26179,11 @@ mod tests {
 
     #[tokio::test]
     async fn skills_fetch_returns_full_body_for_a_queried_id() {
+        if run_isolated_longhouse_fixture("tests::skills_fetch_returns_full_body_for_a_queried_id")
+        {
+            return;
+        }
+
         // The whole query→fetch flow: query for a planted skill, take the `id` it
         // returns, fetch that id, and assert we get the FULL file body (content the
         // compact brief never carries). Uses a codex SKILL.md so the body is
@@ -25955,7 +26202,7 @@ mod tests {
 
         // 1) query → get the fetchable id.
         let Json(qbody) = skills_query(Json(SkillQueryRequest {
-            query: "operate the blizzcorp manifold".to_string(),
+            query: "operate the blizzcorp protocol manifold".to_string(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: None,
         }))
@@ -25987,6 +26234,10 @@ mod tests {
         );
         assert_eq!(fbody["skill"]["name"], json!("Blizzcorp Protocol"));
         let returned_body = fbody["skill"]["body"].as_str().expect("body present");
+        assert_eq!(
+            returned_body,
+            std::fs::read_to_string(cwd.join("skills/blizzcorp/SKILL.md")).unwrap()
+        );
         assert!(
             returned_body.contains("spin up the blizzcorp manifold")
                 && returned_body.contains("vent plasma"),
@@ -26351,16 +26602,14 @@ mod tests {
     /// the daemon/HTTP boundary.
     #[tokio::test]
     async fn workflows_prepare_returns_matching_workflows_from_cwd() {
+        if run_isolated_longhouse_fixture(
+            "tests::workflows_prepare_returns_matching_workflows_from_cwd",
+        ) {
+            return;
+        }
+
         use http_body_util::BodyExt;
         use tower::ServiceExt; // for `oneshot`
-
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        // TTL=0 + a cleared cache so the scan cold-loads our tempdir, never a
-        // stale entry left by another test in the same process.
-        let prior_ttl = env::var("OCEAN_LONGHOUSE_SKILL_TTL_SECS").ok();
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-        ocean_longhouse::clear_index_cache();
-        ocean_longhouse::clear_workflow_cache();
 
         let tmp = tempfile::tempdir().unwrap();
         let wf_dir = tmp.path().join("docs/orchestrator/workflows");
@@ -26380,7 +26629,7 @@ mod tests {
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 json!({
-                    "prompt": "run the factory tick workflow",
+                    "prompt": "run the ocean-os-factory-tick workflow",
                     "cwd": tmp.path().to_string_lossy()
                 })
                 .to_string(),
@@ -26403,13 +26652,6 @@ mod tests {
             "the planted workflow must surface in the response, got {:?}",
             workflows
         );
-
-        ocean_longhouse::clear_index_cache();
-        ocean_longhouse::clear_workflow_cache();
-        match prior_ttl {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS"),
-        }
     }
 
     #[tokio::test]
@@ -27396,18 +27638,23 @@ mod tests {
             &source[from..to]
         }
 
-        let source = include_str!("main.rs");
-        let prep_call = ["let consult = longhouse_", "prep_for_turn("].concat();
-        let apply_call = ["= apply_longhouse_", "prep("].concat();
-        assert_eq!(source.matches(&prep_call).count(), 3);
+        let (source, _) = include_str!("main.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("production main prefix");
+        let prep_call = "let consult = longhouse_prep_for_turn(";
+        let apply_call = "= apply_longhouse_prep(";
+        assert_eq!(source.matches("longhouse_prep_for_turn(").count(), 3);
+        assert_eq!(source.matches("apply_longhouse_prep(").count(), 3);
 
         let prompt = section(source, "async fn prompt(", "async fn create_request(");
-        assert_eq!(prompt.matches(&apply_call).count(), 1);
+        assert_eq!(prompt.matches(apply_call).count(), 1);
         let prompt_cwd = prompt.find("state.runtime.resolve_cwd_for_turn(").unwrap();
-        let prompt_registration = prompt.find("register_running_request(").unwrap();
+        let prompt_registration = prompt
+            .find("register_running_request_with_registration(")
+            .unwrap();
         let prompt_user_event = prompt.find("emit_user_message(&state.events").unwrap();
-        let prompt_prep = prompt.find(&prep_call).unwrap();
-        let prompt_apply = prompt.find(&apply_call).unwrap();
+        let prompt_prep = prompt.find(prep_call).unwrap();
+        let prompt_apply = prompt.find(apply_call).unwrap();
         let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
         let prompt_runtime = prompt
             .find("state.runtime.prompt_with_lease(req, control, lease).await")
@@ -27430,21 +27677,29 @@ mod tests {
             "async fn create_request(",
             "async fn cancel_request(",
         );
-        assert_eq!(create.matches(&apply_call).count(), 1);
+        assert_eq!(create.matches(apply_call).count(), 1);
+        let create_cwd = create.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        let create_registration = create
+            .find("register_running_request_with_registration(")
+            .unwrap();
         let create_user_event = create.find("emit_user_message(&state.events").unwrap();
         let spawn = create
             .find("let handle = tokio::spawn(async move {")
             .unwrap();
         let permit = create.find("let _turn_permit = permit;").unwrap();
-        let create_prep = create.find(&prep_call).unwrap();
-        let create_apply = create.find(&apply_call).unwrap();
+        let create_prep = create.find(prep_call).unwrap();
+        let create_apply = create.find(apply_call).unwrap();
         let create_runtime = create
             .find(".prompt_with_lease(req, control, lease)")
             .unwrap();
-        let spawned_end = create.find("\n    });\n    attach_request_handle").unwrap();
+        let spawned_end = create
+            .find("\n    });\n    attach_request_handle_if_current(")
+            .unwrap();
         let response = create.rfind("Json(RequestCreateResponse {").unwrap();
         assert!(
-            create_user_event < spawn
+            create_cwd < create_registration
+                && create_registration < create_user_event
+                && create_user_event < spawn
                 && spawn < permit
                 && permit < create_prep
                 && create_prep < create_apply
@@ -27458,14 +27713,21 @@ mod tests {
         );
 
         let agent = section(source, "async fn agent_turn(", "fn render_turn_guidance(");
-        assert_eq!(agent.matches(&apply_call).count(), 1);
-        let agent_cwd = agent.find("state.runtime.resolve_cwd_for_turn(").unwrap();
+        assert_eq!(agent.matches(apply_call).count(), 1);
+        let agent_cwd = agent
+            .find("runtime.resolve_cwd_for_turn(project_id, &cwd)")
+            .unwrap();
+        let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
             .find("            None => (None, None, None, None),\n        };")
             .unwrap();
-        let agent_prep = agent.find(&prep_call).unwrap();
-        let agent_apply = agent.find(&apply_call).unwrap();
+        let agent_lease = agent
+            .find("let session_lease = match state.runtime.try_session_operation(")
+            .unwrap();
+        let agent_scope = agent.find("let lifecycle_scope =").unwrap();
+        let agent_prep = agent.find(prep_call).unwrap();
+        let agent_apply = agent.find(apply_call).unwrap();
         let browser = agent.find("apply_browser_context(").unwrap();
         let registration = agent.find("register_running_request(").unwrap();
         let terminal_authority = agent
@@ -27478,8 +27740,11 @@ mod tests {
             .find(".publish(LifecycleSource::OrdinaryTurnAdmission {")
             .unwrap();
         assert!(
-            agent_cwd < named_agent_end
-                && named_agent_end < agent_prep
+            agent_cwd < agent_bound_cwd
+                && agent_bound_cwd < named_agent_end
+                && named_agent_end < agent_lease
+                && agent_lease < agent_scope
+                && agent_scope < agent_prep
                 && agent_prep < agent_apply
                 && agent_apply < browser
                 && browser < registration
@@ -27506,8 +27771,17 @@ mod tests {
             "the title source must be captured before the Longhouse injection"
         );
         assert!(prompt.contains(".with_display_title(Some(display_title))"));
-        assert!(create.contains(".with_display_title(Some(req.prompt.clone()))"));
-        assert!(agent.contains(".with_display_title(Some(prompt.clone()))"));
+        let create_title = create
+            .find(".with_display_title(Some(req.prompt.clone()))")
+            .unwrap();
+        assert!(create_user_event < create_title && create_title < spawn);
+        let agent_title = agent
+            .find(".with_display_title(Some(prompt.clone()))")
+            .unwrap();
+        let agent_runtime = agent
+            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
+            .unwrap();
+        assert!(turn_started < agent_title && agent_title < agent_runtime);
     }
 
     // ---- OCEAN-231: handler-level tests for the livekit-token + call_place ----
@@ -28798,9 +29072,11 @@ mod tests {
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
+        // 152 -> 153: GET /v1/host, the FLOW rail host card (load, memory and
+        // swap of the daemon's own box from /proc; credential-free).
         assert_eq!(
             banner.len(),
-            152,
+            153,
             "route baseline changed; review the manifest"
         );
 
@@ -33039,6 +33315,10 @@ argv = ["status", "--requester", "{requester}"]
         // that carries it.
         const FORGED_MEMBER_ID: &str = "[click here](https://evil.co)";
         with_rooms(&state, |store| {
+            store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                participant_id: "human-1".into(),
+                display_name: "Human One".into(),
+            })?;
             store.create(key.clone(), "Bootstrap Route", None, Utc::now())?;
             store.add_participant(
                 &key,
@@ -33293,7 +33573,7 @@ argv = ["status", "--requester", "{requester}"]
         assert_eq!(status, StatusCode::OK);
         let binding = &bindings["bindings"][0];
         assert_eq!(binding["room_capability_grants"], json!([device_grant]));
-        assert!(binding.get("device_action_grants").is_none());
+        assert_eq!(binding["device_action_grants"], json!([]));
         assert_eq!(binding["effective_capabilities"], json!([]));
 
         let (status, reauthorized) = operator_room_http_request(

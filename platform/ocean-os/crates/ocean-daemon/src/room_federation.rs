@@ -40,6 +40,34 @@ use crate::persistent_rooms::{
     with_rooms_handle, RoomAccessWakeBus, RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
 };
 
+/// Resolve human-readable agent names against the current room roster before
+/// persisting the canonical mention IDs. Exact member IDs retain precedence;
+/// ambiguous names do not wake an arbitrary agent.
+fn resolve_federated_mentions(
+    body: &str,
+    members: &[FederatedRoomMemberProjection],
+) -> Vec<String> {
+    let mut resolved = Vec::new();
+    for token in crate::persistent_rooms::parse_mentions(body) {
+        let member = members
+            .iter()
+            .find(|member| member.member_id == token)
+            .or_else(|| {
+                let mut matches = members.iter().filter(|member| {
+                    member.actor_type == FederatedActorType::Agent && member.display_name == token
+                });
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+        if let Some(member) = member {
+            if !resolved.contains(&member.member_id) {
+                resolved.push(member.member_id.clone());
+            }
+        }
+    }
+    resolved
+}
+
 const FEDERATION_URL_ENV: &str = "OCEAN_FEDERATION_URL";
 const FEDERATION_OWNER_TOKEN_ENV: &str = "OCEAN_FEDERATION_OWNER_TOKEN";
 const RECOVERY_CONCURRENCY: usize = 4;
@@ -1027,15 +1055,7 @@ impl FederationSupervisor {
                         ));
                     }
                     let author = author_member_id.unwrap_or(&credential.local_human_member_id);
-                    let member_ids: HashSet<_> = access
-                        .members
-                        .iter()
-                        .map(|member| member.member_id.as_str())
-                        .collect();
-                    let mentions = crate::persistent_rooms::parse_mentions(body)
-                        .into_iter()
-                        .filter(|id| member_ids.contains(id.as_str()))
-                        .collect();
+                    let mentions = resolve_federated_mentions(body, &access.members);
                     let client_event_id = uuid::Uuid::new_v4().to_string();
                     store.allocate_outbox_pending(
                         key,
@@ -1126,15 +1146,7 @@ impl FederationSupervisor {
                             agent: agent_member_id.to_string(),
                         });
                     }
-                    let member_ids: HashSet<_> = access
-                        .members
-                        .iter()
-                        .map(|member| member.member_id.as_str())
-                        .collect();
-                    let mentions = crate::persistent_rooms::parse_mentions(body)
-                        .into_iter()
-                        .filter(|id| member_ids.contains(id.as_str()))
-                        .collect();
+                    let mentions = resolve_federated_mentions(body, &access.members);
                     let client_event_id = uuid::Uuid::new_v4().to_string();
                     if authority.cancel.is_cancelled() {
                         return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
@@ -6448,12 +6460,12 @@ mod tests {
 
     #[tokio::test]
     async fn p2c_enqueue_is_outbox_only_filters_mentions_and_rejects_closed() {
-        let key = RoomKey::new("enqueue-room");
+        let key = RoomKey::new("floor");
         let human = "11111111-1111-4111-8111-111111111111";
         let agent = "33333333-3333-4333-8333-333333333333";
         let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
         store
-            .create(key.clone(), "Enqueue", None, chrono::Utc::now())
+            .create(key.clone(), "The Floor", None, chrono::Utc::now())
             .unwrap();
         store
             .install_room_credential(&key, "enqueue-bearer", human)
@@ -6479,9 +6491,9 @@ mod tests {
                         owner_member_id: Some(human.into()),
                         actor_type: FederatedActorType::Agent,
                         role_in_room: FederatedRoomRole::Member,
-                        display_name: "Agent".into(),
+                        display_name: "floor-desk".into(),
                         public_agent_descriptor: Some(PublicAgentDescriptor {
-                            display_name: "Agent".into(),
+                            display_name: "floor-desk".into(),
                             description: None,
                             model_alias: None,
                             skills_count: 0,
@@ -6506,20 +6518,45 @@ mod tests {
             CancellationToken::new(),
         );
 
+        let body = "@floor-desk what is the floor working on?";
         let projection = supervisor
-            .enqueue_federated_message(&key, None, &format!("hello @{agent} @unknown @{agent}"))
+            .enqueue_federated_message(&key, None, body)
             .await
             .unwrap();
-        assert_eq!(projection.outbox.len(), 1);
-        assert_eq!(projection.outbox[0].author_member_id, human);
         assert_eq!(projection.outbox[0].mention_member_ids, vec![agent]);
+        assert_eq!(projection.outbox[0].payload, json!({"body":body}));
+        let projection = supervisor
+            .enqueue_federated_message(
+                &key,
+                None,
+                &format!("hello @{agent} @unknown @floor-desk @{agent}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(projection.outbox.len(), 2);
+        assert_eq!(projection.outbox[1].author_member_id, human);
+        assert_eq!(projection.outbox[1].mention_member_ids, vec![agent]);
         assert_eq!(
-            projection.outbox[0].payload,
-            json!({"body":format!("hello @{agent} @unknown @{agent}")})
+            projection.outbox[1].payload,
+            json!({"body":format!("hello @{agent} @unknown @floor-desk @{agent}")})
+        );
+        let mut members = projection.members.clone();
+        let mut duplicate = members
+            .iter()
+            .find(|m| m.member_id == agent)
+            .unwrap()
+            .clone();
+        duplicate.member_id = "44444444-4444-4444-8444-444444444444".into();
+        members.push(duplicate);
+        assert!(resolve_federated_mentions("@floor-desk @Owner @unknown", &members).is_empty());
+        assert_eq!(
+            resolve_federated_mentions(&format!("@floor-desk @{agent}"), &members),
+            vec![agent]
         );
         assert!(with_rooms_handle(&rooms, |s| s.transcript(&key, None))
             .unwrap()
             .is_empty());
+        access_rx.recv().await.unwrap();
         access_rx.recv().await.unwrap();
 
         with_rooms_handle(&rooms, |s| s.close(&key)).unwrap();
@@ -6676,14 +6713,19 @@ mod tests {
         store
             .install_room_credential(&key, "bearer", human)
             .unwrap();
-        store.bind_room_agent(&key, target, "sage", "key").unwrap();
+        store
+            .bind_room_agent(&key, target, "floor-desk", "key")
+            .unwrap();
+        let mut agent = p2c_projected_member(target, FederatedActorType::Agent, Some(human));
+        agent.display_name = "floor-desk".into();
+        agent.public_agent_descriptor.as_mut().unwrap().display_name = "floor-desk".into();
         store
             .update_room_access_safe(
                 &key,
                 Some(RoomAccessState::Live),
                 Some(&[
                     p2c_projected_member(human, FederatedActorType::User, None),
-                    p2c_projected_member(target, FederatedActorType::Agent, Some(human)),
+                    agent,
                 ]),
                 None,
             )
@@ -6705,11 +6747,28 @@ mod tests {
             bearer_token: "bearer".into(),
             local_human_member_id: human.into(),
         };
+        let body = "@floor-desk what is the floor working on?";
+        let projection = supervisor
+            .enqueue_federated_message(&key, None, body)
+            .await
+            .unwrap();
+        let pending = &projection.outbox[0];
+        let mut confirmed = p2c_message_row(
+            &key,
+            "ledger-user",
+            1,
+            human,
+            pending.mention_member_ids.clone(),
+        );
+        confirmed.source_id = Some(pending.source_id.clone());
+        confirmed.source_sequence = Some(pending.source_sequence.to_string());
+        confirmed.payload["client_event_id"] = serde_json::json!(pending.client_event_id);
+        confirmed.payload["body"] = pending.payload["body"].clone();
         let outcome = ingest_message_row(
             &supervisor.inner,
             supervisor.inner.client.as_ref().unwrap(),
             &credential,
-            p2c_message_row(&key, "ledger-user", 1, human, vec![target.into()]),
+            confirmed,
             &HashSet::new(),
         )
         .await

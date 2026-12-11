@@ -735,9 +735,118 @@ async fn deferred_diagnostics_preserve_the_capped_tool_result_fallback() {
             if result.tool_call_id == "write-1"
                 && content.iter().filter_map(Content::as_text).eq([DIAGNOSTIC_NOTE])
                 && reply.content.iter().filter_map(Content::as_text).eq([
-                    "I reached the step limit for this turn. Latest tool result from `write`:\nwrote 12 bytes to example.rs"
+                    "I reached the step limit for this turn. The work so far is saved in this session; send \"continue\" to pick it up."
                 ])
     ));
+}
+
+fn last_assistant_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant(assistant) => Some(
+                assistant
+                    .content
+                    .iter()
+                    .filter_map(Content::as_text)
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .expect("final assistant text")
+}
+
+fn echo_call(id: &str) -> Turn {
+    vec![done(
+        vec![tool_call(
+            id,
+            "echo",
+            serde_json::json!({ "marker": "RAW-TOOL-OUTPUT" }),
+        )],
+        StopReason::ToolUse,
+    )]
+}
+
+#[tokio::test]
+async fn tool_call_on_synthesis_round_is_refused_and_gets_one_more_summary_round() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_call("call-1"),
+        // Synthesis round: the model asks for a tool anyway.
+        echo_call("call-2"),
+        vec![done(
+            vec![Content::text("Here is what I did and what is left.")],
+            StopReason::Stop,
+        )],
+    ]));
+    let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test system")
+        .with_session_id("e2e")
+        .with_provider(provider.clone())
+        .with_max_turns(2)
+        .with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("work, then answer"), None)
+        .await
+        .expect("the extra synthesis round should produce the reply");
+
+    assert_eq!(provider.call_count(), 3);
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the synthesis-round tool call must not execute"
+    );
+    let contexts = provider.contexts();
+    assert!(contexts[1].tools.is_empty() && contexts[2].tools.is_empty());
+    assert!(!run.stopped_at_turn_limit);
+    assert_no_orphan_tool_use(&run.messages);
+    let reply = last_assistant_text(&run.messages);
+    assert!(
+        reply.starts_with("Here is what I did and what is left."),
+        "{reply}"
+    );
+    assert!(!reply.contains("RAW-TOOL-OUTPUT"), "{reply}");
+}
+
+#[tokio::test]
+async fn round_limit_without_summary_ends_on_one_plain_line_not_tool_output() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(MockProvider::new(vec![
+        echo_call("call-1"),
+        echo_call("call-2"),
+        echo_call("call-3"),
+    ]));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test system")
+        .with_session_id("e2e")
+        .with_provider(provider.clone())
+        .with_max_turns(2)
+        .with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("never stops calling tools"), Some(tx))
+        .await
+        .expect("a turn that hits the limit still ends cleanly");
+
+    assert_eq!(provider.call_count(), 3, "limit plus one synthesis retry");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(run.stopped_at_turn_limit);
+    assert_no_orphan_tool_use(&run.messages);
+
+    let reply = last_assistant_text(&run.messages);
+    assert!(reply.starts_with("I reached the step limit"), "{reply}");
+    assert!(!reply.contains("RAW-TOOL-OUTPUT"), "{reply}");
+    assert!(!reply.contains("echo"), "{reply}");
+    assert!(!reply.contains('\n'), "one line, no dump: {reply}");
+
+    let streamed: String = collect_events(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::TextDelta { delta, .. } => Some(delta),
+            _ => None,
+        })
+        .collect();
+    assert!(!streamed.contains("RAW-TOOL-OUTPUT"), "{streamed}");
+    assert!(streamed.ends_with(&reply), "{streamed}");
 }
 
 #[tokio::test]
@@ -2135,6 +2244,8 @@ async fn kimi_k3_final_synthesis_retains_history_declarations_with_tool_choice_n
             vec![tool_call("echo-final", "echo", serde_json::json!({}))],
             StopReason::ToolUse,
         )],
+        // The refused call earns one more tools-off round for the summary.
+        vec![done(vec![Content::text("summary")], StopReason::Stop)],
     ]));
     let cfg = kimi_k3_config(provider.clone())
         .with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })])
@@ -2155,6 +2266,9 @@ async fn kimi_k3_final_synthesis_retains_history_declarations_with_tool_choice_n
     assert_eq!(dynamic_declaration_names(final_context), vec![vec!["echo"]]);
     assert_eq!(final_context.dynamic_tool_declarations[0].before_message, 3);
     assert_eq!(final_context.tool_choice, ocean_protocol::ToolChoice::None);
+    assert!(contexts[3].tools.is_empty());
+    assert_eq!(contexts[3].tool_choice, ocean_protocol::ToolChoice::None);
+    assert!(!run.stopped_at_turn_limit);
 }
 
 #[tokio::test]

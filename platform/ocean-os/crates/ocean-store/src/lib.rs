@@ -104,9 +104,10 @@ mod room_resources;
 mod room_retirement;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_mail_drafts::{
-    card_of as room_mail_draft_card_of, MailDraftDecisionOutcome, RoomMailDraftDecisionRecord,
-    RoomMailDraftInput, RoomMailDraftVersion, MAIL_BODY_MAX_CHARS, MAIL_DRAFT_MAX_VERSIONS,
-    MAIL_RECIPIENT_MAX_CHARS, MAIL_SOURCE_THREAD_MAX_CHARS, MAIL_SUBJECT_MAX_CHARS,
+    card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,
+    ReservedRoomMail, RoomMailDraftDecisionRecord, RoomMailDraftInput, RoomMailDraftVersion,
+    MAIL_BODY_MAX_CHARS, MAIL_DRAFT_MAX_VERSIONS, MAIL_RECIPIENT_MAX_CHARS,
+    MAIL_SOURCE_THREAD_MAX_CHARS, MAIL_SUBJECT_MAX_CHARS,
 };
 pub use room_profile::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, ToolRef, ToolRefKind,

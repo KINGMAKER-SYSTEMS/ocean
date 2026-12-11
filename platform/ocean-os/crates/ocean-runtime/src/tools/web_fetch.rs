@@ -1,3 +1,5 @@
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -107,50 +109,19 @@ with byte_offset (0 or a later offset) to page raw decoded bytes — never rende
             .and_then(|v| v.as_u64())
             .unwrap_or(8000) as usize;
 
-        // The client-level timeout is a TOTAL deadline: it keeps counting while
-        // the body streams, so a slow-drip body can't extend the fetch forever.
-        let client = reqwest::Client::builder()
-            .timeout(self.timeout)
-            .connect_timeout(self.connect_timeout)
-            .build()
-            .map_err(|e| format!("fetch {url}: building client: {e}"))?;
-        let mut resp = client
-            .get(&url)
-            .header("user-agent", "pi-coding-agent/1.0")
-            .send()
-            .await
-            .map_err(|e| format!("fetch {url}: {e}"))?;
-        let status = resp.status();
-
-        // The decoded length may be unknown (e.g. chunked or decompressed).
-        // At equality, a known oversized response needs no further read;
-        // otherwise we must distinguish EOF, another byte and a read error.
-        let known_oversize = resp
-            .content_length()
-            .is_some_and(|len| len > self.max_body_bytes as u64);
-        let mut body: Vec<u8> = Vec::new();
-        let capture_status = loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    let room = self.max_body_bytes - body.len();
-                    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
-                    if chunk.len() > room || (known_oversize && body.len() == self.max_body_bytes) {
-                        break "over_cap";
-                    }
-                }
-                Ok(None) => break "complete",
-                Err(e) => {
-                    // Body errors after some bytes arrived (timeout mid-body,
-                    // reset): surface what we have rather than discarding it —
-                    // the model usually only needs the head anyway.
-                    if body.is_empty() {
-                        return Err(format!("fetch {url}: reading body: {e}"));
-                    }
-                    break "interrupted";
-                }
-            }
-        };
-        drop(resp); // Do not drain an oversized response.
+        let FetchedBody {
+            status,
+            body,
+            capture_status,
+            ..
+        } = bounded_fetch(
+            &url,
+            FetchPolicy::Legacy,
+            self.timeout,
+            self.connect_timeout,
+            self.max_body_bytes,
+        )
+        .await?;
         let capture_complete = capture_status == "complete";
         // Publish only a COMPLETE capture: the exact decoded body bytes of this
         // same GET, unchanged (never lossy UTF-8, stripped text or an excerpt)
@@ -222,6 +193,184 @@ with byte_offset (0 or a later offset) to page raw decoded bytes — never rende
     }
 }
 
+/// Transport scope, selected by the permission-gated tool implementation,
+/// never by model-supplied arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchPolicy {
+    /// Existing runtime tool: Reqwest's default redirects (up to ten),
+    /// system proxy configuration and local destinations remain permitted.
+    Legacy,
+    /// Direct HTTP(S) connections to public destinations only. Every redirect
+    /// and DNS result is checked; proxies cannot substitute a destination.
+    PublicDocument,
+}
+
+/// Bounded decoded response, including both URLs for citation via SourceCitation.
+pub struct FetchedBody {
+    pub requested_url: String,
+    pub final_url: reqwest::Url,
+    pub status: reqwest::StatusCode,
+    pub body: Vec<u8>,
+    pub capture_status: &'static str,
+}
+
+/// Transport only; call behind the existing tool dispatch and approval gate.
+pub async fn bounded_fetch(
+    url: &str,
+    policy: FetchPolicy,
+    timeout: Duration,
+    connect_timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<FetchedBody, String> {
+    // The client-level timeout is a TOTAL deadline: it keeps counting while
+    // the body streams, so a slow-drip body can't extend the fetch forever.
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if policy == FetchPolicy::PublicDocument {
+        validate_public_url(&reqwest::Url::parse(url).map_err(|e| e.to_string())?)?;
+        builder = builder
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicResolver))
+            .redirect(public_redirect_policy());
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("fetch {url}: building client: {e}"))?;
+    let mut resp = client
+        .get(url)
+        .header("user-agent", "pi-coding-agent/1.0")
+        .send()
+        .await
+        .map_err(|e| format!("fetch {url}: {e}"))?;
+    let status = resp.status();
+    let final_url = resp.url().clone();
+
+    // The decoded length may be unknown (e.g. chunked or decompressed).
+    // At equality, a known oversized response needs no further read;
+    // otherwise we must distinguish EOF, another byte and a read error.
+    let known_oversize = resp
+        .content_length()
+        .is_some_and(|len| len > max_body_bytes as u64);
+    let mut body: Vec<u8> = Vec::new();
+    let capture_status = loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = max_body_bytes - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if chunk.len() > room || (known_oversize && body.len() == max_body_bytes) {
+                    break "over_cap";
+                }
+            }
+            Ok(None) => break "complete",
+            Err(e) => {
+                // Body errors after some bytes arrived (timeout mid-body,
+                // reset): surface what we have rather than discarding it —
+                // the model usually only needs the head anyway.
+                if body.is_empty() {
+                    return Err(format!("fetch {url}: reading body: {e}"));
+                }
+                break "interrupted";
+            }
+        }
+    };
+    drop(resp); // Do not drain an oversized response.
+    Ok(FetchedBody {
+        requested_url: url.to_owned(),
+        final_url,
+        status,
+        body,
+        capture_status,
+    })
+}
+
+fn public_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if let Err(error) = validate_public_url(attempt.url()) {
+            return attempt.error(error);
+        }
+        if attempt.previous().len() > 10 {
+            return attempt.error("too many redirects");
+        }
+        attempt.follow()
+    })
+}
+
+fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("public fetch requires HTTP(S) without URL credentials".into());
+    }
+    let host = url.host_str().ok_or("public fetch requires a host")?;
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") {
+        return Err("public fetch requires a public host".into());
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if !public_ip(ip) {
+            return Err("public fetch requires a public address".into());
+        }
+    }
+    Ok(())
+}
+
+// Conservatively exclude special-purpose and non-unicast address space.
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (18..=19).contains(&b)))
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            // Global unicast only; exclude special-purpose, documentation
+            // and transition ranges rather than relying on unstable is_global.
+            (segments[0] & 0xe000) == 0x2000
+                && !(segments[0] == 0x2001 && segments[1] < 0x0200)
+                && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+                && segments[0] != 0x2002
+                && segments[0] != 0x3fff
+        }
+    }
+}
+
+fn verified_addresses(addresses: Vec<SocketAddr>) -> std::io::Result<Vec<SocketAddr>> {
+    if addresses.is_empty() || addresses.iter().any(|addr| !public_ip(addr.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "public fetch requires exclusively public DNS addresses",
+        ));
+    }
+    Ok(addresses)
+}
+
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let verified = verified_addresses(addresses)?;
+            // The connector receives exactly these checked addresses (no
+            // second lookup), preserving the original hostname for TLS.
+            Ok(Box::new(verified.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 fn strip_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
@@ -269,6 +418,174 @@ mod tests {
     use std::time::Instant;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn public_document_url_and_resolution_policy() {
+        for url in [
+            "http://localhost/",
+            "http://127.0.0.1/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.1.1/",
+            "http://[::1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "file:///document",
+        ] {
+            assert!(
+                validate_public_url(&reqwest::Url::parse(url).unwrap()).is_err(),
+                "{url}"
+            );
+        }
+        let start = reqwest::Url::parse("https://example.com/docs/start").unwrap();
+        for location in ["../next", "https://example.org/next"] {
+            assert!(validate_public_url(&start.join(location).unwrap()).is_ok());
+        }
+        let public: SocketAddr = "8.8.8.8:80".parse().unwrap();
+        let private: SocketAddr = "10.0.0.1:80".parse().unwrap();
+        assert_eq!(verified_addresses(vec![public]).unwrap(), vec![public]);
+        assert!(verified_addresses(vec![public, private]).is_err());
+        assert!(verified_addresses(vec![]).is_err());
+    }
+
+    #[tokio::test]
+    async fn public_document_refuses_local_destination_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        assert!(bounded_fetch(
+            &url,
+            FetchPolicy::PublicDocument,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            16
+        )
+        .await
+        .is_err());
+    }
+
+    async fn reply(listener: &TcpListener, response: &str) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_redirect_preserves_final_url_and_body_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let server = async {
+            reply(&listener, "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            reply(
+                &listener,
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh",
+            )
+            .await;
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                server,
+                bounded_fetch(
+                    &url,
+                    FetchPolicy::Legacy,
+                    Duration::from_secs(2),
+                    Duration::from_secs(1),
+                    4
+                )
+            )
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.requested_url, url);
+        assert_eq!(result.final_url.path(), "/end");
+        assert_eq!(result.body, b"abcd");
+        assert_eq!(result.capture_status, "over_cap");
+    }
+
+    #[tokio::test]
+    async fn redirect_chain_uses_one_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let server = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            reply(&listener, "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        let fetch = bounded_fetch(
+            &url,
+            FetchPolicy::Legacy,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            16,
+        );
+        let start = Instant::now();
+        tokio::pin!(server);
+        tokio::select! {
+            result = fetch => assert!(result.is_err()),
+            _ = &mut server => panic!("fetch exceeded its deadline"),
+        }
+        assert!(start.elapsed() < Duration::from_millis(1400));
+    }
+
+    #[tokio::test]
+    async fn public_redirect_policy_refuses_non_public_location() {
+        // Exercise the actual Reqwest redirect callback in isolation. The
+        // fixture's initial socket is local; production additionally checks
+        // the initial URL before constructing a request.
+        for location in ["/end", "http://10.0.0.1/end"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/start", listener.local_addr().unwrap());
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .redirect(public_redirect_policy())
+                .build()
+                .unwrap();
+            let response = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let (_, result) = tokio::join!(reply(&listener, &response), client.get(url).send());
+            assert!(result.unwrap_err().is_redirect());
+        }
+    }
+
+    #[tokio::test]
+    async fn public_redirect_reaches_resolver_for_public_hostname() {
+        // Stop at the DNS boundary, without contacting an external host.
+        struct FixtureResolver(std::sync::atomic::AtomicBool);
+        impl reqwest::dns::Resolve for FixtureResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                assert_eq!(name.as_str(), "example.invalid");
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    let addresses = verified_addresses(vec!["10.0.0.1:0".parse().unwrap()])?;
+                    Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+                })
+            }
+        }
+        let resolver = Arc::new(FixtureResolver(std::sync::atomic::AtomicBool::new(false)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .dns_resolver(resolver.clone())
+            .redirect(public_redirect_policy())
+            .build()
+            .unwrap();
+        let (_, result) = tokio::join!(
+            reply(&listener, "HTTP/1.1 302 Found\r\nLocation: http://example.invalid/end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            client.get(url).send()
+        );
+        assert!(result.is_err());
+        assert!(resolver.0.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[test]
     fn truncate_never_splits_a_utf8_char() {
