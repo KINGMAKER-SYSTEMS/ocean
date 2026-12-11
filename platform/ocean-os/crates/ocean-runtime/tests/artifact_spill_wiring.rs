@@ -1156,3 +1156,127 @@ async fn web_fetch_disabled_unbound_and_unavailable_stores_never_claim_recovery(
         assert!(!body(&result).contains("artifact://"));
     }
 }
+
+// Fixture requests have a bounded header reader; callers bound the whole exchange.
+async fn web_fetch_response(listener: &tokio::net::TcpListener, path: &str, response: &[u8]) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut reader = BufReader::new((&mut socket).take(16 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with(&format!("GET {path} ")));
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    socket.write_all(response).await.unwrap();
+}
+
+#[tokio::test]
+async fn web_fetch_legacy_redirect_retains_exact_body() {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let root = tempfile::tempdir().unwrap();
+    let registry = CapabilityRegistry::new(vec![Arc::new(BuiltinProvider::with_artifact_state(
+        root.path(),
+    ))]);
+    let ctx = spill_ctx("web-fetch-legacy-retention");
+    let fetch = tool_named(&registry, &ctx, "web_fetch").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/start", listener.local_addr().unwrap());
+    let raw = b"<p>redirect\r\n\xff\0exact</p>".repeat(500);
+
+    let server = async {
+        for path in ["/start", "/body"] {
+            let response = if path == "/start" {
+                b"HTTP/1.1 302 Found\r\nLocation: /body\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    raw.len()
+                )
+                .into_bytes();
+                response.extend_from_slice(&raw);
+                response
+            };
+            web_fetch_response(&listener, path, &response).await;
+        }
+    };
+    let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            server,
+            fetch.execute("redirect", json!({"url": url, "max_chars": 2}))
+        )
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert_eq!(result.details["body"]["capture_status"], "complete");
+    assert_eq!(result.details["body"]["captured_bytes"], raw.len());
+    assert_eq!(result.details["excerpt"]["shown"]["end"], 2);
+    assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+    let id = result.details["body"]["recovery"]["id"].as_str().unwrap();
+    let uri = format!("artifact://{id}");
+    assert!(body(&result).contains(&format!("read {uri}")));
+    drop(listener); // Recovery must not issue another GET.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(read_bytes(&read, &uri).await, raw);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn web_fetch_legacy_redirects_keep_ten_hop_limit() {
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    for redirects in [10, 11] {
+        let state = tempfile::tempdir().unwrap();
+        let registry = CapabilityRegistry::new(vec![Arc::new(
+            BuiltinProvider::with_artifact_state(state.path()),
+        )]);
+        let ctx = spill_ctx("web-fetch-redirect-limit");
+        let fetch = tool_named(&registry, &ctx, "web_fetch").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/0", listener.local_addr().unwrap());
+        let server = async {
+            for hop in 0..=redirects.min(10) {
+                let response = if hop < redirects {
+                    format!("HTTP/1.1 302 Found\r\nLocation: /{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", hop + 1)
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ndocument"
+                        .into()
+                };
+                web_fetch_response(&listener, &format!("/{hop}"), response.as_bytes()).await;
+            }
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, fetch.execute("hops", json!({"url": url})))
+        })
+        .await
+        .expect("bounded redirect chain");
+        if redirects == 10 {
+            let result = result.unwrap();
+            assert!(body(&result).starts_with(&format!("GET {url} [200 OK]\ndocument")));
+            assert_eq!(result.details["body"]["capture_status"], "complete");
+            assert_eq!(result.details["body"]["captured_bytes"], 8);
+            assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+            let id = result.details["body"]["recovery"]["id"].as_str().unwrap();
+            assert!(body(&result).contains(&format!("read artifact://{id}")));
+        } else {
+            assert!(result.is_err(), "eleventh redirect must fail");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err(),
+                "no connection to the eleventh target"
+            );
+        }
+    }
+}

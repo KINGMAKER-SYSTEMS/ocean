@@ -76,8 +76,8 @@ The workspace currently contains 32 Rust packages.
 | Package | Owns | Does not own | Primary entry | Local contract | Narrow validation |
 |---|---|---|---|---|---|
 | `ocean-acp` | ACP stdio bridge for Zed/editors | Runtime/session authority | `ocean-acp/src/main.rs`, `daemon.rs` | — | `cargo test -p ocean-acp` |
-| `ocean-agent` | Sessions/history, prompt assembly, capability/runtime facade, project instruction trust and opaque admitted Room memory/history/resource tools | Provider wire encoding; client UI; daemon admission and credentials | `ocean-agent/src/lib.rs`, `ocean-agent/src/session/mod.rs`, `ocean-agent/src/system_prompt.rs`, `ocean-agent/src/project_instruction.rs`, `ocean-agent/src/memory_tools.rs`, `ocean-agent/src/room_history.rs`, `ocean-agent/src/room_resources.rs` | `ocean-agent/AGENTS.md` | `cargo test -p ocean-agent` |
-| `ocean-agent-sdk` | Product session/turn/event/surface vocabulary (including revisioned session-config changes and provider-reported turn token footprints), Ocean Buddy vocabulary, strict duplicate-rejecting metadata-only `ocean.extension.service` v1 DTOs with bounded SemVer daemon identity, fixed parser diagnostics and NDJSON allocation/byte bounds, and shared-session authority wire types with a pure host-authoritative grant evaluator (OMP MP01) | Daemon execution, lifecycle adaptation, transport, and persistence | `ocean-agent-sdk/src/lib.rs`, `ocean-agent-sdk/src/buddy.rs`, `ocean-agent-sdk/src/extension_lifecycle.rs`, `ocean-agent-sdk/src/shared_session.rs` | — | `cargo test -p ocean-agent-sdk && cargo clippy -p ocean-agent-sdk --all-targets -- -D warnings` |
+| `ocean-agent` | Sessions/history, durable admitted turn markers and startup reconciliation, prompt assembly, capability/runtime facade, project instruction trust, read-only command catalog and opaque admitted Room memory/history/resource tools | Provider wire encoding; client UI; daemon admission and credentials | `ocean-agent/src/lib.rs`, `ocean-agent/src/session/mod.rs`, `ocean-agent/src/system_prompt.rs`, `ocean-agent/src/project_instruction.rs`, `ocean-agent/src/project_command.rs`, `ocean-agent/src/memory_tools.rs`, `ocean-agent/src/room_history.rs`, `ocean-agent/src/room_resources.rs` | `ocean-agent/AGENTS.md` | `cargo test -p ocean-agent` |
+| `ocean-agent-sdk` | Product session/turn/event/surface vocabulary (including revisioned session-config changes and provider-reported turn token footprints), Ocean Buddy vocabulary, project command metadata and native-name reservations, strict duplicate-rejecting metadata-only `ocean.extension.service` v1 DTOs with bounded SemVer daemon identity, fixed parser diagnostics and NDJSON allocation/byte bounds, and shared-session authority wire types with a pure host-authoritative grant evaluator (OMP MP01) | Daemon execution, lifecycle adaptation, transport, and persistence | `ocean-agent-sdk/src/lib.rs`, `ocean-agent-sdk/src/buddy.rs`, `ocean-agent-sdk/src/extension_lifecycle.rs`, `ocean-agent-sdk/src/shared_session.rs` | — | `cargo test -p ocean-agent-sdk && cargo clippy -p ocean-agent-sdk --all-targets -- -D warnings` |
 | `ocean-ast` | Tree-sitter structural selection, parse validation and read-time summarization | Filesystem edits and permissions | `ocean-ast/src/query.rs`, `ocean-ast/src/lib.rs::summarize_code` | — | `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests` |
 | `ocean-board` | Card envelope codec and deterministic transcript projection | Room authority and rendering | `ocean-board/src/lib.rs` | `ocean-board/AGENTS.md` | `cargo test -p ocean-board` |
 | `ocean-browser` | Legacy Chrome DevTools handle, launch, tabs, perception, network/downloads (feature-gated, default-off `legacy-chromium`; replaced by the OceanWebKit browser host) | Runtime permission policy and tool registration | `ocean-browser/src/lib.rs` | — | `cargo test -p ocean-browser --features legacy-chromium` |
@@ -145,9 +145,11 @@ The workspace currently contains 32 Rust packages.
 - `ocean-runtime/src/tools/web_fetch.rs` owns bounded fetch transport policies,
   decoded-body capture status, rendered-text byte windows and complete exact-body
   session artifact recovery. `capability.rs` binds the same enabled session store
-  used by registered `read`. See the runtime contract and
+  used by registered `read`. Registered checks cover restart/binary byte recovery,
+  disabled/unbound/unavailable stores, relative redirects, the ten/eleven-hop
+  boundary and readback after listener closure. See the runtime contract and
   `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests` /
-  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring web_fetch_`.
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring web_fetch_ -- --test-threads=1`.
 
 - Plugin stdio payloads are capped at 16 MiB by bounded reads and defensive checks before extracting buffered or EOF-delimited frames. The LF delimiter is excluded from the byte cap. Validate with `cargo test --locked -p ocean-plugin`.
 
@@ -192,3 +194,11 @@ The workspace currently contains 32 Rust packages.
 - `ocean-store/` — SQLite durable Rooms, federation, authority decisions, attachments, profiles/resources and retirement → `ocean-store/AGENTS.md`
 - `ocean-tui/` — terminal steering cockpit → `ocean-tui/AGENTS.md`
 - `ocean-walker/` — standalone native filesystem traversal and scan caching → `ocean-walker/AGENTS.md`
+
+- Project skill compatibility: `ocean-agent::project_skill_markdown` owns
+  grant resolution and bounded confined Markdown reads; daemon composition
+  supplies these snapshots to `ocean-longhouse::SkillRoots`. The index
+  requires nonempty string name/description frontmatter, matches identities by
+  trimmed lowercase name, prefers native definitions, and excludes ambiguous
+  foreign identities with origin diagnostics. Imported snapshots bypass the
+  TTL cache so trust changes apply at the next query, fetch or turn.

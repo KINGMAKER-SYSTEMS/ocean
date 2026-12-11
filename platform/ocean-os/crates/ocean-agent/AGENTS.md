@@ -46,6 +46,12 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
+- Persist the latest admitted turn identity and accepted-user boundary under the
+  session operation lease; only its matching unfinished identity can terminalize.
+  The startup-only `interrupt_unfinished_turns` library API marks explicit running
+  unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
+  No daemon startup wiring or continuation is enabled here. Verify with
+  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget. Store the failure classification (including the terminal HTTP status,
@@ -157,6 +163,12 @@ transcripts by session id.
   `[[project_compatibility]]` allowlist enables named sources. Project records
   and session metadata confer no import authority. See the
   [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
+- `src/project_command.rs` reuses exact canonical-root grants and confined
+  reads for the read-only Claude/OpenCode command catalog; bounded top-level
+  Markdown imports expose metadata only, reserving native names and rejecting
+  duplicates and unsupported syntax. Commands and skills share
+  `ProjectSource::OpenCode` with the `opencode` configuration spelling.
+  No invocation authority is added.
 - `src/system_prompt.rs` walks cwd to root. The presence of `AGENTS.md` wins
   within its directory, and `.ocean/AGENTS.md` applies only within `.ocean/`.
   When native guidance is absent, one opted-in fallback can supply the
@@ -454,3 +466,10 @@ transcripts by session id.
 ## Child devlog Index
 
 No child boundaries defined within `ocean-agent/` at this time.
+
+- Project skill discovery uses the same exact-root grant resolver. Sources
+  `codex`, `opencode`, and `claude` enable respectively
+  `.agents/skills`, `.opencode/skills`, and `.claude/skills` under the
+  granted root. Only direct skill-directory `SKILL.md` manifests, regular
+  unlinked UTF-8 files of at most 64 KiB, are read. No scripts or foreign
+  settings are loaded. See the operator guide's project instructions section.

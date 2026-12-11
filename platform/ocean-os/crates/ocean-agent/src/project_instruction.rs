@@ -9,9 +9,9 @@ use anyhow::{Context, Result};
 use crate::config::{ProjectCompatibility, ProjectSource};
 
 pub(crate) struct ProjectInstructions<'a> {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     cwd: PathBuf,
-    sources: &'a [ProjectSource],
+    pub(crate) sources: &'a [ProjectSource],
 }
 
 impl<'a> ProjectInstructions<'a> {
@@ -63,6 +63,7 @@ impl<'a> ProjectInstructions<'a> {
             None => "Ocean AGENTS.md",
             Some(ProjectSource::Codex) => "Codex AGENTS.override.md",
             Some(ProjectSource::Claude) => "Claude CLAUDE.md",
+            Some(ProjectSource::OpenCode) => "OpenCode project file",
         };
         let relative = path.strip_prefix(&self.root).ok();
         anyhow::ensure!(
@@ -207,4 +208,70 @@ fn open_regular(_path: &Path) -> io::Result<File> {
         io::ErrorKind::Unsupported,
         "confined project instruction reads are unavailable",
     ))
+}
+
+/// Discover only granted project skill manifests, using the same workspace
+/// boundary as project instructions. No home settings or executable assets.
+pub fn project_skill_markdown(
+    cwd: &Path,
+    config_dir: &Path,
+) -> Vec<(ProjectSource, PathBuf, String)> {
+    let result = (|| -> Result<_> {
+        let config = crate::config::DaemonConfig::load(config_dir)?;
+        let workspace = ProjectInstructions::resolve(cwd, &config.project_compatibility)?;
+        let mut files = Vec::new();
+        for (source, relative) in [
+            (ProjectSource::Codex, ".agents/skills"),
+            (ProjectSource::OpenCode, ".opencode/skills"),
+            (ProjectSource::Claude, ".claude/skills"),
+        ] {
+            if !workspace.sources.contains(&source) {
+                continue;
+            }
+            let dir = workspace.root.join(relative);
+            // Refuse redirected roots before enumerating directory entries.
+            match dir.canonicalize() {
+                Ok(canonical) if canonical == dir => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                _ => {
+                    tracing::warn!(?source, path = ?dir, "project skill root is not confined");
+                    continue;
+                }
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    tracing::warn!(?source, path = ?dir, "cannot enumerate project skills");
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let path = entry.path().join("SKILL.md");
+                // Only the manifest is opened, never scripts or adjacent files.
+                match workspace.open(Some(source), &path).and_then(|file| {
+                    file.map(|file| {
+                        let mut bytes = Vec::new();
+                        file.file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+                        anyhow::ensure!(bytes.len() <= 64 * 1024, "skill exceeds byte limit");
+                        Ok::<_, anyhow::Error>(String::from_utf8(bytes)?)
+                    })
+                    .transpose()
+                }) {
+                    Ok(Some(body)) => files.push((source, path, body)),
+                    Ok(None) => {}
+                    _ => tracing::warn!(
+                        ?source,
+                        ?path,
+                        "project skill is unreadable, linked, or exceeds 64 KiB"
+                    ),
+                }
+            }
+        }
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(files)
+    })();
+    result.unwrap_or_else(|_| {
+        tracing::warn!("project skill compatibility configuration or workspace is invalid");
+        Vec::new()
+    })
 }

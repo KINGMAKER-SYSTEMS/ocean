@@ -71,6 +71,8 @@ pub struct ProjectCompatibility {
 pub enum ProjectSource {
     Codex,
     Claude,
+    #[serde(rename = "opencode")]
+    OpenCode,
 }
 
 impl DaemonConfig {
@@ -315,6 +317,16 @@ fn valid_search_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_project_source_keeps_its_wire_name() {
+        let grant: ProjectCompatibility =
+            toml::from_str("root = '/project'\nsources = ['opencode']").unwrap();
+        assert_eq!(grant.sources, vec![ProjectSource::OpenCode]);
+        let encoded = toml::to_string(&grant).unwrap();
+        assert!(encoded.contains("\"opencode\""));
+        assert!(!encoded.contains("open_code"));
+    }
 
     #[test]
     fn missing_config_is_default_builtins_only() {

@@ -10,6 +10,13 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+## Trusted project command catalog (#725)
+
+`GET /v1/agent/project-commands?cwd=...` resolves current operator grants off
+the async executor and returns metadata, canonical root and diagnostics only.
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
+and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
+
 ## Device action registry validation (#588, #599, #597)
 
 `src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
@@ -1029,3 +1036,10 @@ under Longhouse's strict-majority name gate. Check each individually via
 `cargo test --locked -p ocean-daemon tests::<test_name>` with
 `skills_query_honors_top_n_cap`, `skills_fetch_returns_full_body_for_a_queried_id`,
 and `workflows_prepare_returns_matching_workflows_from_cwd`.
+
+Issue #531: turn consultation, skill query/fetch and prepare/inspect share
+operator-granted project skill snapshots. Fetch returns only a manifest
+discovered and validated for the current request; removed grants and links
+cannot reuse a cached import. Query diagnostics expose origin and error class,
+not malformed metadata text. Validate offline with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
