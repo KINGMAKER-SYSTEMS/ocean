@@ -120,13 +120,28 @@ cwd and fresh grants. Project fetch returns the bounded no-follow snapshot
 captured for that request, never reopening a cached path. Only the native/home
 index is TTL-cached: project bodies do not accumulate as cache keys, and grant
 revocation, changed Markdown, or symlink retargeting takes effect immediately.
-The brief remains advisory, not a capability grant.
+The brief remains advisory, not a capability grant. The combined accepted native
+and project index recomputes generic metadata terms; consult selection still
+requires current main's skill-name evidence in the operator's own words, with
+descriptions used only to corroborate and order.
 
 Offline fixtures: `src/project_compat_skill_tests.rs`.
 Validate: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
 
 ## Local Contracts
 
+- For every named folder-agent turn through `/v1/agent/turns`, `resolve_turn_agent`
+  reads `instructions.md` anew and `agent_turn` passes `resolved.instructions_layer`
+  through `PromptControl::with_agent_instructions`, without prepending it to the
+  user prompt. Agent rebuilds its system prompt every turn and appends one copy
+  with unchanged rules text and the existing folder-agent sentinel frame. This
+  layer stays out of persisted transcripts and applies on the first turn, after
+  rollover and after compaction; file edits replace the next turn's layer.
+  Non-agent turns pass no layer. Persistent-room convene in `persistent_rooms.rs`
+  intentionally keeps `compose_folder_agent_prompt` in the user-prompt path,
+  together with admitted package skills and room settings. Keep Agent's
+  `strip_folder_agent_block` for legacy transcript display. The shared delivery
+  regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Startup reserves and retains the primary HTTP listener after config/cwd/
   supervision validation but before runtime/store initialization and every
   restart-recovery sweep. An occupied port must fail without touching shared
@@ -402,6 +417,12 @@ Validate: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
 - `model_roles.rs` owns once-at-startup fail-open `[roles]` loading and pure turn/advisor alias precedence only. Keep `AppState`, warning call sites, provider routing/readiness, persisted model selection, and advisor execution in their existing owners; do not trim or validate role strings during extraction.
 - Post-turn advisor execution is best-effort and isolated from the completed main turn: preserve activation/alias precedence, use only the dedicated fixed two-permit `AppState` limiter with immediate fail-open saturation, hold its owned permit across the provider call, and keep the call under a fixed 30-second timeout. Advisor Extension payloads retain `note`/`severity`/`model` and carry the authoritative originating `turn_id`; logs and Prometheus labels must never contain prompt, response, or note content, and metrics labels remain fixed-cardinality outcomes only.
+- Terminal request settlement publishes the failure text under both `error` and
+  the legacy `message` in `GET /v1/requests`; successful/cancelled requests have
+  no error field. Session detail projects the latest retained terminal error
+  only when no turn is active, while durable session storage retains the
+  body-free classification. Verify the actual retry-exhausted GLM 429 and round timeout
+  against a loopback fixture using `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition, call persistence/retries and LiveKit authorization in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
@@ -979,3 +1000,8 @@ stable run-id prompt correlation. Schedule admission reads one settings snapshot
 for both the gate and prompt overlay; an owner schedule permits waking even under
 explicit-only traffic activation. Verify with `cargo test --locked -p ocean-daemon
 --bin ocean-daemon schedule -- --test-threads=1`.
+
+Issue #672 keeps the `room_tools.rs` fixtures aligned with the scheduler's
+optional trigger/thread sequences and requires owned Axum fixture captures.
+Verify test-target compilation with
+`cargo test --locked -p ocean-daemon --no-run`.

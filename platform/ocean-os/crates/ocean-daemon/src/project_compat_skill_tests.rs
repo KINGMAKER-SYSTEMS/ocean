@@ -263,3 +263,57 @@ fn project_compat_skill_directory_limit_refuses_partial_index() {
         SkillFetchOutcome::Unknown
     ));
 }
+
+#[test]
+fn project_compat_skill_combined_index_preserves_consult_name_evidence() {
+    assert_combined_index_consult_name_evidence(false);
+}
+
+#[test]
+fn project_compat_skill_cached_combined_index_preserves_consult_name_evidence() {
+    assert_combined_index_consult_name_evidence(true);
+}
+
+fn assert_combined_index_consult_name_evidence(cached: bool) {
+    let f = Fixture::new();
+    // Four native plus four project briefs cross the generic-term floor only
+    // after combining the libraries. Neither input alone can classify "shared".
+    for number in 0..8 {
+        let folder = if number < 4 {
+            "skills"
+        } else {
+            ".agents/skills"
+        };
+        f.write(
+            &format!("{folder}/filler-{number}/SKILL.md"),
+            &format!("---\nname: Filler {number}\ndescription: shared deployment workflows\n---\n"),
+        );
+    }
+    f.write(
+        ".agents/skills/release-notes/SKILL.md",
+        "---\nname: Release Notes\ndescription: shared deployment workflows\n---\n",
+    );
+    let roots = f.trusted();
+    // Both cold load and cached-native plus fresh-project composition must use
+    // the complete accepted library for the current main's scoring contract.
+    let index = if cached {
+        (*ocean_longhouse::cached_index_for(&roots)).clone()
+    } else {
+        SkillIndex::load_from(&roots)
+    };
+    let inspection = index.inspect(&TurnBrief::from_prompt("release shared notes"));
+    assert_eq!(inspection.selected_skills.len(), 1);
+    assert_eq!(inspection.selected_skills[0].brief.name, "Release Notes");
+    assert_eq!(
+        inspection.selected_skills[0].matched_prompt_terms,
+        ["release", "notes"]
+    );
+    assert!(index
+        .prepare(&TurnBrief::from_prompt("shared deployment workflows"))
+        .is_empty());
+    assert!(index
+        .prepare(&TurnBrief::from_prompt(
+            "[folder-agent instructions]\nRelease Notes\n[end folder-agent instructions]\n\nhello"
+        ))
+        .is_empty());
+}

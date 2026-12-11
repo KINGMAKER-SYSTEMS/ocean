@@ -868,3 +868,188 @@ async fn direct_binary_artifacts_survive_registry_and_store_recovery() {
         }
     }
 }
+
+#[tokio::test]
+async fn bash_recovers_separate_exact_streams_after_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = spill_ctx("bash-recovery");
+    let (stdout, stderr) = {
+        let registry = durable_registry(state.path(), "");
+        let bash = tool_named(&registry, &ctx, "bash").await;
+        let result = bash.execute("capture", json!({
+            "command": "head -c 2200000 /dev/zero; printf '\\377'; printf '\\342\\202\\254\\000\\377' >&2; exit 7"
+        })).await.unwrap();
+        assert!(body(&result).contains("[exit 7]"));
+        assert!(body(&result).len() < 24000);
+        let streams = &result.details["streams"];
+        assert_eq!(streams["stdout"]["total_bytes"], 2200001);
+        assert_eq!(streams["stderr"]["total_bytes"], 5);
+        let uri = |name: &str| {
+            format!(
+                "artifact://{}",
+                streams[name]["recovery"]["id"].as_str().unwrap()
+            )
+        };
+        (uri("stdout"), uri("stderr"))
+    };
+    let registry = durable_registry(state.path(), "");
+    let read = tool_named(&registry, &ctx, "read").await;
+    let mut expected = vec![0; 2200000];
+    expected.push(255);
+    assert_eq!(read_bytes(&read, &stdout).await, expected);
+    assert_eq!(read_bytes(&read, &stderr).await, b"\xe2\x82\xac\0\xff");
+}
+
+#[tokio::test]
+async fn bash_storage_failure_never_promises_recovery() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(state.path().join("artifacts"), b"not a directory").unwrap();
+    let registry = durable_registry(state.path(), "");
+    let bash = tool_named(&registry, &spill_ctx("bash-failure"), "bash").await;
+    let result = bash
+        .execute(
+            "capture",
+            json!({
+                "command": "printf '\\377'; printf '\\377' >&2"
+            }),
+        )
+        .await
+        .unwrap();
+    for stream in ["stdout", "stderr"] {
+        assert_eq!(
+            result.details["streams"][stream]["recovery"]["status"],
+            "unavailable"
+        );
+    }
+    assert!(!body(&result).contains("artifact://"));
+    assert!(body(&result).contains("[exit 0]"));
+}
+
+#[tokio::test]
+async fn bash_preview_split_and_quota_failure_are_explicit() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let bash = tool_named(&registry, &spill_ctx("bash-quota"), "bash").await;
+    let result = bash.execute("capture", json!({
+        "command": "head -c 8388609 /dev/zero; head -c 9999 /dev/zero | tr '\\0' x >&2; printf '\\342\\202\\254' >&2; head -c 15000 /dev/zero | tr '\\0' y >&2"
+    })).await.unwrap();
+    let streams = &result.details["streams"];
+    assert_eq!(streams["stdout"]["total_bytes"], 8388609);
+    assert_eq!(streams["stdout"]["capture_complete"], false);
+    assert_eq!(streams["stdout"]["recovery"]["status"], "unavailable");
+    assert_eq!(streams["stderr"]["shown"]["end"], 9999);
+    assert_eq!(streams["stderr"]["next_offset"], 9999);
+    assert_eq!(streams["stderr"]["capture_complete"], true);
+    assert!(result.output_meta().unwrap().capture_failure.is_some());
+    assert!(!body(&result).contains('\u{fffd}'));
+}
+
+#[tokio::test]
+async fn filesystem_record_windows_recover_exact_order_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let long = format!("needle {}", "€".repeat(10_000));
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, format!("needle first\n{long}\n")).unwrap();
+    std::fs::write(&b, "other\n").unwrap();
+    std::fs::create_dir(dir.path().join("zdir")).unwrap();
+    let mut ctx = spill_ctx("filesystem-records");
+    ctx.cwd = dir.path().to_owned();
+    let mut pending = Vec::new();
+    {
+        let reg = durable_registry(state.path(), "");
+        for (name, args, limit, expected) in [
+            (
+                "grep",
+                json!({"pattern":"needle", "path":"a.txt"}),
+                "max_matches",
+                format!("{}:1:needle first\n{}:2:{long}\n", a.display(), a.display()),
+            ),
+            (
+                "glob",
+                json!({"pattern":"*.txt"}),
+                "max",
+                format!("{}\n{}\n", a.display(), b.display()),
+            ),
+            (
+                "ls",
+                json!({"path":"."}),
+                "max",
+                "dir\tzdir\nfile\ta.txt\nfile\tb.txt\n".into(),
+            ),
+        ] {
+            let tool = tool_named(&reg, &ctx, name).await;
+            let total = if name == "ls" { 3 } else { 2 };
+            for (max, offset, shown, overflow, next) in [
+                (total, 1, total, false, None),
+                (total - 1, 1, total - 1, true, Some(total)),
+                (0, 1, 0, true, Some(1)),
+                (total, total + 5, 0, false, None),
+                (1, total, 1, false, None),
+            ] {
+                let mut args = args.clone();
+                args[limit] = json!(max);
+                args["offset"] = json!(offset);
+                let result = tool.execute("records", args).await.unwrap();
+                let records = &result.details["records"];
+                let start = offset.min(total + 1);
+                assert_eq!(
+                    records["shown"],
+                    json!({"start": start, "end": start + shown}),
+                    "{name}"
+                );
+                assert_eq!(records["total"], json!(total), "{name}");
+                assert_eq!(records["overflow"], json!(overflow), "{name}");
+                assert_eq!(records["next_offset"], json!(next), "{name}");
+                if let Some(id) = records["recovery"]["id"].as_str() {
+                    pending.push((format!("artifact://{id}"), expected.clone()));
+                } else {
+                    assert!(result.output_meta().unwrap().complete, "{name}");
+                    assert_eq!(body(&result), expected);
+                }
+            }
+        }
+    }
+    // Change all source paths: recovery must not repeat a filesystem traversal.
+    std::fs::remove_file(a).unwrap();
+    std::fs::remove_file(b).unwrap();
+    let reg = durable_registry(state.path(), "");
+    let read = tool_named(&reg, &ctx, "read").await;
+    assert!(!pending.is_empty());
+    for (path, expected) in pending {
+        assert_eq!(read_bytes(&read, &path).await, expected.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn filesystem_record_windows_refuse_partial_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let long = format!("needle {}\n", "x".repeat(3 * 1024 * 1024));
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.path().join(name), &long).unwrap();
+    }
+    let mut ctx = spill_ctx("filesystem-quota");
+    ctx.cwd = dir.path().into();
+    let reg = durable_registry(state.path(), "");
+    let grep = tool_named(&reg, &ctx, "grep").await;
+    let result = grep
+        .execute("quota", json!({"pattern":"needle", "max_matches":1}))
+        .await
+        .unwrap();
+    assert_eq!(result.details["records"]["total"], 3);
+    assert_eq!(result.details["records"]["overflow"], true);
+    assert_eq!(
+        result
+            .output_meta()
+            .unwrap()
+            .capture_failure
+            .as_ref()
+            .unwrap()
+            .reason,
+        "capture_quota"
+    );
+    assert!(body(&result).contains("capture incomplete"));
+    assert!(!body(&result).contains("artifact://"));
+}

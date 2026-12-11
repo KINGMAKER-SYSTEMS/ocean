@@ -1389,7 +1389,8 @@ mod tests {
         let app = axum::Router::new().route(
             "/api/v1/ops/file_issue",
             axum::routing::post(
-                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<Value>| {
                     let captured = captured.clone();
                     async move {
                         let actor = headers

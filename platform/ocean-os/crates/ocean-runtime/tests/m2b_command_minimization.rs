@@ -689,7 +689,7 @@ async fn passthrough_via_real_execution(h: &Harness) {
         assert_eq!(store_len(&store), 0, "{args}: no artifact");
     }
 
-    // Over the spill threshold: only the ordinary spill artifact, no projection.
+    // Over the spill threshold: separate stream artifacts, no projection.
     let mut big = String::from("On branch main\n\nChanges not staged for commit:\n");
     while big.len() <= 30_000 {
         big.push_str("\tmodified:   some/long/path/file.rs\n");
@@ -701,8 +701,8 @@ async fn passthrough_via_real_execution(h: &Harness) {
         .await
         .unwrap();
     assert!(!execution.has_provider_projection());
-    assert!(text(&execution.result().content).contains("[output truncated:"));
-    assert_eq!(store_len(&store), 1);
+    assert!(text(&execution.result().content).contains("[stdout: bytes"));
+    assert_eq!(store_len(&store), 2);
     assert_eq!(pinned(&store), 0);
 }
 

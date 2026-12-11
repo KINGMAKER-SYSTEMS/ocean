@@ -24,6 +24,10 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
 - Every package manifest must inherit the root non-publication contract with `publish.workspace = true` / `publish = { workspace = true }`, or set `publish = false` explicitly. `cargo xtask docs-check` rejects a workspace member that omits this safeguard.
 - Keep entry points and narrow validation current; stale routing information is a correctness defect for agent work.
 - Agent turns are session/workspace scoped and do not carry a Track-0 `room_id`. Durable collaboration uses `RoomKey` and `/v1/rooms/persistent/*`; LiveKit token minting remains independent at `/v1/rooms/{room_id}/livekit-token`.
+- Terminal failures cross ocean-agent (prompt stderr and body-free session
+  classification), ocean-core (optional request error), and ocean-daemon
+  (atomic request settlement). Verify with
+  `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
 - Operator steering joins the daemon's HTTP and outcome ledger with
   `ocean-agent`'s turn-scoped inbox registry. The inbox registration supplies
   the accepting turn ID. Follow the two owning devlogs for focused fixtures.
@@ -68,6 +72,8 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
 Trusted project skill discovery (#531) is owned by
 `ocean-agent/src/project_instruction.rs`, indexed by `ocean-longhouse/src/prepare.rs`,
 and shared by daemon advisory/query/fetch through `longhouse_turn_preparation`.
+Longhouse derives generic metadata terms from the complete accepted index,
+including fresh project briefs, while preserving name-based consult eligibility.
 See `ocean-daemon/AGENTS.md` for identity, confinement, diagnostics, and the
 provider-free `project_compat_skill` validation command.
 
@@ -144,6 +150,10 @@ The workspace currently contains 32 Rust packages.
   Its devlog lists narrow storage, read, session-pressure and spill-wiring tests;
   text minimizer pins retain their existing budgets/publication boundary.
 
+- `ocean-runtime/src/tools/web_fetch.rs` owns decoded-body capture status and
+  rendered-text byte windows without artifact recovery; see its local contract
+  and `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
+
 - Plugin stdio payloads are capped at 16 MiB by bounded reads and defensive checks before extracting buffered or EOF-delimited frames. The LF delimiter is excluded from the byte cap. Validate with `cargo test --locked -p ocean-plugin`.
 
 - `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including the prompt permission bridge, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
@@ -156,6 +166,7 @@ The workspace currently contains 32 Rust packages.
 - Prefer small, explicit package boundaries.
 - Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
+- Longhouse turn preparation and inspection require a strict majority of non-stopword name words (at least two characters, parenthesized aliases excluded) plus a scored name hit. Description hits only order eligible candidates; explicit role/objective assembly uses `SkillIndex::rank_for_role`, which retains description ranking and returns no workflows or SOPs. Verify with `cargo test --locked -p ocean-longhouse`; `relevance_v2.json` pins exact skill/workflow scores and terms.
 - Session/history changes usually cross `ocean-agent`, `ocean-core`, and `ocean-daemon`; coordinate explicitly.
 - ACP editor modes prefer additive `/v1/models.routes` and `current.route`, preserving qualified auth ids as session-local per-turn overrides. Optional mode `_meta.ocean.ready` and `effort_levels` preserve daemon capability metadata for editor controls; never infer entitlement from readiness. Legacy daemons retain bare-id choices. Omit explicitly disconnected alternatives because ACP modes have no disabled field; retain the current route even when disconnected or retired. Validate with `cargo test -p ocean-acp`.
 - Public picker auth choices are owned by `ocean-providers::model_routes`; qualified selection ids preserve provider identity through runtime resolution and persisted session pins. Legacy wire-id catalog entries are owned by `ocean-providers::known_models`; every advertised id must round-trip through `resolve_model_selection`; older pinned routes remain valid even when absent from the picker. Current subscription-plan routes include GPT-6.1 Sol, GPT-6 Sol, GPT-6 Luna and GPT-6 Astra (`gpt-6-astra`, 272K/128K) through OpenAI Codex OAuth, Claude Opus 5.5 (`claude-opus-5-5`, 1M/128K), Fable 5.1 (`claude-fable-5-1`, 1M/128K) and Sonnet 5.5 (`claude-sonnet-5-5`, 1M/128K) through Claude Code OAuth, and GLM 5.3 plus multimodal GLM 5.3 Flash through the Z.AI coding endpoint; retired ids remain resolver-only for pinned sessions. Kimi K3 is the exact `kimi-k3` route with a 1M context window; its provider-specific dynamic-tool wire belongs to `ocean-protocol`, while bounded search/dispatch enforcement belongs to `ocean-runtime`.
@@ -169,9 +180,9 @@ The workspace currently contains 32 Rust packages.
 ## Child devlog Index
 
 - `ocean-board/` — room transcript card projection → `ocean-board/AGENTS.md`
-- `ocean-agent/` — session/history layer and system prompt loading → `ocean-agent/AGENTS.md`
+- `ocean-agent/` — session/history, system prompt loading and per-turn folder-agent system instructions → `ocean-agent/AGENTS.md`
 - `ocean-core/` — shared protocol types → `ocean-core/AGENTS.md`
-- `ocean-daemon/` — long-running HTTP daemon and API surface → `ocean-daemon/AGENTS.md`
+- `ocean-daemon/` — HTTP daemon, API surface and named-agent instruction delivery (persistent-room composition remains separate) → `ocean-daemon/AGENTS.md`
 - `ocean-dap/` — bounded debug adapter transport → `ocean-dap/AGENTS.md`
 - `ocean-extension/` — non-executing extension package schema validation → `ocean-extension/AGENTS.md`
 - `ocean-lsp/` — code intelligence over workspace language servers → `ocean-lsp/AGENTS.md`

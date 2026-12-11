@@ -205,6 +205,27 @@ impl ArtifactStore {
         self.insert_bytes(tool.into(), bytes, false)
     }
 
+    /// Publish a completed capture only if it fits the retention budget and
+    /// durable publication (when configured) succeeds.
+    pub(crate) fn put_capture(&mut self, tool: &str, bytes: Vec<u8>) -> Option<String> {
+        if bytes.len() > self.max_total_bytes || self.max_entries == 0 {
+            return None;
+        }
+        let id = self.insert_bytes(tool.into(), bytes, true);
+        self.pinned.remove(&id);
+        let artifact = self.entries.get(&id)?;
+        if let Some(durable) = &self.durable {
+            if durable.write(artifact).is_err() {
+                let _ = durable.remove(&id);
+                let artifact = self.entries.remove(&id)?;
+                self.total_bytes -= artifact.bytes.len();
+                self.order.retain(|entry| entry != &id);
+                return None;
+            }
+        }
+        Some(id)
+    }
+
     fn insert_bytes(&mut self, tool: String, bytes: Vec<u8>, pin: bool) -> String {
         self.seq += 1;
         let id_seq = self.id_counter.as_ref().map_or(self.seq, |counter| {

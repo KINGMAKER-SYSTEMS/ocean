@@ -1,3 +1,5 @@
+use super::result_window::{number, ResultWindow};
+use crate::artifacts::SharedArtifacts;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -8,6 +10,7 @@ use crate::types::{AgentTool, AgentToolResult};
 
 pub struct GlobTool {
     cwd: Option<PathBuf>,
+    artifacts: Option<SharedArtifacts>,
 }
 
 impl Default for GlobTool {
@@ -18,11 +21,21 @@ impl Default for GlobTool {
 
 impl GlobTool {
     pub fn new() -> Self {
-        Self { cwd: None }
+        Self {
+            cwd: None,
+            artifacts: None,
+        }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
-        Self { cwd: Some(cwd) }
+        Self {
+            cwd: Some(cwd),
+            artifacts: None,
+        }
+    }
+    pub(crate) fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
+        self.artifacts = Some(artifacts);
+        self
     }
 }
 
@@ -40,7 +53,7 @@ impl AgentTool for GlobTool {
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": {"pattern": {"type": "string"}, "max": {"type": "integer", "default": 500}},
+            "properties": {"pattern": {"type": "string"}, "max": {"type": "integer", "default": 500}, "offset": {"type": "integer", "description": "1-based match offset"}},
             "required": ["pattern"]
         })
     }
@@ -53,19 +66,19 @@ impl AgentTool for GlobTool {
         let pattern = resolve_against_cwd(self.cwd.as_deref(), supplied_pattern)
             .to_string_lossy()
             .into_owned();
-        let max = args.get("max").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
-
+        let window = ResultWindow::new(
+            number(&args, "offset", 1),
+            number(&args, "max", 500),
+            self.artifacts.is_some(),
+        );
+        let artifacts = self.artifacts.clone();
         let (_guard, control) = WalkControl::new(WALK_BUDGET);
         let result = tokio::task::spawn_blocking(move || {
-            expand_pattern(&pattern, &display_pattern, max, &control)
+            expand_pattern(&pattern, &display_pattern, window, &control)
         })
         .await
         .map_err(|e| e.to_string())??;
-        Ok(AgentToolResult::text(if result.is_empty() {
-            "(no matches)".to_string()
-        } else {
-            result
-        }))
+        Ok(result.finish("glob", artifacts.as_ref(), "", "(no matches)"))
     }
 }
 
@@ -74,9 +87,9 @@ impl AgentTool for GlobTool {
 fn expand_pattern(
     pattern: &str,
     display_pattern: &str,
-    max: usize,
+    mut window: ResultWindow,
     control: &WalkControl,
-) -> Result<String, String> {
+) -> Result<ResultWindow, String> {
     control.check()?;
     let directories_only = pattern.ends_with(std::path::is_separator)
         || std::path::Path::new(pattern)
@@ -144,10 +157,10 @@ fn expand_pattern(
         require_literal_separator: true,
         ..Default::default()
     };
-    let mut buf = String::new();
-    let mut count = 0;
     let mut pending = vec![(root, 0)];
+    let mut pending_bytes = pending[0].0.as_os_str().len() + 64;
     while let Some((path, depth)) = pending.pop() {
+        pending_bytes -= path.as_os_str().len() + 64;
         control.check()?;
         // An empty relative prefix means process cwd, but returned paths stay
         // relative without an added "./".
@@ -157,7 +170,10 @@ fn expand_pattern(
             path.as_path()
         };
         // symlink_metadata preserves dangling symlinks as glob matches.
-        if std::fs::symlink_metadata(lookup).is_err() {
+        if let Err(error) = std::fs::symlink_metadata(lookup) {
+            if depth != 0 || error.kind() != std::io::ErrorKind::NotFound {
+                window.fail("walk_io");
+            }
             continue;
         }
         let is_dir = lookup.is_dir();
@@ -165,22 +181,26 @@ fn expand_pattern(
             && matcher.matches_path_with(&normalize(&path), options)
             && (!directories_only || is_dir)
         {
-            if count >= max {
-                buf.push_str(&format!("... (truncated at {max})\n"));
-                break;
-            }
-            buf.push_str(&format!("{}\n", path.display()));
-            count += 1;
+            let row = format!("{}\n", path.display());
+            window.push(&row, &row);
         }
         if is_dir && (recursive || depth < remaining) {
             let Ok(entries) = std::fs::read_dir(lookup) else {
+                window.fail("walk_io");
                 continue;
             };
             let mut children = Vec::new();
             for entry in entries {
                 control.check()?;
                 if let Ok(entry) = entry {
-                    children.push(path.join(entry.file_name()));
+                    let child = path.join(entry.file_name());
+                    pending_bytes += child.as_os_str().len() + 64;
+                    if pending_bytes > crate::artifacts::MAX_DURABLE_ENTRY_BYTES {
+                        return Err("glob capture incomplete: walk sorting quota exceeded".into());
+                    }
+                    children.push(child);
+                } else {
+                    window.fail("walk_io");
                 }
             }
             control.check()?;
@@ -189,7 +209,7 @@ fn expand_pattern(
         }
     }
     control.check()?;
-    Ok(buf)
+    Ok(window)
 }
 
 #[cfg(test)]
@@ -332,22 +352,41 @@ mod tests {
                 .flatten()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>();
-            let actual = expand_pattern(&pattern, &pattern, 500, &control).unwrap();
-            let mut actual = actual.lines().map(str::to_owned).collect::<Vec<_>>();
+            let actual = expand_pattern(
+                &pattern,
+                &pattern,
+                ResultWindow::new(1, 500, false),
+                &control,
+            )
+            .unwrap();
+            let actual = actual.finish("glob", None, "", "");
+            let mut actual = actual.content[0]
+                .as_text()
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             expected.sort();
             actual.sort();
             assert_eq!(actual, expected, "pattern: {pattern}");
         }
-        assert!(expand_pattern("[", "[", 500, &control).is_err());
+        assert!(expand_pattern("[", "[", ResultWindow::new(1, 500, false), &control).is_err());
         let (_guard, expired) = WalkControl::new(std::time::Duration::ZERO);
-        assert!(expand_pattern("/**/*", "/**/*", 500, &expired)
-            .unwrap_err()
-            .contains("time budget"));
+        assert!(
+            expand_pattern("/**/*", "/**/*", ResultWindow::new(1, 500, false), &expired)
+                .unwrap_err()
+                .contains("time budget")
+        );
         let (guard, cancelled) = WalkControl::new(WALK_BUDGET);
         drop(guard);
-        assert!(expand_pattern("/**/*", "/**/*", 500, &cancelled)
-            .unwrap_err()
-            .contains("cancelled"));
+        assert!(expand_pattern(
+            "/**/*",
+            "/**/*",
+            ResultWindow::new(1, 500, false),
+            &cancelled
+        )
+        .unwrap_err()
+        .contains("cancelled"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
