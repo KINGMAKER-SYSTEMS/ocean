@@ -78,8 +78,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   source path or query may carry credentials even between public origins. Legacy
   retains its existing Referer behavior. The Room fetch restriction allows private IPv4 and
   remains daemon-owned and unchanged. Do not wire extraction callers until the
-  new destination policy has received independent review. The helper returns
-  requested and final URLs for the shared citation sanitizer.
+  new destination policy has received independent review. `client_builder`
+  applies the destination policy and `fetch_bounded` checks the initial URL
+  when required before delegating GET and capture to `fetch_with_client`.
+  `BoundedFetch` returns parsed requested and final URLs for citation.
+  The `bounded_fetch` compatibility adapter preserves the original requested
+  URL string in `FetchedBody`.
 - Web fetch keeps at most 2 MiB of decoded body, distinguishing complete,
   over-cap and interrupted captures (including unknown-length exact fits).
   Its producer-bounded result reports the UTF-8 rendered excerpt's half-open
