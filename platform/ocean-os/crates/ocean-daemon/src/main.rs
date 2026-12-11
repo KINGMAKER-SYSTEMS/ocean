@@ -16293,8 +16293,53 @@ mod tests {
         std::env::set_var("OCEAN_OPENAI_API_KEY", "stub-endpoint-key");
     }
 
+    // The live handlers read process-global credentials/routing and share a
+    // discovery cache (including negative entries for closed loopback ports).
+    // A fresh child keeps the fixture independent of sibling tests and the
+    // runner's provider configuration, even if an ephemeral port is reused.
+    fn run_isolated_model_catalog_fixture(test: &str) -> bool {
+        const CHILD_ENV: &str = "OCEAN_TEST_MODEL_CATALOG_CHILD";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+        let root = tempfile::tempdir().expect("model catalog fixture environment");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD_ENV, test)
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("OCEAN_CONFIG_DIR", root.path().join("config"))
+            .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
+            .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        // Preserve the platform's temporary-file and system directory settings.
+        for name in ["TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .output()
+            .expect("run isolated model catalog fixture");
+        assert!(
+            output.status.success(),
+            "{test} failed in isolated environment:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn model_catalog_lists_discovered_tool_models_and_round_trips_selection() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_discovered_tool_models_and_round_trips_selection",
+        ) {
+            return;
+        }
         use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&LOCAL_ENDPOINT_ENV);
@@ -16303,6 +16348,10 @@ mod tests {
         use_local_endpoint(&stub.base_url);
 
         let Json(body) = models_list(State(state.clone())).await;
+        assert!(
+            stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the catalog must query this fixture, not a previous endpoint cache entry"
+        );
 
         // The static catalog is still there, in order, ahead of the additions.
         let expected_static = tokio::task::spawn_blocking(|| {
@@ -16426,6 +16475,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_keeps_the_static_list_when_the_local_endpoint_is_down() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_keeps_the_static_list_when_the_local_endpoint_is_down",
+        ) {
+            return;
+        }
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&LOCAL_ENDPOINT_ENV);
         let state = permission_test_state();
