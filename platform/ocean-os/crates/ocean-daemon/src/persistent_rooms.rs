@@ -4115,6 +4115,38 @@ pub(super) async fn spawn_room_agent_turn(
         approved_definition_digest: admission.package.definition_digest.clone(),
         session_id: core_sid(session_id),
     };
+    let control = super::build_prompt_control(
+        &state,
+        request_id,
+        Some(core_sid(session_id)),
+        permission_mode,
+        cancel.clone(),
+        prompt_req.decision_token.clone(),
+    );
+    let control =
+        room_agent_authority::apply_admission_to_control(control, &admission, &state.runtime);
+    let control = room_agent_authority::attach_operation_authority(
+        control,
+        &state,
+        &admission,
+        cancel.clone(),
+    );
+    let control = match room_resources {
+        Some(resources) => control.with_room_resources(resources),
+        None => control,
+    };
+    let control = match room_history {
+        Some(history) => control.with_room_history(history),
+        None => control,
+    };
+    state.runtime.refresh_turn_credentials().await;
+    let prepared = state
+        .runtime
+        .prepare_dispatch(&prompt_req, &control)
+        .await
+        .map_err(|_| {
+            RoomTurnStartError::Authority(ApiError::bad_request("room_dispatch_refused"))
+        })?;
     let mut durable = None;
     let admission_prompt = prompt_req.clone();
     let registration = register_room_agent_request_checked(
@@ -4125,7 +4157,12 @@ pub(super) async fn spawn_room_agent_turn(
         cancel.clone(),
         || {
             room_agent_authority::append_admission_allow(&state, &admission)?;
-            match DurableTurnGuard::admit(&state.runtime, &session_lease, &admission_prompt) {
+            match DurableTurnGuard::admit(
+                &state.runtime,
+                &session_lease,
+                &admission_prompt,
+                &prepared,
+            ) {
                 Ok(guard) => {
                     durable = Some(guard);
                     Ok(())
@@ -4312,7 +4349,7 @@ pub(super) async fn spawn_room_agent_turn(
                 }
             },
         );
-        let control = build_room_prompt_control(
+        let live_control = build_room_prompt_control(
             &state,
             request_id,
             Some(core_sid(session_id)),
@@ -4322,22 +4359,10 @@ pub(super) async fn spawn_room_agent_turn(
             wait_hook,
         )
         .with_event_sink(run_sink);
-        let control =
-            room_agent_authority::apply_admission_to_control(control, &admission, &state.runtime);
-        let control = room_agent_authority::attach_operation_authority(
-            control,
-            &state,
-            &admission,
-            cancel.clone(),
-        );
-        let control = match room_resources {
-            Some(resources) => control.with_room_resources(resources),
-            None => control,
-        };
-        let control = match room_history {
-            Some(history) => control.with_room_history(history),
-            None => control,
-        };
+        let mut control = control;
+        control.permission = live_control.permission;
+        control.cancel = live_control.cancel;
+        control.event_sink = live_control.event_sink;
         // Threaded local turns can use room voice and any granted outbound
         // tools. Device actions follow the room binding and can also be
         // admitted on their own when a turn has no writable local thread.
@@ -4380,7 +4405,7 @@ pub(super) async fn spawn_room_agent_turn(
 
         let result = tokio::select! { biased;
             _ = cancel.cancelled() => interrupted_room_result(request_id, session_id),
-            result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => result,
+            result = state.runtime.prompt_prepared_with_lease(prompt_req, control, &session_lease, prepared) => result,
         };
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
@@ -14670,6 +14695,70 @@ argv = ["status", "--requester", "{requester}"]
         )
         .await
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_dispatch_refusal_preserves_room_sessions() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(crate::tests::DISPATCH_REFUSAL_ENV);
+        for model in ["cursor/auto", "openai/gpt-4o"] {
+            for existing in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let state = crate::tests::isolated_room_fixture_state(&tmp);
+                let key = RoomKey::new("refused-dispatch");
+                let (mut admission, permit) = admitted_execution_fixture(&state, &tmp, &key).await;
+                let session_id = core_sid(authorized_room_agent_session_id(
+                    &key,
+                    &admission.agent_member_id,
+                    admission.generation,
+                ));
+                if existing {
+                    let lease = state.runtime.session_operation(session_id).await;
+                    state
+                        .runtime
+                        .record_new_turn_started_with_lease(
+                            &lease,
+                            Uuid::new_v4(),
+                            "prior unfinished",
+                            env!("CARGO_MANIFEST_DIR"),
+                            None,
+                        )
+                        .unwrap();
+                }
+                let before = crate::tests::refusal_session_snapshot(&tmp.path().join("sessions"));
+                let marker = crate::tests::refusal_native_cli(&tmp);
+                std::env::set_var("OCEAN_PROVIDER_FALLBACK", "openai/gpt-4o");
+                std::env::remove_var("OPENAI_API_KEY");
+                std::env::remove_var("OCEAN_OPENAI_API_KEY");
+                admission.settings_snapshot.model = Some(model.into());
+                let request_id = Uuid::new_v4();
+                let error = spawn_room_agent_turn(
+                    state.clone(),
+                    admission,
+                    permit,
+                    RoomParticipant {
+                        id: "helper".into(),
+                        kind: RoomParticipantKind::Agent,
+                        display_name: "Helper".into(),
+                    },
+                    0,
+                    None,
+                    request_id,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.code(), "room_dispatch_refused");
+                assert_eq!(
+                    crate::tests::refusal_session_snapshot(&tmp.path().join("sessions")),
+                    before
+                );
+                assert!(!state.requests.read().await.contains_key(&request_id));
+                assert!(!marker.exists());
+            }
+        }
     }
 
     async fn wait_for_room_terminal(state: &AppState, request: Uuid, permits: usize) {
