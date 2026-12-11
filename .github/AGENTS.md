@@ -64,9 +64,11 @@ Root GitHub Actions builds for the public Ocean monorepo.
 
 - Keep root CI simple: one inexpensive scope job and two conditional build jobs, without separate test, lint, dependency
   audit, MSRV, feature matrix or aggregate jobs. `Build Ocean` also runs the
-  `ocean-daemon` and `ocean-tui` test suites as a step after its build, so a
+  `ocean-tui` and `ocean-daemon` test suites as steps after its build, so a
   green build is never the only proof of a runtime or TUI change (added
-  2026-12-11 after a FLOW rail change merged on build checks alone was close).
+  2026-12-11). The daemon step skips, by exact name, only tests that already
+  failed on main when the step was added (issue #687); a name leaves the list
+  when its test is fixed and is never added to make a pull request pass.
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.
