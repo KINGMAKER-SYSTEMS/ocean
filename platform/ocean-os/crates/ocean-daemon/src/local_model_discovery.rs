@@ -6,6 +6,11 @@
 //! this module owns the HTTP requests and their cache. Discovery is advisory:
 //! it never blocks the picker for longer than [`REFRESH_TIMEOUT`], and an
 //! endpoint that is down contributes nothing rather than an error.
+//!
+//! A mesh peer (`OCEAN_MESH_PEERS`) is the exception: its last good listing is
+//! kept for the life of the process and reported with `reachable: false`, so a
+//! peer that goes offline shows its models as unavailable instead of dropping
+//! them from the picker.
 
 use ocean_providers::{DiscoveredLocalModels, LocalModelSource, ProviderId};
 use std::collections::HashMap;
@@ -100,10 +105,12 @@ impl LocalModelDiscovery {
         sources
             .iter()
             .filter_map(|source| {
+                let (models, reachable) = self.usable(source)?;
                 Some(DiscoveredLocalModels {
                     provider: source.provider.as_str().into(),
                     base_url: source.base_url.clone(),
-                    models: self.usable(source)?,
+                    models,
+                    reachable,
                 })
             })
             .collect()
@@ -141,10 +148,15 @@ impl LocalModelDiscovery {
         }
     }
 
-    fn usable(&self, source: &LocalModelSource) -> Option<Vec<String>> {
+    /// The listing to serve for `source` and whether its latest refresh
+    /// succeeded. A mesh peer's last good listing never expires.
+    fn usable(&self, source: &LocalModelSource) -> Option<(Vec<String>, bool)> {
         let entries = self.entries.lock().expect("discovery cache poisoned");
-        let (listed_at, models) = entries.get(&key(source))?.last_good.as_ref()?;
-        (listed_at.elapsed() <= self.keep_last_good_for).then(|| models.clone())
+        let entry = entries.get(&key(source))?;
+        let (listed_at, models) = entry.last_good.as_ref()?;
+        let keep =
+            source.provider == ProviderId::Mesh || listed_at.elapsed() <= self.keep_last_good_for;
+        keep.then(|| (models.clone(), !entry.refresh_failed))
     }
 }
 
@@ -460,6 +472,7 @@ pub(super) mod tests {
                 provider: "openai-compatible".into(),
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
+                reachable: true,
             }],
             "the embedding model and the model without tools are skipped"
         );
@@ -499,6 +512,46 @@ pub(super) mod tests {
             assert_eq!(uncached.discovered(&sources).await[0].models, ["seatC"]);
         }
         assert_eq!(stub.list_requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_offline_mesh_peer_keeps_its_models_and_reports_unreachable() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        // A keep window this short drops a local endpoint's listing (below);
+        // a mesh peer's listing outlives it.
+        let discovery =
+            LocalModelDiscovery::new(Duration::ZERO, Duration::ZERO, Duration::from_millis(100));
+        let up = discovery.discovered(&sources).await;
+        assert_eq!(
+            up,
+            [DiscoveredLocalModels {
+                provider: "mesh".into(),
+                base_url: stub.base_url.clone(),
+                models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
+                reachable: true,
+            }]
+        );
+
+        stub.stop();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let started = Instant::now();
+        let down = discovery.discovered(&sources).await;
+        assert!(started.elapsed() < REFRESH_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(down.len(), 1, "the peer's models stay listed");
+        assert_eq!(down[0].models, up[0].models);
+        assert!(!down[0].reachable, "...as unavailable");
+    }
+
+    #[tokio::test]
+    async fn a_mesh_peer_never_reached_lists_nothing_and_does_not_error() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}/v1", closed.local_addr().unwrap());
+        drop(closed);
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Mesh, &dead_url)])
+            .await;
+        assert!(found.is_empty());
     }
 
     #[tokio::test]

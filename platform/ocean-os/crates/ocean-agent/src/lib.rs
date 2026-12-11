@@ -3065,7 +3065,10 @@ impl AgentRuntime {
         let preserve_original = checkpoint_tools
             || matches!(
                 selection.provider,
-                ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::OpenAiCompatible
+                ProviderId::Ollama
+                    | ProviderId::LlamaCpp
+                    | ProviderId::OpenAiCompatible
+                    | ProviderId::Mesh
             );
         let mut capped_messages = session.context_history.is_none().then(|| {
             if preserve_original {
@@ -5048,6 +5051,15 @@ fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> 
             model.reasoning = selection.provider == ProviderId::Xai;
             Ok(model)
         }
+        // The selection keeps `@<peer>` in its model id; the peer is sent the
+        // model's own name.
+        ProviderId::Mesh => Ok(Model::openai_compat(
+            selection.provider.as_str(),
+            ocean_providers::mesh_wire_model(&selection.model),
+            selection.base_url.clone(),
+            selection.context_window,
+            selection.max_output_tokens,
+        )),
         ProviderId::DeepSeek
         | ProviderId::OpenAiCompatible
         | ProviderId::Ollama
@@ -5359,6 +5371,7 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
             | ProviderId::MiniMax
             | ProviderId::Ollama
             | ProviderId::LlamaCpp
+            | ProviderId::Mesh
     ) || (*provider == ProviderId::OpenAi && !ocean_providers::openai_uses_responses(model))
         || (*provider == ProviderId::Kimi && model != "kimi-k3")
 }

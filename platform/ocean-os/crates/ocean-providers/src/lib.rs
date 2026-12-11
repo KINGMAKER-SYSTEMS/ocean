@@ -120,6 +120,10 @@ pub enum ProviderId {
     OpenAiCompatible,
     Ollama,
     LlamaCpp,
+    /// A model server on another machine, named in `OCEAN_MESH_PEERS` and
+    /// selected as `mesh/<model>@<peer>`. OpenAI-compatible and keyless, like
+    /// the local providers; the agent loop and its tools stay on this machine.
+    Mesh,
     Fake,
 }
 
@@ -143,6 +147,7 @@ impl ProviderId {
             Self::OpenAiCompatible => "openai-compatible",
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama-cpp",
+            Self::Mesh => "mesh",
             Self::Fake => "fake",
         }
     }
@@ -177,14 +182,14 @@ impl ProviderId {
             // Gemini is silently unroutable even though the provider could auth.
             Self::Grok | Self::Cursor => &[],
             Self::Google => &["OCEAN_GOOGLE_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"],
-            Self::Ollama | Self::LlamaCpp | Self::Fake => &[],
+            Self::Ollama | Self::LlamaCpp | Self::Mesh | Self::Fake => &[],
         }
     }
 
     pub fn requires_credential(&self) -> bool {
         !matches!(
             self,
-            Self::Ollama | Self::LlamaCpp | Self::Grok | Self::Cursor | Self::Fake
+            Self::Ollama | Self::LlamaCpp | Self::Mesh | Self::Grok | Self::Cursor | Self::Fake
         )
     }
 }
@@ -259,6 +264,115 @@ fn qualified_openai_compatible_model(spec: &str) -> Option<&str> {
     spec.strip_prefix(OPENAI_COMPATIBLE)?.strip_prefix('/')
 }
 
+/// Env var naming model servers on other machines that this daemon may route
+/// to: comma-separated `name=url` pairs, where `url` is the server's
+/// OpenAI-compatible base (for Ollama, `http://<host>:11434/v1`). Not a secret.
+pub const MESH_PEERS_ENV: &str = "OCEAN_MESH_PEERS";
+
+/// One named model server from [`MESH_PEERS_ENV`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshPeer {
+    /// Short slug used in selections: `<model>@<name>`.
+    pub name: String,
+    /// OpenAI-compatible base URL, without a trailing slash.
+    pub base_url: String,
+}
+
+fn mesh_peer_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+fn mesh_peer_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    // No user info: a credential in the URL would be shown in routes and logs.
+    rest.is_some_and(|rest| {
+        !rest.is_empty()
+            && !rest.starts_with('/')
+            && !url.contains('@')
+            && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+/// Parse a [`MESH_PEERS_ENV`] value into its valid peers and the entries it
+/// rejects. An entry is rejected when it is not `name=url`, the name is not a
+/// lowercase slug, the URL is not plain `http(s)://host...` without user info,
+/// or the name repeats an earlier entry.
+pub fn parse_mesh_peers(raw: &str) -> (Vec<MeshPeer>, Vec<String>) {
+    let mut peers: Vec<MeshPeer> = Vec::new();
+    let mut rejected = Vec::new();
+    for entry in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let parsed = entry.split_once('=').and_then(|(name, url)| {
+            let (name, url) = (name.trim(), url.trim().trim_end_matches('/'));
+            (mesh_peer_name(name)
+                && mesh_peer_url(url)
+                && !peers.iter().any(|peer| peer.name == name))
+            .then(|| MeshPeer {
+                name: name.into(),
+                base_url: url.into(),
+            })
+        });
+        match parsed {
+            Some(peer) => peers.push(peer),
+            None => rejected.push(entry.to_string()),
+        }
+    }
+    (peers, rejected)
+}
+
+/// The valid peers named in [`MESH_PEERS_ENV`].
+pub fn mesh_peers(env: &ProviderEnv) -> Vec<MeshPeer> {
+    parse_mesh_peers(env.get(MESH_PEERS_ENV).unwrap_or_default()).0
+}
+
+/// The configured peer and wire model of `spec` when it is a mesh selection:
+/// `mesh/<model>@<peer>`, or bare `<model>@<peer>`, for a configured peer.
+fn mesh_selection<'a>(env: &ProviderEnv, spec: &'a str) -> Option<(MeshPeer, &'a str)> {
+    let (model, peer) = spec
+        .strip_prefix("mesh/")
+        .unwrap_or(spec)
+        .rsplit_once('@')?;
+    let peer = mesh_peers(env)
+        .into_iter()
+        .find(|known| known.name == peer)?;
+    Some((peer, model))
+}
+
+/// The model id a mesh selection sends to its peer. A mesh selection's model
+/// is `<wire id>@<peer>`, so that every `<provider>/<model>` round trip
+/// (persisted choice, session pin, fallback list) keeps the peer.
+pub fn mesh_wire_model(model: &str) -> &str {
+    model.rsplit_once('@').map_or(model, |(wire, _)| wire)
+}
+
+/// The selection model and picker label of a discovered `name`: the wire id
+/// itself on a local endpoint, `<name>@<peer>` on a mesh peer.
+fn discovered_names(
+    env: &ProviderEnv,
+    source: &DiscoveredLocalModels,
+    name: &str,
+) -> Option<(String, String)> {
+    if source.provider != ProviderId::Mesh.as_str() {
+        return Some((name.to_string(), format!("{name} ({})", source.provider)));
+    }
+    let peer = mesh_peers(env)
+        .into_iter()
+        .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
+    Some((
+        format!("{name}@{}", peer.name),
+        format!("{name} @ {} (mesh)", peer.name),
+    ))
+}
+
 /// One endpoint whose served models the daemon may discover for the picker.
 /// `Debug` never prints the bearer secret.
 #[derive(Debug, Clone)]
@@ -301,6 +415,14 @@ pub fn local_model_sources(env: &ProviderEnv) -> Vec<LocalModelSource> {
             bearer: None,
         });
     }
+    // Mesh peers are keyless: their trust boundary is the tailnet.
+    for peer in mesh_peers(env) {
+        sources.push(LocalModelSource {
+            provider: ProviderId::Mesh,
+            base_url: peer.base_url,
+            bearer: None,
+        });
+    }
     sources
 }
 
@@ -310,6 +432,10 @@ pub struct DiscoveredLocalModels {
     pub provider: String,
     pub base_url: String,
     pub models: Vec<String>,
+    /// Whether the endpoint's latest refresh succeeded. `models` may be an
+    /// older listing when it did not. Mesh routes are ready only when it is
+    /// true, so a peer that went offline shows its models as unavailable.
+    pub reachable: bool,
 }
 
 fn same_base_url(left: &str, right: &str) -> bool {
@@ -351,20 +477,27 @@ pub fn discovered_model_routes(
     let mut routes = Vec::new();
     for source in discovered {
         let mut ready = None;
+        let mesh = source.provider == ProviderId::Mesh.as_str();
         for name in &source.models {
-            let id = format!("{}/{name}", source.provider);
-            if !local_model_name(name)
-                || !resolves_to(env, &id, &source.provider, &source.base_url, name)
+            if !local_model_name(name) {
+                continue;
+            }
+            let Some((model_id, label)) = discovered_names(env, source, name) else {
+                continue;
+            };
+            let id = format!("{}/{model_id}", source.provider);
+            if !resolves_to(env, &id, &source.provider, &source.base_url, &model_id)
                 || !seen.insert(id.clone())
             {
                 continue;
             }
-            let ready = *ready.get_or_insert_with(|| provider_ready(env, &id).0);
+            let ready = *ready
+                .get_or_insert_with(|| provider_ready(env, &id).0 && (!mesh || source.reachable));
             routes.push(ModelRoute {
                 id,
-                model_id: name.clone(),
+                model_id,
                 provider: source.provider.clone(),
-                label: format!("{name} ({})", source.provider),
+                label,
                 ready,
                 effort_levels: Vec::new(),
                 aliases: Vec::new(),
@@ -389,21 +522,30 @@ pub fn discovered_ready_models(
     let mut models = Vec::new();
     for source in discovered {
         let mut ready = None;
+        let mesh = source.provider == ProviderId::Mesh.as_str();
         for name in &source.models {
-            if !local_model_name(name)
-                || !resolves_to(env, name, &source.provider, &source.base_url, name)
-                || !seen.insert(name.clone())
+            if !local_model_name(name) {
+                continue;
+            }
+            let Some((id, label)) = discovered_names(env, source, name) else {
+                continue;
+            };
+            if !resolves_to(env, &id, &source.provider, &source.base_url, &id)
+                || !seen.insert(id.clone())
             {
                 continue;
             }
             let (ready, credential_source) = ready
-                .get_or_insert_with(|| provider_ready(env, name))
+                .get_or_insert_with(|| {
+                    let (ready, credential_source) = provider_ready(env, &id);
+                    (ready && (!mesh || source.reachable), credential_source)
+                })
                 .clone();
             models.push(ReadyModel {
                 model: KnownModel {
-                    id: name.clone(),
+                    id,
                     provider: source.provider.clone(),
-                    label: format!("{name} ({})", source.provider),
+                    label,
                 },
                 ready,
                 effort_levels: Vec::new(),
@@ -448,7 +590,7 @@ pub fn check_local_selection(
     };
     let provider = selection.provider.as_str();
     let configured_var = match selection.provider {
-        ProviderId::OpenAiCompatible => None,
+        ProviderId::OpenAiCompatible | ProviderId::Mesh => None,
         ProviderId::Ollama | ProviderId::LlamaCpp => LOCAL_PROVIDERS
             .iter()
             .find(|(id, _, _, _)| *id == selection.provider)
@@ -466,7 +608,12 @@ pub fn check_local_selection(
             .split(',')
             .any(|name| name.trim() == selection.model)
     });
-    if operator_named || source.models.contains(&selection.model) {
+    let served_id = if selection.provider == ProviderId::Mesh {
+        mesh_wire_model(&selection.model)
+    } else {
+        selection.model.as_str()
+    };
+    if operator_named || source.models.iter().any(|model| model == served_id) {
         LocalSelectionCheck::Served
     } else {
         LocalSelectionCheck::NotServed {
@@ -942,7 +1089,10 @@ pub fn fallback_candidates(
     exclude_provider: &ProviderId,
 ) -> Vec<ProviderConfig> {
     // An unavailable local service must never send its session history to a hosted model.
-    if matches!(exclude_provider, ProviderId::Ollama | ProviderId::LlamaCpp) {
+    if matches!(
+        exclude_provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
+    ) {
         return Vec::new();
     }
     let mut out: Vec<ProviderConfig> = Vec::new();
@@ -1487,6 +1637,7 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
             label: route.label,
         })
         .or_else(|| chatgpt_account_model(spec))
+        .or_else(|| mesh_catalog_model(spec))
         .or_else(|| {
             let (provider, name) = qualified_local_model(spec)
                 .or_else(|| Some((OPENAI_COMPATIBLE, qualified_openai_compatible_model(spec)?)))
@@ -1497,6 +1648,19 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
                 label: name.into(),
             })
         })
+}
+
+/// A qualified `mesh/<model>@<peer>` route, so a session pin on a mesh model
+/// keeps its peer. Only the shape is checked here; whether the peer is in
+/// `OCEAN_MESH_PEERS` is decided when the selection resolves.
+fn mesh_catalog_model(spec: &str) -> Option<KnownModel> {
+    let id = spec.strip_prefix("mesh/")?;
+    let (model, peer) = id.rsplit_once('@')?;
+    (local_model_name(model) && mesh_peer_name(peer)).then(|| KnownModel {
+        id: id.to_string(),
+        provider: ProviderId::Mesh.as_str().into(),
+        label: format!("{model} @ {peer} (mesh)"),
+    })
 }
 
 /// ChatGPT-plan exposes an account-scoped catalog, so newly listed slugs
@@ -1583,6 +1747,32 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             });
         }
         return model_for_explicit_provider(OPENAI_COMPATIBLE, model, env);
+    }
+    // A model on a mesh peer, as `mesh/<model>@<peer>` or `<model>@<peer>`.
+    // The selection keeps the peer in its model id; see `mesh_wire_model`.
+    if let Some((peer, model)) = mesh_selection(env, chosen) {
+        if !local_model_name(model) {
+            return Err(ProviderConfigError::UnknownModel {
+                model: chosen.to_string(),
+            });
+        }
+        let id = format!("{model}@{}", peer.name);
+        let context_window =
+            configured_local_context_window(env, ProviderId::Mesh.as_str(), &id, 2_048)
+                .unwrap_or(16_384);
+        return Ok(model_selection(
+            ProviderId::Mesh,
+            id,
+            peer.base_url,
+            context_window,
+            2_048,
+        ));
+    }
+    if chosen.starts_with("mesh/") {
+        // No configured peer by that name (see OCEAN_MESH_PEERS).
+        return Err(ProviderConfigError::MissingBaseUrl {
+            provider: ProviderId::Mesh.as_str().to_string(),
+        });
     }
     // Model ids are case-sensitive in local backends and may contain slashes.
     if let Some(provider) = env.get("OCEAN_PROVIDER").map(str::trim) {
@@ -2250,7 +2440,10 @@ pub fn configured_local_context_window(
     model: &str,
     max_output_tokens: u32,
 ) -> Option<u32> {
-    if !matches!(provider, "ollama" | "llama-cpp" | "openai-compatible") {
+    if !matches!(
+        provider,
+        "ollama" | "llama-cpp" | "openai-compatible" | "mesh"
+    ) {
         return None;
     }
     let windows: serde_json::Value =
@@ -3445,7 +3638,259 @@ mod tests {
             provider: provider.into(),
             base_url: base_url.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
+            reachable: true,
         }]
+    }
+
+    const STUDIO_PEER: &str = "http://100.64.0.7:11434/v1";
+
+    fn mesh_env(extra: &[(&str, &str)]) -> ProviderEnv {
+        let mut vars = vec![(MESH_PEERS_ENV, "studio=http://100.64.0.7:11434/v1/")];
+        vars.extend_from_slice(extra);
+        env(&vars)
+    }
+
+    fn mesh_found(models: &[&str], reachable: bool) -> Vec<DiscoveredLocalModels> {
+        vec![DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: models.iter().map(|model| (*model).into()).collect(),
+            reachable,
+        }]
+    }
+
+    #[test]
+    fn mesh_peers_parse_named_urls_and_reject_the_rest() {
+        let (peers, rejected) = parse_mesh_peers(
+            " studio = http://100.64.0.7:11434/v1/ , mini=https://mini.example.ts.net:8443/v1,\
+             Bad=http://x, nourl=, =http://y, creds=http://u:p@host/v1, ftp=ftp://host, \
+             studio=http://again, bare",
+        );
+        assert_eq!(
+            peers,
+            [
+                MeshPeer {
+                    name: "studio".into(),
+                    base_url: STUDIO_PEER.into()
+                },
+                MeshPeer {
+                    name: "mini".into(),
+                    base_url: "https://mini.example.ts.net:8443/v1".into()
+                },
+            ]
+        );
+        assert_eq!(
+            rejected,
+            [
+                "Bad=http://x",
+                "nourl=",
+                "=http://y",
+                "creds=http://u:p@host/v1",
+                "ftp=ftp://host",
+                "studio=http://again",
+                "bare"
+            ]
+        );
+        assert_eq!(parse_mesh_peers(""), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_mesh_selection_keeps_its_peer_and_sends_the_bare_model() {
+        let env = mesh_env(&[]);
+        for spec in [
+            "mesh/qwen3.8:27b-nvfp4@studio",
+            "qwen3.8:27b-nvfp4@studio",
+            " mesh/qwen3.8:27b-nvfp4@studio ",
+        ] {
+            let mut probe = env.clone();
+            probe.vars.insert("OCEAN_MODEL".into(), spec.into());
+            let selection = resolve_model_selection(&probe).unwrap();
+            assert_eq!(selection.provider, ProviderId::Mesh, "{spec}");
+            assert_eq!(selection.model, "qwen3.8:27b-nvfp4@studio", "{spec}");
+            assert_eq!(selection.base_url, STUDIO_PEER, "{spec}");
+            assert_eq!(mesh_wire_model(&selection.model), "qwen3.8:27b-nvfp4");
+            // Keyless and ready: the peer's trust boundary is the tailnet.
+            let config = resolve_provider_config(&probe).unwrap();
+            assert!(config.credential.is_none());
+            assert!(config.readiness().ok);
+        }
+        // Model names may contain slashes and colons.
+        let mut probe = env.clone();
+        probe.vars.insert(
+            "OCEAN_MODEL".into(),
+            "mesh/hf.co/Org/M-GGUF:Q4_K_M@studio".into(),
+        );
+        let selection = resolve_model_selection(&probe).unwrap();
+        assert_eq!(mesh_wire_model(&selection.model), "hf.co/Org/M-GGUF:Q4_K_M");
+    }
+
+    #[test]
+    fn mesh_routing_never_captures_other_selections() {
+        let env = mesh_env(&[]);
+        let resolve = |spec: &str| {
+            let mut probe = env.clone();
+            probe.vars.insert("OCEAN_MODEL".into(), spec.into());
+            resolve_model_selection(&probe)
+        };
+        // An explicitly local route stays local even with an `@`.
+        assert_eq!(
+            resolve("ollama/x@studio").unwrap().provider,
+            ProviderId::Ollama
+        );
+        // A peer that is not configured is not the mesh's.
+        assert_ne!(
+            resolve("deepseek-v4-pro@elsewhere")
+                .map(|s| s.provider)
+                .ok(),
+            Some(ProviderId::Mesh)
+        );
+        assert_eq!(
+            resolve("mesh/x@elsewhere"),
+            Err(ProviderConfigError::MissingBaseUrl {
+                provider: "mesh".into()
+            })
+        );
+        // Without OCEAN_MESH_PEERS nothing routes to the mesh.
+        assert_eq!(
+            resolve_model_selection(&env_with_model("mesh/x@studio")),
+            Err(ProviderConfigError::MissingBaseUrl {
+                provider: "mesh".into()
+            })
+        );
+        assert_eq!(
+            resolve("deepseek-v4-pro").unwrap().provider,
+            ProviderId::DeepSeek
+        );
+    }
+
+    fn env_with_model(model: &str) -> ProviderEnv {
+        env(&[("OCEAN_MODEL", model)])
+    }
+
+    #[test]
+    fn mesh_peers_are_discovery_sources_without_credentials() {
+        let sources = local_model_sources(&mesh_env(&[("OPENAI_API_KEY", "sk-not-for-peers")]));
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].provider, ProviderId::Mesh);
+        assert_eq!(sources[0].base_url, STUDIO_PEER);
+        assert!(sources[0].bearer.is_none());
+    }
+
+    #[test]
+    fn discovered_mesh_models_are_routes_that_round_trip_with_their_peer() {
+        let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
+        let found = mesh_found(&["qwen3.8:27b-nvfp4", "mimo-v2.6:9b-nvfp4"], true);
+        let routes = discovered_model_routes(&env, &found);
+        let ids: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "mesh/qwen3.8:27b-nvfp4@studio",
+                "mesh/mimo-v2.6:9b-nvfp4@studio"
+            ]
+        );
+        for route in &routes {
+            assert!(route.ready);
+            assert_eq!(route.provider, "mesh");
+            assert!(route.label.ends_with(" @ studio (mesh)"), "{}", route.label);
+            // A session pin stores (model_id, provider) and rebuilds the route.
+            let known = catalog_model(&route.id).expect("mesh route is a catalog id");
+            assert_eq!(known.id, route.model_id);
+            assert_eq!(known.provider, "mesh");
+            let mut probe = env.clone();
+            probe.vars.insert(
+                "OCEAN_MODEL".into(),
+                format!("{}/{}", known.provider, known.id),
+            );
+            let selection = resolve_model_selection(&probe).unwrap();
+            assert_eq!(selection.provider, ProviderId::Mesh);
+            assert_eq!(selection.model, route.model_id);
+            assert_eq!(selection.base_url, STUDIO_PEER);
+        }
+        let bare: Vec<_> = discovered_ready_models(&env, &found)
+            .into_iter()
+            .map(|model| (model.model.id, model.ready))
+            .collect();
+        assert_eq!(
+            bare,
+            [
+                ("qwen3.8:27b-nvfp4@studio".to_string(), true),
+                ("mimo-v2.6:9b-nvfp4@studio".to_string(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreachable_peer_lists_its_models_as_unavailable() {
+        let env = mesh_env(&[]);
+        let found = mesh_found(&["qwen3.8:27b-nvfp4"], false);
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1);
+        assert!(!routes[0].ready, "shown, but not selectable as ready");
+        assert!(discovered_ready_models(&env, &found)
+            .iter()
+            .all(|model| !model.ready));
+        // Reachability gates mesh routes only; a local listing is unchanged.
+        let mut local = discovered(
+            "ollama",
+            "http://127.0.0.1:11434/v1",
+            &["qwen3.8:27b-nvfp4"],
+        );
+        local[0].reachable = false;
+        let mut local_env = env_with_model("x");
+        local_env.vars.insert(
+            "OCEAN_OLLAMA_BASE_URL".into(),
+            "http://127.0.0.1:11434/v1".into(),
+        );
+        assert!(discovered_model_routes(&local_env, &local)
+            .iter()
+            .all(|route| route.ready));
+    }
+
+    #[test]
+    fn mesh_selection_is_checked_against_the_peer_listing() {
+        let env = mesh_env(&[]);
+        let found = mesh_found(&["qwen3.8:27b-nvfp4"], true);
+        assert_eq!(
+            check_local_selection(&env, "mesh/qwen3.8:27b-nvfp4@studio", &found),
+            LocalSelectionCheck::Served
+        );
+        assert_eq!(
+            check_local_selection(&env, "mesh/gone:7b@studio", &found),
+            LocalSelectionCheck::NotServed {
+                provider: "mesh".into(),
+                base_url: STUDIO_PEER.into(),
+                model: "gone:7b@studio".into(),
+            }
+        );
+        assert_eq!(
+            check_local_selection(&env, "mesh/qwen3.8:27b-nvfp4@studio", &[]),
+            LocalSelectionCheck::Unverified
+        );
+    }
+
+    #[test]
+    fn a_mesh_session_never_falls_back_to_a_hosted_model() {
+        let env = mesh_env(&[
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
+        ]);
+        assert!(fallback_candidates(&env, &ProviderId::Mesh).is_empty());
+    }
+
+    #[test]
+    fn mesh_routes_take_operator_context_windows() {
+        let env = mesh_env(&[
+            ("OCEAN_MODEL", "mesh/qwen3.8:27b-nvfp4@studio"),
+            (
+                "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                r#"{"mesh/qwen3.8:27b-nvfp4@studio": 131072}"#,
+            ),
+        ]);
+        assert_eq!(
+            resolve_model_selection(&env).unwrap().context_window,
+            131_072
+        );
     }
 
     #[test]
