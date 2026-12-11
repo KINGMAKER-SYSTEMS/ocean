@@ -2876,7 +2876,8 @@ mod tests {
         std::fs::write(kobe.join("skills/nested/deep.md"), "not top-level\n").unwrap();
         std::fs::write(kobe.join("skills/notes.txt"), "not markdown\n").unwrap();
 
-        let kobe = resolve_package("kobe").unwrap();
+        let snapshot = capture_package_snapshot(agents.path(), "kobe").unwrap();
+        let kobe = resolve_captured_package("kobe", snapshot).unwrap();
         assert_eq!(
             kobe.skills_layer,
             vec![
@@ -2888,7 +2889,8 @@ mod tests {
             ],
             "name order, top-level markdown only, trimmed"
         );
-        let hq = resolve_package("hq").unwrap();
+        let snapshot = capture_package_snapshot(agents.path(), "hq").unwrap();
+        let hq = resolve_captured_package("hq", snapshot).unwrap();
         assert!(hq.skills_layer.is_empty(), "HQ loads nothing of Kobe's");
 
         // Composed onto the prompt, in order, after the instructions layer.
@@ -2902,6 +2904,7 @@ mod tests {
         // Editing a skill changes the package digest: a stale binding.
         let before = capture_package_snapshot(agents.path(), "kobe").unwrap();
         let digest = digest_package_files(&before.files);
+        assert_eq!(kobe.definition_digest, digest);
         std::fs::write(kobe.root.join("skills/filing-a-bug.md"), "changed\n").unwrap();
         let after = capture_package_snapshot(agents.path(), "kobe").unwrap();
         assert_ne!(digest, digest_package_files(&after.files));
@@ -2918,11 +2921,13 @@ mod tests {
             format!("# Huge\n{}", "x".repeat(MAX_SKILL_CHARS)),
         )
         .unwrap();
-        let error = resolve_package("big").unwrap_err();
+        let snapshot = capture_package_snapshot(agents.path(), "big").unwrap();
+        let error = resolve_captured_package("big", snapshot).unwrap_err();
         assert_eq!(error.code(), "agent_skill_limit_exceeded");
 
         std::fs::write(root.join("skills/huge.md"), b"ok\xff\xfe").unwrap();
-        let error = resolve_package("big").unwrap_err();
+        let snapshot = capture_package_snapshot(agents.path(), "big").unwrap();
+        let error = resolve_captured_package("big", snapshot).unwrap_err();
         assert_eq!(error.code(), "agent_skill_invalid");
     }
 
@@ -3545,6 +3550,10 @@ argv = ["status", "--requester", "{requester}"]
             let package = resolve_package("builder").unwrap();
             let room = RoomKey::new(format!("issued-memory-{tool}"));
             with_rooms(&state, |store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "human".into(),
+                    display_name: "Human".into(),
+                })?;
                 store.create_in_workspace(
                     room.clone(),
                     "Memory",
@@ -3671,9 +3680,14 @@ argv = ["status", "--requester", "{requester}"]
                 client_type: Some("room".into()),
                 decision_token: None,
             };
+            // Keep the fixture catalog small enough to offer both memory
+            // verbs directly, without a discovery round. This static ceiling
+            // allows both verbs even after suspension or lifetime cancellation;
+            // only the issued handle's callback can refuse the operation.
             let control =
                 ocean_agent::PromptControl::new(std::sync::Arc::new(ocean_runtime::AllowAllPolicy))
                     .with_agent_model(Some("callback-fixture".into()))
+                    .with_strict_tool_allowlist(vec!["retain".into(), "recall".into()])
                     .with_room_memory(issued);
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(10),

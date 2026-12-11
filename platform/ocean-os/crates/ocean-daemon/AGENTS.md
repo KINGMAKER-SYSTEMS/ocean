@@ -34,6 +34,9 @@ all eight action contracts without transport or live device calls.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
 argv fixture also pins no-agent/no-multiplexing and normal host verification.
+The shell stub emits JSON through a constant `printf` format so the fixture is
+portable across `/bin/sh` implementations while retaining the complete argv
+assertion.
 Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
@@ -870,6 +873,11 @@ anchors as mentions or confusing ticks that share an anchor. Verify with
 
 ## Verification
 
+- Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
+  packages from their own temporary agents root, never installed agents or
+  process-wide configuration. Run the two `skills_layer_` tests individually
+  with `cargo test --locked -p ocean-daemon room_agent_authority::tests::<test_name>`.
+
 - `room_agent_schedule.rs` persists a new schedule's initial deadline before
   evaluating its first tick. Polls and daemon restarts reuse that position;
   stale-generation or failed initialization writes must not dispatch a wake.
@@ -990,3 +998,15 @@ Issue #693 keeps `room_tools.rs` outbound URL validation platform-independent:
 loopback and link-local checks. The existing private IPv4 allowance remains.
 HTML tag removal retains word separation, matching the builtin fetch tool.
 Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url_and_argument_policy`.
+
+Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
+the package-derived Agent and its attribution, then authorize the explicit
+capability grants against the package declarations. Memory and bootstrap-route
+fixtures seed a daemon owner matching their local Human participant. Keep
+fixture network calls confined to disposable loopback listeners. The memory
+callback fixture offers both memory verbs with a static catalog ceiling so
+discovery does not intercept them. Compare the non-member room's transcript
+against its baseline (which includes join markers), count the initial post
+toward the daily cap, and expect an empty effective device grant array after
+registry removal. The six named tests in #692 are the narrow validation;
+#682 skip-list removal remains with the authorized workflow change.

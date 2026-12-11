@@ -257,13 +257,12 @@ mod tests {
 
     #[tokio::test]
     async fn exact_arguments_exclusive_identity_and_json_output() {
-        let (dir, program) =
-            stub("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE\"\nprintf '{\\\"ok\\\":true}'\n");
+        let (dir, program) = stub("#!/bin/sh\n");
         let capture = dir.path().join("args");
         // Command's cleared environment is intentional; the stub writes to a
         // deterministic sibling path passed through its own executable.
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '{{\\\"ok\\\":true}}'",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"ok\":true}}'",
             capture.display()
         );
         std::fs::write(&program, script).unwrap();
