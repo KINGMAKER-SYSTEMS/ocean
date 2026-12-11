@@ -78,34 +78,45 @@ elif name == "launchctl":
         else:
             disabled = "true" if state.get("disabled", False) else "false"
         end(value='disabled services = {\n "dev.risingtides.ocean-daemon" => ' + disabled + '\n}')
+    update = args[-1].endswith(("ocean-daemon-update", "ocean-daemon-update.plist"))
+    loaded = "update_loaded" if update else "loaded"
+    pending = loaded + "_pending"
     if action == "print":
-        if args[-1].endswith("ocean-daemon-update"):
-            # The updater agent (#631): 113 from launchctl means "not loaded".
-            end(0 if state.get("update_loaded", False) else 113)
-        end(0 if state["loaded"] else 113)
+        if state.get(pending):
+            if scenario == "unknown_unload":
+                end(5)
+            state[pending] -= 1
+            if not state[pending]:
+                state[loaded] = False
+                if not update:
+                    state["running_rev"] = None
+        end(0 if state.get(loaded, False) else 113)
     if action == "bootout":
-        if args[-1].endswith("ocean-daemon-update"):
-            state["update_loaded"] = False
-            end()
-        state["bootouts"] = state.get("bootouts", 0) + 1
-        if scenario == "unload_failure" and state["bootouts"] == 1:
-            end(23)
-        state["loaded"] = False
-        state["running_rev"] = None
+        if state.get(loaded):
+            state[pending] = (1000 if scenario in ("unload_timeout", "unknown_unload")
+                              else 62 if scenario == "unload_failure" and not state.get(pending)
+                              else 3)
         end()
     if action == "bootstrap":
-        if args[-1].endswith(".ocean-daemon-update.plist"):
-            if scenario == "update_bootstrap_failure":
-                end(9)
-            state["update_loaded"] = True
-            end()
-        if state.get("disabled", False):
+        # Every attempt, even a failed one, must immediately follow proven absence.
+        if (state.get(loaded) or state.get(pending) or
+                state["calls"][-2][1:2] != ["print"]):
+            state["unsafe_bootstrap"] = True
+            end(99)
+        key = loaded + "_bootstraps"
+        state[key] = state.get(key, 0) + 1
+        if scenario == "transient_bootstrap" and state[key] == 1:
             end(9)
+        if update:
+            if selected_new and scenario == "update_bootstrap_failure":
+                end(9)
+            state[loaded] = True
+            end()
         if selected_new and scenario == "bootstrap_failure":
             end(9)
         if not selected_new and scenario == "rollback_failure":
             end(24)
-        state["loaded"] = True
+        state[loaded] = True
         state["running_rev"] = ("1" if selected_new else "2") * 12
         end()
     if action == "enable":
@@ -115,8 +126,6 @@ elif name == "launchctl":
         state["disabled"] = True
         end()
     if action == "kickstart":
-        if selected_new and scenario == "kickstart_failure":
-            end(23)
         if not state["loaded"]:
             end(6)
         state["running_rev"] = ("1" if selected_new else "2") * 12
@@ -229,6 +238,9 @@ class InstallerFixture(unittest.TestCase):
         self.state = json.loads(self.state_file.read_text())
         self.last_output = completed.stdout + completed.stderr
         self.assertFalse((self.libexec / ".install-lock").exists())
+        self.assertFalse(self.state.get("unsafe_bootstrap"))
+        self.assertFalse(any(call[:2] == ["launchctl", "kickstart"]
+                             for call in self.state["calls"]))
         return completed
 
     def assert_restored(self, completed, expected_status, recovered=True):
@@ -237,6 +249,9 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(self.state["loaded"], recovered)
         if recovered:
             self.assertEqual(self.state["running_rev"], OLD_REV)
+            if self.state.get("loaded_bootstraps"):
+                self.assertEqual([call[-1].rsplit("/", 1)[-1] for call in self.state["calls"]
+                                  if call[0] == "curl"][-2:], ["health", "ready"])
 
     def test_success_uses_locked_real_configuration_and_keeps_recovery_artifact(self):
         result = self.run_install()
@@ -244,6 +259,8 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(os.readlink(self.current), str(self.libexec / f"ocean-daemon-{NEW_SHA}"))
         self.assertEqual(self.old_binary.read_bytes(), b"known working binary\n")
         self.assertEqual(self.state["running_rev"], NEW_REV)
+        self.assertEqual(self.state["loaded_bootstraps"], 1)
+        self.assertEqual(self.state["update_loaded_bootstraps"], 1)
         cargo = next(call for call in self.state["calls"] if call[0] == "cargo")
         self.assertEqual(cargo[1:], ["build", "--locked", "-p", "ocean-daemon", "--release",
                                   "--features", "legacy-chromium", "--target-dir", str(self.repo / "target")])
@@ -279,14 +296,12 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(destination.stat().st_ino, inode)
 
-    def test_failed_partial_publication_restores_files_without_restarting_prior_job(self):
+    def test_failed_partial_publication_restores_files_and_prior_job(self):
         self.assert_restored(self.run_install("publication_failure"), 31)
-        self.assertFalse(any(call[0] == "launchctl" and call[1] == "bootout"
-                             for call in self.state["calls"]))
+        self.assertEqual(self.state["loaded_bootstraps"], 1)
 
     def test_failed_restart_and_readiness_restore_prior_tuple_and_job(self):
         for scenario, code in (("unload_failure", 75), ("bootstrap_failure", 70),
-                               ("kickstart_failure", 23),
                                ("health_failure", 70), ("stale_health", 70),
                                ("stale_ready", 70), ("not_ready", 70)):
             with self.subTest(scenario=scenario):
@@ -294,10 +309,39 @@ class InstallerFixture(unittest.TestCase):
                 self.assert_restored(self.run_install(scenario), code)
                 self.assertIn("previous installation restored", self.last_output)
 
+    def test_transient_bootstrap_retries_for_both_jobs(self):
+        result = self.run_install("transient_bootstrap")
+        self.assertEqual(result.returncode, 0, self.last_output)
+        self.assertEqual(self.state["loaded_bootstraps"], 2)
+        self.assertEqual(self.state["update_loaded_bootstraps"], 2)
+
+    def test_unproven_unload_never_bootstraps_and_retains_backup(self):
+        for scenario in ("unknown_unload", "unload_timeout"):
+            with self.subTest(scenario=scenario):
+                self.state = {"loaded": True, "running_rev": OLD_REV, "calls": []}
+                self.assert_restored(self.run_install(scenario), 75)
+                self.assertNotIn("loaded_bootstraps", self.state)
+                self.assertIn("rollback could not prove recovery", self.last_output)
+
+    def test_updater_failure_rolls_back_both_jobs(self):
+        script = self.libexec / "update/update-ocean-daemon.sh"
+        script.parent.mkdir()
+        script.write_bytes((self.repo / "ops/update-ocean-daemon.sh").read_bytes())
+        plist = self.plist.with_name(f"{UPDATE_LABEL}.plist")
+        plist.write_bytes(b"previous updater plist")
+        self.state["update_loaded"] = True
+        self.assert_restored(self.run_install("update_bootstrap_failure"), 70)
+        self.assertTrue(self.state["update_loaded"])
+        self.assertEqual(plist.read_bytes(), b"previous updater plist")
+        self.assertEqual(script.read_bytes(), (self.repo / "ops/update-ocean-daemon.sh").read_bytes())
+        self.assertEqual(self.state["update_loaded_bootstraps"], 12)
+        self.assertIn("previous installation restored", self.last_output)
+
     def test_rollback_failure_retains_private_backup_and_original_status(self):
         result = self.run_install("rollback_failure")
         self.assert_restored(result, 70, recovered=False)
         self.assertIn("rollback could not prove recovery", result.stderr)
+        self.assertEqual(self.state["loaded_bootstraps"], 12)
         stages = list(self.libexec.glob(".install.*"))
         self.assertEqual(len(stages), 1)
         self.assertEqual(stat.S_IMODE(stages[0].stat().st_mode), 0o700)

@@ -69,6 +69,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
+- Web fetch keeps at most 2 MiB of decoded body, distinguishing complete,
+  over-cap and interrupted captures (including unknown-length exact fits).
+  Its producer-bounded result reports the UTF-8 rendered excerpt's half-open
+  byte range and captured-prefix rendered total separately from captured body
+  bytes/status. Full body recovery is unavailable; never spill the excerpt.
+  Loopback regressions: `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
 - Bash drains stdout and stderr independently, retaining exact bytes up to
   the artifact entry quota (or the legacy cap when unbound); login-PATH
@@ -187,6 +193,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - When command-output minimization is enabled, `BashTool` accepts `argv` only for the six bare names `cargo`, `git`, `gh`, `npm`, `npx`, and `pytest`. Resolve those names through login-shell `PATH` starting at the turn cwd; fail closed on lookup errors. Startup output is not lookup evidence: two complete, independently dispatched NUL-framed probes must return the same absolute executable path and post-profile `PATH` before direct spawn. Use that verified `PATH` for the direct child so executable shebang helpers resolve under the same environment. Relative PATH entries resolve against the shell's post-startup cwd for executable selection and are made absolute for direct-child shebang lookup, since the child runs from the turn cwd; an empty PATH resolves to that profile cwd. If relative PATH semantics cannot be encoded faithfully (such as a colon in the profile cwd), resolution fails closed. Both probes share the caller's `timeout_ms` budget by subtracting elapsed time rather than constructing a fallible absolute deadline, so the full accepted `u64` millisecond range cannot panic. Probes run in the tool's owned process group and must be killed with their ordinary descendants on timeout or future cancellation.
 
 ## Verification
+
+- Issue #518: disk reads stream the opened file to EOF with bounded preview and
+  capture memory, so 1-based line windows can advance beyond the old byte
+  prefix. Bounded windows report their actual half-open line range and clipped
+  lines report their exact shown character/byte prefix. Only an EOF-complete,
+  quota-fitting, unchanged exact capture may publish a full-output artifact;
+  binary and newline bytes remain recoverable through artifact byte paging.
+  Validate with `cargo test --locked -p ocean-runtime --lib tools::read::tests`
+  and `cargo test --locked -p ocean-runtime --test hashline_wiring`.
 
 - Issue #624: `tests/artifact_spill_wiring.rs` characterizes registered UTF-8
   text spills (NUL, Euro sign, CRLF and trailing newline), not arbitrary-byte

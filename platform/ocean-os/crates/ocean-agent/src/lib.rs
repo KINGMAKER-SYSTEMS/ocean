@@ -396,6 +396,30 @@ struct RuntimeState {
     provider_config: ProviderConfig,
 }
 
+impl RuntimeState {
+    async fn refresh_local_context(&mut self, env: &ProviderEnv) {
+        let selection = &mut self.provider_config.selection;
+        let override_window = ocean_providers::configured_local_context_window(
+            env,
+            selection.provider.as_str(),
+            &selection.model,
+            selection.max_output_tokens,
+        );
+        let window = match override_window {
+            Some(window) => Some(window),
+            None => ocean_protocol::local_context::backend_context_window(&self.model).await,
+        };
+        if let Some(window) = window.filter(|window| *window >= 2) {
+            if window <= self.model.max_tokens {
+                self.model.max_tokens = window / 2;
+                selection.max_output_tokens = self.model.max_tokens;
+            }
+            selection.context_window = window;
+            self.model.context_window = window;
+        }
+    }
+}
+
 /// Native Ocean agent runtime.
 ///
 /// Daemon-owned wrapper around `ocean-runtime` that adds Ocean's session,
@@ -1086,34 +1110,8 @@ impl AgentRuntime {
         control: PromptControl,
         lease: &SessionOperationLease,
     ) -> PromptResponse {
-        let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
-        let admission = if req.session_id.is_none_or(|id| id == lease.id) {
-            self.record_turn_started_with_lease(lease, request_id, &req.prompt)
-        } else {
-            Err(anyhow::anyhow!(
-                "session operation lease does not match prompt session"
-            ))
-        };
-        if let Err(error) = admission {
-            return PromptResponse {
-                ok: false,
-                request_id: Some(request_id),
-                session_id: req.session_id,
-                code: Some(1),
-                stop_reason: "runtime_error".into(),
-                wall_ms: 0,
-                stdout: String::new(),
-                stderr: error.to_string(),
-                cwd: req.cwd,
-                usage: TokenUsage::default(),
-                tool_activity: String::new(),
-            };
-        }
-        let result = self.prompt_inner(req, control, Some(lease)).await;
-        if let Err(error) = self.record_turn_completed_with_lease(lease, &result) {
-            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
-        }
-        result
+        req.request_id.get_or_insert_with(RequestId::new_v4);
+        self.prompt_inner(req, control, Some(lease)).await
     }
 
     async fn prompt_inner(
@@ -1149,7 +1147,7 @@ impl AgentRuntime {
         // here (rather than inside `run_prompt`) means a turn pinned to a ready
         // model is no longer rejected because the *global* model is degraded, and
         // an ACP turn pinned to a real model is never silently routed through a
-        // global `fake-ok`. A bad alias fails without provider execution.
+        // global `fake-ok`. A bad alias fails the turn cleanly, touching nothing.
         let turn_state = match control.model_id.as_deref() {
             // Explicit per-request model: fail HARD on a bad alias — the operator
             // pinned it, so surface the error rather than silently substituting.
@@ -1235,6 +1233,34 @@ impl AgentRuntime {
                 };
             }
         };
+        // Resolve the actual route and validate dispatch controls before any
+        // admission write. Early refusals must not terminalize an older marker,
+        // even when the caller repeats its request id.
+        if let Some(lease) = lease {
+            let admission = (|| {
+                anyhow::ensure!(
+                    req.session_id.is_none_or(|id| id == lease.id),
+                    "session operation lease does not match prompt session"
+                );
+                validate_dispatch_control(&effective, &control, &req.cwd)?;
+                self.record_turn_started_with_lease(lease, request_id, &req.prompt)
+            })();
+            if let Err(error) = admission {
+                return PromptResponse {
+                    ok: false,
+                    request_id: Some(request_id),
+                    session_id: req.session_id,
+                    code: Some(1),
+                    stop_reason: "runtime_error".into(),
+                    wall_ms: start.elapsed().as_millis() as u64,
+                    stdout: String::new(),
+                    stderr: error.to_string(),
+                    cwd,
+                    usage: TokenUsage::default(),
+                    tool_activity: String::new(),
+                };
+            }
+        }
         // OCEAN-275 honesty: selection-time failover keeps the turn alive, but
         // hiding it from an operator who pinned a model is lying — announce the
         // reroute on the event stream BEFORE any output, and record it on the
@@ -1279,7 +1305,7 @@ impl AgentRuntime {
             .run_turn_with_failover(req.clone(), control, effective, &env, lease, &mut failure)
             .await;
 
-        match result {
+        let response = match result {
             Ok((session_id, stdout, stderr, usage, stop_reason, activity)) => {
                 // Bounded view of the tool calls the completed turn made, for
                 // the daemon's post-turn advisor observer (OMP/AD01). Only a
@@ -1305,6 +1331,9 @@ impl AgentRuntime {
                     stderr.push('\n');
                 }
                 stderr.push_str(&e.to_string());
+                if stderr.is_empty() {
+                    stderr = "agent turn failed without an error message".to_string();
+                }
                 PromptResponse {
                     request_id: Some(request_id),
                     ok: false,
@@ -1321,7 +1350,13 @@ impl AgentRuntime {
                     tool_activity: String::new(),
                 }
             }
+        };
+        if let Some(lease) = lease {
+            if let Err(error) = self.record_turn_completed_with_lease(lease, &response) {
+                tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
+            }
         }
+        response
     }
 
     /// Selection-time provider failover (OCEAN-275).
@@ -1718,25 +1753,7 @@ impl AgentRuntime {
         snapshot: &RuntimeState,
         reuse_accepted_user: bool,
     ) -> anyhow::Result<TurnOutcome> {
-        validate_native_cli_control(&snapshot.model, &control, &req.cwd)?;
-        // Validate before any provider attempt, persistence, or subprocess launch.
-        // A plain fixed error is deliberately ineligible for provider failover.
-        if control.strict_tool_allowlist.is_some() && !control.tools_disabled {
-            anyhow::ensure!(
-                control
-                    .agent_capabilities
-                    .as_ref()
-                    .is_none_or(|(_, caps)| caps.is_empty()),
-                "required_named_agent_subprocess_unsupported"
-            );
-            anyhow::ensure!(
-                control
-                    .strict_tool_allowlist
-                    .as_ref()
-                    .is_some_and(|tools| !tools.is_empty()),
-                "required_named_agent_tools_unavailable"
-            );
-        }
+        validate_dispatch_control(snapshot, &control, &req.cwd)?;
         #[cfg(test)]
         self.test_dispatch_attempts
             .lock()
@@ -1756,16 +1773,12 @@ impl AgentRuntime {
             && (snapshot.model.id == ocean_runtime::FAKE_TOOL_MODEL
                 || snapshot.model.id == ocean_runtime::FAKE_SURFACE_MODEL);
         if is_fake && !is_fake_real_loop {
-            // This diagnostic route has no tool assembly at all. It cannot
-            // establish a strict role's usable tool ceiling.
-            anyhow::ensure!(
-                control.strict_tool_allowlist.is_none() || control.tools_disabled,
-                "required_named_agent_tools_unavailable"
-            );
             self.run_fake_prompt(req, control, snapshot, reuse_accepted_user)
                 .await
         } else {
-            self.run_prompt(req, control, snapshot, reuse_accepted_user)
+            let mut snapshot = snapshot.clone();
+            snapshot.refresh_local_context(&self.turn_env()).await;
+            self.run_prompt(req, control, &snapshot, reuse_accepted_user)
                 .await
         }
     }
@@ -2218,7 +2231,12 @@ impl AgentRuntime {
             .into(),
         );
         session.last_turn_error = (!result.ok).then(|| {
-            // Persist the fixed terminal classification, never a raw provider body.
+            // Persist the terminal HTTP status, never a raw provider body.
+            if result.stop_reason == "provider_rejected" {
+                if let Some(code) = result.code {
+                    return format!("provider returned an error (status {code})");
+                }
+            }
             result.stop_reason.clone()
         });
         session::save(&self.config_dir, &session)?;
@@ -2301,6 +2319,7 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
+        snapshot.refresh_local_context(&self.turn_env()).await;
         let model = snapshot.model.clone();
 
         // Protected window FIRST: if nothing would be elided (short session),
@@ -2362,7 +2381,7 @@ impl AgentRuntime {
         // Reserve the summary output and system prompt before dispatch, just as
         // a normal turn does. Unlike a live turn, compaction must refuse if this
         // budget would drop source history that its summary would replace.
-        let summary_max_tokens = model.max_tokens / 4;
+        let summary_max_tokens = (model.max_tokens / 4).max(1);
         let source_message_count = ctx.messages.len();
         ctx.messages = ocean_runtime::agent_loop::trim_to_context_window(
             &ctx.messages,
@@ -2908,8 +2927,9 @@ impl AgentRuntime {
             }
         }
 
-        // Shape provider bytes without changing row ordinals. Checkpoint-enabled
-        // sessions retain their original bodies and reasoning for inspection.
+        // Shape provider bytes without changing row ordinals. Keep this
+        // projection out of local transcripts: a temporary metadata failure
+        // can shrink the replay window for one turn.
         let mut history = session.messages.clone();
         let elided = compact_history(&mut history, snapshot.model.context_window);
         if elided > 0 {
@@ -2922,8 +2942,13 @@ impl AgentRuntime {
 
         // Keep the original prefix available until a successful mark activates
         // append-only history. Sessions that never mark retain the row cap.
+        let preserve_original = checkpoint_tools
+            || matches!(
+                selection.provider,
+                ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::OpenAiCompatible
+            );
         let mut capped_messages = session.context_history.is_none().then(|| {
-            if checkpoint_tools {
+            if preserve_original {
                 session.messages.clone()
             } else {
                 history.clone()
@@ -2989,6 +3014,7 @@ impl AgentRuntime {
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
             display_title: _,
+            agent_instructions,
             extra_tools,
             requested_model: _,
             requested_provider: _,
@@ -3136,6 +3162,9 @@ impl AgentRuntime {
         }
         if room_mail.is_some() && !tools_disabled {
             system_prompt::append_room_mail_context(&mut system_prompt);
+        }
+        if let Some(instructions) = agent_instructions.as_deref() {
+            system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
         }
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
@@ -3652,10 +3681,20 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
         Some(AgentError::Timeout { .. }) => (408, "provider_round_timeout"),
         Some(AgentError::Tool { .. }) => (1, "tool_error"),
-        Some(AgentError::Provider(ocean_protocol::Error::ProviderError { status, .. })) => {
-            (i32::from(*status), "provider_rejected")
+        Some(AgentError::Provider(error)) => {
+            // The retry wrapper retains the last upstream error. Keep its
+            // status in the terminal response and the session classification.
+            let mut cause = error;
+            while let ocean_protocol::Error::RetryExhausted { source, .. } = cause {
+                cause = source;
+            }
+            match cause {
+                ocean_protocol::Error::ProviderError { status, .. } => {
+                    (i32::from(*status), "provider_rejected")
+                }
+                _ => (1, "provider_error"),
+            }
         }
-        Some(AgentError::Provider(_)) => (1, "provider_error"),
         _ => (1, "runtime_error"),
     }
 }
@@ -3778,6 +3817,16 @@ pub struct PromptControl {
     /// don't set it; the read side then derives and cleans the label from the
     /// first user message. Set via [`PromptControl::with_display_title`].
     pub display_title: Option<String>,
+    /// A folder-as-agent's resolved `instructions.md`, delivered as SYSTEM-level
+    /// context for this turn (framed by the same `[folder-agent instructions]`
+    /// sentinels the daemon used to prepend to the user message). The system
+    /// prompt is rebuilt for every turn, so the rules are in force on the first
+    /// turn of every session, after a rollover to a fresh session and after
+    /// compaction, and an edited file reaches the next turn; but they are never
+    /// copied into the persisted transcript, so a long session no longer carries
+    /// one copy per user message. `None` for every non-agent turn. Set via
+    /// [`PromptControl::with_agent_instructions`].
+    pub agent_instructions: Option<String>,
     /// Daemon-built tools bound to this turn's own context (team-platform P4:
     /// a room turn's `room_post_update` / `room_ask`). Appended after allowlist
     /// narrowing and folder-agent capabilities; never shadows an existing
@@ -4064,6 +4113,7 @@ impl PromptControl {
             code_intelligence: true,
             structural_edits: false,
             display_title: None,
+            agent_instructions: None,
             extra_tools: Vec::new(),
             requested_model: None,
             requested_provider: None,
@@ -4235,6 +4285,13 @@ impl PromptControl {
     /// first user message instead.
     pub fn with_display_title(mut self, title: Option<String>) -> Self {
         self.display_title = title.filter(|t| !t.trim().is_empty());
+        self
+    }
+
+    /// Deliver a folder-as-agent's instructions as system-level context for
+    /// this turn (see [`PromptControl::agent_instructions`]). Blank is `None`.
+    pub fn with_agent_instructions(mut self, instructions: Option<String>) -> Self {
+        self.agent_instructions = instructions.filter(|i| !i.trim().is_empty());
         self
     }
 }
@@ -4768,8 +4825,41 @@ fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result
     })
 }
 
-// Native delegation is unrestricted host execution, not Ocean tool mediation.
-// Reject before accepting/persisting a user turn or spawning any subprocess.
+// Reject unsupported controls before durable admission and on every provider attempt.
+fn validate_dispatch_control(
+    snapshot: &RuntimeState,
+    control: &PromptControl,
+    cwd: &str,
+) -> anyhow::Result<()> {
+    validate_native_cli_control(&snapshot.model, &control, cwd)?;
+    // Validate before any provider attempt, persistence, or subprocess launch.
+    // A plain fixed error is deliberately ineligible for provider failover.
+    if control.strict_tool_allowlist.is_some() && !control.tools_disabled {
+        anyhow::ensure!(
+            control
+                .agent_capabilities
+                .as_ref()
+                .is_none_or(|(_, caps)| caps.is_empty()),
+            "required_named_agent_subprocess_unsupported"
+        );
+        anyhow::ensure!(
+            control
+                .strict_tool_allowlist
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty()),
+            "required_named_agent_tools_unavailable"
+        );
+    }
+    let fake_text_only = snapshot.provider_config.selection.provider == ProviderId::Fake
+        && snapshot.model.id != ocean_runtime::FAKE_TOOL_MODEL
+        && snapshot.model.id != ocean_runtime::FAKE_SURFACE_MODEL;
+    anyhow::ensure!(
+        !fake_text_only || control.strict_tool_allowlist.is_none() || control.tools_disabled,
+        "required_named_agent_tools_unavailable"
+    );
+    Ok(())
+}
+
 fn validate_native_cli_control(
     model: &Model,
     control: &PromptControl,
@@ -5594,6 +5684,176 @@ mod tests {
             }
             std::fs::remove_dir_all(config_dir).unwrap();
         }
+    }
+
+    /// The provider-visible context of each turn: (system prompt, text of every
+    /// user message in the history sent with that turn).
+    type SeenTurn = (String, Vec<String>);
+    struct ContextCaptureProvider(Arc<std::sync::Mutex<Vec<SeenTurn>>>);
+    #[async_trait]
+    impl ocean_protocol::Provider for ContextCaptureProvider {
+        async fn stream(
+            &self,
+            _model: &ocean_protocol::Model,
+            ctx: &ocean_protocol::Context,
+            _options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            let users = ctx
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::User { content, .. } => Some(
+                        content
+                            .iter()
+                            .filter_map(|c| c.as_text())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            self.0
+                .lock()
+                .unwrap()
+                .push((ctx.system_prompt.clone().unwrap_or_default(), users));
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                ocean_protocol::AssistantMessageEvent::Done {
+                    reason: ocean_protocol::StopReason::Stop,
+                    message: scripted_assistant("done"),
+                },
+            )])))
+        }
+    }
+
+    /// Folder-as-agent rules ride in the system prompt, rebuilt every turn, and
+    /// never in the user message: present on turn 1, absent from every user
+    /// message on turn 2+ (while still in force), a changed rules file reaches
+    /// the next turn, and a fresh session after a rollover starts with them.
+    #[tokio::test]
+    async fn folder_agent_instructions_are_system_context_not_user_text() {
+        const RULES: &str = "# Foreman\n\nRule one.\n\nRule two.";
+        const RULES_V2: &str = "# Foreman\n\nRule one, edited on disk.";
+        let config_dir = temp_config_dir("folder-agent-system-context");
+        let mut runtime = runtime_with_env(
+            config_dir.clone(),
+            provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
+            Some(provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")])),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let request = |prompt: &str, session_id: Option<SessionId>| PromptRequest {
+            prompt: prompt.into(),
+            images: None,
+            request_id: None,
+            session_id,
+            create_if_missing: session_id.is_none(),
+            max_turns: Some(1),
+            yolo: true,
+            cwd: config_dir.display().to_string(),
+            project_id: None,
+            client_type: Some("factory-console".into()),
+            decision_token: None,
+        };
+        let control = |rules: &str| {
+            PromptControl::yolo(true)
+                .without_tools()
+                .with_agent_instructions(Some(rules.to_string()))
+        };
+        let framed = |rules: &str| {
+            format!("[folder-agent instructions]\n{rules}\n[end folder-agent instructions]\n")
+        };
+
+        // Turn 1 of a session.
+        let first = runtime.prompt(request("hello", None), control(RULES)).await;
+        assert!(first.ok, "{}", first.stderr);
+        let session = first.session_id.expect("session minted");
+        // Turn 2 and turn 3 of the same session; the rules file changes before turn 3.
+        let second = runtime
+            .prompt(request("status?", Some(session)), control(RULES))
+            .await;
+        assert!(second.ok, "{}", second.stderr);
+        let third = runtime
+            .prompt(request("and now?", Some(session)), control(RULES_V2))
+            .await;
+        assert!(third.ok, "{}", third.stderr);
+        // Rollover: the chat moves to a fresh session.
+        let rolled = runtime
+            .prompt(request("after rollover", None), control(RULES))
+            .await;
+        assert!(rolled.ok, "{}", rolled.stderr);
+        assert_ne!(rolled.session_id, Some(session));
+        // A turn that names no agent carries no folder-agent layer.
+        let plain = runtime
+            .prompt(
+                request("plain", None),
+                PromptControl::yolo(true).without_tools(),
+            )
+            .await;
+        assert!(plain.ok, "{}", plain.stderr);
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 5, "one provider call per turn");
+        assert!(!seen[4].0.contains("[folder-agent instructions]"));
+        let rules_in_user_text = |turn: &SeenTurn| {
+            turn.1.iter().any(|text| {
+                text.contains("[folder-agent instructions]") || text.contains("Rule one")
+            })
+        };
+        // Turn 1: rules in force (system), not in the user message.
+        assert!(
+            seen[0].0.contains(&framed(RULES)),
+            "turn 1 system: {}",
+            seen[0].0
+        );
+        assert!(
+            !rules_in_user_text(&seen[0]),
+            "turn 1 users: {:?}",
+            seen[0].1
+        );
+        // Turn 2+: still in force, never in any user message of the history.
+        assert!(seen[1].0.contains(&framed(RULES)));
+        assert!(
+            !rules_in_user_text(&seen[1]),
+            "turn 2 users: {:?}",
+            seen[1].1
+        );
+        // A changed rules file reaches the next turn, replacing (not stacking on) the old one.
+        assert!(seen[2].0.contains(&framed(RULES_V2)));
+        assert!(!seen[2].0.contains("Rule two."));
+        assert!(!rules_in_user_text(&seen[2]));
+        // First turn after rollover: rules present again.
+        assert!(
+            seen[3].0.contains(&framed(RULES)),
+            "rollover system: {}",
+            seen[3].0
+        );
+        assert_eq!(seen[3].1.len(), 1, "fresh session history");
+        assert!(!rules_in_user_text(&seen[3]));
+        // Exactly one copy per request, and nothing in the persisted transcript.
+        assert!(seen[..4]
+            .iter()
+            .all(|t| t.0.matches("[folder-agent instructions]").count() == 1));
+        // The persisted transcript (what every later turn of the session replays)
+        // holds all three user turns, and none of them carries the rules.
+        let saved = session::load(&runtime.config_dir, session).unwrap();
+        let saved_users: Vec<String> = saved
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => {
+                    Some(content.iter().filter_map(|c| c.as_text()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved_users.len(), 3, "{saved_users:?}");
+        assert!(saved_users.iter().all(
+            |text| !text.contains("[folder-agent instructions]") && !text.contains("Rule one")
+        ));
+
+        std::fs::remove_dir_all(config_dir).unwrap();
     }
 
     #[tokio::test]
@@ -6904,6 +7164,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_cli_refusal_preserves_durable_session_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        for provider in ["grok", "cursor"] {
+            for (restricted, unfinished) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                // Keep readiness hermetic: only the resolved execution model is
+                // native; the synthetic provider selection never probes a CLI.
+                let rt = runtime_with_env(
+                    dir.path().into(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(ProviderEnv::default()),
+                );
+                rt.state.write().unwrap().model.api = "native-cli".into();
+                rt.state.write().unwrap().model.provider = provider.into();
+                let mut prior = session::Session::new(&rt.snapshot().model);
+                prior
+                    .start_turn(RequestId::new_v4(), "prior accepted turn")
+                    .unwrap();
+                if !unfinished {
+                    prior.durable_turn.as_mut().unwrap().finished_ms = Some(123);
+                    prior.last_turn_status = Some("completed".into());
+                }
+                let path = session::save(dir.path(), &prior).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                let mut control = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+                control.tools_disabled = restricted;
+                let req = serde_json::from_value(serde_json::json!({
+                    "prompt": "must not be admitted", "cwd": dir.path(),
+                    "session_id": prior.id, "request_id": if unfinished { prior.durable_turn.as_ref().unwrap().request_id } else { RequestId::new_v4() }
+                }))
+                .unwrap();
+                let result = rt.prompt(req, control).await;
+                assert!(!result.ok);
+                assert!(
+                    result.stderr.contains(if restricted {
+                        "restricted_context"
+                    } else {
+                        "skip_all"
+                    }),
+                    "{}",
+                    result.stderr
+                );
+                assert!(
+                    std::fs::read(&path).unwrap() == bytes,
+                    "refusal changed durable session"
+                );
+                assert!(rt.test_dispatch_attempts.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_refusal_preserves_durable_session_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        for case in 0..3 {
+            for unfinished in [false, true] {
+                let rt = runtime_with_env(
+                    dir.path().into(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(ProviderEnv::default()),
+                );
+                let mut prior = session::Session::new(&rt.snapshot().model);
+                prior
+                    .start_turn(RequestId::new_v4(), "prior accepted turn")
+                    .unwrap();
+                if !unfinished {
+                    prior.durable_turn.as_mut().unwrap().finished_ms = Some(123);
+                    prior.last_turn_status = Some("completed".into());
+                }
+                let path = session::save(dir.path(), &prior).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                let mut control = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+                control.strict_tool_allowlist = Some(if case == 0 {
+                    vec![]
+                } else {
+                    vec!["read".into()]
+                });
+                if case == 1 {
+                    control.agent_capabilities = Some((
+                        dir.path().into(),
+                        vec![agentdir::SubprocessCapability {
+                            name: None,
+                            command: "must-not-start".into(),
+                            args: vec![],
+                            cwd: None,
+                            env: Default::default(),
+                        }],
+                    ));
+                }
+                let req = serde_json::from_value(serde_json::json!({
+                    "prompt": "must not be admitted", "cwd": dir.path(),
+                    "session_id": prior.id, "request_id": if unfinished { prior.durable_turn.as_ref().unwrap().request_id } else { RequestId::new_v4() }
+                }))
+                .unwrap();
+                let result = rt.prompt(req, control).await;
+                assert!(!result.ok);
+                assert!(
+                    result.stderr.contains(if case == 1 {
+                        "required_named_agent_subprocess_unsupported"
+                    } else {
+                        "required_named_agent_tools_unavailable"
+                    }),
+                    "{}",
+                    result.stderr
+                );
+                assert!(
+                    std::fs::read(&path).unwrap() == bytes,
+                    "refusal changed durable session"
+                );
+                assert!(rt.test_dispatch_attempts.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn durable_turn_boot_recovery() {
         let dir = temp_config_dir("durable-turn-boot");
         let make_runtime = || {
@@ -7589,6 +7965,119 @@ mod tests {
                 },
             )])))
         }
+    }
+
+    fn local_context_runtime(base_url: String) -> (tempfile::TempDir, AgentRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            ("OCEAN_MODEL", "llama-cpp/fixture"),
+            ("OCEAN_LLAMA_CPP_BASE_URL", &base_url),
+        ]);
+        let config = resolve_provider_config(&env).unwrap();
+        let rt = runtime_with_env(dir.path().to_path_buf(), config, Some(env));
+        std::fs::create_dir_all(rt.config_dir.join("workspace")).unwrap();
+        (dir, rt)
+    }
+
+    async fn local_context_fixture(window: Option<u32>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /props?model=fixture&autoload=false "));
+            loop {
+                line.clear();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body) = match window {
+                Some(window) => (
+                    "200 OK",
+                    serde_json::json!({ "default_generation_settings": { "n_ctx": window } }),
+                ),
+                None => ("503 Service Unavailable", serde_json::json!({})),
+            };
+            let body = body.to_string();
+            socket.get_mut().write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()
+            ).await.unwrap();
+        });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn local_context_probe_failure_keeps_old_tool_output_in_resumed_chat() {
+        let (base, server) = local_context_fixture(None).await;
+        let (_dir, mut rt) = local_context_runtime(base);
+        rt.test_dispatch_status.insert("llama-cpp", 503);
+        let mut req = provider_refusal_prompt(&rt);
+        req.client_type = Some("surface-web".into());
+        let body = "old tool output ".repeat(3_000);
+        let model = rt.snapshot().model;
+        let mut stored = session::Session::new(&model);
+        stored.bind_workspace(Path::new(&req.cwd));
+        let mut call = scripted_assistant("");
+        call.content = vec![Content::ToolCall {
+            id: "previous-call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        }];
+        stored.messages = vec![
+            Message::user_text("read fixture"),
+            Message::Assistant(call),
+            Message::ToolResult(ocean_protocol::ToolResultMessage {
+                tool_call_id: "previous-call".into(),
+                tool_name: "read".into(),
+                content: vec![Content::text(&body)],
+                is_error: false,
+                timestamp: 0,
+            }),
+            big_user(16_000),
+        ];
+        assert_eq!(compact_history(&mut stored.messages.clone(), 16_384), 1);
+        session::save(&rt.config_dir, &stored).unwrap();
+        req.session_id = Some(stored.id);
+        req.create_if_missing = false;
+        let response = rt.prompt(req, PromptControl::yolo(false)).await;
+        assert!(!response.ok);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = session::load(&rt.config_dir, stored.id).unwrap();
+        assert!(
+            saved.messages.len() > stored.messages.len(),
+            "turn was durably accepted"
+        );
+        let Message::ToolResult(result) = &saved.messages[2] else {
+            panic!("stored result missing");
+        };
+        assert_eq!(result.content[0].as_text(), Some(body.as_str()));
+    }
+
+    #[tokio::test]
+    async fn local_context_manual_compaction_uses_the_served_window() {
+        let (base, server) = local_context_fixture(Some(65_536)).await;
+        let (_dir, mut rt) = local_context_runtime(base);
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+        let history = (0..8).map(|_| big_user(2_200)).collect::<Vec<_>>();
+        assert!(compact_protected_split(&history, 16_384) > 0);
+        let (id, _) = seeded_session(&rt, history);
+        let result = rt.compact_session(id).await.unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(result.elided_messages, 0);
+        assert!(provider.request.lock().unwrap().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     async fn assert_compaction_refuses_missing_source(name: &str, original: Vec<Message>) {

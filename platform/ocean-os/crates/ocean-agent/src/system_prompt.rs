@@ -100,6 +100,27 @@ pub(crate) fn append_room_mail_context(prompt: &mut String) {
     );
 }
 
+/// Sentinel lines framing a folder-as-agent's `instructions.md` in the system
+/// prompt. Identical to the frame the daemon used when it prepended the
+/// instructions to every user message, so the model reads the same text; only
+/// its place moved (system context, rebuilt each turn, never persisted).
+pub(crate) const FOLDER_AGENT_HEADER: &str = "[folder-agent instructions]";
+pub(crate) const FOLDER_AGENT_FOOTER: &str = "[end folder-agent instructions]";
+
+/// Append a folder-as-agent's resolved instructions as the last system-prompt
+/// layer. Called for every turn that names an agent, so the rules hold on the
+/// first turn of a new session, after a session rollover and after compaction,
+/// and a changed `instructions.md` reaches the next turn.
+pub(crate) fn append_folder_agent_instructions(prompt: &mut String, instructions: &str) {
+    prompt.push_str("\n\n");
+    prompt.push_str(FOLDER_AGENT_HEADER);
+    prompt.push('\n');
+    prompt.push_str(instructions);
+    prompt.push('\n');
+    prompt.push_str(FOLDER_AGENT_FOOTER);
+    prompt.push('\n');
+}
+
 /// Keep profile and memory lookups explicit so prompt fixtures can use
 /// disposable paths instead of the operator's profile.
 fn assemble_system_prompt(

@@ -37,7 +37,10 @@
 //!   ranking: exact metadata-token overlap, name-weighted, with a distinct-
 //!   coverage bonus and an exact multiword-name phrase bonus, de-duplicated,
 //!   and a minimum-score floor so a single weak common-word hit never injects
-//!   noise), returning the top-N most relevant skills. No
+//!   noise), returning the top-N most relevant skills. The per-turn consult
+//!   ranks only the operator's own words ([`operator_text`]) and selects only
+//!   skills the prompt *names* (a majority of the name's words); description
+//!   words only corroborate and order. No
 //!   embeddings, no LLM — the `docs/LONGHOUSE.md` "cheap fast model reranker"
 //!   remains the named follow-up; this is the bounded deterministic prefilter
 //!   (step 1 of the documented selection path) that it would sit on top of.
@@ -68,8 +71,10 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 /// How many skill briefs `prepare` returns at most. `docs/LONGHOUSE.md`
-/// §"Skill Librarian" calls for "3–7 compact skill briefs"; 5 sits in the middle.
-pub const DEFAULT_TOP_N: usize = 5;
+/// §"Skill Librarian" calls for "3–7 compact skill briefs". The automatic
+/// consult is prepended to EVERY turn, so it takes the low end: three briefs
+/// at most, and none at all when nothing clears the relevance bar.
+pub const DEFAULT_TOP_N: usize = 3;
 
 /// How long a cached [`SkillIndex`] stays fresh before the next consult re-walks
 /// disk. A skill library changes rarely (an operator edits a `skill.yaml` now
@@ -289,6 +294,10 @@ fn ocean_root_from(env_override: Option<std::ffi::OsString>) -> Option<PathBuf> 
 #[derive(Debug, Clone, Default)]
 pub struct SkillIndex {
     skills: Vec<SkillBrief>,
+    /// Lowercase terms so common across the library's descriptions that a
+    /// description-only hit on them says nothing about fit (see
+    /// [`generic_description_terms`]).
+    generic_terms: std::collections::HashSet<String>,
 }
 
 impl SkillIndex {
@@ -320,12 +329,16 @@ impl SkillIndex {
         }
 
         tracing::debug!(count = skills.len(), "longhouse skill index loaded");
-        Self { skills }
+        Self::from_briefs(skills)
     }
 
     /// Build an index directly from already-parsed briefs (test/embed helper).
     pub fn from_briefs(skills: Vec<SkillBrief>) -> Self {
-        Self { skills }
+        let generic_terms = generic_description_terms(&skills);
+        Self {
+            skills,
+            generic_terms,
+        }
     }
 
     /// The number of skills currently indexed.
@@ -356,12 +369,36 @@ impl SkillIndex {
 
     /// Same as [`prepare`](Self::prepare) but with an explicit result cap
     /// applied to both skills and workflows.
+    ///
+    /// Only the operator's own words are ranked ([`operator_text`]): carried-over
+    /// chat history, folder-agent instructions and earlier consult blocks are
+    /// set aside first, so a consult can never feed on its own output.
     pub fn prepare_top_n(&self, brief: &TurnBrief, top_n: usize) -> TurnPrep {
+        let brief = &operator_brief(brief);
         let workflows = workflows_for_brief(brief, top_n);
         TurnPrep {
-            skills: self.rank_skills(&brief.prompt, top_n),
+            skills: self.rank_skills(&brief.prompt, top_n, self.consult_scoring()),
             sops: Vec::new(),
             workflows,
+        }
+    }
+
+    /// The consult's selection rule for this library.
+    fn consult_scoring(&self) -> Scoring<'_> {
+        Scoring::consult(&self.generic_terms)
+    }
+
+    /// Rank skills for an explicit role or objective (sub-agent assembly).
+    ///
+    /// Unlike the per-turn consult this is description-tolerant: a role such
+    /// as "security reviewer auditing code" should find `Security Hardening`
+    /// through its description, and the caller asked for skills on purpose.
+    /// The whole prompt is ranked as given. SOPs and workflows stay empty.
+    pub fn rank_for_role(&self, brief: &TurnBrief, top_n: usize) -> TurnPrep {
+        TurnPrep {
+            skills: self.rank_skills(&brief.prompt, top_n, Scoring::TOLERANT),
+            sops: Vec::new(),
+            workflows: Vec::new(),
         }
     }
 
@@ -376,7 +413,9 @@ impl SkillIndex {
     /// [`prepare_top_n`](Self::prepare_top_n), not a second debug scorer. It
     /// reports only compact briefs, scores, and matched prompt terms.
     pub fn inspect_top_n(&self, brief: &TurnBrief, top_n: usize) -> TurnPrepInspection {
-        let (selected_skills, skill_candidates) = self.rank_skills_explained(&brief.prompt, top_n);
+        let brief = &operator_brief(brief);
+        let (selected_skills, skill_candidates) =
+            self.rank_skills_explained(&brief.prompt, top_n, self.consult_scoring());
         let workflow_inspection = workflows_inspection_for_brief(brief, top_n);
 
         let prep = TurnPrep {
@@ -430,7 +469,7 @@ impl SkillIndex {
     /// Skills below the floor are dropped — we never pad results to `top_n` with
     /// irrelevant skills. Ties break deterministically (score, then name, then
     /// path) so the same prompt always yields the same briefs.
-    fn rank_skills(&self, prompt: &str, top_n: usize) -> Vec<SkillBrief> {
+    fn rank_skills(&self, prompt: &str, top_n: usize, scoring: Scoring<'_>) -> Vec<SkillBrief> {
         if top_n == 0 || self.skills.is_empty() {
             return Vec::new();
         }
@@ -444,7 +483,7 @@ impl SkillIndex {
         // once, score and sort once, then stop de-duplicating as soon as `top_n`
         // is filled. Only inspection retains explanations and counts every candidate.
         let mut seen: std::collections::HashSet<(&str, &Path)> = std::collections::HashSet::new();
-        self.scored_skills(&prompt_terms)
+        self.scored_skills(&prompt_terms, scoring)
             .into_iter()
             .filter(|(_, skill)| seen.insert((skill.name.as_str(), skill.source_path.as_path())))
             .take(top_n)
@@ -459,6 +498,7 @@ impl SkillIndex {
         &self,
         prompt: &str,
         top_n: usize,
+        scoring: Scoring<'_>,
     ) -> (Vec<ExplainedSkillMatch>, usize) {
         if self.skills.is_empty() {
             return (Vec::new(), 0);
@@ -472,13 +512,14 @@ impl SkillIndex {
         let mut seen: std::collections::HashSet<(&str, &Path)> = std::collections::HashSet::new();
         let mut selected = Vec::new();
         let mut candidate_count = 0usize;
-        for (score, skill) in self.scored_skills(&prompt_terms) {
+        for (score, skill) in self.scored_skills(&prompt_terms, scoring) {
             if !seen.insert((skill.name.as_str(), skill.source_path.as_path())) {
                 continue;
             }
             candidate_count += 1;
             if selected.len() < top_n {
-                let evidence = relevance_evidence(&prompt_terms, &skill.name, &skill.description);
+                let evidence =
+                    relevance_evidence(&prompt_terms, &skill.name, &skill.description, scoring);
                 debug_assert_eq!(score, evidence.score);
                 selected.push(ExplainedSkillMatch {
                     brief: skill.clone(),
@@ -493,12 +534,16 @@ impl SkillIndex {
 
     /// Score and sort relevant skills once. Both ordinary preparation and
     /// inspection project this same order, floor, and tie-break path.
-    fn scored_skills<'a>(&'a self, prompt_terms: &PromptTerms<'_>) -> Vec<(u32, &'a SkillBrief)> {
+    fn scored_skills<'a>(
+        &'a self,
+        prompt_terms: &PromptTerms<'_>,
+        scoring: Scoring<'_>,
+    ) -> Vec<(u32, &'a SkillBrief)> {
         let mut scored: Vec<_> = self
             .skills
             .iter()
             .filter_map(|skill| {
-                let score = relevance_score(prompt_terms, &skill.name, &skill.description);
+                let score = relevance_score(prompt_terms, &skill.name, &skill.description, scoring);
                 (score >= MIN_RELEVANCE_SCORE).then_some((score, skill))
             })
             .collect();
@@ -670,7 +715,7 @@ impl WorkflowIndex {
         }
 
         let mut seen: std::collections::HashSet<(&str, &Path)> = std::collections::HashSet::new();
-        self.scored_workflows(&prompt_terms)
+        self.scored_workflows(&prompt_terms, Scoring::NAMED)
             .into_iter()
             .filter(|(_, workflow)| {
                 seen.insert((workflow.name.as_str(), workflow.source_path.as_path()))
@@ -692,14 +737,18 @@ impl WorkflowIndex {
         let mut seen: std::collections::HashSet<(&str, &Path)> = std::collections::HashSet::new();
         let mut selected = Vec::new();
         let mut candidate_count = 0usize;
-        for (score, workflow) in self.scored_workflows(&prompt_terms) {
+        for (score, workflow) in self.scored_workflows(&prompt_terms, Scoring::NAMED) {
             if !seen.insert((workflow.name.as_str(), workflow.source_path.as_path())) {
                 continue;
             }
             candidate_count += 1;
             if selected.len() < top_n {
-                let evidence =
-                    relevance_evidence(&prompt_terms, &workflow.name, &workflow.description);
+                let evidence = relevance_evidence(
+                    &prompt_terms,
+                    &workflow.name,
+                    &workflow.description,
+                    Scoring::NAMED,
+                );
                 debug_assert_eq!(score, evidence.score);
                 selected.push(ExplainedWorkflowMatch {
                     brief: workflow.clone(),
@@ -715,12 +764,14 @@ impl WorkflowIndex {
     fn scored_workflows<'a>(
         &'a self,
         prompt_terms: &PromptTerms<'_>,
+        scoring: Scoring<'_>,
     ) -> Vec<(u32, &'a WorkflowBrief)> {
         let mut scored: Vec<_> = self
             .workflows
             .iter()
             .filter_map(|workflow| {
-                let score = relevance_score(prompt_terms, &workflow.name, &workflow.description);
+                let score =
+                    relevance_score(prompt_terms, &workflow.name, &workflow.description, scoring);
                 (score >= MIN_RELEVANCE_SCORE).then_some((score, workflow))
             })
             .collect();
@@ -896,7 +947,108 @@ fn workflows_inspection_for_brief(brief: &TurnBrief, top_n: usize) -> WorkflowIn
 /// we require strictly more than that so a lone incidental word match is dropped
 /// — only a name hit, or coverage of ≥2 distinct prompt terms, clears the floor.
 /// This is the "don't inject noise into every turn" guard for default-on.
+/// It sits on top of the name gate in [`analyze_relevance`], which already
+/// scores a candidate the prompt never names as 0.
 const MIN_RELEVANCE_SCORE: u32 = 3;
+
+/// A description term is *generic* when more than one in
+/// [`GENERIC_TERM_SHARE`] of the indexed skills mention it AND at least
+/// [`GENERIC_TERM_MIN_SKILLS`] do. The absolute floor keeps small libraries
+/// (and test fixtures) from treating every shared word as generic.
+const GENERIC_TERM_SHARE: usize = 10;
+const GENERIC_TERM_MIN_SKILLS: usize = 8;
+
+/// Terms that appear across so much of the library's metadata (`skill`,
+/// `design`, `covers`, …) that a description hit on them carries no signal.
+/// Computed once per index load. Name hits are never affected.
+fn generic_description_terms(skills: &[SkillBrief]) -> std::collections::HashSet<String> {
+    let mut document_frequency: HashMap<String, usize> = HashMap::new();
+    for skill in skills {
+        let mut seen = std::collections::HashSet::new();
+        for term in metadata_terms(&skill.name).chain(metadata_terms(&skill.description)) {
+            let term = term.to_ascii_lowercase();
+            if seen.insert(term.clone()) {
+                *document_frequency.entry(term).or_default() += 1;
+            }
+        }
+    }
+    let total = skills.len();
+    document_frequency
+        .into_iter()
+        .filter(|(_, df)| *df >= GENERIC_TERM_MIN_SKILLS && df * GENERIC_TERM_SHARE > total)
+        .map(|(term, _)| term)
+        .collect()
+}
+
+/// Copy of `brief` whose prompt is only the operator's own words.
+fn operator_brief(brief: &TurnBrief) -> TurnBrief {
+    TurnBrief {
+        prompt: operator_text(&brief.prompt),
+        ..brief.clone()
+    }
+}
+
+/// Spans other layers wrap around the operator's words, as (open, close).
+/// An unclosed span runs to the end of the prompt.
+const LAYERED_SPANS: &[(&str, &str)] = &[
+    // Chat-rollover carryover a client (the factory console) prepends:
+    // earlier messages, possibly including earlier consult text.
+    ("<!--earlier-->", "<!--/earlier-->"),
+    // Folder-agent instructions, should a client send them already composed.
+    (
+        "[folder-agent instructions]",
+        "[end folder-agent instructions]",
+    ),
+];
+
+/// A client marks a whole turn it composed itself (no operator words in it,
+/// e.g. the factory console reporting a finished sub-thread) by starting the
+/// prompt with this marker.
+const UNSAID_MARKER: &str = "<!--unsaid";
+
+/// Header of the block this consult itself renders.
+const CONSULT_MARKER: &str = "Longhouse consult (advisory";
+
+/// Layers that may follow a consult block; the block ends at the blank line
+/// before the first of them, else at its first blank line.
+const AFTER_CONSULT: &[&str] = &[
+    "\n\n[folder-agent instructions]",
+    "\n\nOperator guidance for this turn:",
+    "\n\n<!--earlier-->",
+];
+
+/// The part of a turn prompt that is the operator's own text, the only text
+/// the consult ranks. Earlier consult blocks, carried-over chat history and
+/// folder-agent instructions are removed: ranking them let one turn's consult
+/// (or a skill description quoted back as history) select the same skills on
+/// every later turn, and matched every turn against the agent's standing
+/// instructions instead of what was asked. A turn marked unsaid has no
+/// operator text at all.
+pub fn operator_text(prompt: &str) -> String {
+    let mut text = prompt.to_string();
+    while let Some(start) = text.find(CONSULT_MARKER) {
+        let rest = &text[start..];
+        let end = AFTER_CONSULT
+            .iter()
+            .filter_map(|layer| rest.find(layer))
+            .min()
+            .or_else(|| rest.find("\n\n"))
+            .map_or(text.len(), |offset| start + offset);
+        text.replace_range(start..end, "");
+    }
+    for (open, close) in LAYERED_SPANS {
+        while let Some(start) = text.find(open) {
+            let end = text[start..]
+                .find(close)
+                .map_or(text.len(), |offset| start + offset + close.len());
+            text.replace_range(start..end, "");
+        }
+    }
+    if text.trim_start().starts_with(UNSAID_MARKER) {
+        return String::new();
+    }
+    text
+}
 
 /// Walk one root dir for skill files, parsing each into a [`SkillBrief`].
 ///
@@ -1165,7 +1317,7 @@ impl<'a> PromptTerms<'a> {
 /// High-signal two-letter domain terms retained despite the ordinary three-byte
 /// floor. The allowlist is deliberately closed: retaining every short token
 /// would admit request boilerplate such as `to`, `in`, `me`, and `it`.
-const SHORT_DOMAIN_TERMS: &[&str] = &["ai", "ci", "db", "os", "pr", "qa", "ui", "ux"];
+const SHORT_DOMAIN_TERMS: &[&str] = &["ad", "ai", "ci", "db", "os", "pr", "qa", "ui", "ux"];
 
 fn is_relevance_term(word: &str) -> bool {
     word.len() >= 3
@@ -1241,6 +1393,27 @@ const STOP_WORDS: &[&str] = &[
     "stuff",
     "task",
     "request",
+    // Chat filler: operators type to the agent the way they text a colleague.
+    "like",
+    "just",
+    "really",
+    "actually",
+    "even",
+    "well",
+    "also",
+    "lol",
+    "lmao",
+    "idk",
+    "whats",
+    "gonna",
+    "dude",
+    "yeah",
+    "okay",
+    "sure",
+    "they",
+    "them",
+    "those",
+    "these",
 ];
 
 fn is_stop_word_ascii_case(word: &str) -> bool {
@@ -1297,20 +1470,39 @@ struct RelevanceEvidence {
 /// for both skills and workflows. The callback lets explicit inspection retain
 /// matched terms while the automatic hook computes scores without allocating
 /// per-candidate evidence.
+///
+/// **Eligibility (the name gate).** Skill descriptions are often several
+/// paragraphs of prose, so nearly any everyday word ("text", "like", "well",
+/// "good", "system") occurs in some of them. Description hits therefore only
+/// *corroborate*; they never select a candidate on their own. A candidate is
+/// eligible only when distinct prompt terms contain a strict majority of its
+/// non-stopword name words of at least two characters, excluding parenthesized
+/// aliases, and at least one name hit contributes to the score. One-word names
+/// need their word, two-word names need both, and three-word names need two
+/// ("text" alone does not pick `Text to Video`; "text … video" does). Description
+/// hits cannot satisfy this gate; `generic` description terms do not score. An
+/// ineligible candidate scores 0, so the floor drops it in one place for both
+/// ordinary preparation and inspection.
 fn analyze_relevance(
     prompt_terms: &PromptTerms<'_>,
     name: &str,
     description: &str,
+    scoring: Scoring<'_>,
     mut matched_term: impl FnMut(&str),
 ) -> RelevanceAnalysis {
+    let generic = scoring.generic;
     let mut weighted = 0u32;
     let mut distinct_hits = 0u32;
+    let mut name_hits = 0u32;
     for term in &prompt_terms.distinct {
         if metadata_contains_term(name, term) {
             weighted += NAME_HIT;
             distinct_hits += 1;
+            name_hits += 1;
             matched_term(term);
-        } else if metadata_contains_term(description, term) {
+        } else if metadata_contains_term(description, term)
+            && !generic.is_some_and(|generic| generic.contains(term.as_str()))
+        {
             weighted += DESC_HIT;
             distinct_hits += 1;
             matched_term(term);
@@ -1327,6 +1519,7 @@ fn analyze_relevance(
                 .iter()
                 .any(|term| name_term.eq_ignore_ascii_case(term))
         });
+    let named = names_candidate(prompt_terms, name);
     let exact_name_phrase =
         every_name_term_matched && exact_name_phrase(prompt_terms, name, name_term_count);
     let phrase_bonus = if exact_name_phrase {
@@ -1334,23 +1527,111 @@ fn analyze_relevance(
     } else {
         0
     };
+    let eligible = !scoring.require_name || (name_hits >= 1 && named);
     RelevanceAnalysis {
-        score: weighted + distinct_hits + phrase_bonus,
+        score: if eligible {
+            weighted + distinct_hits + phrase_bonus
+        } else {
+            0
+        },
         exact_name_phrase,
     }
 }
 
-fn relevance_score(prompt_terms: &PromptTerms<'_>, name: &str, description: &str) -> u32 {
-    analyze_relevance(prompt_terms, name, description, |_| {}).score
+/// Whether the prompt *names* the candidate: it contains a strict majority of
+/// the candidate's name words. A one-word name needs that word ("firebase"
+/// names `Firebase`), a two-word name needs both ("text" alone does not name
+/// `Text to Video`, "docker containers" names `Docker & Containers`), three
+/// words need two. Stop words do not count; short words do (so "dev" alone
+/// does not name `v0.dev`), and a parenthesised alias is optional
+/// ("accessibility" names `Accessibility (a11y)`).
+fn names_candidate(prompt_terms: &PromptTerms<'_>, name: &str) -> bool {
+    let core = name_without_aliases(name);
+    let mut words = 0usize;
+    let mut matched = 0usize;
+    for word in core
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 2 && !is_stop_word_ascii_case(word))
+    {
+        words += 1;
+        if prompt_terms
+            .distinct
+            .iter()
+            .any(|term| word.eq_ignore_ascii_case(term))
+        {
+            matched += 1;
+        }
+    }
+    words > 0 && matched * 2 > words
+}
+
+/// `name` with every parenthesised segment removed.
+fn name_without_aliases(name: &str) -> String {
+    let mut depth = 0usize;
+    name.chars()
+        .filter(|c| match c {
+            '(' => {
+                depth += 1;
+                false
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect()
+}
+
+/// How strictly [`analyze_relevance`] selects.
+#[derive(Debug, Clone, Copy)]
+struct Scoring<'a> {
+    /// Description terms too common in the library to count as hits.
+    generic: Option<&'a std::collections::HashSet<String>>,
+    /// Apply the name gate: only candidates the prompt names are eligible.
+    require_name: bool,
+}
+
+impl Scoring<'_> {
+    /// Description-tolerant ranking for an explicit role or objective
+    /// ([`SkillIndex::rank_for_role`]): any two distinct hits can select.
+    const TOLERANT: Scoring<'static> = Scoring {
+        generic: None,
+        require_name: false,
+    };
+
+    /// Name gate on, no library-wide generic terms (workflow indexes are small).
+    const NAMED: Scoring<'static> = Scoring {
+        generic: None,
+        require_name: true,
+    };
+
+    /// The automatic consult: name gate on, generic description terms ignored.
+    fn consult(generic: &std::collections::HashSet<String>) -> Scoring<'_> {
+        Scoring {
+            generic: Some(generic),
+            require_name: true,
+        }
+    }
+}
+
+fn relevance_score(
+    prompt_terms: &PromptTerms<'_>,
+    name: &str,
+    description: &str,
+    scoring: Scoring<'_>,
+) -> u32 {
+    analyze_relevance(prompt_terms, name, description, scoring, |_| {}).score
 }
 
 fn relevance_evidence(
     prompt_terms: &PromptTerms<'_>,
     name: &str,
     description: &str,
+    scoring: Scoring<'_>,
 ) -> RelevanceEvidence {
     let mut matched_prompt_terms = Vec::new();
-    let analysis = analyze_relevance(prompt_terms, name, description, |term| {
+    let analysis = analyze_relevance(prompt_terms, name, description, scoring, |term| {
         matched_prompt_terms.push(term.to_string());
     });
     RelevanceEvidence {
@@ -1645,9 +1926,12 @@ mod tests {
             codex: None,
             repo: Some(tmp.path().join("skills")),
         });
-        let prep = index.prepare(&TurnBrief::from_prompt(
-            "help me render a programmatic video with remotion",
-        ));
+        // Description-only evidence selects through the role ranking (the
+        // per-turn consult additionally requires the prompt to name the skill).
+        let prep = index.rank_for_role(
+            &TurnBrief::from_prompt("help me render a programmatic video with remotion"),
+            DEFAULT_TOP_N,
+        );
         assert_eq!(prep.skills.len(), 1, "folded description must be scored");
         assert_eq!(prep.skills[0].name, "zorp");
         assert!(prep.skills[0].description.contains("programmatic videos"));
@@ -1908,8 +2192,11 @@ mod tests {
                 workflows: workflow_briefs,
             };
 
-            let (selected_skills, skill_candidates) =
-                skills.rank_skills_explained(&fixture.prompt, fixture.top_n);
+            let (selected_skills, skill_candidates) = skills.rank_skills_explained(
+                &fixture.prompt,
+                fixture.top_n,
+                skills.consult_scoring(),
+            );
             let (selected_workflows, workflow_candidates) =
                 workflows.rank_explained(&fixture.prompt, fixture.top_n);
             let skill_snapshot: Vec<_> = selected_skills
@@ -1948,7 +2235,7 @@ mod tests {
                 fixture.case
             );
             assert_eq!(
-                skills.rank_skills(&fixture.prompt, fixture.top_n),
+                skills.rank_skills(&fixture.prompt, fixture.top_n, skills.consult_scoring()),
                 selected_skills
                     .iter()
                     .map(|selected| selected.brief.clone())
@@ -1966,7 +2253,11 @@ mod tests {
                 fixture.case
             );
             assert_eq!(
-                skills.rank_skills_explained(&fixture.prompt, fixture.top_n),
+                skills.rank_skills_explained(
+                    &fixture.prompt,
+                    fixture.top_n,
+                    skills.consult_scoring()
+                ),
                 (selected_skills, skill_candidates),
                 "repeated skill ranking is stable: {}",
                 fixture.case
@@ -2010,12 +2301,96 @@ mod tests {
     }
 
     #[test]
-    fn prepare_matches_on_description_keywords() {
+    fn description_keywords_rank_roles_but_never_select_a_consult() {
         let index = sample_index();
-        let prep = index.prepare(&TurnBrief::from_prompt(
-            "optimize a slow postgres query and fix the schema",
+        let brief = TurnBrief::from_prompt("optimize a slow postgres query and fix the schema");
+        // A role/objective ranking takes description evidence.
+        let role = index.rank_for_role(&brief, DEFAULT_TOP_N);
+        assert_eq!(role.skills[0].name, "Supabase Postgres");
+        // The per-turn consult needs the prompt to name the skill: "postgres"
+        // is one of two name words, so it is not named.
+        assert!(index.prepare(&brief).skills.is_empty());
+        let named = index.prepare(&TurnBrief::from_prompt(
+            "optimize a slow supabase postgres query",
         ));
-        assert_eq!(prep.skills[0].name, "Supabase Postgres");
+        assert_eq!(named.skills[0].name, "Supabase Postgres");
+    }
+
+    #[test]
+    fn consult_name_majority_boundaries_have_skill_and_workflow_parity() {
+        for (name, prompt, score) in [
+            ("Firebase", "deploy production", 0),
+            ("Firebase", "firebase", 3),
+            ("界 Firebase", "firebase", 3),
+            ("Docker & Containers", "docker deploy production", 0),
+            ("Docker & Containers", "docker containers", 9),
+            ("Text to Video", "text deploy production", 0),
+            ("Text to Video", "text video", 9),
+            ("Alpha Bravo Charlie", "alpha alpha deploy production", 0),
+            ("Alpha Bravo Charlie", "alpha charlie", 6),
+            (
+                "Alpha Bravo Charlie Delta",
+                "alpha charlie deploy production",
+                0,
+            ),
+            ("Alpha Bravo Charlie Delta", "alpha charlie delta", 9),
+            ("Accessibility (a11y)", "accessibility", 3),
+            ("Accessibility (a11y)", "a11y deploy production", 0),
+            ("v0.dev", "dev deploy production", 0),
+            // Removing an alias can join words, but eligibility still needs an
+            // actual scored name hit, not merely a hit on that joined string.
+            ("Alpha(alias)bravo", "alphabravo deploy production", 0),
+        ] {
+            let description = "Deploy production services";
+            let terms = PromptTerms::from_text(prompt);
+            assert_eq!(
+                relevance_score(&terms, name, description, Scoring::NAMED),
+                score,
+                "{name}: {prompt}"
+            );
+            let skills = SkillIndex::from_briefs(vec![brief(name, description)]);
+            let workflows = WorkflowIndex {
+                workflows: vec![WorkflowBrief {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    source_path: PathBuf::from("/synthetic/workflow.md"),
+                }],
+            };
+            let turn = TurnBrief::from_prompt(prompt);
+            let inspection = skills.inspect_top_n(&turn, 1);
+            assert_eq!(inspection.prep, skills.prepare_top_n(&turn, 1));
+            assert_eq!(inspection.skill_candidates, usize::from(score > 0));
+            let (explained, candidates) = workflows.rank_explained(prompt, 1);
+            assert_eq!(candidates, inspection.skill_candidates);
+            assert_eq!(workflows.rank(prompt, 1).len(), candidates);
+            if score > 0 {
+                assert_eq!(inspection.selected_skills[0].score, score);
+                assert_eq!(explained[0].score, score);
+            }
+        }
+    }
+
+    #[test]
+    fn description_only_role_ranking_returns_skills_without_workflows_or_sops() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "docs/orchestrator/workflows/deploy.md",
+            "---\nname: deploy-production\ndescription: Deploy production services\n---\n",
+        );
+        let index =
+            SkillIndex::from_briefs(vec![brief("Release Helper", "Deploy production services")]);
+        let turn = TurnBrief {
+            cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            ..TurnBrief::from_prompt("deploy production")
+        };
+        let prep = index.prepare_top_n(&turn, 1);
+        assert!(prep.skills.is_empty());
+        assert_eq!(prep.workflows.len(), 1);
+        let role = index.rank_for_role(&turn, 1);
+        assert_eq!(role.skills[0].name, "Release Helper");
+        assert!(role.workflows.is_empty());
+        assert!(role.sops.is_empty());
     }
 
     #[test]
@@ -2077,7 +2452,10 @@ mod tests {
             "Author and run schema migrations against Postgres",
         )]);
         // "schema" hits the description once and nothing else → dropped.
-        let prep = index.prepare(&TurnBrief::from_prompt("rename a schema thing"));
+        let prep = index.rank_for_role(
+            &TurnBrief::from_prompt("rename a schema thing"),
+            DEFAULT_TOP_N,
+        );
         assert!(
             prep.skills.is_empty(),
             "a lone description-only hit must fall below the floor, got {:?}",
@@ -2110,7 +2488,10 @@ mod tests {
             ),
             brief("Coverer", "render a programmatic video composition"),
         ]);
-        let prep = index.prepare(&TurnBrief::from_prompt("render a programmatic video"));
+        let prep = index.rank_for_role(
+            &TurnBrief::from_prompt("render a programmatic video"),
+            DEFAULT_TOP_N,
+        );
         assert_eq!(
             prep.skills[0].name,
             "Coverer",
@@ -2125,7 +2506,7 @@ mod tests {
         // brief, never occupy two of the capped slots.
         let dup = brief("Remotion Video", "Build programmatic videos in React");
         let index = SkillIndex::from_briefs(vec![dup.clone(), dup.clone()]);
-        let prep = index.prepare(&TurnBrief::from_prompt("programmatic video in react"));
+        let prep = index.prepare(&TurnBrief::from_prompt("remotion video in react"));
         assert_eq!(prep.skills.len(), 1, "duplicate skill must be deduped");
         assert_eq!(prep.skills[0].name, "Remotion Video");
     }
@@ -2355,7 +2736,7 @@ mod tests {
 
         let skill_index = SkillIndex::default(); // no skills needed for this test
         let brief = TurnBrief {
-            prompt: "run the factory tick workflow".to_string(),
+            prompt: "run the ocean-os factory tick workflow".to_string(),
             cwd: Some(tmp.path().to_string_lossy().into_owned()),
             ..Default::default()
         };
@@ -2517,5 +2898,239 @@ mod tests {
 
         clear_workflow_cache();
         drop(guard);
+    }
+
+    // ---- per-turn consult selection: real Foreman turns (2026-12-10) ----
+    //
+    // The operator's chat with the factory console ("the Foreman") got a
+    // consult on nearly every turn, and the picks were unrelated: Firebase three
+    // turns running, Angular, Kubernetes, Color Theory. Two causes, both
+    // reproduced below with multi-paragraph descriptions shaped like the real
+    // library's: (1) the ranker read the whole prompt, including the chat
+    // carryover the console prepends, which quoted earlier consult text as the
+    // operator's words, so each consult re-selected itself; (2) one or two
+    // everyday words ("text", "like", "well", "even", "good", "system",
+    // "skill") hitting long descriptions cleared the floor.
+
+    fn foreman_library() -> SkillIndex {
+        SkillIndex::from_briefs(vec![
+            brief(
+                "Firebase",
+                "Firebase gives you a complete backend in minutes: auth, database, storage,\nfunctions, hosting. Security rules are your last line of defense.\n\nThis skill covers Firestore and Cloud Functions. Plan your data model\nfor your query patterns, not your data relationships.",
+            ),
+            brief(
+                "Autonomous Agents",
+                "Autonomous agents decompose goals, plan actions, execute tools, and\nself-correct without constant human guidance.\n\nThis skill covers agent loops, goal decomposition and production reliability.\nBuild for reliability first, autonomy second. Treat AI outputs as proposals.",
+            ),
+            brief(
+                "Ad Copywriting",
+                "Writing copy that sells: headlines that stop thumbs and calls to action\nthat convert. Every word costs money; every character competes for attention.",
+            ),
+            brief(
+                "Docker & Containers",
+                "Package your app with its dependencies and run it on any machine.\n\nThis skill covers multi-stage builds, Compose for development and security\nhardening. A naive image can be ten times larger than it needs to be.",
+            ),
+            brief(
+                "Testing Strategies",
+                "Tests that catch real bugs: unit, integration and end-to-end, which test to\nwrite first, and how to keep a suite fast and free of false failures.",
+            ),
+            brief(
+                "Color Theory",
+                "The perceptual psychology insights from researchers like Bevil Conway.\n\nUsers notice when they can't read text, when buttons don't look clickable,\nor when the interface feels off without knowing why.",
+            ),
+            brief(
+                "Computer Use Agents",
+                "Build AI agents that interact with computers like humans do: viewing screens,\nmoving cursors, clicking buttons, and typing text.",
+            ),
+            brief(
+                "Text to Video",
+                "Patterns for AI video generation including image-to-video, video editing,\nand API integration with Runway, Kling and Luma.",
+            ),
+            brief(
+                "Video Scriptwriting",
+                "The craft of writing for the screen, from six-second ads to brand films.\n\nIn the age of AI video generation, scriptwriting becomes even more critical.\nPrecise, visual, well-structured scripts enable AI to generate magic.",
+            ),
+            brief(
+                "Angular",
+                "Angular gives you everything: routing, forms, HTTP, dependency injection.\n\nThis skill covers standalone components and signals. Angular's power is in\nits DI system and RxJS integration. Master those, and everything else follows.",
+            ),
+            brief(
+                "Kubernetes & Container Orchestration",
+                "Kubernetes is the operating system for the cloud.\n\nThis skill covers pods, deployments and services. Use managed clusters unless\nyou have a very good reason not to. Focus on writing good manifests.",
+            ),
+            brief(
+                "Founder Operating System",
+                "Effective founders develop systems for maker and manager schedules.\n\nThis skill synthesizes essays on founder productivity into an operating system.",
+            ),
+            brief(
+                "AI Ad Creative",
+                "This skill covers creating ad creatives at scale using AI tools, ensuring\nthat AI-created ads don't just look good: they convert.",
+            ),
+            brief(
+                "Accessibility (a11y)",
+                "Accessibility is a fundamental quality of good software.\n\nThis skill covers WCAG guidelines, ARIA patterns and keyboard navigation.",
+            ),
+        ])
+    }
+
+    fn consult_names(index: &SkillIndex, prompt: &str) -> Vec<String> {
+        index
+            .prepare(&TurnBrief::from_prompt(prompt))
+            .skills
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect()
+    }
+
+    /// The rollover turn: the console's `<!--earlier-->` carryover quoted the
+    /// previous consult (Autonomous Agents, Firebase, Ad Copywriting) as the
+    /// operator's words, below which sits the one line he actually typed.
+    const ROLLOVER_TURN: &str = "<!--earlier-->\nThis chat never ends; it moved to a fresh session. The last things said, oldest first:\n\nJohn: This skill covers agent loops (ReAct, Plan-Execute), goal decomposition,\nreflection patterns, and production reliability. Build for reliability first, autonomy second.\n- Firebase \u{2014} Firebase gives you a complete backend in minutes - auth, database, storage,\nfunctions, hosting. Security rules are your last line of defense.\n\nYou: Tests are the bottleneck: the test machines are full and pull requests wait hours for a Mac.\n\nJohn: Ad copy is different from content writing. Every word costs money.\n- Autonomous Agents \u{2014} Autonomous agents are AI systems that can independently decompose goals,\nplan actions, execute tools, and self-correct.\n\nYou: The two smaller fixes are done and working.\n<!--/earlier-->\n\nwe also have the label -- macbook 100.64.0.10 its always on i think";
+
+    #[test]
+    fn foreman_examples_reproduce_the_old_noise_without_the_consult_rules() {
+        // The description-tolerant ranking over the whole prompt is exactly what
+        // the consult used to do; it reproduces the reported picks.
+        let index = foreman_library();
+        let tolerant = |prompt: &str| -> Vec<String> {
+            index
+                .rank_for_role(&TurnBrief::from_prompt(prompt), 5)
+                .skills
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect()
+        };
+        let rollover = tolerant(ROLLOVER_TURN);
+        assert!(
+            rollover.contains(&"Autonomous Agents".to_string()),
+            "{rollover:?}"
+        );
+        assert!(rollover.contains(&"Firebase".to_string()), "{rollover:?}");
+        let rules = tolerant(
+            "can we make sure that what those are that get sent are actually good rules that fit the system and the skill sounds broken lol",
+        );
+        assert!(
+            rules.contains(&"Kubernetes & Container Orchestration".to_string()),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn foreman_examples_get_nothing_or_only_what_they_name() {
+        let index = foreman_library();
+        let none: Vec<String> = Vec::new();
+        // 1. Only the typed line is ranked; the quoted consult text is not.
+        assert_eq!(consult_names(&index, ROLLOVER_TURN), none);
+        // 2/3. Only the skill he literally names, none of the everyday-word noise
+        // (Color Theory, Computer Use Agents, Text to Video, Video Scriptwriting).
+        assert_eq!(
+            consult_names(
+                &index,
+                "idk whats going on lol sending that text wall about like firebase"
+            ),
+            ["Firebase"]
+        );
+        assert_eq!(
+            consult_names(
+                &index,
+                "dude well do we even use firebase? whatr the hell lol"
+            ),
+            ["Firebase"]
+        );
+        // 4. Nothing relevant: no consult.
+        assert_eq!(consult_names(&index, "holy token waste lol"), none);
+        // 5. "system", "skill", "good", "those" name nothing.
+        assert_eq!(
+            consult_names(
+                &index,
+                "can we make sure that what those are that get sent are actually good rules that fit the system and the skill sounds broken lol",
+            ),
+            none
+        );
+    }
+
+    #[test]
+    fn foreman_library_still_answers_turns_that_name_a_skill() {
+        let index = foreman_library();
+        assert_eq!(
+            consult_names(&index, "set up docker containers for the api"),
+            ["Docker & Containers"]
+        );
+        // A parenthesised alias is optional.
+        assert_eq!(
+            consult_names(&index, "fix the accessibility of the signup form"),
+            ["Accessibility (a11y)"]
+        );
+        // One of two name words is not naming it.
+        assert_eq!(
+            consult_names(&index, "the text is too small"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            consult_names(&index, "turn this text into a video"),
+            ["Text to Video"]
+        );
+    }
+
+    #[test]
+    fn consult_never_returns_more_than_three_skills() {
+        let index = foreman_library();
+        let names = consult_names(
+            &index,
+            "firebase angular kubernetes docker containers accessibility color theory",
+        );
+        assert_eq!(names.len(), DEFAULT_TOP_N);
+        assert_eq!(DEFAULT_TOP_N, 3);
+    }
+
+    #[test]
+    fn operator_text_drops_layers_around_the_typed_words() {
+        let composed = "[?] Longhouse consult (advisory \u{2014} relevant skills):\n- Firebase \u{2014} backend\n\nKey insight: denormalize.\n- Angular \u{2014} framework\n\n[folder-agent instructions]\n# Foreman\nuse firebase angular kubernetes\n[end folder-agent instructions]\n\n<!--earlier-->\nJohn: kubernetes\n<!--/earlier-->\n\nstop the harbor job";
+        let words: Vec<_> = operator_text(composed)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(words, ["[?]", "stop", "the", "harbor", "job"]);
+        // A new-format consult block ends at its first blank line.
+        assert_eq!(
+            operator_text("Longhouse consult (advisory):\n- Firebase \u{2014} backend\n\nland it")
+                .trim(),
+            "land it"
+        );
+        // Unclosed layers run to the end rather than leaking into ranking.
+        assert_eq!(
+            operator_text("ship it\n<!--earlier-->\nfirebase").trim(),
+            "ship it"
+        );
+        // Plain text passes through untouched.
+        assert_eq!(
+            operator_text("deploy the docker image"),
+            "deploy the docker image"
+        );
+    }
+
+    #[test]
+    fn unsaid_turns_have_no_operator_text() {
+        let index = foreman_library();
+        let report = "<!--unsaid-->\nThe sub-thread \"Move docker containers\" is over (completed). Its last words:\n\nDocker containers moved; firebase untouched.";
+        assert_eq!(operator_text(report), "");
+        assert!(index.prepare(&TurnBrief::from_prompt(report)).is_empty());
+    }
+
+    #[test]
+    fn library_wide_words_do_not_corroborate() {
+        // "skill" is in every description; as a description hit it adds nothing.
+        let mut briefs: Vec<_> = (0..10)
+            .map(|i| brief(&format!("Filler {i}"), "This skill covers filler"))
+            .collect();
+        briefs.push(brief("Release Notes", "This skill writes release notes"));
+        let index = SkillIndex::from_briefs(briefs);
+        assert!(index.generic_terms.contains("skill"));
+        let explained = index.inspect(&TurnBrief::from_prompt("release skill notes"));
+        assert_eq!(explained.selected_skills.len(), 1);
+        assert_eq!(
+            explained.selected_skills[0].matched_prompt_terms,
+            ["release", "notes"]
+        );
     }
 }

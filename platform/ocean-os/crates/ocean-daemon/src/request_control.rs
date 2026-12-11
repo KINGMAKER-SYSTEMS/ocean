@@ -261,6 +261,7 @@ pub(super) async fn register_room_agent_request_checked<E>(
                 state: RequestState::Queued,
                 permission_id: None,
                 message: Some(message.into()),
+                error: None,
                 started_at: Some(now),
                 updated_at: Some(now),
                 finished_at: None,
@@ -306,6 +307,7 @@ async fn register_request(
                 state: state_value,
                 permission_id: None,
                 message: Some(message.into()),
+                error: None,
                 started_at: Some(now),
                 updated_at: Some(now),
                 finished_at: None,
@@ -488,6 +490,7 @@ pub(super) async fn update_request_finished_if_current(
 
     status.session_id = session_id.or(status.session_id);
     status.state = desired_state;
+    status.error = (desired_state == RequestState::Errored).then(|| message.clone());
     status.message = Some(message);
     status.updated_at = Some(Utc::now());
     status.finished_at = Some(Utc::now());

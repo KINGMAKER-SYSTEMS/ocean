@@ -1,0 +1,252 @@
+//! Read the serving context for a native local route without starting a model.
+
+use crate::Model;
+use reqwest::{Client, RequestBuilder, Url};
+use serde_json::Value;
+use std::{sync::OnceLock, time::Duration};
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_METADATA_BYTES: usize = 1024 * 1024;
+
+/// Return the serving context for the selected route when the backend reports
+/// one. Training context metadata alone does not describe the loaded runner.
+pub async fn backend_context_window(model: &Model) -> Option<u32> {
+    if !matches!(model.provider.as_str(), "ollama" | "llama-cpp") {
+        return None;
+    }
+    let mut root = Url::parse(&model.base_url).ok()?;
+    if !matches!(root.scheme(), "http" | "https")
+        || !root.username().is_empty()
+        || root.password().is_some()
+        || root.query().is_some()
+        || root.fragment().is_some()
+    {
+        return None;
+    }
+    let path = root.path().trim_end_matches('/');
+    let path = path.strip_suffix("/v1").unwrap_or(path);
+    root.set_path(&format!("{path}/"));
+
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(PROBE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+        .as_ref()?;
+    if model.provider == "llama-cpp" {
+        let props = metadata(
+            client
+                .get(root.join("props").ok()?)
+                .query(&[("model", model.id.as_str()), ("autoload", "false")]),
+        )
+        .await?;
+        return token_count(&props["default_generation_settings"]["n_ctx"]);
+    }
+
+    if let Some(info) = metadata(
+        client
+            .post(root.join("api/show").ok()?)
+            .json(&serde_json::json!({ "model": model.id })),
+    )
+    .await
+    {
+        if let Some(window) = configured_ollama_context(&info) {
+            return Some(window);
+        }
+    }
+    let ps = metadata(client.get(root.join("api/ps").ok()?)).await?;
+    loaded_ollama_context(&ps, &model.id)
+}
+
+fn configured_ollama_context(info: &Value) -> Option<u32> {
+    if let Some(window) = token_count(&info["serving_context_length"]) {
+        return Some(window);
+    }
+
+    let window = info["parameters"].as_str()?.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(char::is_whitespace)?;
+        if key != "num_ctx" {
+            return None;
+        }
+        // Older Ollama servers can format this JSON number in scientific notation.
+        let number = value.trim().parse::<f64>().ok()?;
+        (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
+            .then_some(number as u32)
+    })?;
+    let model_info = &info["model_info"];
+    let native_limit = model_info["general.architecture"]
+        .as_str()
+        .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
+        .and_then(token_count);
+    // Older Ollama versions expose the raw model parameter without clamping.
+    Some(native_limit.map_or(window, |limit| limit.min(window)))
+}
+
+async fn metadata(request: RequestBuilder) -> Option<Value> {
+    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn token_count(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
+}
+
+fn loaded_ollama_context(ps: &Value, wire_id: &str) -> Option<u32> {
+    let wire_id = canonical_ollama_name(wire_id);
+    ps["models"].as_array()?.iter().find_map(|entry| {
+        let name_matches = ["name", "model"].iter().any(|key| {
+            entry[*key]
+                .as_str()
+                .is_some_and(|name| canonical_ollama_name(name) == wire_id)
+        });
+        name_matches
+            .then(|| token_count(&entry["context_length"]))
+            .flatten()
+    })
+}
+
+fn canonical_ollama_name(wire_id: &str) -> String {
+    let wire_id = wire_id.to_ascii_lowercase();
+    let short = wire_id
+        .strip_prefix("registry.ollama.ai/")
+        .unwrap_or(&wire_id);
+    let short = match short.split_once('/') {
+        Some(("library", model)) if !model.contains('/') => model,
+        _ => short,
+    };
+    if short
+        .rsplit('/')
+        .next()
+        .is_some_and(|part| part.contains(':'))
+    {
+        short.to_owned()
+    } else {
+        format!("{short}:latest")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn llama_cpp_reads_the_selected_slot_without_autoload() {
+        for (base, endpoint) in [
+            ("/proxy/v1/", "/proxy/props"),
+            ("", "/props"),
+            ("/proxy/", "/proxy/props"),
+        ] {
+            assert_llama_cpp_probe(base, endpoint).await;
+        }
+    }
+
+    async fn assert_llama_cpp_probe(base: &str, endpoint: &str) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = format!("GET {endpoint}?model=owner%2Fmodel%3Atag&autoload=false HTTP/1.1");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            assert!(request.starts_with(&expected));
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            let body = r#"{"default_generation_settings":{"n_ctx":32768},"total_slots":4}"#;
+            socket
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let model = Model::openai_compat(
+            "llama-cpp",
+            "owner/model:tag",
+            format!("http://{address}{base}"),
+            16_384,
+            2_048,
+        );
+        assert_eq!(backend_context_window(&model).await, Some(32_768));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn serving_context_takes_priority_and_legacy_overrides_respect_the_model_limit() {
+        let mut info = json!({
+            "serving_context_length": 32768,
+            "parameters": "temperature 0.7\nnum_ctx 1048576",
+            "model_info": {"general.architecture": "qwen", "qwen.context_length": 262144}
+        });
+        assert_eq!(configured_ollama_context(&info), Some(32_768));
+        info.as_object_mut()
+            .unwrap()
+            .remove("serving_context_length");
+        assert_eq!(configured_ollama_context(&info), Some(262_144));
+        info["parameters"] = json!("num_ctx 1.048576e+06");
+        assert_eq!(configured_ollama_context(&info), Some(262_144));
+        info["parameters"] = json!("num_ctx 32768.5");
+        assert_eq!(configured_ollama_context(&info), None);
+        info.as_object_mut().unwrap().remove("parameters");
+        assert_eq!(configured_ollama_context(&info), None);
+    }
+
+    #[test]
+    fn loaded_context_matches_only_the_selected_ollama_route() {
+        let ps = json!({
+            "models": [
+                {"name": "qwen:other", "context_length": 8192},
+                {"name": "qwen:latest", "context_length": 65536},
+                {"name": "acme/qwen:latest", "context_length": 131072},
+                {"name": "library/acme/qwen:latest", "context_length": 32768},
+                {"model": "owner/qwen:latest", "context_length": 262144},
+                {"name": "bad:latest", "context_length": 4294967296_u64}
+            ]
+        });
+        assert_eq!(loaded_ollama_context(&ps, "owner/qwen"), Some(262_144));
+        assert_eq!(
+            loaded_ollama_context(&ps, "owner/qwen:latest"),
+            Some(262_144)
+        );
+        assert_eq!(loaded_ollama_context(&ps, "qwen"), Some(65_536));
+        assert_eq!(loaded_ollama_context(&ps, "library/QWEN"), Some(65_536));
+        assert_eq!(
+            loaded_ollama_context(&ps, "registry.ollama.ai/library/qwen:latest"),
+            Some(65_536)
+        );
+        assert_eq!(
+            loaded_ollama_context(&ps, "other.registry/library/qwen"),
+            None
+        );
+        assert_eq!(loaded_ollama_context(&ps, "acme/qwen"), Some(131_072));
+        assert_eq!(
+            loaded_ollama_context(&ps, "library/acme/qwen"),
+            Some(32_768)
+        );
+        assert_eq!(loaded_ollama_context(&ps, "bad"), None);
+    }
+}
