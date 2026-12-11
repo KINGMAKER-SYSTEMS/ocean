@@ -3550,6 +3550,10 @@ argv = ["status", "--requester", "{requester}"]
             let package = resolve_package("builder").unwrap();
             let room = RoomKey::new(format!("issued-memory-{tool}"));
             with_rooms(&state, |store| {
+                store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                    participant_id: "human".into(),
+                    display_name: "Human".into(),
+                })?;
                 store.create_in_workspace(
                     room.clone(),
                     "Memory",
@@ -3676,9 +3680,14 @@ argv = ["status", "--requester", "{requester}"]
                 client_type: Some("room".into()),
                 decision_token: None,
             };
+            // Keep the fixture catalog small enough to offer both memory
+            // verbs directly, without a discovery round. This static ceiling
+            // allows both verbs even after suspension or lifetime cancellation;
+            // only the issued handle's callback can refuse the operation.
             let control =
                 ocean_agent::PromptControl::new(std::sync::Arc::new(ocean_runtime::AllowAllPolicy))
                     .with_agent_model(Some("callback-fixture".into()))
+                    .with_strict_tool_allowlist(vec!["retain".into(), "recall".into()])
                     .with_room_memory(issued);
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(10),

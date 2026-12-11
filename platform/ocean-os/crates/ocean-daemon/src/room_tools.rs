@@ -715,7 +715,9 @@ pub(crate) fn fetchable_url(raw: &str) -> Result<String, String> {
     let host = url.host_str().ok_or("`url` must name a host")?;
     let local_ip = match url_ip_host(&url) {
         Some(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_link_local(),
-        Some(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unicast_link_local(),
+        Some(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unicast_link_local() || ip.is_unique_local()
+        }
         None => false,
     };
     if local_ip
@@ -854,7 +856,13 @@ fn strip_html(s: &str) -> String {
     for ch in s.chars() {
         match ch {
             '<' => in_tag = true,
-            '>' => in_tag = false,
+            '>' => {
+                in_tag = false;
+                if !last_ws {
+                    out.push(' ');
+                    last_ws = true;
+                }
+            }
             _ if in_tag => {}
             c if c.is_whitespace() => {
                 if !last_ws {
@@ -1060,6 +1068,7 @@ mod tests {
             "http://[fe80::1]/",
             "http://[fe80::1%25en0]/",
             "http://[fc00::1]/",
+            "http://[fd00::1]/",
         ] {
             assert!(fetchable_url(refused).is_err(), "{refused} must be refused");
         }
@@ -1156,7 +1165,12 @@ mod tests {
     async fn outbound_fixture(grants: &[&str], skills: &[(&str, &str)]) -> OutboundFixture {
         let tmp = tempfile::tempdir().unwrap();
         let agents = tmp.path().join("agents");
-        write_agent_fixture(&agents, "doer", "model = \"fake-ok\"\n", Some("do things"));
+        write_agent_fixture(
+            &agents,
+            "doer",
+            "model = 'fake-ok'\ncapabilities = ['file_issue', 'room_post', 'web_fetch']\n",
+            Some("do things"),
+        );
         for (name, body) in skills {
             let dir = agents.join("doer/skills");
             std::fs::create_dir_all(&dir).unwrap();
@@ -1167,20 +1181,31 @@ mod tests {
         let key = RoomKey::new("outbound");
         with_rooms(&state, |store| {
             store.create(key.clone(), "Outbound", None, Utc::now())?;
-            for participant in [
-                ("human", RoomParticipantKind::Human, "Human"),
-                ("doer", RoomParticipantKind::Agent, "Doer"),
-            ] {
-                store.add_participant(
-                    &key,
-                    ocean_core::RoomParticipant {
-                        id: participant.0.into(),
-                        kind: participant.1,
-                        display_name: participant.2.into(),
-                    },
-                    Utc::now(),
-                )?;
-            }
+            store.replace_owner_identity(&ocean_store::OwnerIdentity {
+                participant_id: "human".into(),
+                display_name: "Human".into(),
+            })?;
+            store.add_participant(
+                &key,
+                ocean_core::RoomParticipant {
+                    id: "human".into(),
+                    kind: RoomParticipantKind::Human,
+                    display_name: "Human".into(),
+                },
+                Utc::now(),
+            )?;
+            store.bootstrap_local_room_agent(
+                &key,
+                "human",
+                ocean_core::RoomParticipant {
+                    id: "doer".into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Doer".into(),
+                },
+                "doer",
+                "fixture-operator",
+                Utc::now(),
+            )?;
             Ok::<_, ocean_store::RoomStoreError>(())
         })
         .unwrap();
@@ -1304,7 +1329,11 @@ mod tests {
             "OCEAN_MODEL",
             "OCEAN_YOLO",
             "OCEAN_AGENTS_DIR",
+            "OCEAN_AGENTSWORLD_URL",
         ]);
+        std::env::remove_var("OCEAN_AGENTSWORLD_URL");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
         let fixture = outbound_fixture(&[], &[]).await;
         let binding = binding_for(&fixture);
         assert!(
@@ -1327,7 +1356,7 @@ mod tests {
             let error = tool
                 .execute(
                     "call",
-                    json!({"repo": "o/n", "title": "t", "room": "elsewhere", "text": "hi", "url": "https://example.com"}),
+                    json!({"repo": "o/n", "title": "t", "room": "elsewhere", "text": "hi", "url": url}),
                 )
                 .await
                 .expect_err("an ungranted tool must refuse");
@@ -1418,7 +1447,7 @@ mod tests {
 
         let tool: SharedTool = Arc::new(FileIssueTool {
             binding: binding.clone(),
-            client: None,
+            client: Some(reqwest::Client::builder().no_proxy().build().unwrap()),
         });
         let result = tool
             .execute(
@@ -1555,6 +1584,12 @@ mod tests {
             .unwrap();
         }
 
+        let strangers_before =
+            with_rooms(&fixture.state, |store| store.transcript(&strangers, None)).unwrap();
+        assert!(strangers_before
+            .iter()
+            .all(|m| m.kind != ocean_core::RoomMessageKind::Message));
+
         let tool: SharedTool = Arc::new(RoomPostTool {
             binding: binding.clone(),
         });
@@ -1625,10 +1660,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            with_rooms(&fixture.state, |store| store.transcript(&strangers, None))
-                .unwrap()
-                .len(),
-            0
+            with_rooms(&fixture.state, |store| store.transcript(&strangers, None)).unwrap(),
+            strangers_before,
+            "refused posts must not change the non-member room transcript"
         );
         let own_room =
             with_rooms(&fixture.state, |store| store.transcript(&fixture.key, None)).unwrap();
@@ -1637,11 +1671,12 @@ mod tests {
             .any(|m| m.body == "hi" && m.author_id == "doer"));
         // Daily cap: process-local, keyed by (room, agent, day). A fresh
         // process starts at zero; this turn already used one.
-        let mut spent = consume_room_post_allowance(&binding);
         for _ in 1..MAX_ROOM_POSTS_PER_DAY {
-            spent = consume_room_post_allowance(&binding);
+            assert!(
+                consume_room_post_allowance(&binding),
+                "the allowance lasts up to the cap"
+            );
         }
-        assert!(spent, "the allowance lasts up to the cap");
         assert!(
             !consume_room_post_allowance(&binding),
             "and is spent at the cap"
@@ -1682,9 +1717,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["web_fetch"]
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         // Loopback is refused before any dial, so nothing is audited as fetched.
         let refused = granted_outbound_tools(&binding)[0]
-            .execute("call", json!({"url": "http://127.0.0.1:4780/health"}))
+            .execute("call", json!({"url": format!("http://{addr}/health")}))
             .await
             .expect_err("a loopback target must be refused before any dial");
         assert!(refused.contains("not fetchable"), "{refused}");
@@ -1698,8 +1735,6 @@ mod tests {
         // listener this test owns is loopback, so drive the hop from the
         // reqwest test client rather than the production client; the policy
         // under test is the same one the production builder installs.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicU32::new(0));
         let counted = hits.clone();
         let app = axum::Router::new()
@@ -1722,6 +1757,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(
                 |attempt| match fetchable_url(attempt.url().as_str()) {
                     Ok(_) => attempt.follow(),
