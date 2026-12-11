@@ -59,11 +59,17 @@ fi
 #                               are read, and values already set (plist or caller)
 #                               win. Without it every credentialed room sits in
 #                               `recovering`.
+#   ~/.config/ocean-rs/mesh.env -> optional KEY=VALUE file with only
+#                               OCEAN_MESH_PEERS (models served on other tailnet
+#                               machines; see ops/README.md). Same rules as
+#                               federation.env. It survives a reinstall, which
+#                               re-renders the plist and drops any value added there.
 export OCEAN_YOLO="${OCEAN_YOLO:-1}"
-load_federation_env() {
-  local file="$1" mode line key value
+# load_env_file FILE KEY_PATTERN KEY_LABEL: export the KEY_PATTERN keys of FILE.
+load_env_file() {
+  local file="$1" keys="$2" label="$3" mode line key value
   local blank_re='^[[:space:]]*(#|$)'
-  local pair_re='^(OCEAN_FEDERATION_[A-Z0-9_]+)=(.*)$'
+  local pair_re="^(${keys})=(.*)$"
   local dq_re='^"(.*)"$' sq_re="^'(.*)'$"
   local mode_re='^[0-7]{3,4}$'
   [[ -e "$file" ]] || return 0
@@ -88,7 +94,7 @@ load_federation_env() {
     [[ "$line" =~ $blank_re ]] && continue
     line="${line#export }"
     if [[ ! "$line" =~ $pair_re ]]; then
-      echo "WARNING: $file: skipped a line that is not OCEAN_FEDERATION_*=value." >&2
+      echo "WARNING: $file: skipped a line that is not ${label}=value." >&2
       continue
     fi
     key="${BASH_REMATCH[1]}"
@@ -98,7 +104,8 @@ load_federation_env() {
     export "$key=$value"
   done < "$file"
 }
-load_federation_env "${HOME:-}/.config/ocean-rs/federation.env"
+load_env_file "${HOME:-}/.config/ocean-rs/federation.env" 'OCEAN_FEDERATION_[A-Z0-9_]+' 'OCEAN_FEDERATION_*'
+load_env_file "${HOME:-}/.config/ocean-rs/mesh.env" 'OCEAN_MESH_PEERS' 'OCEAN_MESH_PEERS'
 FEDERATION_STATE=off
 if [[ -n "${OCEAN_FEDERATION_URL:-}" ]]; then FEDERATION_STATE=on; fi
 

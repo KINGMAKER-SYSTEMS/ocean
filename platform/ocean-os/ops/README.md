@@ -125,6 +125,16 @@ MagicDNS host name in the `Host` header, so use the machine's tailnet IP.
 export OCEAN_MESH_PEERS=studio=http://100.x.y.z:11434/v1
 ```
 
+For the supervised daemon, put the line in `~/.config/ocean-rs/mesh.env`
+(owned by you, `chmod 600`). The launcher reads only `OCEAN_MESH_PEERS` from
+it, and a value in the plist wins. A value added only to the plist is lost when
+the installer re-renders it; the file is not.
+
+```sh
+printf 'OCEAN_MESH_PEERS=studio=http://100.x.y.z:11434/v1\n' > ~/.config/ocean-rs/mesh.env
+chmod 600 ~/.config/ocean-rs/mesh.env
+```
+
 - Each peer is discovered like a local endpoint, so its tool-capable models
   appear in the picker as `mesh/<model>@<peer>` (or `<model>@<peer>`). The turn
   runs here, with this machine's tools; only the model calls go to the peer.
