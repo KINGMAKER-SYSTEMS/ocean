@@ -218,7 +218,11 @@ target.
   narrowed to models whose `/api/show` capabilities include `tools`; a
   backend with no capability endpoint lists what it serves. Discovery is
   cached, time-bounded and advisory: a dead endpoint adds nothing and never
-  fails the listing. `POST /v1/model` and session-config `PATCH` refuse a
+  fails the listing. A mesh peer (`OCEAN_MESH_PEERS`) is the exception to
+  expiry: its last good listing is kept while it is unreachable and its
+  routes report `ready: false`, so the picker shows the peer's models as
+  unavailable instead of dropping them; a peer never reached lists nothing.
+  Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
   listing they resolve as before. Session-config PATCH checks the catalog pair
   it persists, not the ambient routing of a bare hosted id. Issue #695's
