@@ -45,8 +45,11 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   license texts and applicable upstream NOTICE files; do not restore the
   pre-license five-file/binary-only payloads.
 - The dependency inventory is generated separately for the `ocean-tui` and
-  `ocean-daemon` macOS arm64 normal/build/transitive graphs, excluding dev-only
-  dependencies. Cargo-about lists third-party graph packages; the workspace
+  `ocean-daemon` normal/build/transitive graphs, excluding dev-only dependencies.
+  For both text and JSON renders, a temporary copy of the shared license policy
+  selects `OCEAN_LICENSE_TARGET` (default `aarch64-apple-darwin`, Linux leg
+  `x86_64-unknown-linux-gnu`); the same target labels the inventory. Cargo-about
+  lists third-party graph packages; the workspace
   roots are `publish=false` and intentionally absent because the six project
   legal files ship separately beside the generated inventory. The validation job first runs `cargo fetch --locked` so a clean
   runner hydrates every locked source Cargo metadata may require; inventory
@@ -86,6 +89,11 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 - `node -e "JSON.parse(require('fs').readFileSync('packaging/npm/package.json','utf8'))"`
 - `bash -n packaging/generate-license-inventory.sh packaging/npm/test-package.sh`
 - `sh -n packaging/npm/ocean-update.sh`
+- `python3 -B packaging/test_license_inventory.py` checks all four cargo-about
+  invocations for default and Linux targets with an executable fixture (Python
+  3.11+), including
+  the unchanged license policy and fail-closed behavior. Real release artifact
+  verification remains separate.
 - With the checksum-verified cargo-about 0.9.1 binary, generate twice and
   `cmp` the results:
   `packaging/generate-license-inventory.sh /path/to/cargo-about /tmp/licenses.txt`.

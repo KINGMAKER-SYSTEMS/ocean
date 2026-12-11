@@ -12,6 +12,14 @@ output_file="$2"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 expected_version="cargo-about 0.9.1"
+dist="${OCEAN_LICENSE_DIST:-macOS arm64}"
+target="${OCEAN_LICENSE_TARGET:-aarch64-apple-darwin}"
+
+# The target is interpolated into TOML; accept only target-triple characters.
+if [[ ! "$target" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+  echo "error: invalid dependency target: $target" >&2
+  exit 1
+fi
 
 command -v python3 >/dev/null 2>&1 || {
   echo "error: python3 is required to collect dependency NOTICE files" >&2
@@ -29,6 +37,19 @@ fi
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/ocean-license-inventory.XXXXXX")"
 trap 'rm -rf "$tmp_dir"' EXIT
 
+# Keep the checked-in license policy intact and select exactly one release
+# target in a private copy. Fail if the policy's target declaration changes.
+config="$tmp_dir/about.toml"
+awk -v target="$target" '
+  /^targets = / {
+    print "targets = [\"" target "\"]"
+    count++
+    next
+  }
+  { print }
+  END { if (count != 1) exit 1 }
+' "$script_dir/about.toml" > "$config"
+
 render_graph() {
   local package="$1"
   local text_destination="$2"
@@ -38,7 +59,7 @@ render_graph() {
     --frozen \
     --fail \
     --manifest-path "$manifest" \
-    --config "$script_dir/about.toml" \
+    --config "$config" \
     --output-file "$text_destination" \
     "$script_dir/about.hbs"
   "$cargo_about" generate \
@@ -46,7 +67,7 @@ render_graph() {
     --fail \
     --format json \
     --manifest-path "$manifest" \
-    --config "$script_dir/about.toml" \
+    --config "$config" \
     --output-file "$json_destination"
   test -s "$text_destination"
   test -s "$json_destination"
@@ -106,13 +127,13 @@ grep -q "livekit-protocol 0.7.8 — protocol/NOTICE" "$tmp_dir/upstream-notices.
 grep -q "Copyright 2023 LiveKit, Inc." "$tmp_dir/upstream-notices.txt"
 
 {
-  cat <<'HEADER'
+  cat <<HEADER
 THIRD-PARTY SOFTWARE LICENSES
 
-This inventory accompanies the Ocean macOS arm64 binary distribution. It was
+This inventory accompanies the Ocean ${dist} binary distribution. It was
 generated from the locked Rust dependency graphs with cargo-about 0.9.1.
 Development-only dependencies are excluded; normal, build, and transitive
-dependencies for aarch64-apple-darwin are included. Applicable upstream NOTICE
+dependencies for ${target} are included. Applicable upstream NOTICE
 files discovered in those graphs are reproduced verbatim at the end. This
 inventory supplements the project LICENSE and NOTICE files shipped beside it.
 

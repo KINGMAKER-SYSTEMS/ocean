@@ -34,6 +34,9 @@ all eight action contracts without transport or live device calls.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
 argv fixture also pins no-agent/no-multiplexing and normal host verification.
+The shell stub emits JSON through a constant `printf` format so the fixture is
+portable across `/bin/sh` implementations while retaining the complete argv
+assertion.
 Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
@@ -214,6 +217,7 @@ Validate: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat
   unknown/nested file fields fall back without rewriting the file; never infer
   identity from the process user. The projection is local configuration, not
   caller authentication or permission to bypass Room/operator authority.
+- `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance and
   additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
@@ -426,6 +430,15 @@ Validate: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition, call persistence/retries and LiveKit authorization in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
+- The room audit writer scan includes every top-level ocean-store source,
+  including `room_mail_drafts.rs` (which writes no transcript audit types).
+  Verify with `cargo test --locked -p ocean-daemon persistent_rooms::tests::every_store_audit_writer_has_a_render_rule`.
+- `room_mail_dispatch.rs` is the daemon-only mail send seam. It registers no
+  model tool or route. Connector sending is disabled by default, requires a
+  configured transport, and delegates exact-version/current-authority,
+  duplicate and mailbox-wide UTC-day quota reservation to `ocean-store` before
+  provider I/O. Only affirmative provider confirmation marks delivery;
+  ambiguous outcomes remain reserved and cannot be retried.
 - Team-platform P2: Local human joins and posts use the persisted daemon owner from GET/PUT /v1/me; client human ids/names are ignored, and the owner must be on the roster. The owner id resolves from the team member id with the same precedence and strict parsing as `GET /v1/identity` (#41): `<runtime config dir>/member.toml` (`member_id`, optional `display_name`), then `OCEAN_MEMBER_ID`; only when neither names anyone does it fall back to `OCEAN_OWNER_NAME`/`USER`. The seeded owner id is that member id exactly as `GET /v1/identity` reports it, except each `@` becomes `-` because `@` starts a room mention (`ec@kingmaker` → `ec-kingmaker`; case and length kept; mapping owned by `ocean_store::owner_participant_id_for_member`). The member id only seeds a fresh install: an owner id already persisted in rooms.db is never re-keyed (a login-derived owner keeps its id and roster rows when `member.toml` appears or changes; moving it would be a separate explicit migration). `member.toml` is read before the store guard is taken. Federated posts retain their credential-owned human member.
 - `room_federation.rs` owns the restart-safe outbound Bedrock room client and AppState-owned `FederationSupervisor`: strict origin-only client construction, header-bearer SSE receive/reconnect, roster/presence projection, durable Pending sender scans, stable producer/control admission, owner bootstrap, idempotent redemption/self-join recovery, safe-agent registration, status/revoke policy, and post-commit wakes/dispatch hints. SQL remains `ocean-store`; HTTP handlers and local agent execution remain `persistent_rooms.rs`. Keep exactly one task tree per room, serialize stop/join before the next epoch, start existing credentials before the bounded-concurrency all-row recovery worker, select sender Notify + bounded periodic durable scan + cancellation, and never hold `RoomStoreHandle` across network I/O or `.await`. POST 201 never mutates transcript/outbox; ordered SSE is the only ingest/removal rail. Presence follows the authenticated SSE lease, not merely the access-state label. Bearers, registration keys, and invite codes (except intentional invite success) never enter logs/errors/debug output or surface projections. Successful local invite redemption additively returns the daemon-authoritative `room_key` beside the existing access projection so clients never trust an editable deep-link path as room authority. The roster `MembersEnvelope` stays `deny_unknown_fields` but explicitly accepts and ignores Bedrock's `caller_member_ids` (and `WireMember` its `operator_id`); any new Bedrock roster field must be added the same way, or every receiver epoch fails after `hello` and the room never leaves `recovering` (`roster_with_caller_member_ids_reaches_live`).
 - Federated read-cursor GET/PATCH and epoch refreshes take one per-room operation lock before credential/generation/mirror snapshots. Upstream SSE cursor values are only coalesced invalidation hints; authenticated GET supplies the current nullable value. Refresh is an epoch-owned, cancelled/joined worker, including during authenticated snapshot catch-up; denial returns to the room owner rather than calling a self-joining public revoke path. Epoch revocation revalidates generation/credential under the stable gate and store guard before closing or mutating authority. Revalidate credential identity, generation and stable/epoch admission before mirror commit; keep store guards out of network awaits. PATCH accepts explicit higher `changed:false` no-ops and empty-room `clamped:true, changed:false` null responses while rejecting unflagged mismatches.
@@ -437,6 +450,11 @@ Validate: `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat
   alphanumeric, `-`, `_`, and `.`. The parser trims trailing periods before
   deduplicating ids and preserves dots within ids. Keep parser, roster lookup,
   folder-agent resolution, Surface completion, and federated outbox mention ids aligned.
+  Shared-room outbox writers resolve exact roster member IDs first, then unique
+  agent display names (registration uses the package name); duplicate aliases
+  collapse to one canonical member ID and ambiguous names are ignored. The
+  message body is unchanged; confirmed federation dispatch retains its existing
+  admission rules (#688).
 - `GET /v1/rooms/persistent/{key}/events` is the open, non-call persistent-room merged SSE tail: it bootstraps full `room_access` and JS-safe decimal-string `room_read_cursor` projections without `event.id`, preserves id-bearing `room_message` replay via `Last-Event-ID` (numeric or 400; wins over `after_seq`), then tails three post-commit wake buses (`RoomAccessWakeBus`, `RoomReadCursorWakeBus`, `RoomWakeBus`). Wake hints are payload-free; relevant and lagged hints reread SQLite. Cursor tails use the daemon Local principal or the credential-owned federated human principal, suppress unsupported/transient projections rather than emitting false clears, and deduplicate the unified `{room_id,read_seq}` wire body. Message gap recovery pages ascending; access dedup compares the full projection. Unknown/closed rooms return 404, `call:` rooms return the typed unsupported rejection, and the stream uses the shared 3-second keepalive plus shutdown wrapper. Every non-call production transcript writer must publish only after its allocating transaction commits. Tail tasks must select downstream `tx.closed()` so disconnected clients release state and wake receivers without a new hint. A tail that observes its room closed runs one final durable catch-up before ending, so a close committing between a page read and the openness check still delivers its marker.
 - Room access and read-cursor tails discard other rooms' hints before locking the store. Same-room wakes and broadcast lag use `is_open` to check room openness without loading the roster or transcript. Closing a room publishes an access wake that reaches both tails.
 - Room wire fixtures: `tests/fixtures/room-wire/*.json` are the daemon's own answers on the room routes the Surface decodes (`GET /v1/me`, create, join, the open response with its transcript page and `has_more`/`next_seq`, the 404 body, both halves of a transcript page pair, both rooms-list pages with `read_states`/`next_cursor`/`muted`, read-cursor GET and PATCH, attachment upload and list, agent settings, agent bindings, invite mint and redeem against the disposable Bedrock, every `RoomAccessState` projection, and the merged `/events` tail grouped by event name with one `room_agent_run` frame per `RoomAgentRunState`). `persistent_rooms::tests::wire_fixtures::room_wire_fixtures_match_the_daemon_serializers` drives the real `room_routes()` router over a disposable store, rewrites only the run's clock readings under the timestamp keys and the one server-minted attachment id, and fails when a committed file differs from the live serialization or nothing generates a committed file any more. Regenerate with `OCEAN_UPDATE_WIRE_FIXTURES=1 cargo test -p ocean-daemon room_wire_fixtures` (never by hand) and land a wire change together with the regenerated files and a green `cargo test -p ocean-surface-ui wire_fixtures` from `apps/ocean-surface`, whose production decoders read these files; a field the Surface never decodes may still change without a Surface change. This replaces the hand-vendored snapshots of legacy ocean-surface#225/#233.
@@ -891,6 +909,11 @@ anchors as mentions or confusing ticks that share an anchor. Verify with
 
 ## Verification
 
+- Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
+  packages from their own temporary agents root, never installed agents or
+  process-wide configuration. Run the two `skills_layer_` tests individually
+  with `cargo test --locked -p ocean-daemon room_agent_authority::tests::<test_name>`.
+
 - `room_agent_schedule.rs` persists a new schedule's initial deadline before
   evaluating its first tick. Polls and daemon restarts reuse that position;
   stale-generation or failed initialization writes must not dispatch a wake.
@@ -1005,3 +1028,30 @@ Issue #672 keeps the `room_tools.rs` fixtures aligned with the scheduler's
 optional trigger/thread sequences and requires owned Axum fixture captures.
 Verify test-target compilation with
 `cargo test --locked -p ocean-daemon --no-run`.
+
+Issue #693 keeps `room_tools.rs` outbound URL validation platform-independent:
+`web_fetch` refuses the full IPv6 unique-local range, alongside the existing
+loopback and link-local checks. The existing private IPv4 allowance remains.
+HTML tag removal retains word separation, matching the builtin fetch tool.
+Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url_and_argument_policy`.
+
+Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
+the package-derived Agent and its attribution, then authorize the explicit
+capability grants against the package declarations. Memory and bootstrap-route
+fixtures seed a daemon owner matching their local Human participant. Keep
+fixture network calls confined to disposable loopback listeners. The memory
+callback fixture offers both memory verbs with a static catalog ceiling so
+discovery does not intercept them. Compare the non-member room's transcript
+against its baseline (which includes join markers), count the initial post
+toward the daily cap, and expect an empty effective device grant array after
+registry removal. The six named tests in #692 are the narrow validation;
+#682 skip-list removal remains with the authorized workflow change.
+
+Issue #696: the Longhouse cap, query-to-fetch, and cwd workflow-match fixtures
+run their exact named test in a child test process with disposable home/native
+skill and config roots, fresh cwd, and caching disabled. This avoids changing
+HOME in the parallel parent harness. Prompts explicitly name the candidates
+under Longhouse's strict-majority name gate. Check each individually via
+`cargo test --locked -p ocean-daemon tests::<test_name>` with
+`skills_query_honors_top_n_cap`, `skills_fetch_returns_full_body_for_a_queried_id`,
+and `workflows_prepare_returns_matching_workflows_from_cwd`.
