@@ -69,12 +69,24 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
+- Web fetch transport uses an explicit policy selected by the permission-gated
+  caller, never by tool arguments. Legacy runtime calls preserve Reqwest's ten
+  redirects and local/proxy access. The separate public-document policy checks
+  initial and redirect URLs, rejects non-public literal addresses and mixed or
+  empty DNS answers, and uses the checked resolver results directly with proxies
+  disabled. The Room fetch restriction intentionally allows private IPv4 and
+  remains daemon-owned and unchanged. Do not wire extraction callers until the
+  new destination policy has received independent review. The helper returns
+  requested and final URLs for the shared citation sanitizer.
 - Web fetch keeps at most 2 MiB of decoded body, distinguishing complete,
   over-cap and interrupted captures (including unknown-length exact fits).
   Its producer-bounded result reports the UTF-8 rendered excerpt's half-open
   byte range and captured-prefix rendered total separately from captured body
-  bytes/status. Full body recovery is unavailable; never spill the excerpt.
-  Loopback regressions: `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
+  bytes/status. Complete exact bodies in bound artifact-enabled sessions are
+  retained for raw byte recovery; never substitute the rendered excerpt. Registered
+  loopback checks cover relative redirects, the ten/eleven-hop boundary, original
+  URL headers and exact paged readback after listener closure. Validate with
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring web_fetch_ -- --test-threads=1`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
 - Bash drains stdout and stderr independently, retaining exact bytes up to
   the artifact entry quota (or the legacy cap when unbound); login-PATH
