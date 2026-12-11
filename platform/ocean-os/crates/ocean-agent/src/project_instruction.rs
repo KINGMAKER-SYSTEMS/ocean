@@ -298,6 +298,7 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
         return Vec::new();
     };
     let mut files = Vec::new();
+    let mut incomplete = false;
     for (source, folder) in [
         (ProjectSource::Codex, ".agents/skills"),
         (ProjectSource::Opencode, ".opencode/skills"),
@@ -307,18 +308,21 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
             continue;
         }
         let dir = project.root.join(folder);
-        if !matches!(dir.canonicalize(), Ok(path) if path == dir) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match dir.canonicalize() {
+            Ok(path) if path == dir => match fs::read_dir(&dir) {
+                Ok(entries) => Some(entries.take(257).collect::<io::Result<Vec<_>>>()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => None,
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            _ => None,
         };
-        // Refuse an overflowing/unreadable listing rather than exposing a
-        // partial set which could hide an ambiguous name beyond the limit.
-        let entries = entries.take(257).collect::<io::Result<Vec<_>>>();
+        // An omitted source can hide a duplicate from every other source.
+        // Only a genuinely absent optional directory is a complete empty set.
         let entries = match entries {
-            Ok(entries) if entries.len() <= 256 => entries,
+            Some(Ok(entries)) if entries.len() <= 256 => entries,
             _ => {
+                incomplete = true;
                 files.push(ProjectSkillFile {
                     path: project.root.join(folder),
                     source,
@@ -354,6 +358,9 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
                 }
             }
         }
+    }
+    if incomplete {
+        files.retain(|file| file.markdown.is_err());
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files
@@ -396,6 +403,103 @@ mod project_skill_tests {
         fn files(&self) -> Vec<ProjectSkillFile> {
             project_skill_files(&self.root, &self.grants)
         }
+    }
+
+    #[test]
+    fn project_skill_incomplete_overflow_withholds_combined_sources_in_both_orders() {
+        let mut outcomes = Vec::new();
+        for (overflowing, other) in [(".agents", ".claude"), (".claude", ".agents")] {
+            let f = Fixture::new();
+            let markdown = "---\nname: duplicate\ndescription: SAFE_FIXTURE\n---\nSECRET_BODY";
+            f.write(&format!("{other}/skills/visible/SKILL.md"), markdown);
+            // Absent optional sources remain compatible.
+            assert_eq!(
+                f.files()
+                    .iter()
+                    .filter(|file| file.markdown.is_ok())
+                    .count(),
+                1
+            );
+            f.write(&format!("{overflowing}/skills/hidden/SKILL.md"), markdown);
+            assert_eq!(
+                f.files()
+                    .iter()
+                    .filter(|file| file.markdown.is_ok())
+                    .count(),
+                2
+            );
+            for number in 0..256 {
+                fs::create_dir_all(
+                    f.root
+                        .join(overflowing)
+                        .join(format!("skills/filler-{number}")),
+                )
+                .unwrap();
+            }
+            // The whole overflowing source is omitted; its duplicate must not
+            // leave the other source looking uniquely admissible.
+            let files = f.files();
+            outcomes.push((
+                overflowing,
+                files.iter().filter(|file| file.markdown.is_ok()).count(),
+                files.len(),
+            ));
+            assert!(files
+                .iter()
+                .filter_map(|file| file.markdown.as_ref().err())
+                .all(|error| !error.contains("SECRET_BODY")));
+        }
+        assert_eq!(outcomes, [(".agents", 0, 1), (".claude", 0, 1)]);
+    }
+
+    #[test]
+    fn project_skill_incomplete_listing_error_withholds_combined_sources_in_both_orders() {
+        let mut outcomes = Vec::new();
+        for (unreadable, other) in [(".agents", ".claude"), (".claude", ".agents")] {
+            for block_ancestor in [false, true] {
+                let f = Fixture::new();
+                f.write(&format!("{other}/skills/visible/SKILL.md"), "# Visible");
+                assert_eq!(
+                    f.files()
+                        .iter()
+                        .filter(|file| file.markdown.is_ok())
+                        .count(),
+                    1
+                );
+                // A regular file causes a genuine NotADirectory failure even
+                // with elevated rights: either canonicalization or read_dir.
+                let blocker = if block_ancestor {
+                    unreadable.to_owned()
+                } else {
+                    format!("{unreadable}/skills")
+                };
+                f.write(&blocker, "SECRET_DIRECTORY_BODY");
+                let directory = f.root.join(unreadable).join("skills");
+                if block_ancestor {
+                    assert!(directory.canonicalize().is_err());
+                } else {
+                    assert!(directory.canonicalize().is_ok());
+                    assert!(fs::read_dir(&directory).is_err());
+                }
+                let files = f.files();
+                outcomes.push((
+                    unreadable,
+                    block_ancestor,
+                    files.iter().filter(|file| file.markdown.is_ok()).count(),
+                    files.len(),
+                ));
+                assert!(files
+                    .iter()
+                    .filter_map(|file| file.markdown.as_ref().err())
+                    .all(|error| !error.contains("SECRET_DIRECTORY_BODY")));
+            }
+        }
+        assert!(
+            outcomes
+                .iter()
+                .all(|(_, _, successful, total)| *successful == 0 && *total == 1),
+            "partial combined snapshots: {outcomes:?}"
+        );
     }
 
     #[test]
