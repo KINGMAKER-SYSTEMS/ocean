@@ -3745,10 +3745,14 @@ fn project_skill_roots(cwd: &str) -> ocean_longhouse::SkillRoots {
     .map(|(source, path, body)| {
         let source = match source {
             ocean_agent::ProjectSource::Codex => ocean_longhouse::SkillSource::ProjectCodex,
-            ocean_agent::ProjectSource::OpenCode => ocean_longhouse::SkillSource::ProjectOpenCode,
+            ocean_agent::ProjectSource::OpenCode => ocean_longhouse::SkillSource::ProjectOpencode,
             ocean_agent::ProjectSource::Claude => ocean_longhouse::SkillSource::ProjectClaude,
         };
-        (source, path, body)
+        ocean_longhouse::ProjectSkill {
+            source,
+            source_path: path,
+            markdown: Ok(body),
+        }
     })
     .collect();
     roots
@@ -3919,12 +3923,12 @@ fn read_skill_body_guarded(
 ) -> Result<String, String> {
     // Imported manifests were already opened with the resolver's confined,
     // bounded reader for this request. Return that snapshot, never reopen.
-    if let Some((_, _, body)) = roots
+    if let Some(file) = roots
         .project
         .iter()
-        .find(|(_, path, _)| path == source_path)
+        .find(|file| file.source_path == source_path)
     {
-        return Ok(body.clone());
+        return file.markdown.clone();
     }
     use std::path::{Path, PathBuf};
     // (trusted_prefix, full_root). Home roots trust the whole root; the repo
@@ -26214,7 +26218,9 @@ mod tests {
         let open = write(".opencode/skills/beta", "beta");
         let claude = write(".claude/skills/gamma", "gamma");
         let duplicate = write(".agents/skills/duplicate", "duplicate");
-        let duplicate_other = write(".claude/skills/duplicate", "Duplicate");
+        // Identity is the exact case-sensitive name: a second exact definition
+        // is ambiguous, while a case variant would be a distinct skill.
+        let duplicate_other = write(".claude/skills/duplicate", "duplicate");
         let shadowed = write(".opencode/skills/native", "native");
         let native = write("skills/native", "native");
         let invalid = write(".claude/skills/invalid", "invalid");

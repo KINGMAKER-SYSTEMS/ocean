@@ -194,10 +194,11 @@ The workspace currently contains 32 Rust packages.
 - Project skill compatibility: `ocean-agent::project_skill_markdown` owns
   grant resolution and bounded confined Markdown reads; daemon composition
   supplies these snapshots to `ocean-longhouse::SkillRoots`. The index
-  requires nonempty string name/description frontmatter, matches identities by
-  trimmed lowercase name, prefers native definitions, and excludes ambiguous
-  foreign identities with origin diagnostics. Imported snapshots bypass the
-  TTL cache so trust changes apply at the next query, fetch or turn.
+  strictly parses complete frontmatter with bounded string name/description,
+  uses exact case-sensitive names, prefers Ocean/repo definitions, and excludes
+  ambiguous project identities with fixed source/path diagnostics. Fresh project
+  snapshots compose over the native TTL cache; generic terms are recomputed
+  across the accepted library. Verify: `cargo test --locked -p ocean-longhouse --lib prepare::tests`.
 
 - Confined grant-only skill snapshot API: `ocean-agent::project_instruction::project_skill_files`
   owns bounded discovery without daemon activation; see `ocean-agent/AGENTS.md`
