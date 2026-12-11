@@ -441,6 +441,65 @@ class ToolchainPinContract(unittest.TestCase):
                                 f"{path.name} must prefer rustup's proxies: {match.group(1)}")
 
 
+class LauncherEnvFileContract(unittest.TestCase):
+    """deploy/ocean-daemon.sh reads federation.env and mesh.env as data: only
+    their allowlisted keys, never over a value the plist or caller already set,
+    and never from a file another user could write."""
+
+    LAUNCHER = SOURCE.parent.parent / "deploy" / "ocean-daemon.sh"
+    PEERS = "studio=http://100.64.0.1:11434/v1"
+
+    def launch(self, files, env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config = home / ".config/ocean-rs"
+            config.mkdir(parents=True)
+            for name, (text, mode) in files.items():
+                path = config / name
+                path.write_text(text)
+                path.chmod(mode)
+            binary = home / "fake-daemon"
+            binary.write_text("#!/bin/sh\n"
+                              "printf 'peers=%s\\n' \"${OCEAN_MESH_PEERS-<unset>}\"\n"
+                              "printf 'federation=%s\\n' \"${OCEAN_FEDERATION_URL-<unset>}\"\n"
+                              "printf 'other=%s\\n' \"${OCEAN_YOLO_EXTRA-<unset>}\"\n")
+            binary.chmod(0o755)
+            run_env = {"HOME": str(home), "PATH": "/usr/bin:/bin",
+                       "OCEAN_DAEMON_BIN": str(binary)}
+            run_env.update(env or {})
+            result = subprocess.run(["bash", str(self.LAUNCHER)], env=run_env,
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                      if "=" in line and not line.startswith("==>"))
+        return values, result.stderr
+
+    def test_mesh_env_supplies_the_peers(self):
+        values, _ = self.launch({"mesh.env": (f"# peers\nOCEAN_MESH_PEERS={self.PEERS}\n", 0o600)})
+        self.assertEqual(values["peers"], self.PEERS)
+
+    def test_a_value_already_set_wins_over_the_file(self):
+        values, _ = self.launch({"mesh.env": (f"OCEAN_MESH_PEERS={self.PEERS}\n", 0o600)},
+                                env={"OCEAN_MESH_PEERS": "air=http://100.64.0.2:11434/v1"})
+        self.assertEqual(values["peers"], "air=http://100.64.0.2:11434/v1")
+
+    def test_each_file_reads_only_its_own_keys(self):
+        values, stderr = self.launch({
+            "mesh.env": ("OCEAN_FEDERATION_URL=https://example.invalid\nOCEAN_YOLO_EXTRA=1\n", 0o600),
+            "federation.env": (f"OCEAN_MESH_PEERS={self.PEERS}\nOCEAN_FEDERATION_URL=https://bedrock.invalid\n", 0o600),
+        })
+        self.assertEqual(values["peers"], "<unset>")
+        self.assertEqual(values["federation"], "https://bedrock.invalid")
+        self.assertEqual(values["other"], "<unset>")
+        self.assertIn("not OCEAN_MESH_PEERS=value", stderr)
+        self.assertIn("not OCEAN_FEDERATION_*=value", stderr)
+
+    def test_a_group_writable_mesh_env_is_ignored(self):
+        values, stderr = self.launch({"mesh.env": (f"OCEAN_MESH_PEERS={self.PEERS}\n", 0o620)})
+        self.assertEqual(values["peers"], "<unset>")
+        self.assertIn("group/other-writable", stderr)
+
+
 class OpsDocContract(unittest.TestCase):
     """ops/README.md and the uninstall script may only teach install and
     hand-launch steps the current daemon and installer actually accept."""
