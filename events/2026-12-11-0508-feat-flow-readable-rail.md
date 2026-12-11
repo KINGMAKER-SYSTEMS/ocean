@@ -31,9 +31,13 @@ the rail shows neither.
 
 ## Validation
 
-- `cargo fmt -p ocean-tui -p ocean-daemon`: run.
-- Nothing compiled or tested locally: the shared build box was out of memory
-  and local builds were stopped by the fleet controller. Root CI builds the
-  daemon and TUI but does not run tests, so the new tests (`flow_panel`,
-  `workflow_graph`, `app` FLOW render tests, `host::tests`, the daemon route
-  baseline) have not run yet.
+- `cargo fmt -p ocean-tui -p ocean-daemon -- --check`: passed.
+- `cargo test --locked -j 2 -p ocean-tui -- flow_ workflow_graph`: 22 passed,
+  0 failed (flow_panel, workflow_graph and the two app FLOW render tests).
+- `cargo test --locked -j 2 -p ocean-daemon --bin ocean-daemon -- host::tests route`:
+  67 passed, 0 failed (host tests, route lists, 153-route baseline, operator
+  guide and ARCHITECTURE.md parity).
+- The first run found two failures, both fixed in this branch: the 28-column
+  test expected the tersest factory wording where 26 cells fit a longer one,
+  and `docs/ARCHITECTURE.md` still stated 152 routes.
+- No release build was made.
