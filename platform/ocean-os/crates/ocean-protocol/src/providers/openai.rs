@@ -722,6 +722,7 @@ fn glm_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
 ///   - DeepSeek (V4)        → `thinking: {type, reasoning_effort}` (see below)
 ///   - Z.AI GLM             → top-level `reasoning_effort` (low|medium|high);
 ///     Off → `thinking: {"type": "disabled"}` (see `glm_reasoning_effort`)
+///   - xAI Grok             → top-level `reasoning_effort` (model-specific levels)
 ///   - other openai-compatible backends → left untouched (no agreed param)
 ///
 /// DeepSeek's shape (verified live against api.deepseek.com 2026-07-12):
@@ -750,6 +751,19 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
             if let Some(effort) = openai_reasoning_effort(level) {
                 body["reasoning_effort"] = json!(effort);
             }
+        }
+        "xai" => {
+            let effort = match level {
+                ThinkingLevel::Off if model.id == "grok-4.3" => "none",
+                ThinkingLevel::Off => return,
+                ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                ThinkingLevel::Medium => "medium",
+                _ if model.id == "grok-4.3" => "medium",
+                _ if model.id == "grok-4.5" => "high",
+                ThinkingLevel::High => "high",
+                ThinkingLevel::Xhigh | ThinkingLevel::Max => "xhigh",
+            };
+            body["reasoning_effort"] = json!(effort);
         }
         "kimi" if model.supports_dynamic_tools() => {
             if level != ThinkingLevel::Off {
@@ -859,7 +873,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
         // SAME per-backend dispatch `apply_reasoning` (OCEAN-134) uses — rather
         // than blasting one param everywhere.
         let cap_param = match model.provider.as_str() {
-            "openai" => "max_completion_tokens",
+            "openai" | "xai" => "max_completion_tokens",
             "kimi" if model.supports_dynamic_tools() => "max_completion_tokens",
             _ => "max_tokens",
         };
@@ -2674,6 +2688,29 @@ mod tests {
                     "{id} is not a reasoning model and rejects the parameter: {body}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn xai_chat_encodes_model_specific_effort_and_completion_cap() {
+        for (id, level, expected) in [
+            ("grok-4.7", ThinkingLevel::Off, None),
+            ("grok-4.7", ThinkingLevel::Xhigh, Some("xhigh")),
+            ("grok-4.6", ThinkingLevel::Max, Some("xhigh")),
+            ("grok-4.5", ThinkingLevel::Xhigh, Some("high")),
+            ("grok-4.3", ThinkingLevel::High, Some("medium")),
+            ("grok-4.3", ThinkingLevel::Off, Some("none")),
+        ] {
+            let model = Model::openai_compat("xai", id, "https://api.x.ai/v1", 500_000, 128_000);
+            let options = StreamOptions {
+                reasoning: Some(level),
+                max_tokens: Some(1000),
+                ..Default::default()
+            };
+            let body = test_body(&model, &Context::default(), &options);
+            assert_eq!(body["reasoning_effort"].as_str(), expected, "{id}");
+            assert_eq!(body["max_completion_tokens"], 1000);
+            assert!(body.get("max_tokens").is_none());
         }
     }
 
