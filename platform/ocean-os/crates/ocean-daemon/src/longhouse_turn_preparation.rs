@@ -291,11 +291,7 @@ pub(super) async fn longhouse_prep_for_turn(
         // keeps the permit until it actually finishes, so later turns skip
         // instead of stacking behind it.
         let _permit = permit;
-        let roots = if cwd.is_empty() {
-            ocean_longhouse::SkillRoots::default()
-        } else {
-            super::project_skill_roots(&cwd)
-        };
+        let roots = skill_roots(Some(&cwd));
         // Cached: at most one disk walk per TTL window per root-set, NOT per turn.
         let index = ocean_longhouse::cached_index_for(&roots);
         let brief = ocean_longhouse::TurnBrief {
@@ -335,6 +331,44 @@ pub(super) async fn longhouse_prep_for_turn(
             None
         }
     }
+}
+
+/// One resolver for advisory preparation and the query/fetch pair. Refresh
+/// operator grants and confined snapshots before consulting the index cache.
+pub(crate) fn skill_roots(cwd: Option<&str>) -> ocean_longhouse::SkillRoots {
+    let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) else {
+        return ocean_longhouse::SkillRoots::default();
+    };
+    let mut roots = ocean_longhouse::SkillRoots::for_cwd(cwd);
+    let config =
+        ocean_agent::DaemonConfig::load(&ocean_agent::config_dir_from_env()).unwrap_or_default();
+    add_project_skills(
+        &mut roots,
+        std::path::Path::new(cwd),
+        &config.project_compatibility,
+    );
+    roots
+}
+
+pub(crate) fn add_project_skills(
+    roots: &mut ocean_longhouse::SkillRoots,
+    cwd: &std::path::Path,
+    grants: &[ocean_agent::ProjectCompatibility],
+) {
+    roots.project = ocean_agent::project_instruction::project_skill_files(cwd, grants)
+        .into_iter()
+        .map(|file| ocean_longhouse::ProjectSkill {
+            source_path: file.path,
+            source: match file.source {
+                ocean_agent::ProjectSource::Codex => ocean_longhouse::SkillSource::ProjectCodex,
+                ocean_agent::ProjectSource::Opencode => {
+                    ocean_longhouse::SkillSource::ProjectOpencode
+                }
+                ocean_agent::ProjectSource::Claude => ocean_longhouse::SkillSource::ProjectClaude,
+            },
+            markdown: file.markdown,
+        })
+        .collect();
 }
 
 #[cfg(test)]
