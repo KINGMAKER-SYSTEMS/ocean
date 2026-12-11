@@ -10,11 +10,14 @@
 //! A mesh peer (`OCEAN_MESH_PEERS`) is the exception: its last good listing is
 //! kept for the life of the process and reported with `reachable: false`, so a
 //! peer that goes offline shows its models as unavailable instead of dropping
-//! them from the picker.
+//! them from the picker. Reachable means the peer answered its listing: a busy
+//! peer whose capability lookups run late keeps its last good listing and stays
+//! reachable. Each model's capabilities are remembered per endpoint and listed
+//! `created` stamp, so a refresh asks only about models it has not seen.
 
 use ocean_providers::{DiscoveredLocalModels, LocalModelSource, ProviderId};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Per-request budget. The endpoints are local; a slow answer is a busy or
@@ -35,13 +38,34 @@ const SHOW_CONCURRENCY: usize = 8;
 struct Entry {
     checked_at: Instant,
     refresh_failed: bool,
+    /// The latest refresh reached the endpoint (its listing answered).
+    answered: bool,
     last_good: Option<(Instant, Vec<String>)>,
 }
+
+/// What one refresh learned about an endpoint.
+enum Refresh {
+    /// The endpoint answered and every listed model was checked: the
+    /// tool-capable models it serves.
+    Listed(Vec<String>),
+    /// The endpoint answered its listing, but not every capability lookup
+    /// completed. Nothing is proven absent; the last good listing stands.
+    Unverified,
+    /// The endpoint's listing could not be read.
+    Unreachable,
+}
+
+/// `(provider, base url, model id, listed created stamp)`.
+type CapabilityKey = (String, String, String, Option<i64>);
+/// Capabilities each endpoint reported per model. A model's capabilities do not
+/// change while its listed `created` stamp stays the same.
+type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, Vec<String>>>>;
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
 pub(super) struct LocalModelDiscovery {
     client: reqwest::Client,
     entries: Mutex<HashMap<(String, String), Entry>>,
+    capabilities: CapabilityCache,
     fresh_for: Duration,
     retry_after_failure: Duration,
     keep_last_good_for: Duration,
@@ -67,6 +91,7 @@ impl LocalModelDiscovery {
                 .build()
                 .unwrap_or_default(),
             entries: Mutex::new(HashMap::new()),
+            capabilities: CapabilityCache::default(),
             fresh_for,
             retry_after_failure,
             keep_last_good_for,
@@ -86,20 +111,17 @@ impl LocalModelDiscovery {
             }
             let client = self.client.clone();
             let source = source.clone();
+            let capabilities = self.capabilities.clone();
             refreshes.spawn(async move {
-                let models = tokio::time::timeout(
-                    REFRESH_TIMEOUT,
-                    fetch_tool_capable_models(&client, &source),
+                (
+                    index,
+                    fetch_tool_capable_models(&client, &source, &capabilities).await,
                 )
-                .await
-                .ok()
-                .flatten();
-                (index, models)
             });
         }
         while let Some(joined) = refreshes.join_next().await {
-            if let Ok((index, models)) = joined {
-                self.store(&sources[index], models);
+            if let Ok((index, refresh)) = joined {
+                self.store(&sources[index], refresh);
             }
         }
         sources
@@ -128,19 +150,26 @@ impl LocalModelDiscovery {
         })
     }
 
-    fn store(&self, source: &LocalModelSource, models: Option<Vec<String>>) {
+    fn store(&self, source: &LocalModelSource, refresh: Refresh) {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("discovery cache poisoned");
         let entry = entries.entry(key(source)).or_insert(Entry {
             checked_at: now,
             refresh_failed: false,
+            answered: false,
             last_good: None,
         });
         entry.checked_at = now;
-        entry.refresh_failed = models.is_none();
-        match models {
-            Some(models) => entry.last_good = Some((now, models)),
-            None => tracing::debug!(
+        entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+        entry.answered = !matches!(refresh, Refresh::Unreachable);
+        match refresh {
+            Refresh::Listed(models) => entry.last_good = Some((now, models)),
+            Refresh::Unverified => tracing::debug!(
+                provider = source.provider.as_str(),
+                base_url = %source.base_url,
+                "local model discovery left models unverified; keeping the last good listing"
+            ),
+            Refresh::Unreachable => tracing::debug!(
                 provider = source.provider.as_str(),
                 base_url = %source.base_url,
                 "local model discovery failed; serving the catalog without it"
@@ -149,14 +178,14 @@ impl LocalModelDiscovery {
     }
 
     /// The listing to serve for `source` and whether its latest refresh
-    /// succeeded. A mesh peer's last good listing never expires.
+    /// reached it. A mesh peer's last good listing never expires.
     fn usable(&self, source: &LocalModelSource) -> Option<(Vec<String>, bool)> {
         let entries = self.entries.lock().expect("discovery cache poisoned");
         let entry = entries.get(&key(source))?;
         let (listed_at, models) = entry.last_good.as_ref()?;
         let keep =
             source.provider == ProviderId::Mesh || listed_at.elapsed() <= self.keep_last_good_for;
-        keep.then(|| (models.clone(), !entry.refresh_failed))
+        keep.then(|| (models.clone(), entry.answered))
     }
 }
 
@@ -175,6 +204,9 @@ struct ListedModels {
 #[derive(serde::Deserialize)]
 struct ListedModel {
     id: String,
+    /// OpenAI-style creation time; Ollama moves it when a model is re-pulled.
+    #[serde(default)]
+    created: Option<i64>,
 }
 
 enum Capabilities {
@@ -187,103 +219,147 @@ enum Capabilities {
 }
 
 /// `GET {base}/models`, narrowed to models that can call tools when the
-/// backend can say so. `None` means the endpoint could not be read.
+/// backend can say so. The listing decides whether the endpoint answered; the
+/// capability lookups that follow share what is left of [`REFRESH_TIMEOUT`].
 async fn fetch_tool_capable_models(
     client: &reqwest::Client,
     source: &LocalModelSource,
-) -> Option<Vec<String>> {
+    cache: &CapabilityCache,
+) -> Refresh {
+    let started = Instant::now();
     let base = source.base_url.trim().trim_end_matches('/');
     let bearer = source.bearer.as_ref().map(|secret| secret.expose());
     let mut request = client.get(format!("{base}/models"));
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
     }
-    let listed = request
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json::<ListedModels>()
-        .await
-        .ok()?;
-    let mut ids: Vec<String> = Vec::new();
+    let listed = async {
+        request
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json::<ListedModels>()
+            .await
+            .ok()
+    };
+    let Some(listed) = listed.await else {
+        return Refresh::Unreachable;
+    };
+    let mut models: Vec<(String, Option<i64>)> = Vec::new();
     for model in listed.data {
-        if ocean_providers::is_local_model_name(&model.id) && !ids.contains(&model.id) {
-            ids.push(model.id);
+        if ocean_providers::is_local_model_name(&model.id)
+            && !models.iter().any(|(id, _)| *id == model.id)
+        {
+            models.push((model.id, model.created));
         }
     }
+    let ids = || models.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
 
     // Ollama serves its native API beside `/v1`; `/api/show` reports each
     // model's capabilities. llama.cpp has no such endpoint, and neither does
     // an arbitrary compatible gateway, so everything they list is offered.
     if source.provider == ProviderId::LlamaCpp {
-        return Some(ids);
+        return Refresh::Listed(ids());
     }
     let Some(root) = base.strip_suffix("/v1") else {
-        return Some(ids);
+        return Refresh::Listed(ids());
     };
-    let Some(first) = ids.first() else {
-        return Some(ids);
-    };
-    // One probe decides whether the backend has a capability endpoint at all,
-    // so a gateway listing hundreds of models is asked exactly once.
-    let mut capabilities = vec![None; ids.len()];
-    match show_capabilities(client, root, bearer, first).await {
-        Capabilities::NoEndpoint => return Some(ids),
-        Capabilities::Failed => return None,
-        Capabilities::Known(known) => capabilities[0] = Some(known),
+    if models.is_empty() {
+        return Refresh::Listed(Vec::new());
     }
-    let mut pending = (1..ids.len()).collect::<Vec<_>>().into_iter();
-    loop {
-        let mut lookups = tokio::task::JoinSet::new();
-        for index in pending.by_ref().take(SHOW_CONCURRENCY) {
-            let client = client.clone();
-            let root = root.to_string();
-            let bearer = bearer.map(str::to_string);
-            let id = ids[index].clone();
-            lookups.spawn(async move {
-                (
-                    index,
-                    show_capabilities(&client, &root, bearer.as_deref(), &id).await,
-                )
-            });
-        }
-        if lookups.is_empty() {
-            break;
-        }
-        while let Some(joined) = lookups.join_next().await {
-            match joined {
-                Ok((index, Capabilities::Known(known))) => capabilities[index] = Some(known),
-                // A dropped task means nothing was learned about this model.
-                Ok(_) | Err(_) => {}
+    let (provider, endpoint) = key(source);
+    let cache_key = |(id, created): &(String, Option<i64>)| {
+        (provider.clone(), endpoint.clone(), id.clone(), *created)
+    };
+    let mut capabilities: Vec<Option<Vec<String>>> = {
+        let mut cached = cache.lock().expect("capability cache poisoned");
+        // Forget models this endpoint no longer lists (or lists re-created).
+        let current: Vec<CapabilityKey> = models.iter().map(cache_key).collect();
+        cached.retain(|stored, _| {
+            stored.0 != provider || stored.1 != endpoint || current.contains(stored)
+        });
+        current.iter().map(|key| cached.get(key).cloned()).collect()
+    };
+    let remember = |index: usize, known: &[String]| {
+        cache
+            .lock()
+            .expect("capability cache poisoned")
+            .insert(cache_key(&models[index]), known.to_vec());
+    };
+
+    let budget = REFRESH_TIMEOUT.saturating_sub(started.elapsed());
+    let lookups = async {
+        // With nothing cached for this endpoint, one probe decides whether it
+        // has a capability endpoint at all, so a gateway listing hundreds of
+        // models is asked exactly once.
+        if capabilities.iter().all(Option::is_none) {
+            match show_capabilities(client, root, bearer, &models[0].0).await {
+                Capabilities::NoEndpoint => return Some(Refresh::Listed(ids())),
+                Capabilities::Failed => return Some(Refresh::Unverified),
+                Capabilities::Known(known) => {
+                    remember(0, &known);
+                    capabilities[0] = Some(known);
+                }
             }
         }
+        let mut pending = (0..models.len())
+            .filter(|index| capabilities[*index].is_none())
+            .collect::<Vec<_>>()
+            .into_iter();
+        loop {
+            let mut lookups = tokio::task::JoinSet::new();
+            for index in pending.by_ref().take(SHOW_CONCURRENCY) {
+                let client = client.clone();
+                let root = root.to_string();
+                let bearer = bearer.map(str::to_string);
+                let id = models[index].0.clone();
+                lookups.spawn(async move {
+                    (
+                        index,
+                        show_capabilities(&client, &root, bearer.as_deref(), &id).await,
+                    )
+                });
+            }
+            if lookups.is_empty() {
+                break;
+            }
+            while let Some(joined) = lookups.join_next().await {
+                // A dropped task means nothing was learned about this model.
+                if let Ok((index, Capabilities::Known(known))) = joined {
+                    remember(index, &known);
+                    capabilities[index] = Some(known);
+                }
+            }
+        }
+        None
+    };
+    match tokio::time::timeout(budget, lookups).await {
+        Ok(Some(early)) => return early,
+        Ok(None) => {}
+        Err(_) => return Refresh::Unverified,
     }
     // A listing is only a proof of what the endpoint serves once every model
     // has been asked. A model whose lookup did not complete is unknown, not
     // absent: a partial list stored as a success would be served as a veto
     // against a tool-capable model for as long as it is cached, and would
-    // replace the complete listing below. Fail the refresh instead, so the
-    // last good listing stands and the endpoint is asked again shortly.
+    // replace the complete listing below. Report it unverified instead, so the
+    // last good listing stands and the endpoint is asked again shortly; what
+    // was learned is cached, so the next refresh asks only about the rest.
     if capabilities.iter().any(Option::is_none) {
-        tracing::debug!(
-            provider = source.provider.as_str(),
-            base_url = %source.base_url,
-            unknown = capabilities.iter().filter(|known| known.is_none()).count(),
-            "local model discovery left models unverified; keeping the last good listing"
-        );
-        return None;
+        return Refresh::Unverified;
     }
-    Some(
-        ids.into_iter()
+    Refresh::Listed(
+        models
+            .into_iter()
             .zip(capabilities)
             .filter(|(_, capabilities)| {
                 capabilities
                     .as_ref()
                     .is_some_and(|known| known.iter().any(|capability| capability == "tools"))
             })
-            .map(|(id, _)| id)
+            .map(|((id, _), _)| id)
             .collect(),
     )
 }
@@ -541,6 +617,74 @@ pub(super) mod tests {
         assert_eq!(down.len(), 1, "the peer's models stay listed");
         assert_eq!(down[0].models, up[0].models);
         assert!(!down[0].reachable, "...as unavailable");
+    }
+
+    #[tokio::test]
+    async fn capabilities_are_asked_once_per_model() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let discovery = cache(Duration::ZERO);
+        let first = discovery.discovered(&sources).await;
+        assert_eq!(stub.show_requests.load(Ordering::SeqCst), 4);
+        for _ in 0..3 {
+            assert_eq!(discovery.discovered(&sources).await, first);
+        }
+        assert_eq!(
+            stub.list_requests.load(Ordering::SeqCst),
+            4,
+            "the listing is re-read"
+        );
+        assert_eq!(
+            stub.show_requests.load(Ordering::SeqCst),
+            4,
+            "...but known models are not asked again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_mesh_peer_keeps_its_models_ready() {
+        // A peer that answers its listing but runs late on a capability lookup
+        // (the Studio's Ollama while it generates) is busy, not gone.
+        let first = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let address = first.address();
+        let sources = [source(ProviderId::Mesh, &first.base_url)];
+        let discovery = cache(Duration::ZERO);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].reachable);
+        first.stop();
+
+        // Same address, one new model whose lookup never answers.
+        let mut models = OLLAMA_MODELS.to_vec();
+        models.push("qwen3.9:32b");
+        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
+        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
+        let mut busy = None;
+        for _ in 0..40 {
+            if tokio::net::TcpListener::bind(&address).await.is_ok() {
+                busy = Some(
+                    stub_endpoint_on(&address, &models, Some(&capabilities), &["qwen3.9:32b"])
+                        .await,
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let busy = busy.expect("the stub address is free again");
+
+        let started = Instant::now();
+        let found = discovery.discovered(&sources).await;
+        assert!(started.elapsed() < REFRESH_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].models, up[0].models,
+            "the last good listing stands"
+        );
+        assert!(found[0].reachable, "and the peer stays ready");
+        assert_eq!(
+            busy.show_requests.load(Ordering::SeqCst),
+            1,
+            "only the unseen model is asked"
+        );
     }
 
     #[tokio::test]

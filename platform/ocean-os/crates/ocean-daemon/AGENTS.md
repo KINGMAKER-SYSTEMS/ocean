@@ -222,6 +222,10 @@ target.
   expiry: its last good listing is kept while it is unreachable and its
   routes report `ready: false`, so the picker shows the peer's models as
   unavailable instead of dropping them; a peer never reached lists nothing.
+  Unreachable means the listing did not answer: a busy peer whose capability
+  lookups run past the refresh budget keeps its last good listing and stays
+  ready. Capabilities are cached per endpoint, model id and listed `created`
+  stamp, so a refresh asks `/api/show` only about models it has not seen.
   Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
   listing they resolve as before. Session-config PATCH checks the catalog pair
