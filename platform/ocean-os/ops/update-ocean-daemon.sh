@@ -483,13 +483,12 @@ if [[ ! -x "$BIN" ]]; then
   exit 70
 fi
 # The binary stamps its own short rev from git HEAD at build time; prove the
-# artifact really is the reviewed sha before trusting the build. The daemon has
-# no `--version` flag: run from a neutral cwd it either exits through the
-# launchd supervision guard without printing a rev, or boots. So the rev is
-# read from a brief, isolated smoke boot instead: fresh HOME/config/database,
-# a non-4780 loopback port, `OCEAN_UNSUPERVISED=1` (deliberate, local-only),
-# bounded by a hard timeout. `-dirty` is kept in the capture so a dirty build
-# can never match by its first 12 hex digits.
+# artifact really is the reviewed sha before trusting the build.
+# `ocean-daemon --version` prints `ocean-daemon <rev>` and exits before any
+# startup work. The isolated environment (fresh HOME/config/database, an
+# unusable loopback port, `OCEAN_UNSUPERVISED=1`, a hard timeout) stays as a
+# guard in case a binary ever boots instead. `-dirty` is kept in the capture
+# so a dirty build can never match by its first 12 hex digits.
 built_rev() {
   local probe_home="$STATE_DIR/probe-home"
   rm -rf "$probe_home"; mkdir -p "$probe_home"
