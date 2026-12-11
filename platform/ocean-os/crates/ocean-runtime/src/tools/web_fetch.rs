@@ -30,6 +30,9 @@ pub struct WebFetchTool {
     timeout: Duration,
     connect_timeout: Duration,
     max_body_bytes: usize,
+    /// Session artifact store. When bound, a complete capture publishes the
+    /// exact decoded body bytes as one retained `artifact://<id>`; when absent,
+    /// behavior is byte-for-byte the pre-binding contract.
     artifacts: Option<SharedArtifacts>,
 }
 
@@ -49,6 +52,9 @@ impl WebFetchTool {
         Self::default()
     }
 
+    /// Bind the session artifact store so a complete capture retains the exact
+    /// decoded body bytes for `read artifact://<id>` (W3). No new request is
+    /// made: the store receives the same GET's captured bytes unchanged.
     pub fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
         self.artifacts = Some(artifacts);
         self
@@ -76,7 +82,9 @@ impl AgentTool for WebFetchTool {
         crate::types::Concurrency::Shared
     }
     fn description(&self) -> &str {
-        "Fetch a URL via HTTPS and return a text-only excerpt of the response body. Use for documentation pages, GitHub READMEs, status checks, etc."
+        "Fetch a URL via HTTPS and return a text-only excerpt of the response body. \
+A complete capture also retains the exact decoded body bytes; read artifact://<id> \
+with byte_offset (0 or a later offset) to page raw decoded bytes — never rendered text."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -143,6 +151,21 @@ impl AgentTool for WebFetchTool {
             }
         };
         drop(resp); // Do not drain an oversized response.
+        let capture_complete = capture_status == "complete";
+        // Publish only a COMPLETE capture: the exact decoded body bytes of this
+        // same GET, unchanged (never lossy UTF-8, stripped text or an excerpt)
+        // and never a second request. Over-cap and interrupted captures keep
+        // nothing: a partial prefix advertised as the full body would lie.
+        let retained = capture_complete
+            .then(|| {
+                self.artifacts.as_ref().and_then(|store| {
+                    store
+                        .lock()
+                        .ok()
+                        .and_then(|mut store| store.put_capture("web_fetch", body.clone()))
+                })
+            })
+            .flatten();
         let text = String::from_utf8_lossy(&body);
         let stripped = strip_html(&text);
         let shown_url = truncate_to_budget(&url, PREVIEW_BYTES - 128);
@@ -156,40 +179,21 @@ impl AgentTool for WebFetchTool {
         let shown = excerpt.len();
         let rendered = stripped.len();
         let captured = body.len();
-        let capture_complete = capture_status == "complete";
-        let artifact = capture_complete
-            .then(|| {
-                self.artifacts
-                    .as_ref()?
-                    .lock()
-                    .ok()?
-                    .put_capture("web_fetch", body)
-            })
-            .flatten();
-        let (recovery, recovery_note) = match artifact {
+        let reason = if capture_complete {
+            "store_unavailable"
+        } else {
+            "capture_failed"
+        };
+        let recovery = match retained.as_deref() {
             Some(id) => {
-                let uri = format!("artifact://{id}");
-                (
-                    json!({"status": "available", "uri": uri, "unit": "decoded_body_bytes"}),
-                    format!("full body: read {uri} with byte_offset=0; subsequent byte_offset values index raw decoded body bytes, not rendered text"),
-                )
+                format!("full body: read artifact://{id} with byte_offset=0 (raw decoded bytes)")
             }
-            None => {
-                let reason = if capture_complete {
-                    "store_unavailable"
-                } else {
-                    "capture_failed"
-                };
-                (
-                    json!({"status": "unavailable", "reason": reason}),
-                    format!("full body recovery unavailable ({reason})"),
-                )
-            }
+            None => format!("full body recovery unavailable ({reason})"),
         };
         let mut result = AgentToolResult::text(format!(
             "{header}{excerpt}\n[rendered text bytes 0..{shown} (end exclusive) of {rendered} \
              from captured prefix; decoded body: {captured} bytes captured ({capture_status}); \
-             {recovery_note}]"
+             {recovery}]"
         ));
         // The generic metadata's truncation ranges count lines, not bytes.
         // Keep the rendered byte window separate from raw-body capture truth.
@@ -197,7 +201,10 @@ impl AgentTool for WebFetchTool {
             "body": {
                 "captured_bytes": captured,
                 "capture_status": capture_status,
-                "recovery": recovery,
+                "recovery": match &retained {
+                    Some(id) => json!({"status": "artifact", "id": id}),
+                    None => json!({"status": "unavailable", "reason": reason}),
+                },
             },
             "excerpt": {
                 "unit": "rendered_text_bytes",
@@ -594,7 +601,10 @@ mod tests {
             let result = fetch_response_with_store(framing, wire, 4, 2, false, Some(store.clone()))
                 .await
                 .unwrap();
-            let uri = result.details["body"]["recovery"]["uri"].as_str().unwrap();
+            assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+            let id = result.details["body"]["recovery"]["id"].as_str().unwrap();
+            let uri = format!("artifact://{id}");
+            assert!(result.content[0].as_text().unwrap().contains(&uri));
             assert!(result.is_bounded_by_producer());
             assert_eq!(
                 store

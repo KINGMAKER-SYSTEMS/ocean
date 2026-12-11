@@ -1101,11 +1101,13 @@ async fn web_fetch_exact_body_roundtrips_registered_read_after_restart() {
     let registry = durable_registry(state.path(), "");
     let result = registered_web_fetch(&registry, &ctx, &bytes).await;
     assert_eq!(result.details["body"]["capture_status"], "complete");
-    let uri = result.details["body"]["recovery"]["uri"]
+    assert_eq!(result.details["body"]["recovery"]["status"], "artifact");
+    let id = result.details["body"]["recovery"]["id"]
         .as_str()
-        .expect("retained body URI")
-        .to_owned();
-    assert!(body(&result).contains("raw decoded body bytes"));
+        .expect("retained body id");
+    let uri = format!("artifact://{id}");
+    assert!(body(&result).contains(&format!("read {uri} with byte_offset=0")));
+    assert!(body(&result).contains("raw decoded bytes"));
     assert!(body(&result).len() > SPILL_THRESHOLD_BYTES);
     assert!(body(&result).len() < 32 * 1024);
     assert!(!body(&result).contains("full output: read artifact://"));

@@ -75,7 +75,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   byte range and captured-prefix rendered total separately from captured body
   bytes/status. Bound artifact-enabled sessions retain only complete exact body
   bytes from that GET, including empty/exact-cap captures, through the session's
-  existing durable store. Advertise a URI only after successful publication;
+  existing durable store. Structured recovery uses `status: artifact` and `id`;
+  unavailable recovery includes its reason. Advertise a URI only after successful publication;
   raw byte offsets through registered `read` never index rendered text.
   Missing/unavailable storage and partial captures report unavailable recovery;
   evicted URIs fail readback. Never spill the excerpt as the full body.
