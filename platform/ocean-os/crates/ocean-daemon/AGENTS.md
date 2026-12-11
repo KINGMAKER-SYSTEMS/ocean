@@ -1053,3 +1053,11 @@ discovered and validated for the current request; removed grants and links
 cannot reuse a cached import. Query diagnostics expose origin and error class,
 not malformed metadata text; rejected indexed origins return 409. Validate offline with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
+
+Issue #655 persists ordinary and legacy turn admissions before advisory
+preparation or task handoff. Room admission records the trigger under the
+generation's session lease before creating the work card or spawning execution.
+Terminal guards settle only their session/request marker, and dropped work
+reacquires the lane before settling. Check with the `durable_daemon_admission`,
+`legacy_prompt_terminal`, `turn_terminal_guard`, and Room capacity, cancellation
+and successor-card binary test filters.

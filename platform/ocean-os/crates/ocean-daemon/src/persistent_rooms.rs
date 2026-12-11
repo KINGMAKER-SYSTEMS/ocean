@@ -34,8 +34,8 @@ use uuid::Uuid;
 use super::room_retirement;
 use super::{
     build_room_prompt_control, core_sid, emit_session_changed, record_prompt_result,
-    resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, PermissionDecisionBody,
-    PermissionId, PermissionWaitHook, SSE_KEEPALIVE_INTERVAL,
+    resolve_permission_waiter, sdk_sid, sse_until_shutdown, AppState, DurableTurnGuard,
+    PermissionDecisionBody, PermissionId, PermissionWaitHook, SSE_KEEPALIVE_INTERVAL,
 };
 use crate::request_control::{
     attach_request_handle, cancel_permission_waiter, register_room_agent_request_checked,
@@ -3848,6 +3848,7 @@ impl RoomTurnStartError {
 /// One Room task guard uses the existing registry finalizer and legacy bus.
 /// It is armed before spawn so abort-before-first-poll also settles the request.
 struct RoomTurnFinalizer {
+    durable: Option<DurableTurnGuard>,
     state: AppState,
     admission: RoomAgentAdmission,
     request_id: Uuid,
@@ -3908,12 +3909,16 @@ impl Drop for RoomTurnFinalizer {
                 Err(poisoned) => poisoned.into_inner().finish_failed("turn_interrupted"),
             }
         }
+        let durable = self.durable.take();
         let state = self.state.clone();
         let admission = self.admission.clone();
         let request_id = self.request_id;
         let session_id = self.session_id;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                if let Some(durable) = durable {
+                    durable.abandon().await;
+                }
                 let result = interrupted_room_result(request_id, session_id);
                 record_prompt_result(&state, request_id, &result, None, None).await;
                 if room_agent_authority::append_remote_output_outcome(&state, &admission, "refused", "turn_interrupted").is_err() {
@@ -4083,7 +4088,13 @@ pub(super) async fn spawn_room_agent_turn(
     let session_lease = state.runtime.session_operation(core_sid(session_id)).await;
     let permission_mode = effective_permission_mode();
     let mut prompt_req = PromptRequest {
-        prompt: String::new(),
+        // The Room transcript and work-card context are composed at execution
+        // under live Room authority. Store the admitted trigger here.
+        prompt: format!(
+            "Room agent {} in {} (trigger {triggered_by_seq})",
+            agent.id,
+            room.as_str()
+        ),
         images: None,
         request_id: Some(request_id),
         session_id: Some(core_sid(session_id)),
@@ -4104,13 +4115,29 @@ pub(super) async fn spawn_room_agent_turn(
         approved_definition_digest: admission.package.definition_digest.clone(),
         session_id: core_sid(session_id),
     };
+    let mut durable = None;
+    let admission_prompt = prompt_req.clone();
     let registration = register_room_agent_request_checked(
         &state.requests,
         &mut prompt_req,
         format!("room agent {} in room {}", agent.id, room.as_str()),
         authority,
         cancel.clone(),
-        || room_agent_authority::append_admission_allow(&state, &admission),
+        || {
+            room_agent_authority::append_admission_allow(&state, &admission)?;
+            match DurableTurnGuard::admit(&state.runtime, &session_lease, &admission_prompt) {
+                Ok(guard) => {
+                    durable = Some(guard);
+                    Ok(())
+                }
+                Err(reason) => {
+                    room_agent_authority::append_remote_output_outcome(
+                        &state, &admission, "refused", reason,
+                    )?;
+                    Err(ApiError::internal(reason))
+                }
+            }
+        },
     )
     .await;
     let (registered_request, cancel) = match registration {
@@ -4123,6 +4150,7 @@ pub(super) async fn spawn_room_agent_turn(
     };
     let done = CancellationToken::new();
     let mut terminal = RoomTurnFinalizer {
+        durable,
         state: state.clone(),
         admission: admission.clone(),
         request_id,
@@ -4357,6 +4385,11 @@ pub(super) async fn spawn_room_agent_turn(
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
         }
+        terminal
+            .durable
+            .as_mut()
+            .unwrap()
+            .finish(&session_lease, &result);
         record_prompt_result(&state, request_id, &result, None, None).await;
         terminal.disarm();
         emit_session_changed(&state.agent_events, session_id);
@@ -12045,6 +12078,14 @@ argv = ["status", "--requester", "{requester}"]
         )
         .await
         .expect("successor queued");
+        let marker = state
+            .runtime
+            .session_detail(core_sid(queued.session_id))
+            .unwrap()
+            .durable_turn
+            .unwrap();
+        assert_eq!(marker.request_id, queued.request_id);
+        assert!(marker.finished_ms.is_none());
         // No await since the `Ok`: on this single-threaded runtime the turn
         // task has not been polled, yet its work card must already be durable,
         // because an answer settles its parked run `Done` on exactly this `Ok`.
@@ -12068,7 +12109,7 @@ argv = ["status", "--requester", "{requester}"]
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn p3_owner_cancel_of_a_room_turn_ends_the_card_cancelled_not_failed() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&[
@@ -12145,6 +12186,11 @@ argv = ["status", "--requester", "{requester}"]
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        let detail = state.runtime.session_detail(session).unwrap();
+        assert_eq!(detail.last_turn_error.as_deref(), Some("interrupted"));
+        let marker = detail.durable_turn.unwrap();
+        assert_eq!(marker.request_id, request_id);
+        assert!(marker.finished_ms.is_some());
         assert_eq!(
             state
                 .requests
@@ -14735,40 +14781,28 @@ argv = ["status", "--requester", "{requester}"]
         let key = RoomKey::new("capacity-abort");
         let total = state.turn_limiter.available_permits();
         let (admission, permit) = admitted_execution_fixture(&state, &tmp, &key).await;
-        let session_id = authorized_room_agent_session_id(&key, "helper", admission.generation);
         let request_id = Uuid::new_v4();
         let cancel = admission.operation_cancel.clone();
-        let mut prompt = PromptRequest {
-            prompt: "fixture".into(),
-            images: None,
-            request_id: Some(request_id),
-            session_id: Some(core_sid(session_id)),
-            create_if_missing: true,
-            max_turns: None,
-            yolo: false,
-            cwd: canonical_test_workspace(tmp.path()),
-            project_id: None,
-            client_type: Some("room".into()),
-            decision_token: None,
-        };
-        register_room_agent_request_checked(
-            &state.requests,
-            &mut prompt,
-            "abort fixture",
-            RoomAgentRequestAuthority {
-                room: key.clone(),
-                agent_member_id: "helper".into(),
-                generation: admission.generation,
-                admission_id: admission.admission_id.clone(),
-                decision_id: admission.decision_id.clone(),
-                approved_definition_digest: admission.package.definition_digest.clone(),
-                session_id: core_sid(session_id),
+        let queued = spawn_room_agent_turn(
+            state.clone(),
+            admission,
+            permit,
+            RoomParticipant {
+                id: "helper".into(),
+                kind: RoomParticipantKind::Agent,
+                display_name: "Helper".into(),
             },
-            cancel.clone(),
-            || room_agent_authority::append_admission_allow(&state, &admission),
+            SCHEDULED_TURN_SEQ,
+            None,
+            request_id,
+            None,
+            None,
         )
         .await
         .unwrap();
+        let session_id = queued.session_id;
+        let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
+        assert_eq!(detail.durable_turn.unwrap().request_id, request_id);
         let before_abort = with_rooms(&state, |store| store.get(&key))
             .unwrap()
             .unwrap()
@@ -14781,26 +14815,22 @@ argv = ["status", "--requester", "{requester}"]
                     && row.kind == RoomMessageKind::ParticipantJoined),
             "the Agent roster marker is pre-existing"
         );
-        let finalizer = RoomTurnFinalizer {
-            state: state.clone(),
-            admission: admission.clone(),
-            request_id,
-            session_id,
-            cancel: cancel.clone(),
-            done: CancellationToken::new(),
-            watcher: None,
-            tracker: None,
-            armed: true,
-        };
-        // Single-thread runtime: abort before this newly spawned future can poll.
-        let handle = tokio::spawn(async move {
-            let _permit = permit;
-            let _finalizer = finalizer;
-            std::future::pending::<()>().await;
-        });
+        // Single-thread runtime: abort before the queued future is polled.
+        let handle = state
+            .requests
+            .write()
+            .await
+            .get_mut(&request_id)
+            .unwrap()
+            .handle
+            .take()
+            .unwrap();
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         wait_for_room_terminal(&state, request_id, total).await;
+        let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
+        assert_eq!(detail.last_turn_error.as_deref(), Some("interrupted"));
+        assert!(detail.durable_turn.unwrap().finished_ms.is_some());
         assert!(cancel.is_cancelled());
         assert!(!state.requests.read().await[&request_id]
             .status
@@ -14919,6 +14949,7 @@ argv = ["status", "--requester", "{requester}"]
         {
             let _permit = permit;
             let mut finalizer = RoomTurnFinalizer {
+                durable: None,
                 state: state.clone(),
                 admission: admission.clone(),
                 request_id,
