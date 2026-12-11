@@ -109,14 +109,14 @@ with byte_offset (0 or a later offset) to page raw decoded bytes — never rende
             .and_then(|v| v.as_u64())
             .unwrap_or(8000) as usize;
 
-        let FetchedBody {
+        let BoundedFetch {
             status,
             body,
             capture_status,
             ..
-        } = bounded_fetch(
+        } = fetch_bounded(
             &url,
-            FetchPolicy::Legacy,
+            DestinationPolicy::Legacy,
             self.timeout,
             self.connect_timeout,
             self.max_body_bytes,
@@ -193,19 +193,16 @@ with byte_offset (0 or a later offset) to page raw decoded bytes — never rende
     }
 }
 
-/// Transport scope, selected by the permission-gated tool implementation,
-/// never by model-supplied arguments.
+/// Compatibility policy for [bounded_fetch].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPolicy {
-    /// Existing runtime tool: Reqwest's default redirects (up to ten),
-    /// system proxy configuration and local destinations remain permitted.
+    /// Existing runtime tool: up to ten redirects, system proxies and local destinations.
     Legacy,
-    /// Direct HTTP(S) connections to public destinations only. Every redirect
-    /// and DNS result is checked; proxies cannot substitute a destination.
+    /// Direct HTTP(S) to public destinations, with redirects and DNS results checked.
     PublicDocument,
 }
 
-/// Bounded decoded response, including both URLs for citation via SourceCitation.
+/// Compatibility result preserving the original input spelling of the requested URL.
 pub struct FetchedBody {
     pub requested_url: String,
     pub final_url: reqwest::Url,
@@ -214,8 +211,24 @@ pub struct FetchedBody {
     pub capture_status: &'static str,
 }
 
-fn fetch_client_builder(
-    policy: FetchPolicy,
+/// Transport scope selected by the permission-gated caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestinationPolicy {
+    Legacy,
+    PublicDocument,
+}
+
+/// Exact decoded response bytes with parsed URL metadata and capture status.
+pub struct BoundedFetch {
+    pub requested_url: reqwest::Url,
+    pub final_url: reqwest::Url,
+    pub status: reqwest::StatusCode,
+    pub body: Vec<u8>,
+    pub capture_status: &'static str,
+}
+
+fn client_builder(
+    policy: DestinationPolicy,
     timeout: Duration,
     connect_timeout: Duration,
 ) -> reqwest::ClientBuilder {
@@ -225,7 +238,7 @@ fn fetch_client_builder(
         .timeout(timeout)
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::limited(10));
-    if policy == FetchPolicy::PublicDocument {
+    if policy == DestinationPolicy::PublicDocument {
         builder = builder
             .referer(false)
             .no_proxy()
@@ -243,19 +256,51 @@ pub async fn bounded_fetch(
     connect_timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<FetchedBody, String> {
-    if policy == FetchPolicy::PublicDocument {
+    let policy = match policy {
+        FetchPolicy::Legacy => DestinationPolicy::Legacy,
+        FetchPolicy::PublicDocument => DestinationPolicy::PublicDocument,
+    };
+    let capture = fetch_bounded(url, policy, timeout, connect_timeout, max_body_bytes).await?;
+    Ok(FetchedBody {
+        requested_url: url.to_owned(),
+        final_url: capture.final_url,
+        status: capture.status,
+        body: capture.body,
+        capture_status: capture.capture_status,
+    })
+}
+
+async fn fetch_bounded(
+    url: &str,
+    policy: DestinationPolicy,
+    timeout: Duration,
+    connect_timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<BoundedFetch, String> {
+    if policy == DestinationPolicy::PublicDocument {
         validate_public_url(&reqwest::Url::parse(url).map_err(|e| e.to_string())?)?;
     }
-    let builder = fetch_client_builder(policy, timeout, connect_timeout);
-    let client = builder
+    let client = client_builder(policy, timeout, connect_timeout)
         .build()
         .map_err(|e| format!("fetch {url}: building client: {e}"))?;
+    fetch_with_client(&client, url, max_body_bytes).await
+}
+
+/// Capture with a client and initial destination already approved by the caller.
+async fn fetch_with_client(
+    client: &reqwest::Client,
+    url: &str,
+    max_body_bytes: usize,
+) -> Result<BoundedFetch, String> {
     let mut resp = client
         .get(url)
         .header("user-agent", "pi-coding-agent/1.0")
         .send()
         .await
         .map_err(|e| format!("fetch {url}: {e}"))?;
+    // Reqwest has accepted the original URL. Parse it separately to retain
+    // the initial URL across redirects and preserve Reqwest's request errors.
+    let requested_url = reqwest::Url::parse(url).map_err(|e| format!("fetch {url}: {e}"))?;
     let status = resp.status();
     let final_url = resp.url().clone();
 
@@ -288,8 +333,8 @@ pub async fn bounded_fetch(
         }
     };
     drop(resp); // Do not drain an oversized response.
-    Ok(FetchedBody {
-        requested_url: url.to_owned(),
+    Ok(BoundedFetch {
+        requested_url,
         final_url,
         status,
         body,
@@ -516,7 +561,7 @@ mod tests {
         // Distinct origins and synthetic query credentials only. Keep the actual
         // policy builder/redirect callback; override DNS for these fixture names
         // only, so no public network or production destination exception is used.
-        for policy in [FetchPolicy::Legacy, FetchPolicy::PublicDocument] {
+        for policy in [DestinationPolicy::Legacy, DestinationPolicy::PublicDocument] {
             let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let source_addr = source.local_addr().unwrap();
@@ -529,13 +574,12 @@ mod tests {
                 "http://destination.invalid:{}/document",
                 destination_addr.port()
             );
-            let client =
-                fetch_client_builder(policy, Duration::from_secs(2), Duration::from_secs(1))
-                    .no_proxy() // Keep Legacy's fixture independent of the host environment.
-                    .resolve("source.invalid", source_addr)
-                    .resolve("destination.invalid", destination_addr)
-                    .build()
-                    .unwrap();
+            let client = client_builder(policy, Duration::from_secs(2), Duration::from_secs(1))
+                .no_proxy() // Keep Legacy's fixture independent of the host environment.
+                .resolve("source.invalid", source_addr)
+                .resolve("destination.invalid", destination_addr)
+                .build()
+                .unwrap();
             let redirect = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -551,14 +595,17 @@ mod tests {
                             .await;
                             (initial, redirected)
                         },
-                        client.get(&url).send()
+                        fetch_with_client(&client, &url, 2)
                     )
                 })
                 .await
                 .expect("both fixture servers and the redirect must finish");
             let response = response.unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
-            assert_eq!(response.url().as_str(), final_url);
+            assert_eq!(response.requested_url.as_str(), url);
+            assert_eq!(response.status, reqwest::StatusCode::OK);
+            assert_eq!(response.final_url.as_str(), final_url);
+            assert_eq!(response.body, b"ok");
+            assert_eq!(response.capture_status, "complete");
             assert_eq!(
                 initial[0],
                 "GET /private/document?access_token=synthetic-only HTTP/1.1"
@@ -569,7 +616,7 @@ mod tests {
                 header(&redirected, "host"),
                 Some(format!("destination.invalid:{}", destination_addr.port()).as_str())
             );
-            let expected = (policy == FetchPolicy::Legacy).then_some(url.as_str());
+            let expected = (policy == DestinationPolicy::Legacy).then_some(url.as_str());
             assert_eq!(header(&redirected, "referer"), expected, "{policy:?}");
         }
     }
@@ -577,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_redirect_preserves_final_url_and_body_cap() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let url = format!("HTTP://{}/start", listener.local_addr().unwrap());
         let server = async {
             reply(&listener, "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             reply(
