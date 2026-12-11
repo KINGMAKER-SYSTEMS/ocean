@@ -214,6 +214,27 @@ pub struct FetchedBody {
     pub capture_status: &'static str,
 }
 
+fn fetch_client_builder(
+    policy: FetchPolicy,
+    timeout: Duration,
+    connect_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    // The client-level timeout is a TOTAL deadline: it keeps counting while
+    // the body streams, so a slow-drip body can't extend the fetch forever.
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if policy == FetchPolicy::PublicDocument {
+        builder = builder
+            .referer(false)
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicResolver))
+            .redirect(public_redirect_policy());
+    }
+    builder
+}
+
 /// Transport only; call behind the existing tool dispatch and approval gate.
 pub async fn bounded_fetch(
     url: &str,
@@ -222,19 +243,10 @@ pub async fn bounded_fetch(
     connect_timeout: Duration,
     max_body_bytes: usize,
 ) -> Result<FetchedBody, String> {
-    // The client-level timeout is a TOTAL deadline: it keeps counting while
-    // the body streams, so a slow-drip body can't extend the fetch forever.
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::limited(10));
     if policy == FetchPolicy::PublicDocument {
         validate_public_url(&reqwest::Url::parse(url).map_err(|e| e.to_string())?)?;
-        builder = builder
-            .no_proxy()
-            .dns_resolver(Arc::new(PublicResolver))
-            .redirect(public_redirect_policy());
     }
+    let builder = fetch_client_builder(policy, timeout, connect_timeout);
     let client = builder
         .build()
         .map_err(|e| format!("fetch {url}: building client: {e}"))?;
@@ -474,6 +486,92 @@ mod tests {
             }
         }
         socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_document_redirect_omits_referrer_while_legacy_preserves_it() {
+        async fn capture_and_reply(listener: &TcpListener, response: &str) -> Vec<String> {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                lines.push(line.trim_end().to_owned());
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            lines
+        }
+
+        fn header<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
+            lines.iter().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name).then_some(value.trim())
+            })
+        }
+
+        // Distinct origins and synthetic query credentials only. Keep the actual
+        // policy builder/redirect callback; override DNS for these fixture names
+        // only, so no public network or production destination exception is used.
+        for policy in [FetchPolicy::Legacy, FetchPolicy::PublicDocument] {
+            let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let source_addr = source.local_addr().unwrap();
+            let destination_addr = destination.local_addr().unwrap();
+            let url = format!(
+                "http://source.invalid:{}/private/document?access_token=synthetic-only",
+                source_addr.port()
+            );
+            let final_url = format!(
+                "http://destination.invalid:{}/document",
+                destination_addr.port()
+            );
+            let client =
+                fetch_client_builder(policy, Duration::from_secs(2), Duration::from_secs(1))
+                    .no_proxy() // Keep Legacy's fixture independent of the host environment.
+                    .resolve("source.invalid", source_addr)
+                    .resolve("destination.invalid", destination_addr)
+                    .build()
+                    .unwrap();
+            let redirect = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let ((initial, redirected), response) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        async {
+                            let initial = capture_and_reply(&source, &redirect).await;
+                            let redirected = capture_and_reply(
+                                &destination,
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                            (initial, redirected)
+                        },
+                        client.get(&url).send()
+                    )
+                })
+                .await
+                .expect("both fixture servers and the redirect must finish");
+            let response = response.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(response.url().as_str(), final_url);
+            assert_eq!(
+                initial[0],
+                "GET /private/document?access_token=synthetic-only HTTP/1.1"
+            );
+            assert_eq!(header(&initial, "referer"), None);
+            assert_eq!(redirected[0], "GET /document HTTP/1.1");
+            assert_eq!(
+                header(&redirected, "host"),
+                Some(format!("destination.invalid:{}", destination_addr.port()).as_str())
+            );
+            let expected = (policy == FetchPolicy::Legacy).then_some(url.as_str());
+            assert_eq!(header(&redirected, "referer"), expected, "{policy:?}");
+        }
     }
 
     #[tokio::test]
