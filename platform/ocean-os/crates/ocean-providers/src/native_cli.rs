@@ -73,8 +73,8 @@ pub(crate) fn native_cli_executable_with(
         .find_map(|directory| executable_candidate(directory.join(command)))
         .or_else(|| {
             let home = home_dir_with(
-                vars.get("HOME").map(|value| OsStr::new(value)),
-                vars.get("USERPROFILE").map(|value| OsStr::new(value)),
+                vars.get("HOME").map(OsStr::new),
+                vars.get("USERPROFILE").map(OsStr::new),
             )?;
             executable_candidate(home.join(".local/bin").join(command))
         })
