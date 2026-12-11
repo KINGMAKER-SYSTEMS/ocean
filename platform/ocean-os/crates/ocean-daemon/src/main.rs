@@ -26084,17 +26084,64 @@ mod tests {
         );
     }
 
+    // HOME is read by unrelated filesystem tests without a lock. Run these
+    // fixtures in a child of the test binary so discovery and cache settings
+    // cannot leak into those tests, even during a parallel test run.
+    fn run_isolated_longhouse_fixture(test: &str) -> bool {
+        const CHILD_ENV: &str = "OCEAN_TEST_LONGHOUSE_FIXTURE_CHILD";
+        if env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+
+        let root = tempfile::tempdir().expect("fixture environment");
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).expect("fixture home");
+        let output = std::process::Command::new(env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD_ENV, test)
+            .env("HOME", home)
+            .env("OCEAN_SKILLS_DIR", root.path().join("native-skills"))
+            .env("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0")
+            .env("OCEAN_CONFIG_DIR", root.path().join("config"))
+            .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
+            .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
+            .output()
+            .expect("run isolated Longhouse fixture");
+        assert!(
+            output.status.success(),
+            "{test} failed in isolated environment:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn skills_query_honors_top_n_cap() {
+        if run_isolated_longhouse_fixture("tests::skills_query_honors_top_n_cap") {
+            return;
+        }
+
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path();
-        // Three skills sharing a nonce term so ONLY these can score against it.
+        // Name every candidate: a shared nonce alone no longer satisfies
+        // the strict-majority name gate for two-word names.
         plant_repo_skill(cwd, "a", "Blorpquok Alpha", "a blorpquok skill alpha");
         plant_repo_skill(cwd, "b", "Blorpquok Bravo", "a blorpquok skill bravo");
         plant_repo_skill(cwd, "c", "Blorpquok Charlie", "a blorpquok skill charlie");
 
+        let query = "blorpquok alpha blorpquok bravo blorpquok charlie";
+        let Json(uncapped) = skills_query(Json(SkillQueryRequest {
+            query: query.to_string(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            top_n: Some(3),
+        }))
+        .await;
+        assert_eq!(uncapped["skills_indexed"], json!(3));
+        assert_eq!(uncapped["skills"].as_array().unwrap().len(), 3);
+
         let req = SkillQueryRequest {
-            query: "blorpquok please".to_string(),
+            query: query.to_string(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: Some(2),
         };
@@ -26132,6 +26179,11 @@ mod tests {
 
     #[tokio::test]
     async fn skills_fetch_returns_full_body_for_a_queried_id() {
+        if run_isolated_longhouse_fixture("tests::skills_fetch_returns_full_body_for_a_queried_id")
+        {
+            return;
+        }
+
         // The whole query→fetch flow: query for a planted skill, take the `id` it
         // returns, fetch that id, and assert we get the FULL file body (content the
         // compact brief never carries). Uses a codex SKILL.md so the body is
@@ -26150,7 +26202,7 @@ mod tests {
 
         // 1) query → get the fetchable id.
         let Json(qbody) = skills_query(Json(SkillQueryRequest {
-            query: "operate the blizzcorp manifold".to_string(),
+            query: "operate the blizzcorp protocol manifold".to_string(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: None,
         }))
@@ -26182,6 +26234,10 @@ mod tests {
         );
         assert_eq!(fbody["skill"]["name"], json!("Blizzcorp Protocol"));
         let returned_body = fbody["skill"]["body"].as_str().expect("body present");
+        assert_eq!(
+            returned_body,
+            std::fs::read_to_string(cwd.join("skills/blizzcorp/SKILL.md")).unwrap()
+        );
         assert!(
             returned_body.contains("spin up the blizzcorp manifold")
                 && returned_body.contains("vent plasma"),
@@ -26546,16 +26602,14 @@ mod tests {
     /// the daemon/HTTP boundary.
     #[tokio::test]
     async fn workflows_prepare_returns_matching_workflows_from_cwd() {
+        if run_isolated_longhouse_fixture(
+            "tests::workflows_prepare_returns_matching_workflows_from_cwd",
+        ) {
+            return;
+        }
+
         use http_body_util::BodyExt;
         use tower::ServiceExt; // for `oneshot`
-
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        // TTL=0 + a cleared cache so the scan cold-loads our tempdir, never a
-        // stale entry left by another test in the same process.
-        let prior_ttl = env::var("OCEAN_LONGHOUSE_SKILL_TTL_SECS").ok();
-        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0");
-        ocean_longhouse::clear_index_cache();
-        ocean_longhouse::clear_workflow_cache();
 
         let tmp = tempfile::tempdir().unwrap();
         let wf_dir = tmp.path().join("docs/orchestrator/workflows");
@@ -26575,7 +26629,7 @@ mod tests {
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(
                 json!({
-                    "prompt": "run the factory tick workflow",
+                    "prompt": "run the ocean-os-factory-tick workflow",
                     "cwd": tmp.path().to_string_lossy()
                 })
                 .to_string(),
@@ -26598,13 +26652,6 @@ mod tests {
             "the planted workflow must surface in the response, got {:?}",
             workflows
         );
-
-        ocean_longhouse::clear_index_cache();
-        ocean_longhouse::clear_workflow_cache();
-        match prior_ttl {
-            Some(v) => env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", v),
-            None => env::remove_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS"),
-        }
     }
 
     #[tokio::test]
