@@ -69,6 +69,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
+- Web fetch transport uses an explicit policy selected by the permission-gated
+  caller, never by tool arguments. Legacy runtime calls preserve Reqwest's ten
+  redirects and local/proxy access. The separate public-document policy checks
+  initial and redirect URLs, rejects non-public literal addresses and mixed or
+  empty DNS answers, and uses the checked resolver results directly with proxies
+  disabled. The Room fetch restriction intentionally allows private IPv4 and
+  remains daemon-owned and unchanged. Do not wire extraction callers until the
+  new destination policy has received independent review. The helper returns
+  requested and final URLs for the shared citation sanitizer.
 - Web fetch keeps at most 2 MiB of decoded body, distinguishing complete,
   over-cap and interrupted captures (including unknown-length exact fits).
   Its producer-bounded result reports the UTF-8 rendered excerpt's half-open
