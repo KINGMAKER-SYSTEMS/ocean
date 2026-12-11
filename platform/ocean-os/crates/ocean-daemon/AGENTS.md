@@ -999,3 +999,12 @@ against its baseline (which includes join markers), count the initial post
 toward the daily cap, and expect an empty effective device grant array after
 registry removal. The six named tests in #692 are the narrow validation;
 #682 skip-list removal remains with the authorized workflow change.
+
+Issue #696: the Longhouse cap, query-to-fetch, and cwd workflow-match fixtures
+run their exact named test in a child test process with disposable home/native
+skill and config roots, fresh cwd, and caching disabled. This avoids changing
+HOME in the parallel parent harness. Prompts explicitly name the candidates
+under Longhouse's strict-majority name gate. Check each individually via
+`cargo test --locked -p ocean-daemon tests::<test_name>` with
+`skills_query_honors_top_n_cap`, `skills_fetch_returns_full_body_for_a_queried_id`,
+and `workflows_prepare_returns_matching_workflows_from_cwd`.
