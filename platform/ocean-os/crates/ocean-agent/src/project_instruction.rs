@@ -9,9 +9,9 @@ use anyhow::{Context, Result};
 use crate::config::{ProjectCompatibility, ProjectSource};
 
 pub(crate) struct ProjectInstructions<'a> {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     cwd: PathBuf,
-    sources: &'a [ProjectSource],
+    pub(crate) sources: &'a [ProjectSource],
 }
 
 impl<'a> ProjectInstructions<'a> {
@@ -63,6 +63,7 @@ impl<'a> ProjectInstructions<'a> {
             None => "Ocean AGENTS.md",
             Some(ProjectSource::Codex) => "Codex AGENTS.override.md",
             Some(ProjectSource::Claude) => "Claude CLAUDE.md",
+            Some(ProjectSource::Opencode) => "OpenCode project file",
         };
         let relative = path.strip_prefix(&self.root).ok();
         anyhow::ensure!(
@@ -112,7 +113,11 @@ fn read_prefix(file: File, limit: usize) -> Result<(String, bool)> {
         }
         Err(error) => return Err(error).context("instruction file must be UTF-8"),
     };
-    Ok((text.trim().to_owned(), truncated))
+    // Preserve forbidden whitespace controls so snapshot validation sees them.
+    let text = text.trim_matches(|c: char| {
+        c.is_whitespace() && (!c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+    });
+    Ok((text.to_owned(), truncated))
 }
 
 #[cfg(unix)]
@@ -207,4 +212,307 @@ fn open_regular(_path: &Path) -> io::Result<File> {
         io::ErrorKind::Unsupported,
         "confined project instruction reads are unavailable",
     ))
+}
+
+/// Discover only granted project skill manifests, using the same workspace
+/// boundary as project instructions. No home settings or executable assets.
+pub fn project_skill_markdown(
+    cwd: &Path,
+    config_dir: &Path,
+) -> Vec<(ProjectSource, PathBuf, String)> {
+    let result = (|| -> Result<_> {
+        let config = crate::config::DaemonConfig::load(config_dir)?;
+        let workspace = ProjectInstructions::resolve(cwd, &config.project_compatibility)?;
+        let mut files = Vec::new();
+        for (source, relative) in [
+            (ProjectSource::Codex, ".agents/skills"),
+            (ProjectSource::OpenCode, ".opencode/skills"),
+            (ProjectSource::Claude, ".claude/skills"),
+        ] {
+            if !workspace.sources.contains(&source) {
+                continue;
+            }
+            let dir = workspace.root.join(relative);
+            // Refuse redirected roots before enumerating directory entries.
+            match dir.canonicalize() {
+                Ok(canonical) if canonical == dir => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                _ => {
+                    tracing::warn!(?source, path = ?dir, "project skill root is not confined");
+                    continue;
+                }
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    tracing::warn!(?source, path = ?dir, "cannot enumerate project skills");
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let path = entry.path().join("SKILL.md");
+                // Only the manifest is opened, never scripts or adjacent files.
+                match workspace.open(Some(source), &path).and_then(|file| {
+                    file.map(|file| {
+                        let mut bytes = Vec::new();
+                        file.file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+                        anyhow::ensure!(bytes.len() <= 64 * 1024, "skill exceeds byte limit");
+                        Ok::<_, anyhow::Error>(String::from_utf8(bytes)?)
+                    })
+                    .transpose()
+                }) {
+                    Ok(Some(body)) => files.push((source, path, body)),
+                    Ok(None) => {}
+                    _ => tracing::warn!(
+                        ?source,
+                        ?path,
+                        "project skill is unreadable, linked, or exceeds 64 KiB"
+                    ),
+                }
+            }
+        }
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(files)
+    })();
+    result.unwrap_or_else(|_| {
+        tracing::warn!("project skill compatibility configuration or workspace is invalid");
+        Vec::new()
+    })
+}
+
+/// Maximum imported Markdown size; scripts and supporting files are never read.
+pub const PROJECT_SKILL_BYTES: usize = 64 * 1024;
+
+/// A bounded, no-follow snapshot from an explicitly granted project source.
+#[derive(Debug)]
+pub struct ProjectSkillFile {
+    pub path: PathBuf,
+    pub source: ProjectSource,
+    pub markdown: Result<String, String>,
+}
+
+/// Resolve exactly the same checkout boundary and operator grants as project
+/// instructions. Only immediate `<source>/skills/<skill>/SKILL.md` files count.
+pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<ProjectSkillFile> {
+    let Ok(project) = ProjectInstructions::resolve(cwd, grants) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for (source, folder) in [
+        (ProjectSource::Codex, ".agents/skills"),
+        (ProjectSource::Opencode, ".opencode/skills"),
+        (ProjectSource::Claude, ".claude/skills"),
+    ] {
+        if !project.sources.contains(&source) {
+            continue;
+        }
+        let dir = project.root.join(folder);
+        if !matches!(dir.canonicalize(), Ok(path) if path == dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        // Refuse an overflowing/unreadable listing rather than exposing a
+        // partial set which could hide an ambiguous name beyond the limit.
+        let entries = entries.take(257).collect::<io::Result<Vec<_>>>();
+        let entries = match entries {
+            Ok(entries) if entries.len() <= 256 => entries,
+            _ => {
+                files.push(ProjectSkillFile {
+                    path: project.root.join(folder),
+                    source,
+                    markdown: Err(
+                        "project skill directory exceeds entry limit or is unreadable".to_owned(),
+                    ),
+                });
+                continue;
+            }
+        };
+        for entry in entries {
+            let path = entry.path().join("SKILL.md");
+            match project.open(Some(source), &path) {
+                Ok(None) => {}
+                opened => {
+                    let markdown = opened
+                        .and_then(|file| file.expect("present file").read(PROJECT_SKILL_BYTES))
+                        .map_err(|_| "project skill could not be read without links".to_owned())
+                        .and_then(|(text, truncated)| {
+                            if truncated {
+                                Err("project skill exceeds Markdown byte limit".to_owned())
+                            } else if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                                Err("project skill must contain Markdown text without control bytes".to_owned())
+                            } else {
+                                Ok(text)
+                            }
+                        });
+                    files.push(ProjectSkillFile {
+                        path,
+                        source,
+                        markdown,
+                    });
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
+#[cfg(test)]
+mod project_skill_tests {
+    use super::*;
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        grants: Vec<ProjectCompatibility>,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("project");
+            fs::create_dir_all(root.join(".git")).unwrap();
+            let config = temp.path().canonicalize().unwrap().join("config");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(config.join("ocean.toml"), format!(
+                "[[project_compatibility]]\nroot = {:?}\nsources = [\"codex\", \"opencode\", \"claude\"]\n", root.to_str().unwrap()
+            )).unwrap();
+            let grants = crate::config::DaemonConfig::load(&config)
+                .unwrap()
+                .project_compatibility;
+            Self {
+                _temp: temp,
+                root,
+                grants,
+            }
+        }
+        fn write(&self, relative: &str, body: impl AsRef<[u8]>) -> PathBuf {
+            let path = self.root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+            path
+        }
+        fn files(&self) -> Vec<ProjectSkillFile> {
+            project_skill_files(&self.root, &self.grants)
+        }
+    }
+
+    #[test]
+    fn project_skill_sources_and_checkout_grants() {
+        let f = Fixture::new();
+        for (folder, source) in [
+            (".agents", ProjectSource::Codex),
+            (".opencode", ProjectSource::Opencode),
+            (".claude", ProjectSource::Claude),
+        ] {
+            let path = f.write(&format!("{folder}/skills/example/SKILL.md"), "# Advisory\n");
+            let files = f.files();
+            let file = files.iter().find(|file| file.path == path).unwrap();
+            assert_eq!(file.source, source);
+            assert_eq!(file.markdown.as_deref(), Ok("# Advisory"));
+            let grants = [ProjectCompatibility {
+                root: f.root.clone(),
+                sources: vec![source],
+            }];
+            assert_eq!(project_skill_files(&f.root, &grants).len(), 1);
+        }
+        assert!(project_skill_files(&f.root, &[]).is_empty());
+        let child = f.root.join("src/deep");
+        fs::create_dir_all(&child).unwrap();
+        assert_eq!(project_skill_files(&child, &f.grants).len(), 3);
+        f.write("src/deep/.git", "gitdir: /not-consulted");
+        assert!(project_skill_files(&child, &f.grants).is_empty());
+        let own = [ProjectCompatibility {
+            root: child.clone(),
+            sources: vec![ProjectSource::Codex],
+        }];
+        f.write("src/deep/.agents/skills/own/SKILL.md", "Own checkout");
+        assert_eq!(project_skill_files(&child, &own).len(), 1);
+        let other = f.root.parent().unwrap().join("other");
+        fs::create_dir_all(other.join(".git")).unwrap();
+        assert!(project_skill_files(&other, &f.grants).is_empty());
+        let alias = [ProjectCompatibility {
+            root: f.root.join("../project"),
+            sources: vec![ProjectSource::Codex],
+        }];
+        assert!(project_skill_files(&f.root, &alias).is_empty());
+    }
+
+    #[test]
+    fn project_skill_markdown_bounds_and_manifest_only() {
+        let f = Fixture::new();
+        let path = f.write(
+            ".agents/skills/example/SKILL.md",
+            "x".repeat(PROJECT_SKILL_BYTES),
+        );
+        f.write(".agents/skills/example/scripts/run.sh", "never executed");
+        f.write(".agents/skills/example/support.md", "not imported");
+        f.write(".agents/skills/example/nested/SKILL.md", "not imported");
+        assert_eq!(f.files().len(), 1);
+        assert_eq!(
+            f.files()[0].markdown.as_ref().unwrap().len(),
+            PROJECT_SKILL_BYTES
+        );
+        for bytes in [
+            vec![b'x'; PROJECT_SKILL_BYTES + 1],
+            vec![0xff],
+            b"\0binary".to_vec(),
+            b"\x0btrimmed control\x0c".to_vec(),
+            "\u{0085}control".as_bytes().to_vec(),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let files = f.files();
+            let error = files[0].markdown.as_ref().unwrap_err();
+            assert!(error.starts_with("project skill "));
+            assert!(!error.contains("binary"));
+        }
+        for entry in 0..255 {
+            f.write(&format!(".agents/skills/filler-{entry}"), "not a skill");
+        }
+        fs::write(&path, "valid").unwrap();
+        assert_eq!(
+            f.files()
+                .iter()
+                .filter(|file| file.markdown.is_ok())
+                .count(),
+            1
+        );
+        f.write(".agents/skills/overflow", "");
+        let files = f.files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, f.root.join(".agents/skills"));
+        assert_eq!(
+            files[0].markdown.as_ref().unwrap_err(),
+            "project skill directory exceeds entry limit or is unreadable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skill_leaf_and_ancestor_links() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let path = f.write(".agents/skills/example/SKILL.md", "original");
+        let outside = f.root.parent().unwrap().join("outside");
+        fs::write(&outside, "secret").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(f.files().iter().all(|file| file.markdown.is_err()));
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&outside, &path).unwrap();
+        assert!(f.files().iter().all(|file| file.markdown.is_err()));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(f.files().iter().all(|file| file.markdown.is_err()));
+        let external = f.root.parent().unwrap().join("external");
+        fs::create_dir_all(external.join("linked")).unwrap();
+        fs::write(external.join("linked/SKILL.md"), "secret").unwrap();
+        symlink(&external, f.root.join(".agents/skills/redirected")).unwrap();
+        assert!(f.files().iter().all(|file| file.markdown.is_err()));
+        fs::create_dir(f.root.join(".claude")).unwrap();
+        symlink(&external, f.root.join(".claude/skills")).unwrap();
+        symlink(&external, f.root.join(".opencode")).unwrap();
+        assert!(f.files().iter().all(|file| file.markdown.is_err()));
+    }
 }

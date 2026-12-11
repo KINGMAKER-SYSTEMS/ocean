@@ -10,6 +10,13 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+## Trusted project command catalog (#725)
+
+`GET /v1/agent/project-commands?cwd=...` resolves current operator grants off
+the async executor and returns metadata, canonical root and diagnostics only.
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
+and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
+
 ## Device action registry validation (#588, #599, #597)
 
 `src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
@@ -208,7 +215,12 @@ target.
   it persists, not the ambient routing of a bare hosted id. Issue #695's
   isolated loopback fixture verifies the successful config projection (no
   `ok` field), local refusal without mutation, and a served-local pin with
-  disposable auth paths and only the stub catalog configured. Verify with
+  disposable auth paths and only the stub catalog configured. The model-catalog
+  round-trip and unavailable-endpoint fixtures run in separate test processes
+  with disposable homes, auth paths, and discovery caches (#740), so closed
+  loopback ports and process-global routing cannot contaminate the assertions.
+  Verify those fixtures with `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_`.
+  Verify the session fixture with
   `cargo test --locked -p ocean-daemon tests::session_config_http_keeps_a_hosted_bare_id_selectable_beside_a_local_pin`.
 - ChatGPT-plan choices are account-specific: query public `/v1/models` with
   the `openai-chatgpt` bearer token, preserve the response's listed order and
@@ -1029,3 +1041,10 @@ under Longhouse's strict-majority name gate. Check each individually via
 `cargo test --locked -p ocean-daemon tests::<test_name>` with
 `skills_query_honors_top_n_cap`, `skills_fetch_returns_full_body_for_a_queried_id`,
 and `workflows_prepare_returns_matching_workflows_from_cwd`.
+
+Issue #531: turn consultation, skill query/fetch and prepare/inspect share
+operator-granted project skill snapshots. Fetch returns only a manifest
+discovered and validated for the current request; removed grants and links
+cannot reuse a cached import. Query diagnostics expose origin and error class,
+not malformed metadata text. Validate offline with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.

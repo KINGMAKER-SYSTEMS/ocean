@@ -69,6 +69,8 @@ pub struct Session {
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_turn: Option<ocean_core::DurableSessionTurn>,
 }
 
 impl Session {
@@ -121,6 +123,7 @@ impl Session {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            durable_turn: None,
         }
     }
 
@@ -1271,6 +1274,7 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         effective_provider: session.effective_provider,
         last_turn_status: session.last_turn_status,
         last_turn_error: session.last_turn_error,
+        durable_turn: session.durable_turn,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
         title,
@@ -1587,6 +1591,7 @@ mod history_search_tests {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            durable_turn: None,
         }
     }
 

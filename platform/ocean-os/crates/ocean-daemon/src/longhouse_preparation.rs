@@ -188,7 +188,7 @@ pub(super) async fn longhouse_prepare(
     // consulting Longhouse can't block a turn.
     let prep = tokio::task::spawn_blocking(move || {
         let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => super::project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::cached_index_for(&roots);
@@ -237,11 +237,11 @@ pub(super) async fn longhouse_inspect(
     let top_n = req.top_n;
 
     // Identical cwd-confined roots and process-wide cache as `/prepare`. Only
-    // `cwd/skills` and `cwd/docs/orchestrator/workflows` are considered locally;
+    // native skills, granted project manifests and cwd workflows are considered;
     // source paths remain internal and are redacted from the response below.
     let inspection = tokio::task::spawn_blocking(move || {
         let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => super::project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::cached_index_for(&roots);

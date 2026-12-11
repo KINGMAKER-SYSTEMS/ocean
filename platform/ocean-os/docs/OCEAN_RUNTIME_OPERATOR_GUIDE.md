@@ -539,6 +539,7 @@ POST   /v1/agent/voice                    submit a voice turn (transcribed promp
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
 GET    /v1/agent/canvas/fulfill           query a stored canvas fulfillment ?session_id=&canvas_id=
+GET    /v1/agent/project-commands         trusted project command metadata (?cwd=..., no template bodies)
 POST   /v1/agent/sessions                 create a session before the first turn
 GET    /v1/agent/sessions                 list agent sessions
 GET    /v1/agent/sessions/{id}            agent session detail
@@ -752,6 +753,15 @@ POST   /v1/calls/demo                     scripted call-pipeline demo (fake tran
 POST   /v1/calls/place                    place an outbound call (SIP bridge → LiveKit room)
 POST   /v1/calls/webhook                  Twilio/LiveKit inbound webhook (call status, media)
 ```
+
+Project command discovery is opt-in: configure an exact canonical workspace
+root in daemon `ocean.toml` under `[[project_compatibility]]`, with
+`sources = ["claude", "opencode"]` (or either source alone). The catalog reads
+only top-level `.claude/commands/*.md` and `.opencode/commands/*.md`,
+at most 128 directory entries per source and 16 KiB per template. It excludes
+native names, duplicate names and unsupported templates, returning source-labelled
+diagnostics, names and descriptions, never template bodies. No invocation is
+supported by this endpoint.
 
 ### Synchronous prompt
 

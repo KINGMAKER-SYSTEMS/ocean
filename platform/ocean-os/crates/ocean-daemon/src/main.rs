@@ -805,6 +805,10 @@ fn app_router(
             get(canvas_fulfillment_get).post(canvas_fulfillment_post),
         )
         .route(
+            "/v1/agent/project-commands",
+            get(project_compat_command_catalog),
+        )
+        .route(
             "/v1/agent/sessions",
             get(agent_sessions).post(agent_sessions_create),
         )
@@ -1795,6 +1799,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/extensions/{id}/doctor",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
+        "GET /v1/agent/project-commands",
         "POST /v1/agent/sessions",
         "GET /v1/agent/sessions",
         "GET /v1/agent/sessions/{id}",
@@ -1964,6 +1969,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/extensions/{id}/doctor",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
+            "GET /v1/agent/project-commands",
             "POST /v1/agent/sessions",
             "GET /v1/agent/sessions",
             "GET /v1/agent/sessions/{id}",
@@ -3263,6 +3269,33 @@ impl SessionListQuery {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ProjectCommandQuery {
+    cwd: String,
+}
+
+async fn project_compat_command_catalog(
+    State(state): State<AppState>,
+    Query(query): Query<ProjectCommandQuery>,
+) -> Result<Json<ocean_agent_sdk::ProjectCommandCatalog>, (StatusCode, String)> {
+    let runtime = state.runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        ocean_agent::project_command::catalog(
+            std::path::Path::new(&query.cwd),
+            runtime.config_dir(),
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "command catalog task failed".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))
+}
+
 /// Optional workspace scope for `GET /v1/agent/sessions/{id}`. The session LIST
 /// path already scopes reads to a caller-declared workspace (OCEAN-52); the
 /// DETAIL path did not, so a caller could read another workspace's session
@@ -3701,6 +3734,26 @@ fn longhouse_routes(enabled: bool) -> Router<AppState> {
 // doc-comment) the documented handle for fetching the body later. `query`
 // returns it as `id` on each brief; `fetch` takes it back as `id`.
 
+/// Supply the same operator-granted manifests to the turn consult and librarian.
+fn project_skill_roots(cwd: &str) -> ocean_longhouse::SkillRoots {
+    let mut roots = ocean_longhouse::SkillRoots::for_cwd(cwd);
+    roots.project = ocean_agent::project_skill_markdown(
+        std::path::Path::new(cwd),
+        &ocean_agent::config_dir_from_env(),
+    )
+    .into_iter()
+    .map(|(source, path, body)| {
+        let source = match source {
+            ocean_agent::ProjectSource::Codex => ocean_longhouse::SkillSource::ProjectCodex,
+            ocean_agent::ProjectSource::OpenCode => ocean_longhouse::SkillSource::ProjectOpenCode,
+            ocean_agent::ProjectSource::Claude => ocean_longhouse::SkillSource::ProjectClaude,
+        };
+        (source, path, body)
+    })
+    .collect();
+    roots
+}
+
 /// Request body for `POST /v1/skills/query` — the skill-librarian prefilter.
 ///
 /// Carries the same inputs as [`LonghousePrepareRequest`] (a query/prompt, an
@@ -3758,7 +3811,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
         let roots = match brief.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::cached_index_for(&roots);
@@ -3767,13 +3820,13 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
             Some(n) => index.prepare_top_n(&brief, n),
             None => index.prepare(&brief),
         };
-        (prep.skills, skills_indexed)
+        (prep.skills, skills_indexed, index.diagnostics().to_vec())
     })
     .await;
 
-    let (skills, skills_indexed) = result.unwrap_or_else(|err| {
+    let (skills, skills_indexed, diagnostics) = result.unwrap_or_else(|err| {
         tracing::warn!(error = %err, "skills query task failed; returning empty result");
-        (Vec::new(), 0)
+        (Vec::new(), 0, Vec::new())
     });
 
     // Shape each brief as a librarian record: a fetchable `id` (the source path)
@@ -3798,6 +3851,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
         // Diagnostic: distinguishes "no library on disk" from "library present,
         // nothing matched the query".
         "skills_indexed": skills_indexed,
+        "diagnostics": diagnostics,
         "skills": skills,
     }))
 }
@@ -3863,6 +3917,15 @@ fn read_skill_body_guarded(
     source_path: &std::path::Path,
     roots: &ocean_longhouse::SkillRoots,
 ) -> Result<String, String> {
+    // Imported manifests were already opened with the resolver's confined,
+    // bounded reader for this request. Return that snapshot, never reopen.
+    if let Some((_, _, body)) = roots
+        .project
+        .iter()
+        .find(|(_, path, _)| path == source_path)
+    {
+        return Ok(body.clone());
+    }
     use std::path::{Path, PathBuf};
     // (trusted_prefix, full_root). Home roots trust the whole root; the repo
     // root trusts only its parent (the operator cwd).
@@ -4010,7 +4073,7 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let roots = match cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::cached_index_for(&roots);
@@ -4201,7 +4264,7 @@ async fn subagent_spec(Json(req): Json<SubagentSpecRequest>) -> Json<serde_json:
     // assembled against an empty index, which is still a valid minimal spec.
     let spec = tokio::task::spawn_blocking(move || {
         let roots = match request.cwd.as_deref() {
-            Some(cwd) if !cwd.is_empty() => ocean_longhouse::SkillRoots::for_cwd(cwd),
+            Some(cwd) if !cwd.is_empty() => project_skill_roots(cwd),
             _ => ocean_longhouse::SkillRoots::default(),
         };
         let index = ocean_longhouse::SkillIndex::load_from(&roots);
@@ -9917,6 +9980,7 @@ mod tests {
             spawner: None,
             codex: None,
             repo: Some(cwd.join("skills")),
+            project: Vec::new(),
         }
     }
 
@@ -13610,6 +13674,7 @@ mod tests {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            durable_turn: None,
             config_revision: 0,
             turns: 2,
             title: "fix the thing".into(),
@@ -16228,8 +16293,53 @@ mod tests {
         std::env::set_var("OCEAN_OPENAI_API_KEY", "stub-endpoint-key");
     }
 
+    // The live handlers read process-global credentials/routing and share a
+    // discovery cache (including negative entries for closed loopback ports).
+    // A fresh child keeps the fixture independent of sibling tests and the
+    // runner's provider configuration, even if an ephemeral port is reused.
+    fn run_isolated_model_catalog_fixture(test: &str) -> bool {
+        const CHILD_ENV: &str = "OCEAN_TEST_MODEL_CATALOG_CHILD";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(test) {
+            return false;
+        }
+        let root = tempfile::tempdir().expect("model catalog fixture environment");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD_ENV, test)
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .env("OCEAN_CONFIG_DIR", root.path().join("config"))
+            .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
+            .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        // Preserve the platform's temporary-file and system directory settings.
+        for name in ["TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .output()
+            .expect("run isolated model catalog fixture");
+        assert!(
+            output.status.success(),
+            "{test} failed in isolated environment:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     #[tokio::test]
     async fn model_catalog_lists_discovered_tool_models_and_round_trips_selection() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_lists_discovered_tool_models_and_round_trips_selection",
+        ) {
+            return;
+        }
         use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&LOCAL_ENDPOINT_ENV);
@@ -16238,6 +16348,10 @@ mod tests {
         use_local_endpoint(&stub.base_url);
 
         let Json(body) = models_list(State(state.clone())).await;
+        assert!(
+            stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the catalog must query this fixture, not a previous endpoint cache entry"
+        );
 
         // The static catalog is still there, in order, ahead of the additions.
         let expected_static = tokio::task::spawn_blocking(|| {
@@ -16361,6 +16475,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_keeps_the_static_list_when_the_local_endpoint_is_down() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_keeps_the_static_list_when_the_local_endpoint_is_down",
+        ) {
+            return;
+        }
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&LOCAL_ENDPOINT_ENV);
         let state = permission_test_state();
@@ -26102,6 +26221,8 @@ mod tests {
             .env("HOME", home)
             .env("OCEAN_SKILLS_DIR", root.path().join("native-skills"))
             .env("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "0")
+            .env("OCEAN_LONGHOUSE_PREPARE", "1")
+            .env_remove("OCEAN_LONGHOUSE_MODE")
             .env("OCEAN_CONFIG_DIR", root.path().join("config"))
             .env("OCEAN_AUTH_FILE", root.path().join("auth.json"))
             .env("OCEAN_CODEX_AUTH_FILE", root.path().join("codex-auth.json"))
@@ -26114,6 +26235,129 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[tokio::test]
+    async fn project_compat_skill_query_fetch_and_denials() {
+        if run_isolated_longhouse_fixture("tests::project_compat_skill_query_fetch_and_denials") {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("trusted");
+        let other = root.join("other");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        let config = ocean_agent::config_dir_from_env();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("ocean.toml"), format!(
+            "[[project_compatibility]]\nroot = {:?}\nsources = [\"codex\", \"opencode\", \"claude\"]\n",
+            cwd.to_string_lossy()
+        )).unwrap();
+        let write = |relative: &str, name: &str| {
+            let path = cwd.join(relative).join("SKILL.md");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("---\nname: {name}\ndescription: Fixture instructions\n---\nFixture body"),
+            )
+            .unwrap();
+            path
+        };
+        let codex = write(".agents/skills/alpha", "alpha");
+        let open = write(".opencode/skills/beta", "beta");
+        let claude = write(".claude/skills/gamma", "gamma");
+        let duplicate = write(".agents/skills/duplicate", "duplicate");
+        let duplicate_other = write(".claude/skills/duplicate", "Duplicate");
+        let shadowed = write(".opencode/skills/native", "native");
+        let native = write("skills/native", "native");
+        let invalid = write(".claude/skills/invalid", "invalid");
+        std::fs::write(
+            &invalid,
+            "---\nname: [invalid]\ndescription: SECRET_FIXTURE\n---\n# Invalid",
+        )
+        .unwrap();
+        let oversized = write(".agents/skills/large", "large");
+        std::fs::write(&oversized, "x".repeat(65_537)).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(cwd.join(".agents/skills/link")).unwrap();
+            std::os::unix::fs::symlink(&codex, cwd.join(".agents/skills/link/SKILL.md")).unwrap();
+        }
+        let scope = Some(cwd.to_string_lossy().into_owned());
+        for (name, path) in [
+            ("alpha", &codex),
+            ("beta", &open),
+            ("gamma", &claude),
+            ("native", &native),
+        ] {
+            let Json(q) = skills_query(Json(SkillQueryRequest {
+                query: name.into(),
+                cwd: scope.clone(),
+                top_n: Some(5),
+            }))
+            .await;
+            assert_eq!(q["skills"][0]["id"], path.to_string_lossy().as_ref());
+            let (status, Json(f)) = skills_fetch(Json(SkillFetchRequest {
+                id: path.to_string_lossy().into_owned(),
+                cwd: scope.clone(),
+            }))
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(f["skill"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("Fixture body"));
+            let diagnostics = q["diagnostics"].to_string();
+            assert!(diagnostics.contains("ambiguous foreign skill name"));
+            assert!(diagnostics.contains("invalid SKILL.md metadata"));
+            assert!(!diagnostics.contains("SECRET_FIXTURE"));
+        }
+        let prep = longhouse_prep_for_turn("gamma".into(), scope.clone().unwrap())
+            .await
+            .expect("advisory turn preparation");
+        assert_eq!(prep.skills[0].source_path, claude);
+        for (path, scope) in [
+            (duplicate, scope.clone()),
+            (duplicate_other, scope.clone()),
+            (shadowed, scope.clone()),
+            (invalid, scope.clone()),
+            (oversized, scope.clone()),
+            (cwd.join(".agents/skills/link/SKILL.md"), scope.clone()),
+            (codex.clone(), Some(other.to_string_lossy().into_owned())),
+            (codex.clone(), None),
+        ] {
+            let (status, _) = skills_fetch(Json(SkillFetchRequest {
+                id: path.to_string_lossy().into_owned(),
+                cwd: scope,
+            }))
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        #[cfg(unix)]
+        {
+            // Swap a previously queried real manifest for a link. The next
+            // fetch must not reuse the old index or follow the replacement.
+            let saved = std::fs::read(&codex).unwrap();
+            std::fs::remove_file(&codex).unwrap();
+            std::os::unix::fs::symlink(&claude, &codex).unwrap();
+            let (status, _) = skills_fetch(Json(SkillFetchRequest {
+                id: codex.to_string_lossy().into_owned(),
+                cwd: scope.clone(),
+            }))
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            std::fs::remove_file(&codex).unwrap();
+            std::fs::write(&codex, saved).unwrap();
+        }
+        // Revocation takes effect on the next request.
+        std::fs::remove_file(config.join("ocean.toml")).unwrap();
+        let (status, _) = skills_fetch(Json(SkillFetchRequest {
+            id: codex.to_string_lossy().into_owned(),
+            cwd: scope,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -27504,9 +27748,7 @@ mod tests {
         let default_roots = prepare
             .find("ocean_longhouse::SkillRoots::default()")
             .unwrap();
-        let cwd_roots = prepare
-            .find("ocean_longhouse::SkillRoots::for_cwd(&cwd)")
-            .unwrap();
+        let cwd_roots = prepare.find("project_skill_roots(&cwd)").unwrap();
         let cache = prepare
             .find("ocean_longhouse::cached_index_for(&roots)")
             .unwrap();
@@ -28818,6 +29060,208 @@ mod tests {
         assert_eq!(livekit.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
+    fn project_compat_command_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        for (relative, content) in [
+            (
+                ".claude/commands/review.md",
+                include_str!("../tests/fixtures/project_commands/claude/review.md"),
+            ),
+            (
+                ".opencode/commands/explain.md",
+                include_str!("../tests/fixtures/project_commands/opencode/explain.md"),
+            ),
+        ] {
+            let path = root.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        std::fs::write(
+            config.path().join("ocean.toml"),
+            format!(
+                "[[project_compatibility]]\nroot = {:?}\nsources = ['claude', 'opencode']\n",
+                root.path().canonicalize().unwrap()
+            ),
+        )
+        .unwrap();
+        (root, config)
+    }
+
+    #[tokio::test]
+    async fn project_compat_command_catalog_trust_and_workspace() {
+        use ocean_agent::project_command::catalog;
+        let (root, config) = project_compat_command_fixture();
+        let Json(c) = project_compat_command_catalog(
+            State(route_contract_state(&config).await),
+            Query(ProjectCommandQuery {
+                cwd: root.path().to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.commands.len(), 2);
+        assert!(c.diagnostics.is_empty());
+        assert_eq!(c.commands[0].name, "/explain");
+        assert_eq!(c.commands[0].description, "Explain selected code");
+        assert_eq!(c.commands[1].source, "Claude .claude/commands/review.md");
+        assert_eq!(
+            c.root,
+            root.path().canonicalize().unwrap().to_string_lossy()
+        );
+        assert!(!serde_json::to_string(&c).unwrap().contains("$ARGUMENTS"));
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(catalog(&nested, config.path()).unwrap().commands.len(), 2);
+        std::fs::create_dir(nested.join(".git")).unwrap();
+        assert!(catalog(&nested, config.path()).unwrap().commands.is_empty());
+        let config_file = config.path().join("ocean.toml");
+        std::fs::write(
+            &config_file,
+            format!(
+                "[[project_compatibility]]\nroot = {:?}\nsources = ['codex']\n",
+                root.path().canonicalize().unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(catalog(root.path(), config.path())
+            .unwrap()
+            .commands
+            .is_empty());
+        std::fs::write(config_file, "").unwrap();
+        assert!(catalog(root.path(), config.path())
+            .unwrap()
+            .commands
+            .is_empty());
+    }
+
+    #[test]
+    fn project_compat_command_native_duplicates_malformed_and_bounds() {
+        use ocean_agent::project_command::catalog;
+        let (root, config) = project_compat_command_fixture();
+        let write = |name: &str, text: &str| std::fs::write(root.path().join(name), text).unwrap();
+        for name in ocean_agent_sdk::NATIVE_SLASH_NAMES {
+            write(&format!(".claude/commands{name}.md"), "native must win");
+        }
+        write(".claude/commands/Upper.md", "invalid name");
+        write(".opencode/commands/review.md", "duplicate");
+        write(
+            ".claude/commands/shell.md",
+            include_str!("../tests/fixtures/project_commands/claude/shell.md"),
+        );
+        write(
+            ".opencode/commands/agent.md",
+            include_str!("../tests/fixtures/project_commands/opencode/agent.md"),
+        );
+        write(".claude/commands/include.md", "Read @src/main.rs");
+        write(".claude/commands/large.md", &"x".repeat(16385));
+        write(".claude/commands/positional.md", "Review $1");
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert_eq!(
+            c.commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["/explain"]
+        );
+        let diagnostics = c.diagnostics.join("\n");
+        for expected in [
+            "duplicate project command /review",
+            "Claude .claude/commands/review.md",
+            "OpenCode .opencode/commands/review.md",
+            "shell.md",
+            "agent.md",
+            "include.md",
+            "large.md",
+            "positional.md",
+            "Upper.md",
+        ] {
+            assert!(diagnostics.contains(expected), "{diagnostics}");
+        }
+        for text in [
+            "---\ndescription: |\n---\nprompt",
+            "---\ndescription: one\ndescription: two\n---\nprompt",
+            "---\ndescription: missing delimiter",
+            "---\ndescription: empty body\n---\n",
+            "   ",
+            "Inspect $(command)",
+            "Inspect ${variable}",
+        ] {
+            write(".claude/commands/malformed.md", text);
+            assert!(catalog(root.path(), config.path())
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("Claude .claude/commands/malformed.md")));
+        }
+        // Every authority-affecting metadata key is independently refused.
+        for key in ["agent", "model", "tools", "allowed-tools", "subtask"] {
+            write(
+                ".claude/commands/metadata.md",
+                &format!("---\n{key}: value\n---\nprompt"),
+            );
+            assert!(catalog(root.path(), config.path())
+                .unwrap()
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("metadata.md")));
+        }
+    }
+
+    #[test]
+    fn project_compat_command_source_and_template_budgets() {
+        use ocean_agent::project_command::catalog;
+        let (root, config) = project_compat_command_fixture();
+        std::fs::write(
+            root.path().join(".claude/commands/review.md"),
+            "x".repeat(16384),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog(root.path(), config.path()).unwrap().commands.len(),
+            2
+        );
+        for i in 0..128 {
+            std::fs::write(
+                root.path().join(format!(".claude/commands/filler-{i}.md")),
+                "prompt",
+            )
+            .unwrap();
+        }
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert!(!c.commands.iter().any(|entry| entry.name == "/review"));
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Claude .claude/commands") && d.contains("128")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_compat_command_refuses_linked_templates_and_directories() {
+        use ocean_agent::project_command::catalog;
+        use std::os::unix::fs::symlink;
+        let (root, config) = project_compat_command_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("outside.md");
+        std::fs::write(&file, "must not import this").unwrap();
+        symlink(&file, root.path().join(".claude/commands/linked.md")).unwrap();
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert!(!c.commands.iter().any(|entry| entry.name == "/linked"));
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Claude .claude/commands/linked.md")));
+        std::fs::remove_dir_all(root.path().join(".claude/commands")).unwrap();
+        symlink(outside.path(), root.path().join(".claude/commands")).unwrap();
+        let c = catalog(root.path(), config.path()).unwrap();
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("Claude .claude/commands") && d.contains("unlinked")));
+    }
+
     // OCEAN-333 — banner route-list integrity guards
     // -----------------------------------------------
 
@@ -29072,11 +29516,10 @@ mod tests {
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 152 -> 153: GET /v1/host, the FLOW rail host card (load, memory and
-        // swap of the daemon's own box from /proc; credential-free).
+        // 153 -> 154: read-only trusted project command discovery (#725).
         assert_eq!(
             banner.len(),
-            153,
+            154,
             "route baseline changed; review the manifest"
         );
 
