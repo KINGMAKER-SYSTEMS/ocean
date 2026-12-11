@@ -82,8 +82,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   over-cap and interrupted captures (including unknown-length exact fits).
   Its producer-bounded result reports the UTF-8 rendered excerpt's half-open
   byte range and captured-prefix rendered total separately from captured body
-  bytes/status. Full body recovery is unavailable; never spill the excerpt.
-  Loopback regressions: `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`.
+  bytes/status. Complete exact bodies in bound artifact-enabled sessions are
+  retained for raw byte recovery; never substitute the rendered excerpt. Registered
+  loopback checks cover relative redirects, the ten/eleven-hop boundary, original
+  URL headers and exact paged readback after listener closure. Validate with
+  `cargo test --locked -p ocean-runtime --test artifact_spill_wiring web_fetch_ -- --test-threads=1`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
 - Bash drains stdout and stderr independently, retaining exact bytes up to
   the artifact entry quota (or the legacy cap when unbound); login-PATH
