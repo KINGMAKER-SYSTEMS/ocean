@@ -2235,10 +2235,9 @@ pub(super) async fn admit_room_agent(
     }
     // Phase 2b (manifest §6): a required credential slot that does not resolve
     // on this node refuses the turn. The audit names the slot, never a value.
-    let blocking = with_rooms(state, |store| {
-        crate::room_profile::blocking_slot(store, room, state.runtime.config_dir())
-    })
-    .map_err(ApiError::from)?;
+    let blocking = crate::room_profile::blocking_slot(state, room)
+        .await
+        .map_err(ApiError::from)?;
     if let Some(slot) = blocking {
         tracing::warn!(room = %room, agent = agent_member_id, slot, "room-agent admission refused: required credential slot unresolved");
         append_admission_audit(
