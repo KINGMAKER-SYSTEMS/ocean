@@ -2432,18 +2432,7 @@ pub(super) fn apply_admission_to_control(
     if !admission.package.tool_allowlist.is_empty() {
         control = control.with_tool_allowlist(admission.package.tool_allowlist.clone());
     }
-    control = control.with_agent_model(
-        admission
-            .settings_snapshot
-            .model
-            .as_ref()
-            // Keep the admitted package fallback when a room override cannot
-            // use the runtime's actual resolver. Picker membership/readiness
-            // would reject valid legacy routes or change failover semantics.
-            .filter(|model| runtime.model_is_routable(model))
-            .cloned()
-            .or_else(|| admission.package.model.clone()),
-    );
+    control = control.with_agent_model(admitted_agent_model(admission, runtime).map(str::to_owned));
     if !subprocess.is_empty() {
         control = control.with_agent_capabilities(admission.package.root.clone(), subprocess);
     }
@@ -2469,6 +2458,19 @@ fn into_response(result: Result<(StatusCode, Value), ApiError>) -> (StatusCode, 
         Ok((status, body)) => (status, Json(body)),
         Err(error) => error.response(),
     }
+}
+
+pub(super) fn admitted_agent_model<'a>(
+    admission: &'a RoomAgentAdmission,
+    runtime: &ocean_agent::AgentRuntime,
+) -> Option<&'a str> {
+    // An unresolved Room override falls back to the admitted package model.
+    admission
+        .settings_snapshot
+        .model
+        .as_deref()
+        .filter(|model| runtime.model_is_routable(model))
+        .or(admission.package.model.as_deref())
 }
 
 #[derive(Debug, Clone)]

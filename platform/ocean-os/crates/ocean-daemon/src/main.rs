@@ -20,7 +20,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use ocean_agent::{AgentRuntime, PromptControl};
+use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease};
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
     AgentSessionResponse, AgentSessionSummary, AgentSessionsResponse, AgentTurn, AgentTurnEvent,
@@ -2493,6 +2493,10 @@ async fn prompt(
     // Arm before any further await, including advisory preparation.
     let mut terminal_guard =
         LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
+    let lease = session_lease.as_ref().unwrap();
+    if let Err(result) = terminal_guard.persist_admission(&state, lease, &req).await {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(result));
+    }
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
@@ -2524,12 +2528,9 @@ async fn prompt(
     let session_id = req.session_id;
     let cwd = req.cwd.clone();
     let started = std::time::Instant::now();
-    let run = async {
-        match session_lease.as_ref() {
-            Some(lease) => state.runtime.prompt_with_lease(req, control, lease).await,
-            None => state.runtime.prompt(req, control).await,
-        }
-    };
+    let run = state
+        .runtime
+        .prompt_admitted_with_lease(req, control, lease);
     let (status, res) = if let Some(deadline) = prompt_timeout_from_env() {
         match tokio::time::timeout(deadline, run).await {
             Ok(res) => (StatusCode::OK, res),
@@ -2556,6 +2557,9 @@ async fn prompt(
     } else {
         (StatusCode::OK, run.await)
     };
+    if status == StatusCode::REQUEST_TIMEOUT {
+        state.runtime.persist_turn_outcome(lease, &res);
+    }
     // Legacy `/v1/prompt` turn: no agent-bus rail, so no agent-bus terminal frame.
     record_prompt_result_for_registration(&state, request_id, &res, None, None, registration).await;
     terminal_guard.disarm();
@@ -2640,9 +2644,19 @@ async fn create_request(
     )
     .await;
     // Arm before any further await, including advisory preparation.
-    let terminal_guard =
+    let mut terminal_guard =
         LegacyPromptTerminalGuard::arm(state.requests.clone(), request_id, registration);
     let session_id = req.session_id;
+    let lease = session_lease.unwrap();
+    if let Err(result) = terminal_guard.persist_admission(&state, &lease, &req).await {
+        return Json(RequestCreateResponse {
+            ok: false,
+            request_id,
+            session_id,
+            state: RequestState::Errored,
+            message: result.stderr,
+        });
+    }
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
     let permission_mode = resolve_request_permission_mode(req.yolo);
     req.yolo = permission_mode == PermissionMode::SkipAll;
@@ -2672,15 +2686,10 @@ async fn create_request(
         // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
         let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
         req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
-        let res = match session_lease.as_ref() {
-            Some(lease) => {
-                task_state
-                    .runtime
-                    .prompt_with_lease(req, control, lease)
-                    .await
-            }
-            None => task_state.runtime.prompt(req, control).await,
-        };
+        let res = task_state
+            .runtime
+            .prompt_admitted_with_lease(req, control, &lease)
+            .await;
         // Legacy `/v1/requests` turn: no agent-bus rail, so no agent-bus frame.
         record_prompt_result_for_registration(
             &task_state,
@@ -6454,9 +6463,56 @@ async fn terminate_orphaned_turn(
     .await;
 }
 
+fn persist_session_turn_admission(
+    state: &AppState,
+    lease: &SessionOperationLease,
+    req: &PromptRequest,
+    model: Option<&str>,
+) -> Result<(), &'static str> {
+    state.runtime.record_prompt_started_with_lease(lease, req, model).map_err(|error| {
+        tracing::warn!(session_id = %lease.session_id(), %error, "could not persist turn admission");
+        "turn_admission_unavailable"
+    })
+}
+
+fn terminal_session_result(
+    session_id: SessionId,
+    request_id: RequestId,
+    code: i32,
+    reason: &str,
+) -> ocean_core::PromptResponse {
+    ocean_core::PromptResponse {
+        ok: false,
+        request_id: Some(request_id),
+        session_id: Some(session_id),
+        code: Some(code),
+        stop_reason: reason.into(),
+        wall_ms: 0,
+        stdout: String::new(),
+        stderr: reason.into(),
+        cwd: String::new(),
+        usage: Default::default(),
+        tool_activity: String::new(),
+    }
+}
+
+async fn persist_abandoned_session_turn(
+    runtime: &AgentRuntime,
+    session_id: SessionId,
+    request_id: RequestId,
+) {
+    // Reacquire after the abandoned future releases its lease. The exact
+    // request check under this lease fences a delayed cleanup from a successor.
+    let lease = runtime.session_operation(session_id).await;
+    runtime.persist_turn_outcome(
+        &lease,
+        &terminal_session_result(session_id, request_id, 1, "interrupted"),
+    );
+}
+
 const LEGACY_ORPHANED_PROMPT_ERROR: &str = "legacy prompt dropped or panicked before completing";
 
-/// Registry-only counterpart to `TurnTerminalGuard` for legacy prompt routes.
+/// Legacy counterpart to `TurnTerminalGuard` for legacy prompt routes.
 /// These routes have no agent turn identity and must not fabricate agent-bus
 /// terminal frames. Arm immediately after registration and move into an async
 /// request's task before its first poll. Registration identity fences every
@@ -6467,6 +6523,7 @@ struct LegacyPromptTerminalGuard {
     request_id: RequestId,
     registration: Uuid,
     armed: bool,
+    durable: Option<(Arc<AgentRuntime>, SessionId)>,
 }
 
 impl LegacyPromptTerminalGuard {
@@ -6476,7 +6533,32 @@ impl LegacyPromptTerminalGuard {
             request_id,
             registration,
             armed: true,
+            durable: None,
         }
+    }
+
+    async fn persist_admission(
+        &mut self,
+        state: &AppState,
+        lease: &SessionOperationLease,
+        req: &PromptRequest,
+    ) -> Result<(), ocean_core::PromptResponse> {
+        if let Err(reason) = persist_session_turn_admission(state, lease, req, None) {
+            let result = terminal_session_result(lease.session_id(), self.request_id, 503, reason);
+            record_prompt_result_for_registration(
+                state,
+                self.request_id,
+                &result,
+                None,
+                None,
+                self.registration,
+            )
+            .await;
+            self.disarm();
+            return Err(result);
+        }
+        self.durable = Some((state.runtime.clone(), lease.session_id()));
+        Ok(())
     }
 
     fn disarm(&mut self) {
@@ -6492,6 +6574,7 @@ impl Drop for LegacyPromptTerminalGuard {
         let requests = self.requests.clone();
         let request_id = self.request_id;
         let registration = self.registration;
+        let durable = self.durable.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
@@ -6505,6 +6588,9 @@ impl Drop for LegacyPromptTerminalGuard {
                         |_| {},
                     )
                     .await;
+                    if let Some((runtime, session_id)) = durable {
+                        persist_abandoned_session_turn(&runtime, session_id, request_id).await;
+                    }
                 });
             }
             Err(_) => tracing::error!(
@@ -6538,6 +6624,7 @@ impl Drop for LegacyPromptTerminalGuard {
 /// dies with the process anyway.
 struct TurnTerminalGuard {
     armed: bool,
+    durable: Option<Arc<AgentRuntime>>,
     requests: RequestRegistry,
     events: EventBus,
     agent_events: AgentEventBus,
@@ -6559,6 +6646,7 @@ impl TurnTerminalGuard {
     ) -> Self {
         Self {
             armed: true,
+            durable: None,
             requests,
             events,
             agent_events,
@@ -6580,6 +6668,7 @@ impl TurnTerminalGuard {
     ) -> Self {
         Self {
             armed: true,
+            durable: None,
             requests,
             events,
             agent_events,
@@ -6610,6 +6699,7 @@ impl Drop for TurnTerminalGuard {
         let session_id = self.session_id;
         let turn_id = self.turn_id;
         let lifecycle = self.lifecycle.clone();
+        let durable = self.durable.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
@@ -6623,6 +6713,10 @@ impl Drop for TurnTerminalGuard {
                         lifecycle,
                     )
                     .await;
+                    if let Some(runtime) = durable {
+                        persist_abandoned_session_turn(&runtime, core_sid(session_id), request_id)
+                            .await;
+                    }
                 });
             }
             Err(_) => {
@@ -7220,35 +7314,8 @@ async fn agent_turn_admission(
         Some(request_id),
         None,
     );
-    // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
-    // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
-    // prompt against the CACHED local skill libraries (off the hot path via
-    // spawn_blocking, under a hard deadline) and prepend the compact, ADVISORY
-    // brief above the guided prompt — the same layering room/operator guidance
-    // uses. Fail-open, time-bounded, and purely additive to context: this changes
-    // nothing the daemon does with permissions or tools, only what the model is
-    // told. A `None` (opted out / empty / scan error / deadline) leaves
-    // `guided_prompt` untouched, so a slow or missing skill library never taxes
-    // or blocks the turn.
-    let consult = longhouse_prep_for_turn(prompt.clone(), cwd.clone()).await;
-    let guided_prompt = apply_longhouse_prep(&guided_prompt, consult.as_ref());
-
-    // OCEAN-40 (Phase 2): for in-browser surfaces, fold the client-supplied
-    // active-tab context into the prompt so the agent sees what's loaded. Only
-    // wired for `surface-extension` (the surface that ships its own tab state);
-    // every other `client_type` and every client that omits `client_context`
-    // leaves `guided_prompt` untouched. Purely additive prompt layering.
-    let guided_prompt = if client_type.as_deref() == Some("surface-extension") {
-        apply_browser_context(
-            &guided_prompt,
-            client_context.as_ref().and_then(|c| c.browser.as_ref()),
-        )
-    } else {
-        guided_prompt
-    };
-
     let mut prompt_req = PromptRequest {
-        prompt: guided_prompt,
+        prompt: prompt.clone(),
         images,
         request_id: Some(request_id),
         session_id: Some(core_sid(session_id)),
@@ -7283,10 +7350,20 @@ async fn agent_turn_admission(
     // because the turn limiter is clamped below the authority cap; still reject
     // fail-closed if bookkeeping cannot be minted rather than admitting a turn
     // that can never publish its required terminal lifecycle fact.
-    let Some(lifecycle_terminal_authority) =
-        state.extension_lifecycle.register_request(lifecycle_scope)
-    else {
-        let message = "lifecycle terminal bookkeeping unavailable; turn was not admitted";
+    let admission = state
+        .extension_lifecycle
+        .register_request(lifecycle_scope)
+        .ok_or("lifecycle terminal bookkeeping unavailable; turn was not admitted")
+        .and_then(|authority| {
+            let model = model_resolution
+                .model_id
+                .as_deref()
+                .or(model_resolution.agent_model.as_deref());
+            persist_session_turn_admission(&state, &session_lease, &prompt_req, model)?;
+            Ok(authority)
+        });
+    let Ok(lifecycle_terminal_authority) = admission else {
+        let message = admission.err().unwrap();
         let _ = update_request_finished(
             &state.requests,
             request_id,
@@ -7325,7 +7402,7 @@ async fn agent_turn_admission(
     // Construct the terminal guard before publishing admission. From this point
     // onward, handler drop, panic, or spawned-task abort-before-first-poll owns a
     // terminal authority; no admitted turn can be orphaned in an await gap.
-    let turn_guard = TurnTerminalGuard::arm_with_lifecycle(
+    let mut turn_guard = TurnTerminalGuard::arm_with_lifecycle(
         state.requests.clone(),
         state.events.clone(),
         state.agent_events.clone(),
@@ -7334,6 +7411,7 @@ async fn agent_turn_admission(
         turn_id,
         lifecycle_terminal.clone(),
     );
+    turn_guard.durable = Some(state.runtime.clone());
     state
         .extension_lifecycle
         .publish(LifecycleSource::OrdinaryTurnAdmission {
@@ -7854,21 +7932,22 @@ async fn agent_turn_admission(
         // task ends (success or panic), so OCEAN-304's cap covers running turns,
         // not just accepted ones.
         let _permit = _turn_permit;
-        // OCEAN-303: mark this turn in-flight for the whole runtime.prompt await.
-        // The RAII guard decrements metrics.in_flight on drop — including on a
-        // cancelled/panicked turn — so /metrics stays honest.
-        let in_flight = InFlightGuard::enter(bg_state.metrics.clone());
-        // TASK-56: armed for the whole prompt await. If that await PANICS and
-        // unwinds this task, `record_prompt_result` + the terminal `TurnFinished`
-        // below are skipped, orphaning the registry entry as `Running` forever and
-        // hanging every client spinner. This guard's Drop forces the same terminal
-        // transition + `TurnFinished(Failed)` on unwind; it is disarmed on the
-        // normal path once both have run, so a completed turn keeps exactly one
-        // terminal frame.
         let mut turn_guard = turn_guard;
+        // Advisory layering can await after the original prompt is durable.
+        let consult = longhouse_prep_for_turn(prompt.clone(), prompt_req.cwd.clone()).await;
+        let guided_prompt = apply_longhouse_prep(&guided_prompt, consult.as_ref());
+        prompt_req.prompt = if prompt_req.client_type.as_deref() == Some("surface-extension") {
+            apply_browser_context(
+                &guided_prompt,
+                client_context.as_ref().and_then(|c| c.browser.as_ref()),
+            )
+        } else {
+            guided_prompt
+        };
+        let in_flight = InFlightGuard::enter(bg_state.metrics.clone());
         let res = bg_state
             .runtime
-            .prompt_with_lease(prompt_req, control, &session_lease)
+            .prompt_admitted_with_lease(prompt_req, control, &session_lease)
             .instrument(turn_span)
             .await;
         drop(steering);
@@ -12405,9 +12484,9 @@ mod tests {
             let arm = section.find("LegacyPromptTerminalGuard::arm(").unwrap();
             let prep = section.find("let consult =").unwrap();
             let record = section
-                .find("record_prompt_result_for_registration(")
+                .rfind("record_prompt_result_for_registration(")
                 .unwrap();
-            let disarm = section.find("terminal_guard.disarm()").unwrap();
+            let disarm = section.rfind("terminal_guard.disarm()").unwrap();
             assert!(register < arm && arm < prep && prep < record && record < disarm);
             if let Some(spawn) = section.find("tokio::spawn(async move") {
                 assert!(arm < spawn);
@@ -16774,6 +16853,92 @@ mod tests {
             client_context: None,
             advisor: None,
         }
+    }
+
+    #[tokio::test]
+    async fn durable_turn_admission_and_legacy_abort() {
+        let state = capped_turn_state(1);
+        let req = sample_agent_turn();
+        let cwd = req.cwd.clone();
+        let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
+        let (status, Json(ack)) = agent_turn_admission(state.clone(), req, permit).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let session_id = core_sid(ack.session_id);
+        let marker = || {
+            state
+                .runtime
+                .session_detail(session_id)
+                .unwrap()
+                .durable_turn
+                .unwrap()
+        };
+        assert_eq!(marker().request_id, ack.turn_id.inner());
+        assert!(marker().finished_ms.is_none());
+        // Wait for ordinary completion before resuming through the legacy route.
+        let permit = state.turn_limiter.clone().acquire_owned().await.unwrap();
+        drop(permit);
+        assert!(marker().finished_ms.is_some());
+
+        let mut legacy_req = control_prompt_request(None, Some(session_id), None);
+        legacy_req.cwd = cwd;
+        let Json(legacy) = create_request(State(state.clone()), Json(legacy_req)).await;
+        assert!(legacy.ok, "{}", legacy.message);
+        assert_eq!(marker().request_id, legacy.request_id);
+        assert!(marker().finished_ms.is_none());
+        let handle = state
+            .requests
+            .write()
+            .await
+            .get_mut(&legacy.request_id)
+            .unwrap()
+            .handle
+            .take()
+            .unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while marker().finished_ms.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(session_id)
+                .unwrap()
+                .last_turn_error
+                .as_deref(),
+            Some("interrupted")
+        );
+
+        let successor = RequestId::new_v4();
+        let lease = state.runtime.session_operation(session_id).await;
+        state
+            .runtime
+            .record_turn_started_with_lease(&lease, successor, "next")
+            .unwrap();
+        drop(lease);
+        persist_abandoned_session_turn(&state.runtime, session_id, legacy.request_id).await;
+        assert_eq!(marker().request_id, successor);
+        assert!(marker().finished_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn durable_turn_admission_refuses_unwritable_store() {
+        let state = capped_turn_state(1);
+        let sessions = state.runtime.config_dir().join("sessions");
+        std::fs::create_dir_all(state.runtime.config_dir()).unwrap();
+        std::fs::write(sessions, "blocks session directory creation").unwrap();
+        let req = control_prompt_request(None, None, None);
+        let (status, Json(result)) = prompt(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(result.stop_reason, "turn_admission_unavailable");
+        let Json(result) = create_request(State(state.clone()), Json(req)).await;
+        assert_eq!(result.state, RequestState::Errored);
+        assert_eq!(result.message, "turn_admission_unavailable");
+        assert_eq!(state.turn_limiter.available_permits(), 1);
     }
 
     #[tokio::test]
@@ -27938,7 +28103,7 @@ mod tests {
         let prompt_apply = prompt.find(apply_call).unwrap();
         let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
         let prompt_runtime = prompt
-            .find("state.runtime.prompt_with_lease(req, control, lease).await")
+            .find(".prompt_admitted_with_lease(req, control, lease)")
             .unwrap();
         assert!(
             prompt_cwd < prompt_registration
@@ -27971,7 +28136,7 @@ mod tests {
         let create_prep = create.find(prep_call).unwrap();
         let create_apply = create.find(apply_call).unwrap();
         let create_runtime = create
-            .find(".prompt_with_lease(req, control, lease)")
+            .find(".prompt_admitted_with_lease(req, control, &lease)")
             .unwrap();
         let spawned_end = create
             .find("\n    });\n    attach_request_handle_if_current(")
@@ -28011,11 +28176,9 @@ mod tests {
         let agent_apply = agent.find(apply_call).unwrap();
         let browser = agent.find("apply_browser_context(").unwrap();
         let registration = agent.find("register_running_request(").unwrap();
-        let terminal_authority = agent
-            .find("state.extension_lifecycle.register_request(lifecycle_scope)")
-            .unwrap();
+        let terminal_authority = agent.find(".register_request(lifecycle_scope)").unwrap();
         let terminal_guard = agent
-            .find("let turn_guard = TurnTerminalGuard::arm_with_lifecycle(")
+            .find("let mut turn_guard = TurnTerminalGuard::arm_with_lifecycle(")
             .unwrap();
         let lifecycle_admission = agent
             .find(".publish(LifecycleSource::OrdinaryTurnAdmission {")
@@ -28025,16 +28188,16 @@ mod tests {
                 && agent_bound_cwd < named_agent_end
                 && named_agent_end < agent_lease
                 && agent_lease < agent_scope
-                && agent_scope < agent_prep
-                && agent_prep < agent_apply
-                && agent_apply < browser
-                && browser < registration
+                && agent_scope < registration
                 && registration < terminal_authority
                 && terminal_authority < terminal_guard
                 && terminal_guard < lifecycle_admission
                 && lifecycle_admission < turn_started
+                && turn_started < agent_prep
+                && agent_prep < agent_apply
+                && agent_apply < browser
         );
-        assert!(agent.contains("prompt.clone(), cwd.clone()"));
+        assert!(agent.contains("prompt.clone(), prompt_req.cwd.clone()"));
         assert!(agent.contains("apply_longhouse_prep(&guided_prompt, consult.as_ref())"));
 
         // TASK-40: every injection site must thread the ORIGINAL prompt as the
@@ -28060,7 +28223,7 @@ mod tests {
             .find(".with_display_title(Some(prompt.clone()))")
             .unwrap();
         let agent_runtime = agent
-            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
+            .find(".prompt_admitted_with_lease(prompt_req, control, &session_lease)")
             .unwrap();
         assert!(turn_started < agent_title && agent_title < agent_runtime);
     }

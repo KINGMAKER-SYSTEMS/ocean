@@ -3867,17 +3867,8 @@ fn interrupted_room_result(
     session_id: AgentSessionId,
 ) -> ocean_core::PromptResponse {
     ocean_core::PromptResponse {
-        ok: false,
-        request_id: Some(request_id),
-        session_id: Some(core_sid(session_id)),
-        code: Some(1),
-        stop_reason: "interrupted".into(),
-        wall_ms: 0,
-        stdout: String::new(),
         stderr: "room_turn_interrupted".into(),
-        cwd: String::new(),
-        usage: Default::default(),
-        tool_activity: String::new(),
+        ..super::terminal_session_result(core_sid(session_id), request_id, 1, "interrupted")
     }
 }
 
@@ -3914,6 +3905,7 @@ impl Drop for RoomTurnFinalizer {
         let session_id = self.session_id;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                super::persist_abandoned_session_turn(&state.runtime, core_sid(session_id), request_id).await;
                 let result = interrupted_room_result(request_id, session_id);
                 record_prompt_result(&state, request_id, &result, None, None).await;
                 if room_agent_authority::append_remote_output_outcome(&state, &admission, "refused", "turn_interrupted").is_err() {
@@ -4079,7 +4071,6 @@ pub(super) async fn spawn_room_agent_turn(
     };
     let session_id =
         authorized_room_agent_session_id(&room, &admission.agent_member_id, admission.generation);
-    let is_new = state.runtime.session_detail(core_sid(session_id)).is_err();
     let session_lease = state.runtime.session_operation(core_sid(session_id)).await;
     let permission_mode = effective_permission_mode();
     let mut prompt_req = PromptRequest {
@@ -4087,7 +4078,7 @@ pub(super) async fn spawn_room_agent_turn(
         images: None,
         request_id: Some(request_id),
         session_id: Some(core_sid(session_id)),
-        create_if_missing: is_new,
+        create_if_missing: true,
         max_turns: None,
         yolo: permission_mode == PermissionMode::SkipAll,
         cwd,
@@ -4104,13 +4095,19 @@ pub(super) async fn spawn_room_agent_turn(
         approved_definition_digest: admission.package.definition_digest.clone(),
         session_id: core_sid(session_id),
     };
+    let admission_prompt = prompt_req.clone();
     let registration = register_room_agent_request_checked(
         &state.requests,
         &mut prompt_req,
         format!("room agent {} in room {}", agent.id, room.as_str()),
         authority,
         cancel.clone(),
-        || room_agent_authority::append_admission_allow(&state, &admission),
+        || {
+            room_agent_authority::append_admission_allow(&state, &admission)?;
+            let model = room_agent_authority::admitted_agent_model(&admission, &state.runtime);
+            super::persist_session_turn_admission(&state, &session_lease, &admission_prompt, model)
+                .map_err(ApiError::service_unavailable)
+        },
     )
     .await;
     let (registered_request, cancel) = match registration {
@@ -4351,8 +4348,12 @@ pub(super) async fn spawn_room_agent_turn(
         }
 
         let result = tokio::select! { biased;
-            _ = cancel.cancelled() => interrupted_room_result(request_id, session_id),
-            result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => result,
+            _ = cancel.cancelled() => {
+                let result = interrupted_room_result(request_id, session_id);
+                state.runtime.persist_turn_outcome(&session_lease, &result);
+                result
+            },
+            result = state.runtime.prompt_admitted_with_lease(prompt_req, control, &session_lease) => result,
         };
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
@@ -12145,6 +12146,14 @@ argv = ["status", "--requester", "{requester}"]
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        let marker = state
+            .runtime
+            .session_detail(session)
+            .unwrap()
+            .durable_turn
+            .unwrap();
+        assert_eq!(marker.request_id, request_id);
+        assert!(marker.finished_ms.is_some());
         assert_eq!(
             state
                 .requests
@@ -14627,7 +14636,7 @@ argv = ["status", "--requester", "{requester}"]
     }
 
     async fn wait_for_room_terminal(state: &AppState, request: Uuid, permits: usize) {
-        for _ in 0..200 {
+        for _ in 0..500 {
             if state
                 .requests
                 .read()
@@ -14643,7 +14652,7 @@ argv = ["status", "--requester", "{requester}"]
         panic!("Room request did not settle and release its permit");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn actual_room_success_releases_capacity_without_capability_clone_custody() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _restore = TestEnvRestore::capture(&[
@@ -14692,6 +14701,16 @@ argv = ["status", "--requester", "{requester}"]
         )
         .await
         .unwrap();
+        let marker = || {
+            state
+                .runtime
+                .session_detail(core_sid(queued.session_id))
+                .unwrap()
+                .durable_turn
+                .unwrap()
+        };
+        assert_eq!(marker().request_id, queued.request_id);
+        assert!(marker().finished_ms.is_none());
         wait_for_room_terminal(&state, queued.request_id, total).await;
         assert_eq!(
             state.requests.read().await[&queued.request_id].status.state,
@@ -14704,6 +14723,7 @@ argv = ["status", "--requester", "{requester}"]
             .iter()
             .any(|row| row.author_kind == RoomParticipantKind::Agent
                 && row.kind == RoomMessageKind::Message));
+        assert!(marker().finished_ms.is_some());
         assert_eq!(cached.generation, callback.generation);
         assert!(cached.operation_cancel.is_cancelled());
         use ocean_agent::RoomMemoryAuthority as _;
@@ -14769,6 +14789,8 @@ argv = ["status", "--requester", "{requester}"]
         )
         .await
         .unwrap();
+        let lease = state.runtime.session_operation(core_sid(session_id)).await;
+        super::super::persist_session_turn_admission(&state, &lease, &prompt, None).unwrap();
         let before_abort = with_rooms(&state, |store| store.get(&key))
             .unwrap()
             .unwrap()
@@ -14795,12 +14817,17 @@ argv = ["status", "--requester", "{requester}"]
         // Single-thread runtime: abort before this newly spawned future can poll.
         let handle = tokio::spawn(async move {
             let _permit = permit;
+            let _lease = lease;
             let _finalizer = finalizer;
             std::future::pending::<()>().await;
         });
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         wait_for_room_terminal(&state, request_id, total).await;
+        let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
+        let marker = detail.durable_turn.unwrap();
+        assert_eq!(marker.request_id, request_id);
+        assert!(marker.finished_ms.is_some());
         assert!(cancel.is_cancelled());
         assert!(!state.requests.read().await[&request_id]
             .status

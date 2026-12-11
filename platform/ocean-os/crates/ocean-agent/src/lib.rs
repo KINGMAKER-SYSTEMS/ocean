@@ -1112,6 +1112,28 @@ impl AgentRuntime {
         control: PromptControl,
         lease: &SessionOperationLease,
     ) -> PromptResponse {
+        self.prompt_with_admission(req, control, lease, false).await
+    }
+
+    /// Execute a daemon-prepared prompt under an already persisted admission.
+    pub async fn prompt_admitted_with_lease(
+        &self,
+        req: PromptRequest,
+        control: PromptControl,
+        lease: &SessionOperationLease,
+    ) -> PromptResponse {
+        let result = self.prompt_with_admission(req, control, lease, true).await;
+        self.persist_turn_outcome(lease, &result);
+        result
+    }
+
+    async fn prompt_with_admission(
+        &self,
+        req: PromptRequest,
+        control: PromptControl,
+        lease: &SessionOperationLease,
+        preadmitted: bool,
+    ) -> PromptResponse {
         let mut req = req;
         let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
         // Validate lease ownership without touching durable session state.
@@ -1137,7 +1159,7 @@ impl AgentRuntime {
                 tool_activity: String::new(),
             };
         }
-        self.prompt_inner(req, control, lease).await
+        self.prompt_inner(req, control, lease, preadmitted).await
     }
 
     async fn prompt_inner(
@@ -1145,6 +1167,7 @@ impl AgentRuntime {
         req: PromptRequest,
         mut control: PromptControl,
         lease: &SessionOperationLease,
+        preadmitted: bool,
     ) -> PromptResponse {
         let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
         let mut req = req;
@@ -1280,7 +1303,19 @@ impl AgentRuntime {
         // Existing sessions are admitted only after pure preflight. Fresh
         // sessions acquire their marker at their first transcript checkpoint.
         let admission = (|| -> anyhow::Result<()> {
-            if let Some(session) = session::load_resumable(&self.config_dir, lease.id)? {
+            let session = session::load_resumable(&self.config_dir, lease.id)?;
+            if preadmitted {
+                anyhow::ensure!(
+                    session
+                        .and_then(|session| session.durable_turn)
+                        .is_some_and(|turn| {
+                            turn.request_id == request_id
+                                && turn.finished_ms.is_none()
+                                && turn.accepted_user_boundary.is_none()
+                        }),
+                    "turn admission is missing or no longer pending"
+                );
+            } else if let Some(session) = session {
                 self.admit_turn(session, request_id, &req.prompt)?;
             }
             Ok(())
@@ -1393,10 +1428,16 @@ impl AgentRuntime {
         };
         // Publish only after the dispatch path, including terminal errors.
         // The persistence helper still requires the matching unfinished identity.
-        if let Err(error) = self.record_turn_completed_with_lease(lease, &response) {
-            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
+        if !preadmitted {
+            self.persist_turn_outcome(lease, &response);
         }
         response
+    }
+
+    pub fn persist_turn_outcome(&self, lease: &SessionOperationLease, response: &PromptResponse) {
+        if let Err(error) = self.record_turn_completed_with_lease(lease, response) {
+            tracing::warn!(session_id = %lease.session_id(), %error, "could not persist the last turn outcome");
+        }
     }
 
     /// Selection-time provider failover (OCEAN-275).
@@ -2191,7 +2232,42 @@ impl AgentRuntime {
     ) -> anyhow::Result<()> {
         let session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
+        // A second daemon admission must have a new identity even when a
+        // legacy caller repeats its ID before the old task's cleanup runs.
+        anyhow::ensure!(
+            session
+                .durable_turn
+                .as_ref()
+                .is_none_or(|turn| turn.request_id != request_id),
+            "turn identity conflicts with admission"
+        );
         self.admit_turn(session, request_id, prompt)
+    }
+
+    /// Persist admission, creating the bound session when the caller allows it.
+    pub fn record_prompt_started_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        req: &PromptRequest,
+        model_spec: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(req.session_id == Some(lease.id), "session lease mismatch");
+        let request_id = req.request_id.context("missing turn identity")?;
+        if req.create_if_missing && !self.session_exists_with_lease(lease)? {
+            let snapshot = model_spec
+                .and_then(|spec| self.resolve_state_for_model(spec).ok())
+                .unwrap_or_else(|| self.snapshot());
+            let selection = &snapshot.provider_config.selection;
+            let mut session = session::Session::new_with_route(
+                lease.id,
+                selection.model.clone(),
+                selection.provider.as_str().into(),
+            );
+            session.bind_workspace(Path::new(&req.cwd));
+            session.client_type = req.client_type.clone();
+            return self.admit_turn(session, request_id, &req.prompt);
+        }
+        self.record_turn_started_with_lease(lease, request_id, &req.prompt)
     }
 
     fn admit_turn(

@@ -143,7 +143,7 @@ target.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
-  UUID and arm a registry-only terminal guard before advisory preparation.
+  UUID and arm a terminal guard before advisory preparation.
   Caller request IDs can be reused; normal completion, orphan cleanup and async
   handle attachment compare registration identity under the registry write lock.
   A superseded handler cannot finalize, emit terminal events for, or replace the
@@ -151,6 +151,10 @@ target.
   disarm after checked result recording (including an ignored superseded result).
   Cancellation retains its terminal precedence; no agent-bus events are invented.
   Existing Room/agent completion adapters retain their separate contracts.
+- Ordinary, legacy, and Room turns persist admission under the session lease
+  before handing off execution. Admission write failures refuse execution.
+  Abandoned tasks reacquire the lease and settle only their durable request
+  marker. Verify with the `durable_turn_admission` daemon binary test filter.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.

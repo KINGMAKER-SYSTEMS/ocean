@@ -46,8 +46,8 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib tests::web_search::` and
   `cargo test --locked -p ocean-agent --lib config::tests::`.
 
-- Resolve the effective route and readiness, then validate native and strict
-  dispatch controls before durable admission. Invalid models, unavailable routes,
+- For direct runtime prompts, resolve the effective route and readiness, then
+  validate native and strict dispatch controls before durable admission. Invalid models, unavailable routes,
   control refusals and admission conflicts must preserve prior session bytes,
   including a repeated unfinished request ID. Revalidate on every dispatch attempt.
   Publish terminal outcomes only after dispatch, including failed fallbacks, and
@@ -58,6 +58,9 @@ transcripts by session id.
   `cargo check --locked -p ocean-daemon --tests`.
 - Persist the latest admitted turn identity and accepted-user boundary under the
   session operation lease; only its matching unfinished identity can terminalize.
+  Daemon intake can save an admission before preparing the execution prompt.
+  Prepared execution verifies that marker, then applies normal dispatch checks
+  before accepting a user message.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
   No daemon startup wiring or continuation is enabled here. Verify with
