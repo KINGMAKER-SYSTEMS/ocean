@@ -183,6 +183,7 @@ target.
   unknown/nested file fields fall back without rewriting the file; never infer
   identity from the process user. The projection is local configuration, not
   caller authentication or permission to bypass Room/operator authority.
+- `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance and
   additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
@@ -985,3 +986,9 @@ Issue #672 keeps the `room_tools.rs` fixtures aligned with the scheduler's
 optional trigger/thread sequences and requires owned Axum fixture captures.
 Verify test-target compilation with
 `cargo test --locked -p ocean-daemon --no-run`.
+
+Issue #693 keeps `room_tools.rs` outbound URL validation platform-independent:
+`web_fetch` refuses the full IPv6 unique-local range, alongside the existing
+loopback and link-local checks. The existing private IPv4 allowance remains.
+HTML tag removal retains word separation, matching the builtin fetch tool.
+Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url_and_argument_policy`.
