@@ -32,6 +32,7 @@ DEFAULT_CONFIG = "~/.config/ocean-mesh/config.json"
 BEAT_SECONDS = 60
 STALE_SECONDS = 3 * BEAT_SECONDS
 MAX_OUTPUT_CHARS = 200_000
+SHUTDOWN_FLUSH_SECONDS = 5
 
 
 class MeshError(Exception):
@@ -232,6 +233,7 @@ class Agent:
         self.finishing = set()  # result PUT may already have committed; stop must not overwrite
         self.handled = set()    # message ids this process has claimed or skipped
         self.lock = threading.Lock()
+        self.finalized = threading.Condition(self.lock)
         self.stopping = False
         self.last_beat = 0.0
         self.delivery_error = None
@@ -296,6 +298,7 @@ class Agent:
             with self.lock:
                 self.finishing.discard(seat_name)
                 self.busy.pop(seat_name, None)
+                self.finalized.notify_all()
 
     def recover(self):
         """Close turns a previous agent on this device claimed and never finished.
@@ -319,7 +322,15 @@ class Agent:
             self.busy = {seat: entry for seat, entry in self.busy.items() if seat in self.finishing}
             pending = len(self.finishing)
         if pending:
-            self.log(f"stopping with {pending} final result write(s) in flight; inspect results, do not replay")
+            deadline = time.monotonic() + SHUTDOWN_FLUSH_SECONDS
+            with self.finalized:
+                while self.finishing:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.delivery_error = "shutdown final-result flush timed out; inspect results, do not replay"
+                        self.log(self.delivery_error)
+                        break
+                    self.finalized.wait(remaining)
         for day, mid, claim in running:
             try:
                 self.finish(day, mid, claim, {"status": "error",

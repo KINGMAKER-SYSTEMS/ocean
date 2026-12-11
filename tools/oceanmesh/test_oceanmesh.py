@@ -219,23 +219,54 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(self.called.wait(1))
         self.assertEqual(self.calls, [mid, second])
 
-    def test_stop_during_final_response_does_not_overwrite_answer(self):
+    def check_stop_waits_for_final_write(self, persisted):
         mid = self.message(1)
-        self.bedrock.delay_done_response = True
+        self.bedrock.delay_done_response = persisted
         self.bedrock.final_release.clear()
         self.run_async()
         self.assertTrue(self.bedrock.final_entered.wait(1))
-        self.assertEqual(self.result(mid)["status"], "done")
-        started = time.monotonic()
-        self.agent.stop()
-        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(self.result(mid)["status"], "done" if persisted else "claimed")
+        stopped = threading.Event()
+        def stop():
+            self.agent.stop()
+            stopped.set()
+        stopper = threading.Thread(target=stop, daemon=True)
+        stopper.start()
+        self.assertFalse(stopped.wait(0.1), "shutdown did not flush its final writer")
+        self.bedrock.final_release.set()
+        self.assertTrue(stopped.wait(2))
+        stopper.join(1)
+        self.runner.join(2)
+        self.assertFalse(self.runner.is_alive())
         self.assertEqual(self.result(mid)["status"], "done")
         self.assertEqual(self.result(mid)["stdout"], "answer")
+        self.assertEqual(self.bedrock.final_attempts, 1)
+        self.assertEqual(self.calls, [mid])
+
+    def test_stop_during_final_response_does_not_overwrite_answer(self):
+        self.check_stop_waits_for_final_write(persisted=True)
+
+    def test_stop_flushes_final_write_before_persistence(self):
+        self.check_stop_waits_for_final_write(persisted=False)
+
+    def test_stop_final_write_timeout_is_bounded_without_overwrite(self):
+        mid = self.message(1)
+        self.bedrock.final_release.clear()
+        self.run_async()
+        self.assertTrue(self.bedrock.final_entered.wait(1))
+        with patch.object(mesh, "SHUTDOWN_FLUSH_SECONDS", 0.05):
+            started = time.monotonic()
+            self.agent.stop()
+            self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(self.result(mid)["status"], "claimed")
+        self.assertIn("flush timed out", self.agent.delivery_error)
+        self.assertEqual(self.bedrock.final_attempts, 1)
+        self.assertEqual(self.calls, [mid])
         self.bedrock.final_release.set()
         self.runner.join(2)
         self.assertFalse(self.runner.is_alive())
-        self.assertEqual(self.bedrock.final_attempts, 1)
-        self.assertEqual(self.calls, [mid])
+        self.assertEqual(self.result(mid)["status"], "done")
+        self.assertEqual(len(self.errors), 1)
 
     def test_stop_running_seat_records_error_without_waiting_for_execution(self):
         mid = self.message(1)
