@@ -34,6 +34,9 @@ all eight action contracts without transport or live device calls.
 The SSH transport explicitly enables public-key authentication and disables
 password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
 argv fixture also pins no-agent/no-multiplexing and normal host verification.
+The shell stub emits JSON through a constant `printf` format so the fixture is
+portable across `/bin/sh` implementations while retaining the complete argv
+assertion.
 Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
