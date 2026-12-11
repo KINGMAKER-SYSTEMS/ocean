@@ -2503,7 +2503,12 @@ async fn prompt(
     // advisory is prepended, and thread it to the runtime as the display title so
     // the first-turn label is the user's own words instead of the boilerplate.
     let display_title = req.prompt.clone();
-    let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
+    let consult = longhouse_prep_for_turn(
+        req.prompt.clone(),
+        req.cwd.clone(),
+        state.runtime.config_dir().to_path_buf(),
+    )
+    .await;
     req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
 
     let control = build_prompt_control(
@@ -2664,7 +2669,12 @@ async fn create_request(
         // OCEAN-318: Longhouse pre-turn consult inside the spawned task so the
         // async await does not block the `create_request` response path. Same
         // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
-        let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
+        let consult = longhouse_prep_for_turn(
+            req.prompt.clone(),
+            req.cwd.clone(),
+            task_state.runtime.config_dir().to_path_buf(),
+        )
+        .await;
         req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
         let res = match session_lease.as_ref() {
             Some(lease) => {
@@ -3724,6 +3734,16 @@ struct SkillQueryRequest {
     top_n: Option<usize>,
 }
 
+/// Captured configuration authority only; no runtime execution handle.
+#[derive(Clone)]
+struct LonghouseConfigDir(std::path::PathBuf);
+
+impl axum::extract::FromRef<AppState> for LonghouseConfigDir {
+    fn from_ref(state: &AppState) -> Self {
+        Self(state.runtime.config_dir().to_path_buf())
+    }
+}
+
 /// `POST /v1/skills/query` — the **skill-librarian prefilter** (OCEAN-281).
 ///
 /// Runs the shared [`ocean_longhouse::SkillIndex`] — the exact indexer the
@@ -3741,7 +3761,10 @@ struct SkillQueryRequest {
 /// execution, no permission gate; an empty/garbled library, an empty index, or
 /// an irrelevant query yields `ok: true` with an empty `skills` list — never an
 /// error. The disk walk runs on `spawn_blocking`.
-async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Value> {
+async fn skills_query(
+    State(LonghouseConfigDir(config_dir)): State<LonghouseConfigDir>,
+    Json(req): Json<SkillQueryRequest>,
+) -> Json<serde_json::Value> {
     let SkillQueryRequest { query, cwd, top_n } = req;
 
     // Reuse the prep indexer verbatim: a TurnBrief whose `prompt` is the query.
@@ -3757,7 +3780,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
     // librarian shares one index with the prep loop. Fail-open: a JoinError
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(brief.cwd.as_deref());
+        let roots = longhouse_turn_preparation::skill_roots(brief.cwd.as_deref(), &config_dir);
         let index = ocean_longhouse::cached_index_for(&roots);
         let skills_indexed = index.len();
         let prep = match top_n {
@@ -3998,7 +4021,10 @@ fn open_nofollow_linux(path: &std::path::Path) -> Result<std::fs::File, String> 
     Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
 }
 
-async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<serde_json::Value>) {
+async fn skills_fetch(
+    State(LonghouseConfigDir(config_dir)): State<LonghouseConfigDir>,
+    Json(req): Json<SkillFetchRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
     let SkillFetchRequest { id, cwd } = req;
 
     if id.trim().is_empty() {
@@ -4016,7 +4042,7 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
     // falls through to the `Unreadable` (TOCTOU) arm, exactly as before.
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(cwd.as_deref());
+        let roots = longhouse_turn_preparation::skill_roots(cwd.as_deref(), &config_dir);
         resolve_skill_fetch(&id_for_task, &roots)
     })
     .await;
@@ -7179,7 +7205,12 @@ async fn agent_turn_admission(
     // told. A `None` (opted out / empty / scan error / deadline) leaves
     // `guided_prompt` untouched, so a slow or missing skill library never taxes
     // or blocks the turn.
-    let consult = longhouse_prep_for_turn(prompt.clone(), cwd.clone()).await;
+    let consult = longhouse_prep_for_turn(
+        prompt.clone(),
+        cwd.clone(),
+        state.runtime.config_dir().to_path_buf(),
+    )
+    .await;
     let guided_prompt = apply_longhouse_prep(&guided_prompt, consult.as_ref());
 
     // OCEAN-40 (Phase 2): for in-browser surfaces, fold the client-supplied
@@ -9890,6 +9921,12 @@ fn event_type_name(event: &OceanEvent) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    fn no_project_grants() -> axum::extract::State<super::LonghouseConfigDir> {
+        axum::extract::State(super::LonghouseConfigDir(
+            std::env::temp_dir().join(format!("ocean-no-project-grants-{}", uuid::Uuid::new_v4())),
+        ))
+    }
+
     use super::*;
 
     #[test]
@@ -25375,7 +25412,7 @@ mod tests {
             top_n: None,
         };
 
-        let Json(body) = longhouse_prepare(Json(req)).await;
+        let Json(body) = longhouse_prepare(no_project_grants(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // The advisory contract is asserted on the wire: Longhouse recommends,
@@ -25437,7 +25474,7 @@ mod tests {
             top_n: Some(2),
         };
 
-        let Json(body) = longhouse_prepare(Json(req)).await;
+        let Json(body) = longhouse_prepare(no_project_grants(), Json(req)).await;
         let prep: ocean_longhouse::TurnPrep =
             serde_json::from_value(body["prep"].clone()).expect("valid TurnPrep");
         assert_eq!(prep.skills.len(), 2, "top_n=2 must cap the returned briefs");
@@ -25463,7 +25500,7 @@ mod tests {
             top_n: None,
         };
 
-        let Json(body) = longhouse_prepare(Json(req)).await;
+        let Json(body) = longhouse_prepare(no_project_grants(), Json(req)).await;
         assert_eq!(body["ok"], json!(true), "must stay ok even with no matches");
         assert_eq!(body["advisory"], json!(true));
         let prep: ocean_longhouse::TurnPrep =
@@ -26004,7 +26041,7 @@ mod tests {
             client_type: Some("test-client".to_string()),
             top_n: Some(1),
         };
-        let Json(body) = longhouse_inspect(Json(req)).await;
+        let Json(body) = longhouse_inspect(no_project_grants(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["advisory"], json!(true));
@@ -26077,7 +26114,7 @@ mod tests {
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: None,
         };
-        let Json(body) = skills_query(Json(req)).await;
+        let Json(body) = skills_query(no_project_grants(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: the librarian only ranks.
@@ -26155,11 +26192,14 @@ mod tests {
         plant_repo_skill(cwd, "c", "Blorpquok Charlie", "a blorpquok skill charlie");
 
         let query = "blorpquok alpha blorpquok bravo blorpquok charlie";
-        let Json(uncapped) = skills_query(Json(SkillQueryRequest {
-            query: query.to_string(),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            top_n: Some(3),
-        }))
+        let Json(uncapped) = skills_query(
+            no_project_grants(),
+            Json(SkillQueryRequest {
+                query: query.to_string(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                top_n: Some(3),
+            }),
+        )
         .await;
         assert_eq!(uncapped["skills_indexed"], json!(3));
         assert_eq!(uncapped["skills"].as_array().unwrap().len(), 3);
@@ -26169,7 +26209,7 @@ mod tests {
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: Some(2),
         };
-        let Json(body) = skills_query(Json(req)).await;
+        let Json(body) = skills_query(no_project_grants(), Json(req)).await;
         let skills = body["skills"].as_array().expect("skills array");
         assert_eq!(skills.len(), 2, "top_n=2 must cap the returned briefs");
         assert!(
@@ -26191,7 +26231,7 @@ mod tests {
             cwd: Some(tmp.path().to_string_lossy().into_owned()),
             top_n: None,
         };
-        let Json(body) = skills_query(Json(req)).await;
+        let Json(body) = skills_query(no_project_grants(), Json(req)).await;
         assert_eq!(body["ok"], json!(true), "must stay ok with no matches");
         assert_eq!(body["advisory"], json!(true));
         assert!(
@@ -26225,11 +26265,14 @@ mod tests {
         );
 
         // 1) query → get the fetchable id.
-        let Json(qbody) = skills_query(Json(SkillQueryRequest {
-            query: "operate the blizzcorp protocol manifold".to_string(),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            top_n: None,
-        }))
+        let Json(qbody) = skills_query(
+            no_project_grants(),
+            Json(SkillQueryRequest {
+                query: "operate the blizzcorp protocol manifold".to_string(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                top_n: None,
+            }),
+        )
         .await;
         let id = qbody["skills"]
             .as_array()
@@ -26242,10 +26285,13 @@ mod tests {
             .to_string();
 
         // 2) fetch the id → full body.
-        let (status, Json(fbody)) = skills_fetch(Json(SkillFetchRequest {
-            id: id.clone(),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-        }))
+        let (status, Json(fbody)) = skills_fetch(
+            no_project_grants(),
+            Json(SkillFetchRequest {
+                id: id.clone(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+            }),
+        )
         .await;
 
         assert_eq!(status, StatusCode::OK);
@@ -26279,10 +26325,13 @@ mod tests {
         let outside = tmp.path().join("secret.txt");
         std::fs::write(&outside, "top secret, must never be returned").unwrap();
 
-        let (status, Json(body)) = skills_fetch(Json(SkillFetchRequest {
-            id: outside.to_string_lossy().into_owned(),
-            cwd: Some(tmp.path().to_string_lossy().into_owned()),
-        }))
+        let (status, Json(body)) = skills_fetch(
+            no_project_grants(),
+            Json(SkillFetchRequest {
+                id: outside.to_string_lossy().into_owned(),
+                cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            }),
+        )
         .await;
 
         assert_eq!(
@@ -26300,10 +26349,13 @@ mod tests {
 
     #[tokio::test]
     async fn skills_fetch_empty_id_is_400() {
-        let (status, Json(body)) = skills_fetch(Json(SkillFetchRequest {
-            id: "   ".to_string(),
-            cwd: None,
-        }))
+        let (status, Json(body)) = skills_fetch(
+            no_project_grants(),
+            Json(SkillFetchRequest {
+                id: "   ".to_string(),
+                cwd: None,
+            }),
+        )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["ok"], json!(false));
@@ -27270,6 +27322,7 @@ mod tests {
         let disabled = longhouse_prep_for_turn(
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
+            no_project_grants().0 .0,
         )
         .await;
         assert!(
@@ -27283,6 +27336,7 @@ mod tests {
         let enabled = longhouse_prep_for_turn(
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
+            no_project_grants().0 .0,
         )
         .await;
         assert!(
@@ -27319,6 +27373,7 @@ mod tests {
         let prep = longhouse_prep_for_turn(
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
+            no_project_grants().0 .0,
         )
         .await
         .expect("default-on consult must produce a brief when a skill matches");
@@ -27350,6 +27405,7 @@ mod tests {
         let prep = longhouse_prep_for_turn(
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
+            no_project_grants().0 .0,
         )
         .await;
         assert!(
@@ -27381,6 +27437,7 @@ mod tests {
         let prep = longhouse_prep_for_turn(
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
+            no_project_grants().0 .0,
         )
         .await
         .expect("an on-topic prompt with the gate on must produce a brief");
@@ -27399,6 +27456,7 @@ mod tests {
         let none = longhouse_prep_for_turn(
             "qqzzxx-nonexistent-nonsense-token-7yt".to_string(),
             empty_tmp.path().to_string_lossy().into_owned(),
+            no_project_grants().0 .0,
         )
         .await;
         assert!(
@@ -27410,9 +27468,13 @@ mod tests {
         // entirely → None.
         for empty in [String::new(), " \n\t ".to_string()] {
             assert!(
-                longhouse_prep_for_turn(empty, cwd.to_string_lossy().into_owned())
-                    .await
-                    .is_none(),
+                longhouse_prep_for_turn(
+                    empty,
+                    cwd.to_string_lossy().into_owned(),
+                    no_project_grants().0 .0
+                )
+                .await
+                .is_none(),
                 "an empty prompt can rank nothing and must inject nothing"
             );
         }
@@ -27525,13 +27587,14 @@ mod tests {
             .find("tokio::task::spawn_blocking(move || {")
             .unwrap();
         let roots = prepare
-            .find("let roots = skill_roots(Some(&cwd));")
+            .find("let roots = skill_roots(Some(&cwd), &config_dir);")
             .unwrap();
         let root_resolver = function_item(&source, "pub(crate) fn skill_roots(");
         assert!(root_resolver.contains("cwd.filter(|cwd| !cwd.is_empty())"));
         assert!(root_resolver.contains("return ocean_longhouse::SkillRoots::default()"));
         assert!(root_resolver.contains("ocean_longhouse::SkillRoots::for_cwd(cwd)"));
-        assert!(root_resolver.contains("ocean_agent::DaemonConfig::load("));
+        assert!(root_resolver.contains("ocean_agent::DaemonConfig::load(config_dir)"));
+        assert!(!root_resolver.contains("config_dir_from_env"));
         assert!(root_resolver.contains("add_project_skills("));
         assert!(!root_resolver.contains("current_dir"));
         let cache = prepare
@@ -27692,7 +27755,9 @@ mod tests {
                 && prompt_apply < prompt_control
                 && prompt_control < prompt_runtime
         );
-        assert!(prompt.contains("req.prompt.clone(), req.cwd.clone()"));
+        assert!(prompt.contains("req.prompt.clone()"));
+        assert!(prompt.contains("req.cwd.clone()"));
+        assert!(prompt.contains("state.runtime.config_dir().to_path_buf()"));
         assert!(
             prompt.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
         );
@@ -27732,7 +27797,9 @@ mod tests {
                 && create_runtime < spawned_end
                 && spawned_end < response
         );
-        assert!(create.contains("req.prompt.clone(), req.cwd.clone()"));
+        assert!(create.contains("req.prompt.clone()"));
+        assert!(create.contains("req.cwd.clone()"));
+        assert!(create.contains("task_state.runtime.config_dir().to_path_buf()"));
         assert!(
             create.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
         );
@@ -27778,7 +27845,9 @@ mod tests {
                 && terminal_guard < lifecycle_admission
                 && lifecycle_admission < turn_started
         );
-        assert!(agent.contains("prompt.clone(), cwd.clone()"));
+        assert!(agent.contains("prompt.clone()"));
+        assert!(agent.contains("cwd.clone()"));
+        assert!(agent.contains("state.runtime.config_dir().to_path_buf()"));
         assert!(agent.contains("apply_longhouse_prep(&guided_prompt, consult.as_ref())"));
 
         // TASK-40: every injection site must thread the ORIGINAL prompt as the

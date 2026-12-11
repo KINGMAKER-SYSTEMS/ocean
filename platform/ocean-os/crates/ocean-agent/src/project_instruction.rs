@@ -228,6 +228,7 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
         return Vec::new();
     };
     let mut files = Vec::new();
+    let mut incomplete = false;
     for (source, folder) in [
         (ProjectSource::Codex, ".agents/skills"),
         (ProjectSource::Opencode, ".opencode/skills"),
@@ -236,15 +237,17 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
         if !project.sources.contains(&source) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(project.root.join(folder)) else {
-            continue;
+        let entries = match fs::read_dir(project.root.join(folder)) {
+            Ok(entries) => entries.take(257).collect::<io::Result<Vec<_>>>(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
         };
         // Refuse an overflowing/unreadable listing rather than exposing a
         // partial set which could hide an ambiguous name beyond the limit.
-        let entries = entries.take(257).collect::<io::Result<Vec<_>>>();
         let entries = match entries {
             Ok(entries) if entries.len() <= 256 => entries,
             _ => {
+                incomplete = true;
                 files.push(ProjectSkillFile {
                     path: project.root.join(folder),
                     source,
@@ -278,6 +281,15 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
                         markdown,
                     });
                 }
+            }
+        }
+    }
+    if incomplete {
+        // Unseen definitions can collide with any other project source.
+        // Retain origins and fixed diagnostics without exposing candidates.
+        for file in &mut files {
+            if file.markdown.is_ok() {
+                file.markdown = Err("project skill set is incomplete".to_owned());
             }
         }
     }

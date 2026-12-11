@@ -159,7 +159,10 @@ transcripts by session id.
   this same resolver for opted-in `codex`, `opencode`, and `claude` project
   skill folders. Import only immediate `<skill>/SKILL.md`: at most 256
   directory entries per source and 64 KiB UTF-8 Markdown per file, rejecting
-  links, control bytes, truncation, and overflowing listings. No scripts,
+  links, control bytes, truncation, and overflowing listings. An unreadable or
+  overflowing granted-source listing withholds the combined project set because
+  unseen names may collide across sources; native skill definitions remain usable.
+  No scripts,
   supporting files, foreign home settings, or execution authority are imported.
   See the
   [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
