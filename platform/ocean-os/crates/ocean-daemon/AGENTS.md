@@ -870,6 +870,11 @@ anchors as mentions or confusing ticks that share an anchor. Verify with
 
 ## Verification
 
+- Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
+  packages from their own temporary agents root, never installed agents or
+  process-wide configuration. Run the two `skills_layer_` tests individually
+  with `cargo test --locked -p ocean-daemon room_agent_authority::tests::<test_name>`.
+
 - `room_agent_schedule.rs` persists a new schedule's initial deadline before
   evaluating its first tick. Polls and daemon restarts reuse that position;
   stale-generation or failed initialization writes must not dispatch a wake.
