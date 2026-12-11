@@ -734,6 +734,7 @@ pub async fn run_agent_with_history(
             streamed_text.clear();
             let mut attempt_emitted = false;
 
+            let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
                 // Stream from the injected provider when one is set (the e2e-test
                 // seam), otherwise dispatch to the real provider via `stream_simple`
@@ -767,6 +768,43 @@ pub async fn run_agent_with_history(
                         Err(e) => return Err(AgentError::from(e)),
                     };
                     match ev {
+                        AssistantMessageEvent::NativeToolStart {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            attempt_emitted = true;
+                            if native_activity.contains_key(&id) {
+                                continue;
+                            }
+                            native_activity.insert(id.clone(), name.clone());
+                            emit(
+                                &events,
+                                AgentEvent::ToolExecutionStart {
+                                    session_id: sid.clone(),
+                                    tool_call_id: id,
+                                    tool_name: format!("native_{}::{name}", config.model.provider),
+                                    args: arguments,
+                                },
+                            );
+                        }
+                        AssistantMessageEvent::NativeToolEnd { id, name, is_error } => {
+                            if native_activity.remove(&id).is_none() {
+                                continue;
+                            }
+                            attempt_emitted = true;
+                            emit(
+                                &events,
+                                AgentEvent::ToolExecutionEnd {
+                                    session_id: sid.clone(),
+                                    tool_call_id: id,
+                                    tool_name: format!("native_{}::{name}", config.model.provider),
+                                    is_error,
+                                    content: vec![],
+                                    details: serde_json::json!({"native": true}),
+                                },
+                            );
+                        }
                         AssistantMessageEvent::Done { reason, message } => {
                             stop = reason;
                             // Accumulate this round's real provider usage.
@@ -790,7 +828,9 @@ pub async fn run_agent_with_history(
                             if reason == StopReason::Aborted {
                                 return Err(AgentError::Cancelled);
                             }
-                            let detail = error.error_message.unwrap_or_else(|| "provider error".into());
+                            let detail = error
+                                .error_message
+                                .unwrap_or_else(|| "provider error".into());
                             return Err(ocean_protocol::Error::InvalidResponse(detail).into());
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
@@ -827,11 +867,23 @@ pub async fn run_agent_with_history(
                 .await
             {
                 Ok(result) => result,
-                Err(_elapsed) => {
-                    return Err(AgentError::Timeout { secs: timeout_secs });
-                }
+                Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
             };
 
+            // Close native activity even on cancellation, parse failure or timeout.
+            for (id, name) in native_activity {
+                emit(
+                    &events,
+                    AgentEvent::ToolExecutionEnd {
+                        session_id: sid.clone(),
+                        tool_call_id: id,
+                        tool_name: format!("native_{}::{name}", config.model.provider),
+                        is_error: true,
+                        content: vec![],
+                        details: serde_json::json!({"native": true, "interrupted": true}),
+                    },
+                );
+            }
             match result {
                 Ok(()) => break,
                 Err(e) => {
@@ -844,7 +896,8 @@ pub async fn run_agent_with_history(
                     let clean_final_synthesis_failure = final_answer_round
                         && !attempt_emitted
                         && !matches!(&e, AgentError::Cancelled);
-                    let retryable = attempt < MAX_ROUND_ATTEMPTS
+                    let retryable = !options.single_attempt
+                        && attempt < MAX_ROUND_ATTEMPTS
                         && !attempt_emitted
                         && (is_transient_stream_error(&e) || clean_final_synthesis_failure);
                     if !retryable {

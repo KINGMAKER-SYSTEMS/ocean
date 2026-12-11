@@ -11,7 +11,7 @@
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_status, parse_retry_after, retry_config_for, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -849,18 +849,32 @@ impl Provider for CodexProvider {
             .unwrap_or_else(|| model.base_url.clone());
         let url = format!("{}/responses", base_url.trim_end_matches('/'));
         let body = build_body(model, context, options);
-        crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
+        if !options.suppress_prompt_capture {
+            crate::prompt_capture::capture_request_body(
+                &model.api,
+                &model.provider,
+                &model.id,
+                &body,
+            );
+        }
         let cancel = options.cancel.clone();
+        let response_byte_limit = options.response_byte_limit;
+        let redact_provider_errors = options.redact_provider_errors;
+        let require_terminal_response = options.require_terminal_response;
         // Keep the same request identity across retries. Agent sessions provide
         // a stable id across every model round; ad-hoc calls get one random id.
         let session_id = request_session_id(options);
 
         let resp = with_retry_observed(
-            retry_config(),
+            retry_config_for(options),
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = self.client.clone();
+                let client = if options.single_attempt {
+                    crate::http::single_attempt_streaming_client()
+                } else {
+                    self.client.clone()
+                };
                 let url = url.clone();
                 let access = access.clone();
                 let account_id = account_id.clone();
@@ -896,7 +910,12 @@ impl Provider for CodexProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let body = r.text().await.unwrap_or_default();
+                    let body = crate::http::response_error_body(
+                        r,
+                        response_byte_limit,
+                        redact_provider_errors,
+                    )
+                    .await;
                     let err = Error::ProviderError {
                         status: status.as_u16(),
                         body,
@@ -921,7 +940,7 @@ impl Provider for CodexProvider {
         let s = stream! {
             yield Ok(AssistantMessageEvent::Start);
 
-            let mut sse = resp.bytes_stream().eventsource();
+            let mut sse = crate::http::response_bytes(resp, response_byte_limit).eventsource();
 
             let mut next_block_index: usize = 0;
             let mut text_buf = String::new();
@@ -935,6 +954,12 @@ impl Provider for CodexProvider {
             // verbatim replay on the next turn (see REASONING_ITEM_MARKER).
             let mut reasoning = ReasoningItems::default();
             let mut stop = StopReason::Stop;
+            let mut terminal_seen = false;
+            // Set by the Responses terminal events (`response.completed` or a
+            // length-capped `response.incomplete`). A stream that ends without
+            // either was cut off by the transport — see
+            // `unterminated_stream_error`.
+            let mut saw_terminal = false;
             let mut usage = Usage::default();
 
             while let Some(ev) = sse.next().await {
@@ -946,6 +971,10 @@ impl Provider for CodexProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
+                    Err(EventStreamError::Transport(e)) => {
+                        yield Err(crate::http::stream_transport_error(e));
+                        return;
+                    }
                     Err(e) => {
                         yield Err(Error::InvalidResponse(format!("sse: {e}")));
                         return;
@@ -1098,7 +1127,9 @@ impl Provider for CodexProvider {
                         }
                     }
                     "response.completed" => {
+                        terminal_seen = true;
                         apply_terminal_usage(&mut usage, value);
+                        saw_terminal = true;
                         break;
                     }
                     // Safety refusal. The Responses API streams a decline through
@@ -1142,6 +1173,8 @@ impl Provider for CodexProvider {
                             // reported zero tokens for the most expensive rounds.
                             apply_terminal_usage(&mut usage, value);
                             stop = StopReason::Length;
+                            terminal_seen = true;
+                            saw_terminal = true;
                             break;
                         }
                         let parsed = serde_json::from_value::<FailedEvent>(value).ok();
@@ -1150,9 +1183,8 @@ impl Provider for CodexProvider {
                             .map(|e| (e.code, e.message))
                             .unwrap_or_default();
                         let reason = reason.as_deref().unwrap_or("unknown");
-                        yield Err(Error::InvalidResponse(format!(
-                            "codex response incomplete ({reason}): {code} {message}"
-                        )));
+                        let detail = if redact_provider_errors { "provider stream error withheld".into() } else { format!("codex response incomplete ({reason}): {code} {message}") };
+                        yield Err(Error::InvalidResponse(detail));
                         return;
                     }
                     "response.failed" => {
@@ -1161,9 +1193,8 @@ impl Provider for CodexProvider {
                             .and_then(|f| f.response.error)
                             .map(|e| (e.code, e.message))
                             .unwrap_or_default();
-                        yield Err(Error::InvalidResponse(format!(
-                            "codex response {kind}: {code} {message}"
-                        )));
+                        let detail = if redact_provider_errors { "provider stream error withheld".into() } else { format!("codex response {kind}: {code} {message}") };
+                        yield Err(Error::InvalidResponse(detail));
                         return;
                     }
                     // Top-level transport/stream error event (distinct from the
@@ -1177,13 +1208,30 @@ impl Provider for CodexProvider {
                             .or_else(|| value.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
                             .unwrap_or("unknown stream error")
                             .to_string();
-                        yield Err(Error::InvalidResponse(format!(
-                            "codex stream error: {message}"
-                        )));
+                        let detail = if redact_provider_errors { "provider stream error withheld".into() } else { format!("codex stream error: {message}") };
+                        yield Err(Error::InvalidResponse(detail));
                         return;
                     }
                     _ => {}
                 }
+            }
+
+            if require_terminal_response && !terminal_seen {
+                yield Err(Error::InvalidResponse("provider terminal frame missing".into()));
+                return;
+            }
+
+            // The stream ended without `response.completed` (or a length-capped
+            // `response.incomplete`): the Responses API never finished the
+            // response. Report a transport-class error rather than a clean
+            // completion — truncated text must not be persisted as a finished
+            // assistant turn.
+            if !saw_terminal {
+                yield Err(super::unterminated_stream_error(
+                    "Codex Responses",
+                    "response.completed",
+                ));
+                return;
             }
 
             if let Some(i) = text_index {
@@ -1259,12 +1307,12 @@ impl Provider for CodexProvider {
                         // Fail-open to {} so the turn survives, but LOUDLY: a
                         // silently emptied call looks like a model bug ("why did
                         // it call edit with no args?") when it's a parse fault.
-                        tracing::warn!(
-                            tool = %tc.name,
-                            error = %e,
-                            raw = %tc.args,
-                            "codex tool call arguments failed to parse; substituting empty object"
-                        );
+                        if redact_provider_errors {
+                            tracing::warn!("codex tool call arguments failed to parse");
+                        } else {
+                            tracing::warn!(tool = %tc.name, error = %e, raw = %tc.args,
+                                "codex tool call arguments failed to parse; substituting empty object");
+                        }
                         Value::Object(Default::default())
                     })
                 };

@@ -1090,6 +1090,125 @@ pub async fn room_agent_revoke(
 
 // ── internals ───────────────────────────────────────────────────────────
 
+/// Fixed native Room target information; peer address and key paths never
+/// enter the webview. `None` means the direct client was not configured.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct DirectRoomInfo {
+    pub room: String,
+    pub member: String,
+    pub authority_id: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct DirectRoomEvent {
+    pub stream_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub bytes: Vec<u8>,
+}
+
+pub(crate) async fn room_direct_info() -> Result<Option<DirectRoomInfo>, String> {
+    if !running_in_tauri() {
+        return Ok(None);
+    }
+    let value = tauri_invoke("room_direct_info", &Object::new())
+        .await
+        .map_err(|_| "direct room configuration unavailable".to_string())?;
+    let json = js_sys::JSON::stringify(&value)
+        .map_err(|_| "direct room configuration invalid".to_string())?
+        .as_string()
+        .ok_or_else(|| "direct room configuration invalid".to_string())?;
+    let info: Option<DirectRoomInfo> =
+        serde_json::from_str(&json).map_err(|_| "direct room configuration invalid".to_string())?;
+    if info.as_ref().is_some_and(|info| {
+        info.room.is_empty()
+            || info.member.is_empty()
+            || info.authority_id.len() != 64
+            || !info
+                .authority_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || info.generation > 9_007_199_254_740_991
+    }) {
+        return Err("direct room configuration invalid".to_string());
+    }
+    Ok(info)
+}
+
+pub(crate) async fn room_direct_request(request: serde_json::Value) -> Result<Vec<u8>, String> {
+    let request = js_sys::JSON::parse(&request.to_string())
+        .map_err(|_| "direct room request invalid".to_string())?;
+    let args = Object::new();
+    Reflect::set(&args, &"request".into(), &request)
+        .map_err(|_| "direct room request invalid".to_string())?;
+    let value = tauri_invoke("room_direct_request", &args)
+        .await
+        .map_err(|_| "direct room outcome unknown".to_string())?;
+    let json = js_sys::JSON::stringify(&value)
+        .map_err(|_| "direct room response invalid".to_string())?
+        .as_string()
+        .ok_or_else(|| "direct room response invalid".to_string())?;
+    serde_json::from_str(&json).map_err(|_| "direct room response invalid".to_string())
+}
+
+pub(crate) async fn room_direct_listen<F>(handler: F) -> Option<NativeSubscription>
+where
+    F: Fn(DirectRoomEvent) + 'static,
+{
+    let callback = Closure::wrap(Box::new(move |payload: JsValue| {
+        if let Ok(json) = js_sys::JSON::stringify(&payload) {
+            if let Some(json) = json.as_string() {
+                if let Ok(event) = serde_json::from_str::<DirectRoomEvent>(&json) {
+                    handler(event);
+                }
+            }
+        }
+    }) as Box<dyn Fn(JsValue)>);
+    let promise =
+        listen_native_event_ready("room-direct-events", callback.as_ref().unchecked_ref()).ok()?;
+    let dispose: Function = JsFuture::from(promise).await.ok()?.dyn_into().ok()?;
+    Some(NativeSubscription {
+        dispose,
+        _callback: callback,
+    })
+}
+
+pub(crate) async fn room_direct_events_start(
+    stream_id: &str,
+    after_seq: Option<u64>,
+    generation: u64,
+) -> Result<(), String> {
+    if after_seq.is_some_and(|value| value > 9_007_199_254_740_991) {
+        return Err("direct room sequence exceeds native IPC precision".into());
+    }
+    let args = Object::new();
+    if generation > 9_007_199_254_740_991 {
+        return Err("direct room generation exceeds native IPC precision".into());
+    }
+    Reflect::set(
+        &args,
+        &"generation".into(),
+        &JsValue::from_f64(generation as f64),
+    )
+    .map_err(|_| "direct room stream invalid".to_string())?;
+    Reflect::set(&args, &"streamId".into(), &stream_id.into())
+        .map_err(|_| "direct room stream invalid".to_string())?;
+    let after = after_seq.map_or(JsValue::NULL, |value| JsValue::from_f64(value as f64));
+    Reflect::set(&args, &"afterSeq".into(), &after)
+        .map_err(|_| "direct room stream invalid".to_string())?;
+    tauri_invoke("room_direct_events_start", &args)
+        .await
+        .map(|_| ())
+        .map_err(|_| "direct room stream unavailable".to_string())
+}
+
+pub(crate) async fn room_direct_events_cancel(stream_id: &str) {
+    let args = Object::new();
+    let _ = Reflect::set(&args, &"streamId".into(), &stream_id.into());
+    let _ = tauri_invoke("room_direct_events_cancel", &args).await;
+}
+
 /// Low-level: call `__TAURI_INTERNALS__.invoke(cmd, args)` and await the
 /// returned promise.  On the JS side the promise resolves to the command's
 /// `Ok` payload (already JSON-deserialised by Tauri's IPC layer) or rejects
@@ -1125,9 +1244,11 @@ where
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = listenNativeEvent)]
     fn listen_native_event(event: &str, handler: &Function) -> Result<Function, JsValue>;
+    #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = listenNativeEventReady)]
+    fn listen_native_event_ready(event: &str, handler: &Function) -> Result<Promise, JsValue>;
 }
 
-struct NativeSubscription {
+pub(crate) struct NativeSubscription {
     dispose: Function,
     _callback: Closure<dyn Fn(JsValue)>,
 }

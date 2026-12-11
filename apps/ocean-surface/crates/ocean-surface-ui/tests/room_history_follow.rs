@@ -82,7 +82,7 @@ fn open_catch_up_is_the_only_transcript_reader_and_lands_before_the_tail() {
         rooms.contains(reader),
         "the catch-up asks for the daemon's page ceiling from the held frontier",
     );
-    let call = "fetch_open_catch_up_page(&base,&key,after_seq).await";
+    let call = "fetch_open_catch_up_page(&base,&key,after_seq,direct).await";
     assert_eq!(
         rooms.matches(call).count(),
         1,
@@ -101,7 +101,7 @@ fn open_catch_up_is_the_only_transcript_reader_and_lands_before_the_tail() {
         .expect("the one call site is inside open_room");
     assert!(
         open.contains(
-            "whileletSome(after_seq)=catch_up.next_after_seq(){letpage=fetch_open_catch_up_page(&base,&key,after_seq).await;if!me.room_is_current(generation_id,&key){return;}"
+            "whileletSome(after_seq)=catch_up.next_after_seq(){letpage=fetch_open_catch_up_page(&base,&key,after_seq,direct).await;if!me.room_is_current(generation_id,&key){return;}"
         ),
         "each page is followed by the room-identity check that cancels a \
          stale open on room switch",

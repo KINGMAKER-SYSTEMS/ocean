@@ -38,8 +38,11 @@ python3 assistants/tools/compose_profile.py <SURFACE> --write
 make assistants-check
 ```
 
-Commit source and generated output together. CI rejects drift, missing output,
-and empty published profiles.
+Commit source and generated output together. The manual check rejects drift,
+missing output, and empty published profiles. From the monorepo root, run
+`make -C packages/ocean-agents assistants-check`. Routine root CI is build-only;
+the nested compose-check workflow and pre-commit config are historical, not active
+gates. See [the composer documentation](tools/README.md).
 
 ## Public registry
 

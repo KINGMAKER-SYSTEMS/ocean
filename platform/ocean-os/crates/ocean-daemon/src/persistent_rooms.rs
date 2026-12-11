@@ -104,7 +104,7 @@ pub(super) type RoomStoreHandle = Arc<Mutex<ocean_store::SqliteRoomStore>>;
 /// bounded channel for delivery.
 #[derive(Debug, Clone)]
 pub(super) struct RoomWakeHint {
-    room: RoomKey,
+    pub(super) room: RoomKey,
     seq: u64,
 }
 
@@ -3129,6 +3129,60 @@ pub(super) async fn room_post_message_bound(
         StatusCode::CREATED,
         Json(json!({ "ok": true, "message": msg, "triggers_fired": fired })),
     )
+}
+
+/// Dispatch the append-time mention decisions for one durably claimed
+/// ordering-node message. Callers must claim once before entering: a crash or
+/// partial dispatch remains uncertain and must never be replayed automatically.
+pub(super) async fn dispatch_ordering_message_mentions(
+    state: &AppState,
+    room: &RoomKey,
+    message: &RoomMessage,
+    policy: Option<&RoomTriggerPolicy>,
+    roster: &[RoomParticipant],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        message.author_kind == RoomParticipantKind::Human
+            && message.kind == RoomMessageKind::Message,
+        "ordering trigger does not refer to a human message"
+    );
+    let mut dispatched = HashSet::new();
+    for participant_id in parse_mentions(&message.body) {
+        let event = RoomTriggerEvent::Mention { participant_id };
+        let decision = evaluate_trigger_policy(policy, &event);
+        if !decision.should_convene {
+            continue;
+        }
+        let Some(agent) = decision
+            .target_participant
+            .as_deref()
+            .and_then(|id| resolve_agent_participant(roster, id))
+        else {
+            continue;
+        };
+        if !dispatched.insert(agent.id.clone()) {
+            continue;
+        }
+        let (admission, permit) = room_agent_authority::admit_room_agent(
+            state,
+            room,
+            &agent.id,
+            &agent.id,
+            AdmissionTrigger::from_room_event(&event),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("room agent admission refused: {}", error.code()))?;
+        let target = decision.target_participant.clone().unwrap_or_default();
+        let reason = decision.reason.clone();
+        spawn_room_agent_turn(
+            state.clone(), admission, permit, agent, message.seq, None, Uuid::new_v4(), None,
+            Some(RoomTurnFootprint {
+                payload: json!({"room":room.as_str(),"target":target,"reason":reason,"triggered_by_seq":message.seq}),
+                audit_line: Some(format!("auto-convene: {} ({})", target, reason)),
+            }),
+        ).await.map_err(|error| anyhow::anyhow!("room agent turn not safely dispatched: {}", error.code()))?;
+    }
+    Ok(())
 }
 
 /// Convene `agent_id` on a thread answer at `answer_seq`, resuming its parked
@@ -15055,6 +15109,14 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_creation.rs"),
             include_str!("../../ocean-store/src/room_replication.rs"),
             include_str!("../../ocean-store/src/factory_jobs.rs"),
+            include_str!("../../ocean-store/src/factory_canary.rs"),
+            include_str!("../../ocean-store/src/factory_worker.rs"),
+            include_str!("../../ocean-store/src/room_authority.rs"),
+            include_str!("../../ocean-store/src/room_client_status.rs"),
+            include_str!("../../ocean-store/src/room_delivery.rs"),
+            include_str!("../../ocean-store/src/room_ordering_open.rs"),
+            include_str!("../../ocean-store/src/room_store_owner.rs"),
+            include_str!("../../ocean-store/src/room_trigger_delivery.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))

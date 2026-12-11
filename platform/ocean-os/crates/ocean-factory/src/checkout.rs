@@ -168,7 +168,9 @@ async fn clone_with_git(root: &Path, job_id: &str, repo_url: &str, git: &Path) -
         .env("GIT_ALLOW_PROTOCOL", "https")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        // Clone diagnostics can be arbitrarily large and are not exposed by
+        // this API. Discard them rather than buffering untrusted output.
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let dir_fd = directory.as_raw_fd();
     // fchdir in the child anchors git's `.` to the already-open directory,
@@ -181,8 +183,8 @@ async fn clone_with_git(root: &Path, job_id: &str, repo_url: &str, git: &Path) -
             Ok(())
         });
     }
-    let output = command.output().await?;
-    if !output.status.success() {
+    let status = command.status().await?;
+    if !status.success() {
         bail!("git clone failed");
     }
     let checkout = Checkout {
@@ -330,5 +332,24 @@ mod tests {
         assert!(args.contains("core.hooksPath=/dev/null\n"));
         assert!(args.contains("remote.origin.pushurl=disabled://factory-worker\n"));
         assert!(args.ends_with("--\nhttps://github.com/owner/repo.git\n.\n"));
+    }
+
+    #[tokio::test]
+    async fn clone_discards_untrusted_diagnostics_without_buffering() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fake = temp.path().join("git-noisy");
+        // A pipe would cause the daemon to capture potentially unbounded data.
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ntest -c /dev/fd/2 || exit 1\n/usr/bin/head -c 1048576 /dev/zero >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(clone_with_git(&root, "job", "https://github.com/owner/repo", &fake)
+            .await
+            .is_ok());
     }
 }

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_status, parse_retry_after, retry_config_for, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -809,24 +809,33 @@ impl Provider for AnthropicProvider {
             strip_thinking_blocks(&mut body);
         }
         let cancel = options.cancel.clone();
+        let response_byte_limit = options.response_byte_limit;
+        let redact_provider_errors = options.redact_provider_errors;
+        let require_terminal_response = options.require_terminal_response;
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         let auth = options.auth;
 
         let send = |body: Value| {
             // Each attempt is captured as sent, so a capture shows the control
             // or the stripped history a recovery actually carried.
-            crate::prompt_capture::capture_request_body(
-                &model.api,
-                &model.provider,
-                &model.id,
-                &body,
-            );
-            let client = self.client.clone();
+            if !options.suppress_prompt_capture {
+                crate::prompt_capture::capture_request_body(
+                    &model.api,
+                    &model.provider,
+                    &model.id,
+                    &body,
+                );
+            }
+            let client = if options.single_attempt {
+                crate::http::single_attempt_streaming_client()
+            } else {
+                self.client.clone()
+            };
             let url = url.clone();
             let api_key = api_key.clone();
             let extra_headers = extra_headers.clone();
             with_retry_observed(
-                retry_config(),
+                retry_config_for(options),
                 cancel.as_ref(),
                 options.retry_observer.as_ref(),
                 move |_attempt| {
@@ -867,7 +876,12 @@ impl Provider for AnthropicProvider {
                             .get("retry-after")
                             .and_then(|v| v.to_str().ok())
                             .and_then(parse_retry_after);
-                        let body = r.text().await.unwrap_or_default();
+                        let body = crate::http::response_error_body(
+                            r,
+                            response_byte_limit,
+                            redact_provider_errors,
+                        )
+                        .await;
                         let err = Error::ProviderError {
                             status: status.as_u16(),
                             body,
@@ -893,7 +907,11 @@ impl Provider for AnthropicProvider {
             Err(Error::ProviderError {
                 status: 400,
                 body: text,
-            }) if checks_bindings && !dropping && names_binding_mismatch(&text) => {
+            }) if !options.single_attempt
+                && checks_bindings
+                && !dropping
+                && names_binding_mismatch(&text) =>
+            {
                 remember_binding_enforced(credential);
                 let recovered = request_block_drop(&mut body) || strip_thinking_blocks(&mut body);
                 if !recovered {
@@ -919,12 +937,18 @@ impl Provider for AnthropicProvider {
         let s = stream! {
             yield Ok(AssistantMessageEvent::Start);
 
-            let byte_stream = resp.bytes_stream();
+            let byte_stream = crate::http::response_bytes(resp, response_byte_limit);
             let mut sse = byte_stream.eventsource();
 
             let mut blocks: std::collections::HashMap<usize, BlockState> = std::collections::HashMap::new();
             let mut order: Vec<usize> = Vec::new();
             let mut stop = StopReason::Stop;
+            let mut terminal_seen = false;
+            let mut stop_reason_seen = false;
+            // The protocol's terminal marker. A stream that ends without it was
+            // cut off by the transport, not completed by the API — see
+            // `unterminated_stream_error`.
+            let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
 
@@ -937,6 +961,10 @@ impl Provider for AnthropicProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
+                    Err(EventStreamError::Transport(e)) => {
+                        yield Err(crate::http::stream_transport_error(e));
+                        return;
+                    }
                     Err(e) => {
                         yield Err(Error::InvalidResponse(format!("sse: {e}")));
                         return;
@@ -960,9 +988,11 @@ impl Provider for AnthropicProvider {
                     SseEvent::MessageStart { message } => {
                         // The envelope's non-content fields, for diagnosing
                         // what the API did to the request (no message text).
-                        tracing::debug!(frame = %ev.data.chars().take(2048).collect::<String>(), "anthropic message_start");
+                        if !redact_provider_errors {
+                            tracing::debug!(frame = %ev.data.chars().take(2048).collect::<String>(), "anthropic message_start");
+                            note_input_transformations(&model_id, &message.input_transformations);
+                        }
                         if let Some(m) = message.model { response_model = Some(m); }
-                        note_input_transformations(&model_id, &message.input_transformations);
                         if let Some(u) = message.usage {
                             usage.input += u.input_tokens;
                             usage.cache_read += u.cache_read_input_tokens;
@@ -1061,13 +1091,18 @@ impl Provider for AnthropicProvider {
                             apply_message_delta_usage(&mut usage, &u);
                         }
                         if let Some(reason) = delta.stop_reason {
+                            stop_reason_seen = matches!(reason.as_str(), "end_turn" | "stop_sequence" | "max_tokens" | "tool_use");
                             stop = map_stop_reason(reason.as_str());
                         }
+                        saw_terminal = true;
                     }
-                    SseEvent::MessageStop => {}
+                    SseEvent::MessageStop => {
+                        saw_terminal = true;
+                        terminal_seen = true;
+                    }
                     SseEvent::Error { error } => {
                         let status = transient_sse_status(&error.kind);
-                        let err_msg = format!("{}: {}", error.kind, error.message);
+                        let err_msg = if redact_provider_errors { "provider stream error withheld".to_owned() } else { format!("{}: {}", error.kind, error.message) };
                         if let Some(status) = status {
                             yield Err(Error::ProviderError { status, body: err_msg });
                             return;
@@ -1089,6 +1124,11 @@ impl Provider for AnthropicProvider {
                 }
             }
 
+            if require_terminal_response && !(terminal_seen && stop_reason_seen) {
+                yield Err(Error::InvalidResponse("provider terminal frame missing".into()));
+                return;
+            }
+
             // OCEAN-188: Anthropic reports `cache_creation_input_tokens` (->
             // cache_write) and `cache_read_input_tokens` (-> cache_read) as
             // fields SEPARATE from `input_tokens` — `input_tokens` counts only
@@ -1100,6 +1140,16 @@ impl Provider for AnthropicProvider {
             // provider-reported total (OpenAI/Gemini: cached_tokens ⊆
             // prompt/total; Codex: cached ⊆ input ⊆ total).
             usage.total_tokens = total_tokens(&usage);
+
+            // The stream ended without `message_stop` (or a `message_delta`
+            // stop_reason): the API never finished the message. Report a
+            // transport-class error rather than a clean completion — truncated
+            // text must not be persisted as a finished assistant turn.
+            if !saw_terminal {
+                yield Err(super::unterminated_stream_error("Anthropic", "message_stop"));
+                return;
+            }
+
             let mut out_content = Vec::with_capacity(order.len());
             for idx in &order {
                 if let Some(st) = blocks.get(idx) {

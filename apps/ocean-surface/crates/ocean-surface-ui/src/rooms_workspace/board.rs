@@ -62,7 +62,8 @@ impl BoardState {
         let generation = RwSignal::new(0_u64);
         Effect::new(move |_| {
             let active = open.get();
-            let base = rooms.url.get();
+            let _origin = rooms.url.get();
+            let base = rooms.base();
             let key = rooms.open_key.get();
             // Board events are transcript rows; every new row invalidates the projection.
             let _ = rooms.transcript.get();
@@ -90,7 +91,7 @@ impl BoardState {
                 };
                 if generation.get_untracked() != ticket
                     || !open.get_untracked()
-                    || rooms.url.get_untracked() != base
+                    || rooms.base() != base
                     || rooms.open_key.get_untracked().as_deref() != Some(key.as_str())
                 {
                     return;

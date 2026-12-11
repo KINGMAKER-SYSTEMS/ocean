@@ -1,0 +1,19 @@
+time: [11:45PM 2026-12-10 EST] [2026-12-11T04:45:36.469316+00:00]
+agent: Codex, implementation worker
+worktree: codex/pr411-harness-recovery-dec11
+type: [handoff]
+area: [testing], [backend]
+
+Recovered held PR411 / issue397 by reconciling the original eight-file harness delta from 1cb3a8d2..cd88c5d4cefebfdcb87ca86a6a95ca1980c6fdc1 onto multiplayer-phase1 ddfaffa8b733a382cfc518ea6759e28b89648d8a. The two-parent recovery retains the original PR head and latest multiplayer ancestry for normal fast-forward release; its diff from the old PR includes upstream integration, not only eight harness paths. Main was not merged.
+
+Preserved current room_unix and production source/identity middleware. Removing only the two cfg(test) insertions makes main.rs byte-identical to latest multiplayer. Kept all current acceptance findings and added the local harness procedure. All 92 original dated events and all 101 latest dated events remain byte-identical; legacy events.md is exactly latest committed blob 522ba6f285af5adeb8a3c8c57156f9aa209cd0b4, with no authored append.
+
+The driver now preserves HOME and allowlists only basic process environment before setting separate absolute synthetic auth/config/XDG paths. Its existing spawn-failure regression first failed on the old HOME rewrite, then all seven driver regressions passed. Actual child startup exposed strict Python TLS rejecting the disposable CA's absent signing key usage; explicit CA constraints and key usage fixed the fixture without weakening TLS verification. The actual two-daemon smoke then passed simultaneous health200, separate databases, distinct pins, wrong-pin refusal, mandatory client certificate and same-host room401 denial. A focused Rust fixture also passed nonzero loopback acceptance and zero-port/non-loopback refusal.
+
+Validation used jobs1 and the exclusively assigned existing root342 cache with disposable auth/config/XDG and unchanged HOME. Free space was 47GiB before build, reached41GiB during integration compilation and was45GiB at closeout; unrelated Harbor/North Star processes were preserved. The requested unfiltered daemon/store/factory command was BLOCKED in existing fs_dirs_preserves_home_boundary_and_error_contracts. A fresh process sample showed git_head_info -> read_to_string -> open, matching the existing PHASE1_REPORT.md limitation. Only the verified owned test process was interrupted.
+
+Exactly one-test exclusion completed daemon testing: 1177 passed, 1 failed, 1 ignored child, 1 filtered. The failure remains tests::longhouse_turn_preparation_call_sites_and_order_are_exact: its unchanged prompt registration source-marker lookup unwraps None. Source equality above establishes that this preparation code/assertion is inherited unchanged; the filtered suite is NOT green. Separate factory tests passed38/38 and store tests386/386; both doc-test groups passed. No broad retry or unrelated source repair was made.
+
+docs-check passed (33 packages,178 active Markdown files,211 local links). New Rust fixture rustfmt and diff whitespace checks passed. main.rs formatter differences are identical to preexisting latest-multiplayer formatting debt. Nearest daemon/docs guides and README were updated; parent indexes remain accurate without new ownership boundaries.
+
+Evidence: /tmp/ocean-411-driver-red-dec11.log, driver-green, harness, harness-green, suites, suites-filtered, store-factory and docs logs with the same ocean-411 prefix and -dec11.log suffix; /tmp/ocean-411-suite-sample-dec11.txt. Release owner receives the clean frozen head for independent exact-head review and required hosted builds. PR411 remains DO NOT MERGE into main under issue397 and issue54 holds. No installed daemon or factory change, provider call, deployment, real second-machine acceptance, authorized replication/dispatch or hosted canary is claimed.

@@ -47,7 +47,8 @@ def identities(root):
     ca = root / "ca.pem"
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", "/CN=Ocean disposable acceptance CA", "-keyout", root / "ca.key",
-            "-out", ca)
+            "-out", ca, "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     pins = []
     for serial, name in enumerate(("a", "b"), 1):
         node = root / name
@@ -174,10 +175,12 @@ def run(executable, root):
             home = node / "home"
             home.mkdir(mode=0o700)
             # Deliberately do not inherit provider credentials, Ocean settings,
-            # proxy variables, Tailscale configuration, or real user HOME.
-            env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "SystemRoot")
+            # proxy variables or Tailscale configuration. HOME stays unchanged;
+            # explicit synthetic auth/config/XDG paths isolate candidate state.
+            env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "SystemRoot", "HOME")
                    if key in os.environ}
-            env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+            env.update(XDG_CONFIG_HOME=str(home / ".config"),
+                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
                        OCEAN_TEST_TWO_DAEMON="1", OCEAN_UNSUPERVISED="1",
                        OCEAN_MODEL="fake-ok",
                        OCEAN_BIND=f"127.0.0.1:{allocated[index * 2]}",

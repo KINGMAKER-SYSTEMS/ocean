@@ -63,8 +63,12 @@ class HarnessTests(unittest.TestCase):
             for env in environments:
                 self.assertNotIn("OPENAI_API_KEY", env)
                 self.assertNotIn("OCEAN_YOLO", env)
-                self.assertNotEqual(env["HOME"], os.environ["HOME"])
-            for key in ("HOME", "OCEAN_CONFIG_DIR", "OCEAN_DB_PATH", "OCEAN_TITLES_DB_PATH",
+                self.assertEqual(env["HOME"], os.environ["HOME"])
+                for key in ("OCEAN_AUTH_FILE", "OCEAN_CODEX_AUTH_FILE", "XDG_CONFIG_HOME",
+                            "XDG_CACHE_HOME", "XDG_DATA_HOME"):
+                    self.assertTrue(Path(env[key]).is_absolute())
+                    self.assertTrue(Path(env[key]).is_relative_to(root))
+            for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "OCEAN_CONFIG_DIR", "OCEAN_DB_PATH", "OCEAN_TITLES_DB_PATH",
                         "OCEAN_BIND", "OCEAN_ROOM_BIND", "OCEAN_ROOM_TLS_DIR"):
                 self.assertNotEqual(environments[0][key], environments[1][key])
 

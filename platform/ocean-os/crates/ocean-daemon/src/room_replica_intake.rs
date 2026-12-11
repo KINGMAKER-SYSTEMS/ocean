@@ -123,6 +123,41 @@ pub(crate) async fn post_dispatch(
     let room = RoomKey::new(&raw_room);
     match replica_room(&state, &room) {
         Ok(false) => {
+            if let Some(Extension(bound)) = enrollment {
+                let Ok(request) = serde_json::from_value::<ClientIntent>(value) else {
+                    return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                };
+                if request.client_event_id.len() != 64
+                    || !request
+                        .client_event_id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    || request
+                        .author_kind
+                        .is_some_and(|kind| kind != RoomParticipantKind::Human)
+                    || (!request.author_id.is_empty() && request.author_id != peer.member_id)
+                    || request.thread_parent_seq.is_some()
+                    || request.body.trim().is_empty()
+                    || request.body.len() > 65_536
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let payload = json!({"event_id":request.client_event_id,"body":request.body,"expected_member":peer.member_id,"expected_user_id":peer.user_id});
+                let Ok(submission) =
+                    serde_json::from_value::<crate::room_replication::Submission>(payload)
+                else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                return crate::room_mutation_response::submit(
+                    State(state),
+                    Extension(peer),
+                    Some(Extension(bound)),
+                    connection,
+                    Path(raw_room),
+                    Json(submission),
+                )
+                .await;
+            }
             let Ok(request) =
                 serde_json::from_value::<crate::persistent_rooms::RoomMessageRequest>(value)
             else {
@@ -131,7 +166,7 @@ pub(crate) async fn post_dispatch(
             crate::tailnet::post_message(
                 State(state),
                 Extension(peer),
-                enrollment,
+                None,
                 Path(raw_room),
                 Json(request),
             )
@@ -170,6 +205,119 @@ mod tests {
     use crate::room_replication::ReplicaTls;
     use http_body_util::BodyExt as _;
     use ocean_core::RoomParticipant;
+    use ocean_store::RoomStore;
+
+    #[tokio::test]
+    async fn ordering_client_intake_requires_exact_id_and_queues_one_trigger() {
+        let (_tls_dir, _alice_tls, _owner_tls, alice_pin, _owner_pin) =
+            crate::room_tls::tests::fixture();
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::tests::fake_convene_state(&temp);
+        let room = RoomKey::new("ordering");
+        let enrollment = {
+            let mut store = state.rooms.lock().unwrap();
+            store
+                .create(room.clone(), "Ordering", None, chrono::Utc::now())
+                .unwrap();
+            store
+                .add_participant(
+                    &room,
+                    RoomParticipant {
+                        id: "alice".into(),
+                        kind: RoomParticipantKind::Human,
+                        display_name: "Alice".into(),
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            store
+                .configure_room_replication(&room, "nodekey:owner", true)
+                .unwrap();
+            store
+                .authority_enroll(*alice_pin.as_bytes(), "nodekey:alice", 1, "alice")
+                .unwrap()
+        };
+        let peer = PeerIdentity {
+            node_key: enrollment.node_key.clone(),
+            user_id: enrollment.user_id,
+            member_id: enrollment.member_id.clone(),
+        };
+        let invoke = |value: serde_json::Value| {
+            let state = state.clone();
+            let peer = peer.clone();
+            let enrollment = enrollment.clone();
+            let pin = alice_pin.clone();
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (socket, remote) = listener.accept().await.unwrap();
+                let closer = Arc::new(ConnectionCloser::capture(&socket).unwrap());
+                closer.activate().unwrap();
+                let response = post_dispatch(
+                    State(state),
+                    Extension(peer),
+                    Some(Extension(enrollment)),
+                    Some(Extension(ConnectInfo(RoomConnectionInfo {
+                        remote,
+                        certificate: Some(pin),
+                        closer: Some(closer.clone()),
+                    }))),
+                    Path("ordering".into()),
+                    Json(value),
+                )
+                .await;
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                closer.finish();
+                (status, bytes)
+            }
+        };
+        assert_eq!(
+            invoke(json!({"body":"hello"})).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            invoke(json!({"body":"hello","client_event_id":"bad"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            invoke(json!({"body":"hello","client_event_id":"ab".repeat(32),"author_id":"other"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            invoke(json!({"body":"hello","client_event_id":"ab".repeat(32),"thread_parent_seq":1}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let body = json!({"body":"hello","client_event_id":"ab".repeat(32)});
+        let first = invoke(body.clone()).await;
+        let retry = invoke(body).await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(first, retry);
+        assert_eq!(
+            invoke(json!({"body":"changed","client_event_id":"ab".repeat(32)}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            state
+                .rooms
+                .lock()
+                .unwrap()
+                .pending_ordering_message_triggers(&room, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     fn request(id: &str, body: &str) -> ClientIntent {
         ClientIntent {

@@ -39,6 +39,7 @@ pub mod git;
 pub mod mode;
 pub mod remote;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,9 +81,26 @@ pub struct OffshoreConfig {
 #[derive(Clone)]
 pub struct OffshoreToolCtx {
     pub cfg: Arc<OffshoreConfig>,
+    /// The turn's session cwd, when one is bound. `offshore_fetch` resolves a
+    /// relative `dest` against this — the runtime contract for built-in
+    /// filesystem tools — never against the daemon process cwd.
+    pub cwd: Option<PathBuf>,
 }
 
 impl OffshoreToolCtx {
+    /// A context with no session cwd bound (daemon construction, tests).
+    pub fn from_config(cfg: OffshoreConfig) -> Self {
+        Self {
+            cfg: Arc::new(cfg),
+            cwd: None,
+        }
+    }
+
+    /// The same context bound to a turn's session cwd.
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
     /// Absolute daemon URL for `path` (which starts with `/`).
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.cfg.remote_url.trim_end_matches('/'), path)
@@ -173,21 +191,20 @@ pub fn offshore_tools(ctx: OffshoreToolCtx) -> Vec<Arc<dyn AgentTool>> {
     ]
 }
 
-/// Capability provider for the offshore tool family. Tools are built once at
-/// construction and cloned per call (cheap `Arc` bumps) — listing them on every
-/// turn never touches the network or spawns a process; only executing a tool
-/// does. Registered by the daemon only when an `[offshore]` config table is
-/// present and enabled.
+/// Capability provider for the offshore tool family. Only the fetch tool cares
+/// about the session cwd (its local `dest`), so the suite is rebuilt per
+/// `tools(ctx)` call from that turn's `SessionContext` — listing is still
+/// pure config clones (no network, no process spawn; only executing a tool
+/// dials out). Registered by the daemon only when an `[offshore]` config
+/// table is present and enabled.
 pub struct OffshoreProvider {
-    tools: Vec<SharedTool>,
+    ctx: OffshoreToolCtx,
 }
 
 impl OffshoreProvider {
     pub fn new(config: OffshoreConfig) -> Self {
         Self {
-            tools: offshore_tools(OffshoreToolCtx {
-                cfg: Arc::new(config),
-            }),
+            ctx: OffshoreToolCtx::from_config(config),
         }
     }
 }
@@ -198,8 +215,12 @@ impl CapabilityProvider for OffshoreProvider {
         "offshore"
     }
 
-    async fn tools(&self, _ctx: &SessionContext) -> Vec<SharedTool> {
-        self.tools.clone()
+    async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
+        let mut tool_ctx = self.ctx.clone();
+        if ctx.session_id.is_some() && !ctx.cwd.as_os_str().is_empty() {
+            tool_ctx.cwd = Some(ctx.cwd.clone());
+        }
+        offshore_tools(tool_ctx)
     }
 
     async fn health(&self) -> ProviderHealth {
@@ -303,15 +324,13 @@ pub(crate) fn tail(s: &str, n: usize) -> &str {
 
 #[cfg(test)]
 pub(crate) fn test_ctx() -> OffshoreToolCtx {
-    OffshoreToolCtx {
-        cfg: Arc::new(OffshoreConfig {
-            remote_url: "http://100.90.205.60:4780".into(),
-            ssh_host: "smathdaddy@100.90.205.60".into(),
-            ssh_bin: "/usr/bin/ssh".into(),
-            remote_root: "offshore".into(),
-            turn_timeout_secs: 900,
-        }),
-    }
+    OffshoreToolCtx::from_config(OffshoreConfig {
+        remote_url: "http://100.90.205.60:4780".into(),
+        ssh_host: "smathdaddy@100.90.205.60".into(),
+        ssh_bin: "/usr/bin/ssh".into(),
+        remote_root: "offshore".into(),
+        turn_timeout_secs: 900,
+    })
 }
 
 #[cfg(test)]
@@ -354,6 +373,70 @@ mod tests {
                 other => assert!(gated, "{other} must be permission-gated"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn provider_binds_the_turn_session_cwd_into_the_offshore_fetch_tool() {
+        let provider = OffshoreProvider::new((*test_ctx().cfg).clone());
+        // A bound session with a cwd: the fetch tool carries that cwd.
+        let ctx = SessionContext {
+            cwd: PathBuf::from("/work/repo"),
+            session_id: Some("session-1".into()),
+            hashline: false,
+            code_intelligence: true,
+            artifacts: false,
+            command_output_minimization: false,
+        };
+        let fetch = provider
+            .tools(&ctx)
+            .await
+            .into_iter()
+            .find(|t| t.name() == "offshore_fetch")
+            .unwrap();
+        let any: &dyn std::any::Any = fetch.as_ref();
+        let fetch = any
+            .downcast_ref::<git::OffshoreFetchTool>()
+            .expect("the concrete fetch tool");
+        assert_eq!(fetch.ctx.cwd.as_deref(), Some(PathBuf::from("/work/repo").as_path()));
+
+        // An unbound session (no session_id) must NOT bind the context cwd:
+        // default context has an empty cwd, and even a caller-supplied cwd
+        // without a session stays unbound, so relative dests fail closed
+        // instead of being prefixed by an unrelated directory.
+        let mut unbound = SessionContext {
+            cwd: PathBuf::from("/unrelated"),
+            session_id: None,
+            hashline: false,
+            code_intelligence: true,
+            artifacts: false,
+            command_output_minimization: false,
+        };
+        let fetch = provider
+            .tools(&unbound)
+            .await
+            .into_iter()
+            .find(|t| t.name() == "offshore_fetch")
+            .unwrap();
+        let any: &dyn std::any::Any = fetch.as_ref();
+        let fetch = any
+            .downcast_ref::<git::OffshoreFetchTool>()
+            .expect("the concrete fetch tool");
+        assert!(fetch.ctx.cwd.is_none(), "unbound session must not bind a cwd");
+
+        // And the empty default cwd is never bound either.
+        unbound.cwd = PathBuf::new();
+        unbound.session_id = Some("session-2".into());
+        let fetch = provider
+            .tools(&unbound)
+            .await
+            .into_iter()
+            .find(|t| t.name() == "offshore_fetch")
+            .unwrap();
+        let any: &dyn std::any::Any = fetch.as_ref();
+        let fetch = any
+            .downcast_ref::<git::OffshoreFetchTool>()
+            .expect("the concrete fetch tool");
+        assert!(fetch.ctx.cwd.is_none(), "an empty cwd must not be bound");
     }
 
     #[test]

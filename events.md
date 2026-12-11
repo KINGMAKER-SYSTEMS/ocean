@@ -3343,3 +3343,336 @@ area: [backend]: Revocation recovery
 
 Added startup-only recovery before Room tasks and listeners: under exclusive supported-writer ownership, recorded ordering and local certificate pins authenticate exact release and only an acknowledged obligation is settled. The TLS connection completion signal is issued after socket shutdown and guard release. Focused recovery/release tests passed 2/2 and the TLS slow-reader signal test passed 1/1. The release endpoint is unregistered and live downstream acknowledgement remains unwired; unresolved recovery fails startup. Updated the daemon devlog; no child index changed.
 _________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:26] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Fence live obligation release
+area: [backend]: Revocation recovery
+
+Added an uncalled live settlement helper that waits for the exact downstream TLS socket to finish before pinned ordering release and exact local settlement. Real TLS release tests passed 2/2, including revoke while downstream remains open. Ordering token-to-response binding, serialization and route registration remain absent; replica access stays closed. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:30] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Bind delivery tokens to ordering reads
+area: [backend]: Revocation recovery
+
+Added a test-only active-token read guard and serialized release that drains same-certificate connections before committing. Focused store delivery tests passed 9/9 and real TLS release tests 2/2, including active-read cancellation and replay denial. These pieces are not registered in production and do not prove an adversarial replica drained. Updated daemon and store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:38] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Project and bound ordering-room reads
+area: [backend]: Room privacy and replication
+
+Added transaction-authorized bounded room pages and human-safe audit/session projection for ordering open, transcripts and SSE. Ordering authority now denies federated history and retains quarantine for legacy conflicts. Independent review found no additional concrete blocker under supported-writer and connection-fence assumptions. Actual production-router TLS regression passed 1/1 with privacy sentinels, pagination, quarantine and revoke; route contracts 8/8, bind 1/1, SSE 4/4, open 1/1, helper 6/6, quarantine and projected replay tests passed. Restored only these bounded ordering reads; replica access remains denied and no two-node acceptance was claimed. Updated daemon/store devlogs and design; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:42] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Reserved replica snapshot conduit
+area: [backend]: Revocation recovery
+
+Added an unregistered snapshot conduit that persists an exact obligation before contacting ordering, requests a token-bound projected transcript, and releases only after the accepted downstream TLS socket finishes. Focused daemon delivery tests passed 2/2, including separate stores and real downstream/ordering mTLS. Replica admission, SSE and receipts are not integrated with this protocol; no two-node acceptance or hostile-peer drain proof is claimed. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:46] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Reserved replica stream and receipt fixtures
+area: [backend]: Revocation recovery
+
+Extended the unregistered reservation protocol to snapshot, SSE and authoritative receipt reads. The focused daemon delivery suite passed 2/2 using real downstream and ordering TLS sockets and separate stores, including stream disconnect and durable cleanup. This is a cooperative same-host fixture; production replica and delivery routes remain closed and no two-node acceptance is claimed. Updated the daemon devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:48] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Durable remote message trigger claims
+area: [backend]: Room execution intake
+
+Added an atomic trigger outbox with bounded append-time policy/roster snapshots and claim-once handling; exact retries do not duplicate entries and uncertain claims remain held after restart. Store tests passed 4/4 and test-only daemon consumer regression 1/1. The consumer is not hosted, direct message admission remains denied and real execution awaits credential isolation. Updated daemon/store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:57] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Direct pinned ordering client
+area: [backend]: Room client transport
+
+Added a direct ordering-room CLI using a literal tailnet address, CA/server-name validation, exact server certificate pin, protected client key and explicit event IDs without automatic retry. The full ocean-cli suite passed 17/17, including real TLS client identity, wrong-pin no-HTTP and private-key custody. This does not prove same-host ordering ingress, Surface or two-node acceptance. Added the CLI devlog and updated the crates index.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:58] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Disable worker retry layers per call
+area: [backend]: Harness isolation prerequisites
+
+Disabled Cursor SDK local agent retries, bounded clone diagnostics by discarding unneeded captured stderr, and added opt-in per-call single-attempt controls across provider HTTP and runtime round retries, including redirects and transport NACKs. Cursor tests passed 4/4 and typecheck, checkout 5/5, real-loopback protocol tests 2/2 across provider paths, and runtime round-retry 5/5. AgentRuntime failover, explicit credentials, provider frame bounds and production worker confinement remain unresolved; no harness was enabled. Updated factory/protocol/runtime devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [21:58] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Fence trigger recovery by current room authority
+area: [backend]: Room execution intake
+
+Restricted pending-trigger inventory and atomic claims to eligible Local ordering rooms without federation quarantine or pending roster/close changes. A bounded test-only recovery pass claims only never-claimed entries; claimed and held work remains excluded. Store tests passed 5/5 and daemon recovery test 1/1. The consumer remains unstarted pending safe execution. Updated daemon/store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:00] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Direct room inspection and cancellation
+area: [backend]: Room client transport
+
+Extended the direct mTLS client with room-open and exact-body explicit cancellation. Full ocean-cli suite passed 17/17, including real TLS route and cancellation-field checks. No automatic replay, installed binary or proxy was added. Updated the CLI devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:03] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Bound factory instruction capture
+area: [backend]: Execution isolation prerequisite
+
+Added descriptor-relative, no-follow capture of only checkout-root AGENTS.md and CLAUDE.md, with owner/link, inode, content and size checks. Focused adversarial tests passed 2/2 for ancestor exclusion, symlink, hardlink, FIFO, invalid UTF-8 and size failures. This is not an executor or checkout lease: it requires a verified immutable checkout, including absence checks, and remains unhosted. Updated the agent devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:09] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Explicit factory credential envelope
+area: [backend]: Execution isolation prerequisite
+
+Added a non-Debug, explicitly supplied credential envelope with bounded fields and exact official provider/API/auth route validation. Focused tests passed 2/2. This does not prove model authorization, entitlement, provenance, zeroization or egress security and does not host a worker. Updated the agent devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:15] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Bound restricted provider turns
+area: [backend]: Execution isolation prerequisite
+
+Added an unhosted text-only turn with an explicit credential, no tools/hooks/ambient instructions or failover, single-attempt request settings and bounded prompt/output. Provider paths now support per-call raw response limits, prompt/error diagnostic suppression and required terminal frames; truncated streams remain uncertain. Focused protocol single-attempt/terminal tests passed 7/7, real SSE redaction 1/1 and agent factory tests 6/6. This cannot edit a checkout and is not production dispatch; verified immutable lease, model authorization and host isolation remain prerequisites. Updated agent/protocol devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:18] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Avoid debug disclosure of factory data
+area: [backend]: Execution isolation
+
+Removed Debug formatting from captured factory instructions and text outcomes so incidental debug logging cannot print them. Focused agent factory tests passed 6/6. Devlog pass: the existing agent contract already describes the unhosted bounded prerequisite; ownership, structure and behavior contracts did not change.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:27] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Explore direct Unix mTLS custody
+area: [backend]: Local room transport
+
+Added a test-only Unix mTLS listener/client fixture and default-off descriptor-relative bind helper experiment without proxying or pathname chmod/unlink. Unix listener test passed 1/1, CLI 17/17, TLS 6/6 and helper integration 2/2. No listener is wired to startup: macOS SCM_RIGHTS close-on-exec inheritance, helper custody, client discovery, stale cleanup and production worker key/socket isolation remain unproved. Updated daemon/CLI devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:31] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Constrained provider broker prerequisite
+area: [backend]: Harness isolation
+
+Added an unhosted loopback provider broker with a job capability, fixed provider routes, bounded streams, no proxy/redirect/retry, credential injection outside the worker and process-local exact-request replay refusal. Broker tests passed 6/6 and sandbox probes 2/2; probes demonstrated the current offline profile cannot establish same-UID credential isolation or race-safe checkout custody. Semantic re-encoding, restart, all loopback aliases, CLI overrides and production launcher remain unproved; no harness was enabled. Updated factory devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:36] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Hold provider broker on loopback alias gap
+area: [backend]: Harness isolation
+
+A live Seatbelt probe showed the localhost port rule also reaches a link-local loopback address; IPv4 aliases and dynamic changes are not fully reserved. Public provider-broker startup now fails closed; private mock-only tests continue. Focused broker tests passed 7/7. No worker or provider request was enabled. Updated factory devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:45] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: No-PR canary receipt gate
+area: [backend]: Factory merge protection
+
+Added an unhosted no-PR branch gate using exact app-bound check evidence, repeated policy/ref observations and the existing expected-old-base fast-forward CAS, with a durable per-job uncertain reservation before push and ref readback before confirmation. Factory gate tests passed 15/15 and store receipt tests 2/2, including restart and no replay. The real GitHub runner remains closed without non-bypass credential/check-authority proof; protection races require server enforcement. No hosted canary or factory job was run. Updated factory/store devlogs; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:52] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Durable worker execution journal
+area: [backend]: Factory dispatch prerequisite
+
+Added an unhosted worker journal with file-backed durable single-use reservation, exact attempt/request digest and principal binding, bounded result and restart-safe receipt lookup. Focused store tests passed 3/3, including no replay, conflicts, revocation and redacted debug output. No worker endpoint, live assignment proof, isolated launcher or hosted dispatch is claimed. Updated the store devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [22:57] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Shared native direct Room client
+area: [backend]: Client transport
+
+Factored the direct pinned mTLS Room transport into a shared non-published crate and added a typed main-window-only Tauri bridge with owner-controlled target/principal, certificate pin and bounded cancelable SSE lifecycle. Shared client tests passed 3/3, CLI 16/16 and native Tauri library 124/124. UI integration is not in this checkpoint and no real webview or two-node acceptance is claimed; browser proxy and local Unix listener remain unavailable. Updated workspace index and Surface/native devlogs.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:04] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Native direct Room read integration
+area: [frontend]: Room client transport
+
+Connected the configured native Room to the typed direct mTLS host for bounded open, transcript and SSE, with stream cancellation and local-room fallback fencing. Direct message, thread and attachment controls remain disabled until safe trigger execution is available. Final Surface suite passed 1,115 unit tests and all integration groups; final Trunk bundle passed. Native Tauri 124/124 and shared-client/CLI focused suites passed in the preceding checkpoint. No real webview, two-node acceptance, browser proxy or live worker is claimed. Updated the Surface devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:09] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [feature-request]: Closed ordering message intake checkpoint
+area: [backend]: Room intake
+
+Added a bounded, idempotent ordering-side message adapter behind the existing remote route denial, with exact principal and event binding and durable trigger intake. The focused handler test passed; the adapter does not advertise or expose the route and does not start the test-only trigger consumer. Real TLS admission and safe worker execution remain prerequisites. Updated the daemon devlog, including the macOS accepted-descriptor inheritance finding; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:11] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [workflow]: Multiplayer acceptance boundaries
+area: [writing]: Phase 1 design and acceptance
+
+Updated the design and acceptance procedure for the direct ordering mTLS and native Surface read paths, closed replica access, unhosted workers, and fail-closed canary gate. Distinguished same-host fixture evidence from independent two-node acceptance and preserved the earlier denial smoke and local Git fixture as historical evidence. The docs devlog remains accurate and its child index is unchanged. Diff whitespace check passed; the full docs check is queued.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:19] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [testing]: Acceptance evidence and audit coverage
+area: [testing]: Room validation
+
+Recorded the isolated two-daemon run, including the real seeded ordering room, same-node denials and durable certificate retirement, with explicit limits on shared-room and revocation claims. Fixed the daemon audit test's stale source inventory to cover all 16 store modules; the focused test passed 1/1 and no new audit literal required a runtime projection change. The daemon and docs devlogs remain accurate and their indexes are unchanged.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:22] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [bug report]: Legacy Room database migration
+area: [backend]: Store schema
+
+Fixed a legacy upgrade failure by adding nullable federation metadata through schema introspection before replication indexes, guards and quarantine run. Existing database rows remain intact, incompatible history is durably quarantined, and a failed replication migration rolls back. The original failing database test passed 1/1 and the legacy-focused filter passed 11/11; full store and daemon runs remain in progress. Updated the store devlog; no child index changed.
+_________________________________________________________________________________
+
+_________________________________________________________________________________
+time:  [23:28] [02-12-26]
+agent: [codex] [gpt-6]
+worktree: [multiplayer-phase1]
+type: [handoff]: Phase 1 validation and remaining blockers
+area: [testing]: Multiplayer acceptance
+
+Recorded the current implementation and honest incomplete status in PHASE1_REPORT.md. The final workspace build passed; daemon tests passed 1,153 with one unrelated home-directory filesystem test filtered after its read stalled, store passed 386/386, factory passed 38/38, and docs-check passed. Surface, Tauri, CLI and sidecar checks passed as recorded in the report. Same-host acceptance proved denial and durable certificate retirement, not a shared room or fresh authorized-flow revocation. Replica delivery fencing, production isolated workers, a non-bypass hosted canary and independent-node acceptance remain open. Root and component devlog contracts and indexes remain current.
+_________________________________________________________________________________
+_________________________________________________________________________________
+time: [02:34] [02-12-26]
+agent: [Ocean ocean-glm]
+worktree: [factory/256-call-lane-tts-has-no-timeout-a-s-5eac08]
+type: [bug fix]
+area: [call lane]
+
+Bounded the call-lane TTS step (#256): XaiTtsSynth::with_voice (crates/ocean-call/src/tts_xai.rs) now builds its reqwest client with connect_timeout(10s) + timeout(60s), mirroring the batch STT client, so a stalled xAI TTS POST can no longer park send()/bytes() forever; and run_answer (crates/ocean-call/src/session_task.rs) races Voice::speak against a new SPEAK_TIMEOUT (default 90s, env OCEAN_CALL_SPEAK_TIMEOUT_MS via turn_timeout, non-disabling fallback preserved) so a wedged synth or playback is logged and skipped — CallAgentSpoke still fires and the cooldown still starts, so the call loop always reaches CallEnded. On expiry the reply is skipped like a failed synth.
+validation: cargo test -p ocean-call — 157 passed, 0 failed (was 156; new regression hung_tts_speak_times_out_and_call_still_ends uses a HangingVoice whose speak sleeps 60s and asserts the call still brackets cleanly under an outer 5s guard). cargo check -p ocean-call --features xai-tts and --tests --features xai-tts compile clean. cargo fmt --check -p ocean-call clean.
+_________________________________________________________________________________
+time: [04:08] [02-12-26]
+agent: [Ocean ocean-glm]
+worktree: [factory/149-runtime-investigate-health-and-r-b47677]
+type: [bug report] [investigation]
+area: [runtime] [daemon health]
+
+Investigated #149 (daemon health/readiness 8s/12s loopback timeouts at 2026-10-21 20:19-20:20 UTC under host saturation). No restart, deployment, configuration change, or code repair was performed; process 2471 and all external work were left untouched. Findings: (1) Host pressure subsided on its own (load 4.64/9.67/13.52 vs 243.82/108.36/68.83 then; CPU ~55% idle) — capacity recovered without interrupting active turns; /metrics reports ocean_turns_in_flight 3, so the workload owner is ordinary concurrent user turns, not a factory builder or runaway daemon task. (2) Both endpoints rechecked clean: GET /health 200 in 0.54-0.59ms and GET /ready 200 in 0.98-1.27ms, serving revision 8a081d920e53 (fa78f8b36ea8 in the report was the pre-incident value; the binary moved during the intervening window and now reports the current rev — the endpoints themselves verifiably serve again, so the unverifiable-revision condition is closed). (3) A 2s `sample` of the daemon (bounded, read-only) taken while healthy shows no deadlock: main thread and all tokio workers parked in condvar waits; the only CPU-heavy frame is a tokio blocking-pool thread inside `ocean_runtime::tools::glob_tool` → `glob::fill_todo` (opendir/readdir/stat loop, i.e. GlobTool::execute walking a filesystem tree under its 30s WalkControl budget). That is the same shape as the incident's saturation: GlobTool/grep-class `spawn_blocking` walks consume OS scheduler time under a saturated host and, combined with 3 in-flight multi-round turns, starved the async reactor enough to delay loopback /health and /ready past 8/12s while the process stayed alive and the Surface proxy (its own process) still returned 200. Evidence matches host saturation, not a daemon defect; no persistent failure remains and no blocking path needs a scoped repair now. (4) Product margins to keep distinct from this receipt: health recovery, source fix, deployment, and client acceptance are separate; per AGENTS.md deployment/restart requires its own authority. Recheck command for future incidents: curl -w time_total against /health and /ready on 127.0.0.1:4780.
+validation: Read-only live checks only — no source changed. curl GET /health and GET /ready: both 200, 0.000537s/0.000975s then 0.000593s/0.001269s on a second sample minutes apart; /metrics ocean_turns_in_flight stable at 3 across 3 samples; `sample` 2s of PID 2471 captured bounded stack evidence; git status clean; cargo xtask docs-check PASS (31 packages, 168 active Markdown files, 194 local links) — ledger-only change.
+
+_________________________________________________________________________________
+time: [04:45] [02-12-26] America/New_York
+agent: [Ocean ocean-glm]
+worktree: [factory/55-release-verify-supervised-daemon-e46daf]
+type: [release verification] [issue #55]
+area: [release] [runtime] [daemon health]
+
+Verified the supervised daemon's provenance and health against canonical main for issue #55, read-only: no install, restart, merge, or workflow change was attempted, so merge, deployment, and live-verification status remain separate. Findings against the issue's acceptance list:
+
+(1) Both observed gap revisions are confirmed unresolvable through the public repository commit API (0abb558179af and 1bd1bc37636e both 404/422), but both were since replaced: local /health and /ready (Risings-Mac-mini, 127.0.0.1:4780, PID 2471, up since Nov 25) and smaths-mini over SSH both serve rev 8a081d920e53, which resolves to canonical commit 8a081d920e53d45162963495246a4d5bf49a23f2 — merge commit of merged PR #196 (merged 2026-11-13 22:37:44Z, Build Ocean workflow run 37522464477-style check "Build" conclusion success on that exact SHA). lsof proves PID 2471 executes the immutable installed artifact ~/.local/libexec/ocean-daemon/ocean-daemon-8a081d920e53d45162963495246a4d5bf49a23f2 (current symlink points there on both hosts), the installed launcher is byte-identical to current main's deploy/ocean-daemon.sh, the installed plist lints OK, and launchd reports state=running with last exit "never exited". So the missing-provenance condition is closed on both hosts; the running revision is a real, healthy canonical merge commit — but it is 75 commits behind origin/main (c4714d8f), not the tip the issue's acceptance expects.
+
+(2) Issue #54 was closed 2026-10-10 with a full audit reconciliation: the historical PR #49 merge happened while review enforcement was off, and review enforcement (level 2, stale dismissal, last-push approval, enforce_admins) was restored 2026-10-06 20:37:33Z. But fresh read-back shows the review gate has REGRESSED again: classic branch protection returns required_pull_request_reviews: null, enforce_admins: false, and the only active branch ruleset is the org-level "Automatic Copilot code review" (24697323, copilot review, no approval requirement). Consequently PR #196 (the deployed rev) merged with only two COMMENTED reviews and no approval record, and main-tip PR #387 likewise has reviewDecision empty with only a COMMENTED Copilot review. Per the issue's first acceptance bullet ("Resolve the outstanding review-policy discrepancy in #54 before promoting code whose merge lacks an approval record"), this is a NEW unresolved review-policy discrepancy: the #54 closure was superseded by a later protection change. The locally built release verification below therefore does NOT promote code; no restart was performed.
+
+(3) On build capacity and host support: local free disk is now 41 GiB (issue observed 858 MiB) and smaths-mini 40 GiB (issue observed 3.8 GiB), both above the 4 GiB heavy-build threshold. The local host is a supported macOS Apple-Silicon host (Mac16,10, 32 GiB RAM) with the complete rust toolchain in PATH. linux-mini remains unreachable (ssh: Could not resolve hostname linux-mini), but it is not needed: a supported host with adequate capacity exists.
+
+(4) On room/session schema compatibility between the running revision and current main: ocean-store is byte-identical between 8a081d92 and main tip (git diff empty over crates/ocean-store), so the rooms.db schema (verified live, 31 tables, user_version 0) is exactly what current main's migrations produce; ocean-agent's Session gains two additive Option fields (last_turn_status, last_turn_error) with serde defaults, so existing session JSON files load unchanged. Migration is open-only and additive — compatible both directions.
+
+(5) On rollback/recovery availability: the installer's rollback path is exercised by the fixture suite (14 tests OK, including rollback_failure and promote-not-ready scenarios that restore the previous release selection and prove the previous rev healthy again), and both hosts retain the two prior immutable artifacts (7da18318, fa78f8b3) under ~/.local/libexec/ocean-daemon/ for manual recovery. The installer's quiet-intake preflight is active and currently REFUSES to run: ocean_turns_in_flight is 2 with two running turns (one is this agent's own session 683337e7), and a restart now would be self-terminating and would destroy the other active session. The installer also correctly refuses this factory worktree (not a clean detached origin/main checkout).
+
+(6) Why no restart to exact main tip was attempted, per the issue's own constraints: (a) the issue's acceptance requires promoting only after resolving the review-policy discrepancy, which finding (2) shows is un-resolved in current state (main-tip PR #387 and deployed-rev PR #196 both lack approval records while the gate is off); (b) the daemon is actively serving this verification session and another live session, so a restart would violate the quiet-intake gate and the operator's separate-deployment authority; (c) AGENTS.md requires deployment/restart to carry its own authority not present in this run.
+
+Net: the provenance gap in the issue's body is closed (both daemons provably run canonical main merge commit 8a081d920e53, healthy, with immutable-artifact lineage, identical launcher, and rollback artifacts retained), but the issue's promotion path is blocked by a re-opened review-policy discrepancy that requires repository-administrator action outside this run's scope, plus a live quiet-intake window that does not exist right now. Recommended operator sequence once the review gate is restored: (i) restore required_pull_request_reviews (1 approval, stale dismissal, last-push approval, enforce_admins) as #54's closure recorded; (ii) obtain an independent approval for the current main-tip head; (iii) coordinate a quiet intake window; (iv) run ./ops/install-ocean-daemon.sh from a clean detached origin/main checkout; (v) read back /health and /ready at the exact expected revision and record the result here.
+
+validation: Read-only live and repository checks; no source changed except this ledger entry. curl GET /health and /ready on 127.0.0.1:4780: both 200 (sub-millisecond) serving rev 8a081d920e53; smaths-mini SSH read-back same rev and same immutable artifact; gh api commit lookups (0abb558179af and 1bd1bc37636e 422 not found; 8a081d920e53 resolves; PR #196 mergeCommit exact match); gh api branches/main/protection read-back (review gate null); lsof -p 2471 txt mapping; git diff 8a081d92..origin/main --stat over ocean-store/ocean-daemon/ocean-agent; sqlite3 read-only schema inspection; python3 ops/test_install_ocean_daemon.py — 14 tests OK (rollback/recovery fixture coverage); cargo test -p ocean-store --locked — 307 passed, 0 failed; cargo xtask docs-check — PASS (31 packages, 168 active Markdown files, 194 local links); git diff --check clean.
+_________________________________________________________________________________
+time: [23:55] [01-12-26] (2026-12-02 04:55 UTC)
+agent: [Codex] [GPT-6] [issue360 builder]
+worktree: [codex/issue360-compaction-source]
+type: [refactor] [handoff]
+area: [backend] [testing]
+
+Issue #360, based on canonical main `98dfb284841151e97f8597167414e1d6c9000b6a`, follows PR357's compaction request trimming.
+
+Reproduced both history-loss paths in isolated fixtures before the repair: an oversized newest message left only the summary instruction (one request message); partial coverage retained nine request messages but omitted older history. A synthetic provider returned nonempty text, and both operations reported success while changing the saved session bytes. This is fixture reproduction, not evidence of live history loss or deployment.
+
+Compaction now refuses before provider dispatch whenever context trimming removes any request message. The shared trim only removes messages, so equal counts establish complete source coverage. Refusal leaves saved bytes unchanged and reports zero elided messages. This is bounded safe refusal, not a chunked summarization implementation: oversized conversations may still require another way to reduce their source before compaction can succeed.
+
+Pinned model/provider credentials, output/system budget reservation, protected recent history, session locking and ordinary provider failure behavior remain. The fitting-success and provider-error fixtures now fit the summary budget so they continue exercising their intended paths. Synthetic compaction runtimes use isolated config and credential-file locations with process HOME unchanged.
+
+Validation on the Mac mini with Rust 1.97.0 and CARGO_BUILD_JOBS=1, using the coordinated idle PR342 target: baseline `cargo test --locked -p ocean-agent --lib compact_session_refuses_` had both new regressions fail with successful compaction and changed bytes; `cargo test --locked -p ocean-agent --lib compact_session` 11 passed; final `cargo test --locked -p ocean-agent --lib compact_` 17 passed, including protected-window/history checks and busy-session exclusion; `git diff --check` passed. Changed source formatting is clean; full-file rustfmt still reports one pre-existing unrelated assertion layout, confirmed identical after formatting this change, and that assertion remains untouched. Existing unused `session::detail` warning remains.
+
+Devlog pass: updated the ocean-agent compaction contract to require complete source coverage before dispatch/replacement. Parent guides and child indexes are unchanged because ownership and structure did not change. The receipt was first written as a dated `events/` file; it was moved into this canonical ledger on PR #362 review.
+
+No paid provider calls, live transcript mutation, push, PR creation, merge, deployment or live acceptance. Independent exact-head review, explicit approval and required builds remain release gates.
+
+_________________________________________________________________________________
+time: [22:48] [02-12-26]
+agent: [ocean-glm] [Ocean glm/glm-5.4] [factory run ocean-362-0bf111, attempt 1]
+worktree: [codex/issue360-compaction-source]
+type: [ledger repair] [review follow-up]
+area: [docs]
+
+Moved the #360 compaction-source receipt (events/2026-12-02-0455-issue360-compaction-source.md) into this canonical ledger on Codex PR #362 review, which flagged the new dated event file against root AGENTS.md. The dated file is removed; its content is preserved as the entry above. Existing ledger bytes, historical dated events/ files and locks are unchanged.
+validation: `cd platform/ocean-os && cargo test --locked -p ocean-agent --lib compact_` — 17 passed, 0 failed (re-run after this ledger repair; no Rust source changed); `cargo xtask docs-check` — PASS (31 packages, 168 active Markdown files, 194 local links). `git diff --check` passed. Earlier bytes of events.md verified byte-identical to the pre-change file.

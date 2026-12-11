@@ -205,11 +205,11 @@ pub fn RoomsWorkspace(
     let room_drafts = RwSignal::new(RoomDrafts::new());
     let pending_room_sends = RwSignal::new(PendingRoomSends::new());
     let active_draft_room = RwSignal::new(room_draft_identity(
-        rooms.url.get_untracked(),
+        rooms.draft_origin(),
         rooms.open_key.get_untracked(),
     ));
     Effect::new(move |_| {
-        let next = room_draft_identity(rooms.url.get(), rooms.open_key.get());
+        let next = room_draft_identity(rooms.draft_origin(), rooms.open_key.get());
         let mut current = active_draft_room.get_untracked();
         let mut visible = composer.get_untracked();
         let mut drafts = room_drafts.get_untracked();
@@ -583,7 +583,7 @@ pub fn RoomsWorkspace(
     Effect::new(
         move |previous: Option<(Option<RoomDraftIdentity>, u64, Option<u64>)>| {
             let current = (
-                room_draft_identity(rooms.url.get(), rooms.open_key.get()),
+                room_draft_identity(rooms.draft_origin(), rooms.open_key.get()),
                 rooms.generation_snapshot(),
                 selected_thread_root_seq.get(),
             );
@@ -615,14 +615,15 @@ pub fn RoomsWorkspace(
     let do_send = move || {
         let draft = composer.get_untracked();
         let Some(sent_room) =
-            room_draft_identity(rooms.url.get_untracked(), rooms.open_key.get_untracked())
+            room_draft_identity(rooms.draft_origin(), rooms.open_key.get_untracked())
         else {
             return;
         };
         if !message_send_admitted(
             send_in_flight.get_untracked(),
             thread_send_in_flight.get_untracked(),
-            access_allows_writes(rooms.access.get_untracked().as_ref()),
+            rooms.local_room_access_allowed()
+                && access_allows_writes(rooms.access.get_untracked().as_ref()),
             &draft,
         ) {
             return;
@@ -672,7 +673,8 @@ pub fn RoomsWorkspace(
         if !message_send_admitted(
             thread_send_in_flight.get_untracked(),
             send_in_flight.get_untracked(),
-            access_allows_thread_writes(rooms.access.get_untracked().as_ref()),
+            rooms.local_room_access_allowed()
+                && access_allows_thread_writes(rooms.access.get_untracked().as_ref()),
             &draft,
         ) {
             return;
@@ -1380,7 +1382,7 @@ pub fn RoomsWorkspace(
                                     on_send=on_send
                                     attachments=attachments
                                     attach_allowed=Signal::derive(move || {
-                                        local_store_write_gate(rooms.access.get().as_ref())
+                                        rooms.local_room_access_reactive() && local_store_write_gate(rooms.access.get().as_ref())
                                     })
                                 />
                             }.into_any()
@@ -1477,7 +1479,7 @@ pub fn RoomsWorkspace(
                                     rooms=rooms
                                     state=attachments
                                     writes_allowed=Signal::derive(move || {
-                                        local_store_write_gate(rooms.access.get().as_ref())
+                                        rooms.local_room_access_reactive() && local_store_write_gate(rooms.access.get().as_ref())
                                     })
                                 />
                             }.into_any()

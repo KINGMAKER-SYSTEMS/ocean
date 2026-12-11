@@ -224,7 +224,7 @@ pub(super) fn ThreadPanel(
                         on:input=move |ev| mention.on_input(thread_composer, &ev)
                         on:keydown=move |ev| mention.on_keydown(rooms, thread_composer, &ev)
                         on:blur=move |_| mention.ctx.set(None)
-                        disabled=move || !access_allows_thread_writes(rooms.access.get().as_ref())
+                        disabled=move || !rooms.local_room_access_reactive() || !access_allows_thread_writes(rooms.access.get().as_ref())
                     />
                     {mention.popup(
                         rooms,
@@ -238,6 +238,7 @@ pub(super) fn ThreadPanel(
                         disabled=move || {
                             thread_send_in_flight.get()
                                 || thread_composer.get().trim().is_empty()
+                                || !rooms.local_room_access_reactive()
                                 || !access_allows_thread_writes(rooms.access.get().as_ref())
                         }
                     >

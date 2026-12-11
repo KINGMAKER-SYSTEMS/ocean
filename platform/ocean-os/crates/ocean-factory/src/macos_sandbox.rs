@@ -29,6 +29,75 @@ mod tests {
     use std::os::unix::{fs::symlink, io::AsRawFd, process::CommandExt};
     use std::process::Command;
 
+    /// Shows why checking a reservation and fchdir alone cannot bind a
+    /// path-based sandbox profile to the originally leased inode.
+    #[test]
+    fn descriptor_cwd_does_not_bind_a_replaced_sandbox_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let checkout = checkout.canonicalize().unwrap();
+        std::fs::write(checkout.join("marker"), "leased inode").unwrap();
+        let leased = std::fs::File::open(&checkout).unwrap();
+        let secret = root.path().join("host-secret-canary");
+        std::fs::write(&secret, "host credential canary").unwrap();
+        let leased_fd = leased.as_raw_fd();
+        let mut child = Command::new("/usr/bin/sandbox-exec");
+        child
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("-D")
+            .arg(format!("CHECKOUT={}", checkout.display()))
+            .args([
+                "-p",
+                OFFLINE_PROFILE,
+                "/bin/sh",
+                "-c",
+                "printf 'ready\\n'; IFS= read -r x; /bin/cat \"$1\"",
+                "fixture",
+            ])
+            .arg(checkout.join("exposed"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            child.pre_exec(move || {
+                if libc::fchdir(leased_fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = child.spawn().unwrap();
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::fs::MetadataExt;
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        let named = std::fs::metadata(&checkout).unwrap();
+        let held = leased.metadata().unwrap();
+        assert_eq!((named.dev(), named.ino()), (held.dev(), held.ino()));
+        // A same-UID process outside the sandbox changes the path after the
+        // pre- and post-spawn identity checks. The sandboxed child cannot make
+        // this change itself, but an owner-only directory does not exclude it.
+        std::fs::rename(&checkout, root.path().join("original")).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::hard_link(&secret, checkout.join("exposed")).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"continue\n")
+            .unwrap();
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(output, b"host credential canary");
+    }
+
     #[test]
     fn offline_profile_denies_parent_symlink_and_network_access() {
         let root = tempfile::tempdir().unwrap();

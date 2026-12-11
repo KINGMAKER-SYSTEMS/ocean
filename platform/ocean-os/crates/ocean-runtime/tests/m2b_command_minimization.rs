@@ -841,7 +841,8 @@ async fn loop_projection_history_and_resume(h: &Harness) {
         round2[0].contains("[output minimized:"),
         "active request projects"
     );
-    assert!(round2[0].contains("read artifact://a1]"));
+    let id = store.lock().unwrap().list()[0].id.clone();
+    assert!(round2[0].contains(&format!("read artifact://{id}]")));
     let round3 = tool_results(&contexts[2].messages);
     assert_eq!(round3.len(), 2);
     assert_eq!(round3[0], round2[0], "projection bound to its own ordinal");
@@ -849,7 +850,7 @@ async fn loop_projection_history_and_resume(h: &Harness) {
 
     assert_eq!(pinned(&store), 0, "run end releases every lease");
     assert!(
-        store.lock().unwrap().get("a1").is_some(),
+        store.lock().unwrap().get(&id).is_some(),
         "artifact returns to ordinary eviction, not deleted"
     );
 

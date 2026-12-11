@@ -374,7 +374,7 @@ pub(crate) struct RoomAttachmentsState {
     /// Daemon base URL, shared with `Daemon::url` through `Rooms::url` — read
     /// live at request time because bootstrap resolves the origin
     /// asynchronously (a phone via the tunnel resolves it late).
-    pub url: RwSignal<String>,
+    rooms: Rooms,
     /// The open room's attachments, newest-first as the daemon ordered them.
     pub items: RwSignal<Vec<RoomAttachment>>,
     /// Whether a list request has SUCCEEDED for the room now open. Starts
@@ -399,7 +399,7 @@ pub(crate) struct RoomAttachmentsState {
 impl RoomAttachmentsState {
     pub(super) fn new(rooms: Rooms) -> Self {
         Self {
-            url: rooms.url,
+            rooms,
             items: RwSignal::new(Vec::new()),
             loaded: RwSignal::new(false),
             loading: RwSignal::new(false),
@@ -411,7 +411,7 @@ impl RoomAttachmentsState {
     }
 
     fn base(&self) -> String {
-        self.url.get_untracked().trim_end_matches('/').to_string()
+        self.rooms.base()
     }
 
     /// Open the native file picker: forward the user gesture to the mounted
@@ -666,7 +666,7 @@ pub(super) fn FilesPanel(
                 if items.is_empty() {
                     return ().into_any();
                 }
-                let base = state.url.get().trim_end_matches('/').to_string();
+                let base = state.rooms.base();
                 let key = rooms.open_key.get().unwrap_or_default();
                 let rows = items
                     .into_iter()
@@ -961,7 +961,7 @@ mod tests {
         let owner = Owner::new();
         owner.set();
         let state = RoomAttachmentsState {
-            url: RwSignal::new("http://d".to_string()),
+            rooms: Rooms::for_test("http://d"),
             items: RwSignal::new(vec![RoomAttachment {
                 id: "0123456789abcdef0123456789abcdef".to_string(),
                 filename: "spec.md".to_string(),

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use async_stream::stream;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_status, parse_retry_after, retry_config_for, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -409,6 +409,11 @@ impl Provider for GoogleProvider {
         context: &Context,
         options: &StreamOptions,
     ) -> Result<AssistantMessageEventStream> {
+        if options.require_terminal_response {
+            return Err(Error::UnsupportedProvider(
+                "terminal response verification unavailable for Google".into(),
+            ));
+        }
         let api_key = options
             .api_key
             .clone()
@@ -426,16 +431,29 @@ impl Provider for GoogleProvider {
             api_key,
         );
         let body = build_body(context, &body_options(model, options));
-        crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
+        if !options.suppress_prompt_capture {
+            crate::prompt_capture::capture_request_body(
+                &model.api,
+                &model.provider,
+                &model.id,
+                &body,
+            );
+        }
         let cancel = options.cancel.clone();
+        let response_byte_limit = options.response_byte_limit;
+        let redact_provider_errors = options.redact_provider_errors;
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
 
         let resp = with_retry_observed(
-            retry_config(),
+            retry_config_for(options),
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = self.client.clone();
+                let client = if options.single_attempt {
+                    crate::http::single_attempt_streaming_client()
+                } else {
+                    self.client.clone()
+                };
                 let url = url.clone();
                 let body = body.clone();
                 let extra_headers = extra_headers.clone();
@@ -469,7 +487,12 @@ impl Provider for GoogleProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let body_text = r.text().await.unwrap_or_default();
+                    let body_text = crate::http::response_error_body(
+                        r,
+                        response_byte_limit,
+                        redact_provider_errors,
+                    )
+                    .await;
                     let err = Error::ProviderError {
                         status: status.as_u16(),
                         body: body_text,
@@ -493,7 +516,7 @@ impl Provider for GoogleProvider {
 
         let s = stream! {
             yield Ok(AssistantMessageEvent::Start);
-            let mut sse = resp.bytes_stream().eventsource();
+            let mut sse = crate::http::response_bytes(resp, response_byte_limit).eventsource();
 
             let mut text_buf = String::new();
             let mut text_started = false;
@@ -505,6 +528,9 @@ impl Provider for GoogleProvider {
             // Track an abnormal/blocking finishReason (SAFETY, RECITATION, …) so
             // it surfaces as a real error instead of a clean empty completion.
             let mut block_reason: Option<String> = None;
+            // Set by a candidate `finishReason`. A stream that ends without one
+            // was cut off by the transport — see `unterminated_stream_error`.
+            let mut saw_terminal = false;
 
             while let Some(ev) = sse.next().await {
                 if let Some(c) = &cancel_for_stream {
@@ -512,6 +538,7 @@ impl Provider for GoogleProvider {
                 }
                 let ev = match ev {
                     Ok(e) => e,
+                    Err(EventStreamError::Transport(e)) => { yield Err(crate::http::stream_transport_error(e)); return; }
                     Err(e) => { yield Err(Error::InvalidResponse(format!("sse: {e}"))); return; }
                 };
                 if ev.data.is_empty() { continue; }
@@ -530,6 +557,7 @@ impl Provider for GoogleProvider {
                     if let Some(reason) = cand.finish_reason {
                         let (mapped, is_blocking) = classify_finish_reason(&reason);
                         stop = mapped;
+                        saw_terminal = true;
                         if is_blocking {
                             tracing::warn!(
                                 finish_reason = %reason,
@@ -595,6 +623,16 @@ impl Provider for GoogleProvider {
                         }
                     }
                 }
+            }
+
+            // The stream ended without a `finishReason`: Gemini never finished
+            // the response (gateway/proxy cut, a local server exiting after a
+            // flush). Report a transport-class error rather than fabricating a
+            // clean completion — truncated text must not be persisted as a
+            // finished assistant turn.
+            if !saw_terminal {
+                yield Err(super::unterminated_stream_error("Gemini", "finishReason"));
+                return;
             }
 
             if text_started {

@@ -6,7 +6,7 @@ export type Reply = { outcome: "done" | "failed" | "unavailable" | "uncertain"; 
 type CursorRun = { wait(): Promise<{ status: string; result?: string }> };
 type CursorAgent = { send(prompt: string): Promise<CursorRun> };
 type CursorModule = { Agent: { create(options: {
-  apiKey: string; local: { cwd: string; settingSources: []; sandboxOptions: { enabled: true } };
+  apiKey: string; local: { cwd: string; settingSources: []; sandboxOptions: { enabled: true }; enableAgentRetries: false };
 }): Promise<CursorAgent> } };
 
 /** Injectable SDK loader permits offline contract tests without a paid turn. */
@@ -25,7 +25,7 @@ export async function run(
     const sdk = await load();
     agent = await sdk.Agent.create({
       apiKey,
-      local: { cwd, settingSources: [], sandboxOptions: { enabled: true } },
+      local: { cwd, settingSources: [], sandboxOptions: { enabled: true }, enableAgentRetries: false },
     });
   } catch {
     return { outcome: "unavailable", summary: "Cursor SDK could not start" };

@@ -19,6 +19,11 @@ transcripts by session id.
 
 ## Local Contracts
 
+- `factory_prompt.rs` captures only checkout-root `AGENTS.md` and `CLAUDE.md` from a caller-verified directory descriptor, with no-follow/nonblocking opens, effective-owner and single-link regular-file checks, inode/change rechecks, and 64 KiB per-file / 96 KiB combined limits. Async callers must use a blocking worker and keep the checkout immutable. Unsupported platforms fail closed. This helper does not validate the lease or provide a restricted executor. Verify `cargo test -p ocean-agent factory_prompt`.
+- `factory_credential.rs` accepts one explicit non-Debug secret with bounded model/account identifiers and an exact official Anthropic, OpenAI API or Codex HTTPS route; mismatched provider, wire API, auth and account headers fail closed. It reads no environment and performs no model authorization or fallback; it does not prove provider entitlement, credential provenance, zeroization or egress security. It is a prerequisite only; the text-only executor is not production dispatch. Verify `cargo test -p ocean-agent factory_credential`.
+- `factory_turn.rs` supplies a bounded, unhosted, text-only in-process provider call with an explicit credential, no tools, hooks, prompt capture, automatic retries or fallback. The caller must authorize the model and verify the checkout descriptor and immutability; unknown started outcomes remain uncertain. It is not production dispatch or verified coding/checkout execution. Verify `cargo test -p ocean-agent factory_turn`.
+- Native Grok/Cursor CLI turns require explicit daemon-owned skip-all permission policy before persistence/dispatch. Reject tools-disabled, narrowed capability/tool ceilings, extra tools and all Room authority. Ocean history replay resumes the logical conversation; native chat IDs are not reused. Verify with `cargo test -p ocean-agent native_cli`.
+
 - Persist the latest terminal turn outcome under the same session operation lease. Store the failure classification without retaining raw provider error text.
 - A terminal provider failure returns streamed partial output and accumulated checkpoint usage without replaying the turn.
 - OCEAN_AGENT_MAX_TURNS supplies the default round count. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
@@ -117,6 +122,11 @@ transcripts by session id.
   its historical relative `.ocean-rs` fallback.
 - `AgentRuntime::config_dir()` is the read-only daemon authority captured at construction; daemon-owned adapters must use it instead of re-reading process-global config environment during requests.
 - Do not add new instruction sources without tests proving ancestor/nested cwd behavior.
+- Project index mutations in `src/project.rs` hold the stable
+  `.projects.json.lock` file lock across fresh read, mutation and durable
+  publication. Independently opened handles serialize both threads and processes;
+  never unlink the lock file. Publish through unique create-new temp siblings,
+  and keep lock-free readers on complete atomic snapshots.
 - Project ownership resolution must compare canonical roots after the cheap exact
   lookup and when mapping a linked worktree's Git common directory back to its
   main checkout; path aliases such as macOS `/var` and `/private/var` are the same
@@ -259,9 +269,16 @@ transcripts by session id.
   provider thinking, image bytes, and MIME metadata never enter this response.
 - `compact_session` is owned here: one-shot no-tools model call, atomically
   replaces session transcript with summary + protected recent window. The
-  session lock must be held for the entire load-call-save cycle. Only the
-  current-runtime model is used; session-historical model is ignored. The
-  protected window keeps at most 20 messages and at most 20% of the context
+  session lock must be held for the entire load-call-save cycle. The
+  session pin is resolved through `SessionModelConfig` with the same model,
+  provider credentials and routing as a normal turn; unpinned sessions use the
+  current runtime selection. Summarizer requests pass through
+  `trim_to_context_window`, reserving the system prompt and summary output
+  (`model.max_tokens / 4`). If trimming would omit any source message,
+  refuse before provider dispatch and preserve the session bytes; a partial
+  suffix summary must never replace unsummarized history. Oversized tool
+  arguments are subject to the same refusal, not silent deletion.
+  The protected window keeps at most 20 messages and at most 20% of the context
   window (always the newest message) and never begins on an orphan tool
   result. A fully-protected transcript is an `ok:true` no-op with no model
   call. Provider readiness fails closed before the call; the call is bounded
@@ -301,6 +318,8 @@ transcripts by session id.
 
 ## Verification
 
+- `cargo test -p ocean-agent compact_session --locked` — bounded summary
+  requests, pinned model limits/credentials, and failure/no-op persistence.
 - `cargo test -p ocean-agent strict_named_agent --locked` — synthetic real-loop
   tool visibility, zero-match refusal, fallback preservation and subprocess refusal.
 
@@ -322,6 +341,8 @@ transcripts by session id.
   distinction, symlink and legacy layouts, and duplicate selection/preservation.
 - `cargo test -p ocean-agent save_preserves_success_when_duplicate_discovery_fails --locked`
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
+- `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
+  mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test -p ocean-agent project_prompt_loads_ocean_agents_md_from_ancestor`
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes

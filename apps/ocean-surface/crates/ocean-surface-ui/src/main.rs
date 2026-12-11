@@ -38,6 +38,7 @@ mod room_messages;
 mod room_overflow;
 mod room_work_card;
 mod rooms;
+mod room_direct_sse;
 mod rooms_workspace;
 mod search;
 mod sessions;

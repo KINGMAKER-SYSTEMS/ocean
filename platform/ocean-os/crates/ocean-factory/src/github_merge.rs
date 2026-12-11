@@ -41,6 +41,17 @@ pub trait CommandRunner: Send + Sync {
         })
     }
 
+    /// Prove the pinned push credential cannot forge any exact app binding or
+    /// bypass server protection. Must authenticate its own independent evidence.
+    fn verify_ref_check_authority<'a>(
+        &'a self,
+        _repo: &'a str,
+        _head: &'a str,
+        _required_apps: &'a std::collections::BTreeMap<String, u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async { Err("push credential authority for required apps is unverified".into()) })
+    }
+
     /// The implementation must check ancestry and atomically compare the remote base.
     fn push_cas<'a>(
         &'a self,
@@ -258,6 +269,159 @@ impl<R: CommandRunner> GithubGate<R> {
             repo: canary_repo,
             base: base_branch,
         })
+    }
+
+    /// Advance a configured canary branch without creating a pull request.
+    /// A running job is durably reserved before the push; any lost outcome is
+    /// held uncertain and never replayed. This path is not hosted by the daemon.
+    pub async fn try_merge_ref(
+        &self,
+        store: &std::sync::Mutex<ocean_store::SqliteRoomStore>,
+        job_id: &str,
+        candidate_branch: &str,
+        expected_head: &str,
+    ) -> Result<GateResult, String> {
+        if !valid_branch(candidate_branch)
+            || candidate_branch == self.base
+            || !valid_oid(expected_head)
+        {
+            return Err("invalid candidate branch or head".into());
+        }
+        let head = self.read_branch(candidate_branch).await?;
+        if head != expected_head {
+            return Ok(GateResult::Waiting("candidate branch moved".into()));
+        }
+        let old = self.read_branch(&self.base).await?;
+        if old == head {
+            return Ok(GateResult::Waiting("base already equals head".into()));
+        }
+        let branch = percent_encode(&self.base);
+        let protection_path = format!("repos/{}/branches/{branch}/protection", self.repo);
+        let rules_path = format!("repos/{}/rules/branches/{branch}?per_page=100", self.repo);
+        let protection = self
+            .api(&protection_path, false)
+            .await?
+            .ok_or("missing branch protection")?;
+        let rules = self
+            .api(&rules_path, false)
+            .await?
+            .ok_or("missing branch rules")?;
+        if !rules.as_array().is_some_and(Vec::is_empty) {
+            return Err(
+                "active branch rulesets cannot yet be verified for credential bypass".into(),
+            );
+        }
+        let (actor, inspector) = self.verify_non_bypass(&protection).await?;
+        let classic = protection
+            .get("required_status_checks")
+            .ok_or("missing required checks")?;
+        let evidence = check_evidence::verify_exact_head_sources(
+            &GateEvidence(self),
+            &self.repo,
+            &head,
+            classic,
+        )
+        .await?;
+        let names = evidence.keys().cloned().collect::<BTreeSet<_>>();
+        self.runner
+            .verify_ref_check_authority(&self.repo, &head, &evidence)
+            .await?;
+        // Reread policy, refs and exact app-bound check evidence before the CAS.
+        if self.api(&protection_path, false).await?.as_ref() != Some(&protection)
+            || self.api(&rules_path, false).await?.as_ref() != Some(&rules)
+            || self.read_branch(candidate_branch).await? != head
+            || self.read_branch(&self.base).await? != old
+        {
+            return Ok(GateResult::Waiting(
+                "ref or policy changed during gate evaluation".into(),
+            ));
+        }
+        let again = check_evidence::verify_exact_head_sources(
+            &GateEvidence(self),
+            &self.repo,
+            &head,
+            classic,
+        )
+        .await?;
+        if again != evidence {
+            return Ok(GateResult::Waiting("check policy changed".into()));
+        }
+        self.runner
+            .verify_ref_check_authority(&self.repo, &head, &evidence)
+            .await?;
+        let receipt = ocean_store::FactoryCanaryReceipt {
+            job_id: job_id.to_owned(),
+            repo: self.repo.clone(),
+            base_ref: self.base.clone(),
+            candidate_ref: candidate_branch.to_owned(),
+            old_oid: old.clone(),
+            head_oid: head.clone(),
+            required_json: serde_json::to_string(&evidence).map_err(|e| e.to_string())?,
+            actor: actor.clone(),
+            inspector: inspector.clone(),
+            state: "uncertain".into(),
+            resulting_oid: None,
+        };
+        if !store
+            .lock()
+            .map_err(|_| "canary store lock poisoned")?
+            .reserve_factory_canary(&receipt)
+            .map_err(|e| e.to_string())?
+        {
+            return Err(
+                "job unavailable or canary push already reserved; manual reconciliation required"
+                    .into(),
+            );
+        }
+        // Every error from this point leaves the reservation uncertain, even a
+        // reported push failure: a response may be lost after remote acceptance.
+        let out = self
+            .runner
+            .push_cas(&self.repo, &self.base, &old, &head)
+            .await?;
+        if !out.success {
+            return Err("CAS push outcome uncertain; manual reconciliation required".into());
+        }
+        if self.read_branch(&self.base).await? != head {
+            return Err("post-push ref differs; manual reconciliation required".into());
+        }
+        if !store
+            .lock()
+            .map_err(|_| "canary store lock poisoned")?
+            .confirm_factory_canary(job_id, &head)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("cannot confirm canary receipt; manual reconciliation required".into());
+        }
+        Ok(GateResult::Merged {
+            head,
+            base: old,
+            required_checks: names.into_iter().collect(),
+            actor,
+            inspector,
+        })
+    }
+
+    async fn read_branch(&self, branch: &str) -> Result<String, String> {
+        let data = self
+            .api(
+                &format!(
+                    "repos/{}/git/ref/heads/{}",
+                    self.repo,
+                    percent_encode(branch)
+                ),
+                false,
+            )
+            .await?
+            .ok_or("missing branch")?;
+        if data.pointer("/object/type").and_then(Value::as_str) != Some("commit") {
+            return Err("branch does not point to a commit".into());
+        }
+        data.pointer("/object/sha")
+            .and_then(Value::as_str)
+            .filter(|s| valid_oid(s))
+            .map(str::to_owned)
+            .ok_or_else(|| "invalid branch object id".into())
     }
 
     /// Query current PR and branch policy, then merge only that observed head.
@@ -485,6 +649,44 @@ impl<R: CommandRunner> GithubGate<R> {
         let value = serde_json::from_str(body)
             .map_err(|e| format!("invalid GitHub policy response: {e}"))?;
         Ok(Some(value))
+    }
+}
+
+fn valid_branch(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(['-', '/', '.'])
+        && !s.ends_with(['/', '.'])
+        && !s.contains("..")
+        && !s.contains("//")
+        && !s.contains("@{")
+        && !s
+            .split('/')
+            .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+        && !s
+            .bytes()
+            .any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
+}
+
+struct GateEvidence<'a, R>(&'a GithubGate<R>);
+#[async_trait::async_trait]
+impl<R: CommandRunner> check_evidence::CheckEvidenceService for GateEvidence<'_, R> {
+    async fn suites(&self, repo: &str, head: &str) -> Result<Value, String> {
+        self.0
+            .api(
+                &format!("repos/{repo}/commits/{head}/check-suites?per_page=100"),
+                false,
+            )
+            .await?
+            .ok_or_else(|| "missing check suites".into())
+    }
+    async fn runs(&self, repo: &str, suite_id: u64) -> Result<Value, String> {
+        self.0
+            .api(
+                &format!("repos/{repo}/check-suites/{suite_id}/check-runs?per_page=100&filter=all"),
+                false,
+            )
+            .await?
+            .ok_or_else(|| "missing check runs".into())
     }
 }
 
@@ -1054,5 +1256,196 @@ mod tests {
             ));
             assert_eq!(g.runner.commands.lock().unwrap().len(), 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod ref_gate_tests {
+    use super::*;
+    use chrono::Utc;
+    use ocean_core::{RoomKey, RoomMessageKind, RoomParticipantKind};
+    use ocean_store::{NewFactoryJob, RoomStore, SqliteRoomStore};
+    use serde_json::json;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    struct RefRunner {
+        pushed: AtomicBool,
+        calls: AtomicUsize,
+        authorized: bool,
+        fail_push: bool,
+    }
+    impl RefRunner {
+        fn response(v: Value) -> CommandOutput {
+            CommandOutput {
+                success: true,
+                stdout: format!("HTTP/2.0 200 OK\r\n\r\n{v}"),
+                stderr: String::new(),
+            }
+        }
+    }
+    impl CommandRunner for RefRunner {
+        fn run<'a>(&'a self, args: &'a [String]) -> CommandFuture<'a> {
+            assert_eq!(args[2], "user");
+            Box::pin(async {
+                Ok(Self::response(
+                    json!({"id":11,"login":"factory","type":"User","site_admin":false}),
+                ))
+            })
+        }
+        fn run_policy<'a>(&'a self, args: &'a [String]) -> CommandFuture<'a> {
+            Box::pin(async move {
+                let path = &args[2];
+                let head = "a".repeat(40);
+                let value = if path == "user" {
+                    json!({"id":22,"login":"inspector","type":"User"})
+                } else if path.ends_with("/permission") {
+                    json!({"permission":"write","role_name":"write","user":{"id":11}})
+                } else if path.ends_with("/protection") {
+                    json!({"enforce_admins":{"enabled":true},"required_status_checks":{"contexts":["build"],"checks":[{"context":"build","app_id":8}]}})
+                } else if path.contains("/rules/branches/") {
+                    json!([])
+                } else if path.contains("/git/ref/heads/") {
+                    let sha = if path.ends_with("candidate") || self.pushed.load(Ordering::SeqCst) {
+                        head.clone()
+                    } else {
+                        "b".repeat(40)
+                    };
+                    json!({"object":{"type":"commit","sha":sha}})
+                } else if path.contains("/check-suites?") {
+                    json!({"total_count":1,"check_suites":[{"id":10,"head_sha":head,"status":"completed","conclusion":"success","app":{"id":8}}]})
+                } else if path.contains("/check-runs?") {
+                    json!({"total_count":1,"check_runs":[{"name":"build","head_sha":head,"status":"completed","conclusion":"success","app":{"id":8},"check_suite":{"id":10}}]})
+                } else {
+                    panic!("unexpected query: {path}")
+                };
+                Ok(Self::response(value))
+            })
+        }
+        fn verify_ref_check_authority<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a std::collections::BTreeMap<String, u64>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.authorized {
+                    Ok(())
+                } else {
+                    Err("unverified authority".into())
+                }
+            })
+        }
+        fn push_cas<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            old: &'a str,
+            head: &'a str,
+        ) -> CommandFuture<'a> {
+            Box::pin(async move {
+                assert_eq!(old, "b".repeat(40));
+                assert_eq!(head, "a".repeat(40));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.fail_push {
+                    self.pushed.store(true, Ordering::SeqCst);
+                }
+                Ok(CommandOutput {
+                    success: !self.fail_push,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+    fn runner(authorized: bool, fail_push: bool) -> RefRunner {
+        RefRunner {
+            pushed: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            authorized,
+            fail_push,
+        }
+    }
+    fn store(path: &std::path::Path) -> Mutex<SqliteRoomStore> {
+        let mut db = SqliteRoomStore::open(path).unwrap();
+        let room = RoomKey::new("room");
+        db.create(room.clone(), "room", None, Utc::now()).unwrap();
+        let message = db
+            .append_message(
+                &room,
+                "alice",
+                RoomParticipantKind::Human,
+                RoomMessageKind::Message,
+                "work",
+                Utc::now(),
+            )
+            .unwrap();
+        db.create_factory_job(&NewFactoryJob {
+            id: "job".into(),
+            room_id: "room".into(),
+            message_seq: message.seq as i64,
+            repo: "owner/canary".into(),
+            harness: "ocean".into(),
+        })
+        .unwrap();
+        assert!(db.claim_factory_job("job", "node").unwrap());
+        Mutex::new(db)
+    }
+    #[tokio::test]
+    async fn no_pr_gate_persists_receipt_and_does_not_replay_uncertain_push() {
+        for fail in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rooms.db");
+            let db = store(&path);
+            let g =
+                GithubGate::new(runner(true, fail), "owner/canary".into(), "main".into()).unwrap();
+            let result = g
+                .try_merge_ref(&db, "job", "candidate", &"a".repeat(40))
+                .await;
+            assert_eq!(result.is_err(), fail);
+            drop(db);
+            let reopened = SqliteRoomStore::open(&path).unwrap();
+            let receipt = reopened.factory_canary_receipt("job").unwrap().unwrap();
+            assert_eq!(receipt.state, if fail { "uncertain" } else { "confirmed" });
+            assert_eq!(receipt.old_oid, "b".repeat(40));
+            assert_eq!(receipt.head_oid, "a".repeat(40));
+            assert_eq!(receipt.required_json, "{\"build\":8}");
+            assert_eq!(
+                receipt.resulting_oid.as_deref(),
+                if fail {
+                    None
+                } else {
+                    Some(receipt.head_oid.as_str())
+                }
+            );
+            if fail {
+                let db = Mutex::new(reopened);
+                assert!(g
+                    .try_merge_ref(&db, "job", "candidate", &"a".repeat(40))
+                    .await
+                    .is_err());
+                assert_eq!(g.runner.calls.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn unproved_credential_authority_never_reserves_or_pushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store(&dir.path().join("rooms.db"));
+        let g =
+            GithubGate::new(runner(false, false), "owner/canary".into(), "main".into()).unwrap();
+        assert!(g
+            .try_merge_ref(&db, "job", "candidate", &"a".repeat(40))
+            .await
+            .is_err());
+        assert_eq!(g.runner.calls.load(Ordering::SeqCst), 0);
+        assert!(db
+            .lock()
+            .unwrap()
+            .factory_canary_receipt("job")
+            .unwrap()
+            .is_none());
     }
 }

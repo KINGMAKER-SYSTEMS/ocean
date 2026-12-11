@@ -50,7 +50,7 @@ This child contract governs current architecture, operations, cross-repository r
   its implementation-status note distinguishes completed primitives from the
   missing host, transport, execution, and live acceptance evidence. Do not
   treat the design or partial code as proof of a working two-node room.
-- `MULTIPLAYER_OCEAN_ACCEPTANCE.md`, `multiplayer-phase1-rehearsal.sh` and `multiplayer-two-daemon.py` distinguish fake-peer rehearsal, isolated two-child certificate/startup/denial smoke, and blocked real two-node acceptance. The Python smoke uses only a candidate test executable and a test-only loopback bind hook; it never operates installed services. Validate its lifecycle fixtures with `PYTHONDONTWRITEBYTECODE=1 python3 docs/test_multiplayer_two_daemon.py`.
+- `MULTIPLAYER_OCEAN_ACCEPTANCE.md`, `multiplayer-phase1-rehearsal.sh` and `multiplayer-two-daemon.py` distinguish fake-peer rehearsal, isolated two-child certificate/startup/denial smoke, and blocked real two-node acceptance. The Python smoke uses only a candidate test executable and a test-only loopback bind hook; it preserves HOME, pins absolute synthetic auth/config/XDG paths, and never operates installed services. Validate its lifecycle fixtures with `PYTHONDONTWRITEBYTECODE=1 python3 docs/test_multiplayer_two_daemon.py`.
 
 ## Proposed A3b amendment boundary
 

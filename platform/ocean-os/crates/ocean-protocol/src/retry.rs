@@ -127,6 +127,22 @@ pub fn retry_config() -> &'static RetryConfig {
     CONFIG.get_or_init(RetryConfig::from_env)
 }
 
+/// Select the operator's process policy unless this invocation explicitly
+/// requires a single attempt. A static value avoids mutable environment state
+/// and prevents unrelated concurrent turns from losing their retry policy.
+pub fn retry_config_for(options: &crate::StreamOptions) -> &'static RetryConfig {
+    static SINGLE_ATTEMPT: RetryConfig = RetryConfig {
+        max_attempts: 1,
+        base_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    };
+    if options.single_attempt {
+        &SINGLE_ATTEMPT
+    } else {
+        retry_config()
+    }
+}
+
 /// Parse an unsigned integer env var, returning `None` when unset/empty and
 /// logging+ignoring an unparseable value (so a typo never panics a turn).
 fn parse_env_u64(key: &str) -> Option<u64> {

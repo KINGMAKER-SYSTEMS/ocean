@@ -73,12 +73,30 @@ pub fn apply_patch(current_text: &str, patch: &Patch) -> Result<String, ApplyErr
 pub fn apply_section(current_text: &str, section: &Section) -> Result<String, ApplyError> {
     let actual = compute_file_hash(current_text);
     if actual != section.expected_hash {
-        let anchor_lines: Vec<usize> = section.ops.iter().flat_map(Op::anchor_lines).collect();
+        // Only lines that exist in the live file carry context rows; a range
+        // op whose span runs past EOF cannot contribute rows (and must never
+        // be expanded one entry per line to find that out — see anchor_span).
+        let file_lines = split_lines(current_text);
+        let anchor_lines: Vec<usize> = section
+            .ops
+            .iter()
+            .filter_map(|op| {
+                let (start, end) = op.anchor_span()?;
+                if end <= file_lines.len() {
+                    Some(start..=end)
+                } else if start <= file_lines.len() {
+                    Some(start..=file_lines.len())
+                } else {
+                    None
+                }
+            })
+            .flat_map(|r| r.into_iter())
+            .collect();
         return Err(ApplyError::Mismatch(Box::new(MismatchError {
             path: Some(section.path.clone()),
             expected_file_hash: section.expected_hash.clone(),
             actual_file_hash: actual,
-            file_lines: split_lines(current_text),
+            file_lines,
             anchor_lines,
             hash_recognized: false,
         })));
@@ -89,8 +107,31 @@ pub fn apply_section(current_text: &str, section: &Section) -> Result<String, Ap
 /// Apply a section's ops to `text` WITHOUT the hash check (used by recovery,
 /// which validates against a snapshot rather than the live tag).
 pub fn apply_ops(text: &str, ops: &[Op]) -> Result<String, ApplyError> {
+    // Reject any anchored op that references a line past EOF BEFORE lowering:
+    // lower_ops materializes one edit per line of every range, so an
+    // unvalidated `DEL 1.=9999999999` would otherwise allocate an unbounded
+    // edit list before the per-edit bounds check in apply_edits could run.
+    // `anchor_span` covers Swap/Del ranges and Pre/Post insert anchors alike;
+    // Head/Tail inserts carry no line anchor.
+    let file_line_count = count_lines(text);
+    for op in ops {
+        if let Some((_, end)) = op.anchor_span() {
+            if end > file_line_count {
+                return Err(ApplyError::LineOutOfBounds {
+                    line: end,
+                    file_lines: file_line_count,
+                });
+            }
+        }
+    }
     let edits = lower_ops(ops);
     apply_edits(text, &edits)
+}
+
+/// Line count the patcher's bounds checks see: identical to
+/// `split_lines(text).len()` (a trailing newline yields a phantom sentinel).
+fn count_lines(text: &str) -> usize {
+    text.split('\n').count()
 }
 
 // ── Low-level edit model ────────────────────────────────────────────────────

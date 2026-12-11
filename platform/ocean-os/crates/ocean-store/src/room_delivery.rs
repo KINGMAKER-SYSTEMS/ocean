@@ -130,6 +130,26 @@ fn valid_token(token: &str) -> bool {
 }
 
 impl SqliteRoomStore {
+    /// Match an active obligation to the exact enrolled generation and room.
+    /// This query is not authorization by itself: the caller must hold the
+    /// shared connection fence, check live room authority, and serialize release
+    /// with that fence while owning the multiplayer store exclusively.
+    pub fn ordering_delivery_active(
+        &self,
+        room: &RoomKey,
+        token: &str,
+        enrollment: &AuthorityEnrollment,
+    ) -> Result<bool> {
+        if !valid_token(token) {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_delivery_reservations WHERE token=?1 AND room_id=?2 AND certificate_sha256=?3 AND node_key=?4 AND user_id=?5 AND member_id=?6 AND generation=?7 AND released=0)",
+            params![token, room.as_str(), enrollment.certificate_sha256.as_slice(), enrollment.node_key, enrollment.user_id.to_string(), enrollment.member_id, enrollment.generation],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Persist a single-use release obligation before sending a reserve
     /// request. This is not ordering authorization and does not permit a read.
     pub fn begin_replica_delivery(
@@ -515,6 +535,17 @@ BEGIN SELECT RAISE(ABORT, 'replica delivery acknowledgement pending'); END;
             .reserve_ordering_delivery(&room, &token, &enrollment)
             .unwrap();
         assert!(store
+            .ordering_delivery_active(&room, &token, &enrollment)
+            .unwrap());
+        let mut wrong_generation = enrollment.clone();
+        wrong_generation.generation += 1;
+        assert!(!store
+            .ordering_delivery_active(&room, &token, &wrong_generation)
+            .unwrap());
+        assert!(!store
+            .ordering_delivery_active(&RoomKey::new("other"), &token, &enrollment)
+            .unwrap());
+        assert!(store
             .reserve_ordering_delivery(&room, &token, &enrollment)
             .is_err());
         assert!(store
@@ -529,6 +560,9 @@ BEGIN SELECT RAISE(ABORT, 'replica delivery acknowledgement pending'); END;
         drop(store);
         let mut store = SqliteRoomStore::open(&path).unwrap();
         assert!(store
+            .ordering_delivery_active(&room, &token, &enrollment)
+            .unwrap());
+        assert!(store
             .authority_lookup(&enrollment.certificate_sha256)
             .unwrap()
             .is_none());
@@ -540,6 +574,9 @@ BEGIN SELECT RAISE(ABORT, 'replica delivery acknowledgement pending'); END;
             .unwrap());
         assert!(store
             .release_ordering_delivery(&room, &token, &enrollment.certificate_sha256)
+            .unwrap());
+        assert!(!store
+            .ordering_delivery_active(&room, &token, &enrollment)
             .unwrap());
         assert!(store
             .release_ordering_delivery(&room, &token, &enrollment.certificate_sha256)

@@ -6,3 +6,4 @@ pub mod harness;
 #[cfg(target_os = "macos")]
 pub mod macos_sandbox;
 pub mod placement;
+pub mod provider_broker;

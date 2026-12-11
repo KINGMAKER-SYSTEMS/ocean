@@ -13,6 +13,8 @@ name = "ocean_protocol"
 path = "src/lib.rs"
 
 [dependencies]
+tempfile = "3"
+libc.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true
 bytes = "1"

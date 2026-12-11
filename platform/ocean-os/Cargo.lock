@@ -3363,6 +3363,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "fs2",
  "futures",
  "ocean-context",
  "ocean-core",
@@ -3471,12 +3472,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
  "ocean-agent",
  "ocean-core",
+ "ocean-room-client",
  "reqwest 0.12.28",
+ "rustls",
  "serde_json",
+ "sha2",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3577,14 +3588,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
+ "futures",
  "libc",
  "ocean-core",
  "ocean-store",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -3661,6 +3678,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3764,9 +3782,11 @@ dependencies = [
  "chrono",
  "eventsource-stream",
  "futures",
+ "libc",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -3781,10 +3801,30 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs2",
+ "libc",
  "ocean-observatory",
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ocean-room-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

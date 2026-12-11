@@ -139,10 +139,13 @@ impl RoomTls {
         &self.local_pin
     }
 
-    pub(crate) async fn accept(
+    pub(crate) async fn accept<S>(
         &self,
-        socket: TcpStream,
-    ) -> anyhow::Result<(tokio_rustls::server::TlsStream<TcpStream>, CertificatePin)> {
+        socket: S,
+    ) -> anyhow::Result<(tokio_rustls::server::TlsStream<S>, CertificatePin)>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let stream = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             tokio_rustls::TlsAcceptor::from(self.server.clone()).accept(socket),
@@ -160,12 +163,15 @@ impl RoomTls {
 
     /// The supplied pin must come from trusted enrollment for the expected node.
     /// No HTTP request bytes are sent until both PKI and the exact pin pass.
-    pub(crate) async fn connect(
+    pub(crate) async fn connect<S>(
         &self,
-        socket: TcpStream,
+        socket: S,
         server_name: String,
         expected: &CertificatePin,
-    ) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    ) -> anyhow::Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let name = ServerName::try_from(server_name).context("invalid room TLS server name")?;
         let stream = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
@@ -227,6 +233,22 @@ impl ConnectionCloser {
                 "room connection shutdown unsupported",
             ))
         }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn capture_unix(socket: &tokio::net::UnixStream) -> std::io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: the accepted socket remains live while we duplicate its fd.
+        let fd = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (finished, _) = tokio::sync::watch::channel(false);
+        Ok(Self {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            authority: std::sync::Mutex::new(None),
+            finished,
+        })
     }
 
     pub(crate) fn activate(&self) -> anyhow::Result<()> {

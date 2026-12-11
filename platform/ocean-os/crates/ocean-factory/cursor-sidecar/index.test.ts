@@ -17,7 +17,7 @@ test("local agent is sandboxed, settings disabled, and receives the requested wo
     options = value;
     return { async send(value) { prompt = value; return { async wait() { return { status: "finished", result: "done" }; } }; } };
   } } }));
-  assert.deepEqual(options, { apiKey: "secret", local: { cwd: "/checkout", settingSources: [], sandboxOptions: { enabled: true } } });
+  assert.deepEqual(options, { apiKey: "secret", local: { cwd: "/checkout", settingSources: [], sandboxOptions: { enabled: true }, enableAgentRetries: false } });
   assert.equal(prompt, "work");
   assert.deepEqual(result, { outcome: "done", summary: "done" });
 });

@@ -12,6 +12,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 ## Local Contracts
 
+- `providers/native_cli.rs` implements Unix-only Grok Build/Cursor headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02). The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor fixtures are still built from its documented stream-json, and its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary differs from the streamed chunks, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+
 - Positive OCEAN_PROVIDER_CONNECT_SECS and OCEAN_PROVIDER_STALL_SECS override the streaming transport deadlines. Keep the historical defaults when unset or invalid.
 - GLM Chat Completions replay uses nonempty string content for text messages,
   omits private reasoning and visible assistant text alongside tool calls, and
@@ -21,6 +23,13 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Keep provider-specific behavior isolated behind protocol abstractions.
 - Do not leak provider quirks into shared `ocean-core` types unless the shared contract intentionally changes.
 - Treat streaming event shape changes as compatibility-sensitive.
+- SSE transport read failures remain `Error::Http` for availability/retry
+  classification on all four collectors; UTF-8/parser errors remain
+  `InvalidResponse`. Local-socket coverage lives in `tests/sse_errors.rs`.
+- Chat Completions promotes assembled structured tool calls to `ToolUse` for
+  explicit `stop` or legacy `function_call` finishes only. Missing/unknown
+  reasons, length caps and content filtering are not promoted. The local
+  `openai_tool_calls_stop.sse` fixture exercises this through the HTTP collector.
 - OpenAI-compatible and Codex collectors share DSML salvage from
   `src/providers/openai.rs`. Recognize single and doubled Unicode/ASCII bar
   markers; preserve known-leaker gating, structured-call deduplication,
@@ -149,6 +158,27 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   is a fixed `RetryReason` vocabulary classified from the error type — never
   provider body text, which is attacker-influenced, unbounded, and fans out to
   every connected client.
+- `StreamOptions::single_attempt` is an opt-in per-call no-retry boundary:
+  all HTTP provider requests use one attempt, including Anthropic binding
+  recovery; reqwest redirect and protocol-NACK retries and ambient proxy
+  routing are disabled for that call. It does not scope credentials, prevent
+  caller-level failover, bound provider output, or make a worker confined.
+  Ordinary calls retain the process retry policy. Verify `cargo test -p
+  ocean-protocol --test single_attempt`.
+- `StreamOptions::response_byte_limit` optionally caps raw SSE response bytes
+  before event decoding and bounds error-body reads across all HTTP providers.
+  Oversized or invalid error bodies return a fixed diagnostic. `None` retains
+  ordinary behavior. It does not bound caller-provided prompt size, a caller's
+  outer buffering, or establish worker isolation. Verify `cargo test -p
+  ocean-protocol --test single_attempt`.
+- `StreamOptions::require_terminal_response` requires an Anthropic message-stop
+  and known stop reason, OpenAI chat DONE and known finish reason, or Responses
+  completed/incomplete frame; Google fails closed. Truncated EOF is an error.
+  Verify `cargo test -p ocean-protocol --test terminal_response`.
+- `StreamOptions::suppress_prompt_capture` suppresses the global request-body
+  capture hook for that call. `redact_provider_errors` withholds HTTP error
+  bodies and Anthropic/OpenAI stream error details and raw provider diagnostic
+  frames; it is not a general sandbox or a guarantee for arbitrary providers.
 - Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
   `timeout_error`, or `overloaded_error` carry their 429/500/504/529 availability
   class as a typed stream error. Caller/content and unknown SSE errors remain
@@ -168,6 +198,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Coordinate model-routing assumptions with `ocean-providers` when relevant.
 
 ## Verification
+
+- `cargo test -p ocean-protocol --test sse_errors --locked`
 
 - `cargo test -p ocean-protocol api_responses --locked`
 

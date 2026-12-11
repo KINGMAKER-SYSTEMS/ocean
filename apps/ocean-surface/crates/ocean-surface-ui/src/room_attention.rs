@@ -86,7 +86,8 @@ impl AttentionResponseFence {
         slot: RwSignal<Option<T>>,
         value: T,
     ) -> bool {
-        if latest_ticket.try_get_untracked() != Some(self.ticket)
+        if !rooms.local_room_access_allowed()
+            || latest_ticket.try_get_untracked() != Some(self.ticket)
             || rooms.url.try_get_untracked().as_deref() != Some(self.origin.as_str())
             || current_query != self.query
             || slot.is_disposed()
@@ -273,7 +274,8 @@ pub fn RoomInboxPanel(rooms: Rooms, open: RwSignal<bool>, on_pick: Callback<()>)
     let ticket = RwSignal::new(0u64);
     Effect::new(move |_| {
         let active = open.get();
-        let base = rooms.url.get();
+        let _origin = rooms.url.get();
+        let base = rooms.base();
         let mine = ticket.get_untracked().wrapping_add(1);
         ticket.set(mine);
         items.set(None);
@@ -382,7 +384,7 @@ pub fn RoomSearchPanel(rooms: Rooms, on_pick: Callback<u64>) -> impl IntoView {
         let Some(key) = rooms.open_key.get_untracked() else {
             return;
         };
-        let base = rooms.url.get_untracked();
+        let base = rooms.base();
         let mine = ticket.get_untracked().wrapping_add(1);
         ticket.set(mine);
         let fence = AttentionResponseFence {
@@ -477,7 +479,7 @@ pub(crate) fn toggle_mute(rooms: Rooms, muted_now: bool) {
     let Some(key) = rooms.open_key.get_untracked() else {
         return;
     };
-    let base = rooms.url.get_untracked();
+    let base = rooms.base();
     let generation = rooms.generation_snapshot();
     spawn_local(async move {
         let result = put_prefs(&base, &key, RoomPrefs { muted: !muted_now }).await;

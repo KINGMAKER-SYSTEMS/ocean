@@ -55,13 +55,24 @@ cargo check --workspace
 
 Use `cargo check --workspace --tests` when shared enums/events affect test-only matches.
 
-### Merge / PR gate
+### Optional broad local validation
 
 ```bash
 cargo xtask ci
 ```
 
-This canonical manifest runs docs/index integrity, workspace build/test, all-target Clippy with denied warnings, format, and `cargo deny check`. Use `cargo xtask ci --dry-run` to print it plus the CI-only lanes. CI also runs `cargo xtask ci --compatibility` on macOS and Ubuntu for supported daemon features and release-profile compilation, and `cargo xtask ci --msrv` under pinned Rust 1.88 on Ubuntu. `cargo-deny` remains a separate Ubuntu job. Run a relevant compatibility lane locally when changing feature-gated, release-sensitive, dependency, or MSRV code.
+This local developer command runs docs/index integrity, workspace build/test,
+all-target Clippy with denied warnings, format, and `cargo deny check`.
+Use `cargo xtask ci --dry-run` to inspect its command manifest and historical
+CI-only lanes. Run `cargo xtask ci --compatibility` locally for relevant
+feature/build changes, or `cargo +1.88.0 xtask ci --msrv` for MSRV changes.
+
+Automatic monorepo PR checks are only `Build Ocean` and `Build Surface`, owned by
+the repository-root `.github/workflows/ci.yml`. Routine CI does not run tests,
+Clippy, compatibility/MSRV matrices, or `cargo deny`. The component-local
+`.github/workflows/ci.yml` is a historical standalone-repository config; GitHub
+does not load nested workflows. Run the relevant local checks for your change;
+the broad sweep above is not a universal merge prerequisite.
 
 ## Review
 
