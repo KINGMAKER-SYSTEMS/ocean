@@ -61,7 +61,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.risingtides.ocean-me
 ## When things go wrong
 
 - **Agent killed mid-turn:** the next agent on that device marks the turn as an error on startup. It is never re-run automatically, because the seat may already have changed files.
-- **Agent stopped cleanly (SIGTERM, Ctrl-C):** every running turn is marked as an error before the agent exits.
+- **Agent stopped cleanly (SIGTERM, Ctrl-C):** turns still executing are marked as errors before exit. An in-flight final result write keeps its sole writer; shutdown does not overwrite a possibly committed answer or wait indefinitely for its response. Inspect that result after exit. If it remains claimed, startup recovery closes it conservatively without replay.
 - **No working directory:** the Ocean daemon refuses a turn without one. The agent sends the message's `--cwd`, else the seat's `cwd` from the config, else `default_cwd` (default `~/.local/share/ocean-mesh/work`). A `--cwd` that doesn't exist on the target device is an error.
 
 - **Claim write fails:** the agent reads back the result before releasing its local reservation. A confirmed absent claim can be retried on a later poll; an unacknowledged claim belonging to this attempt is closed without executing it. Foreign or unreadable claims are not replayed. `agent --once` reports the failed poll instead of waiting on a nonexistent worker.

@@ -229,6 +229,7 @@ class Agent:
         os.makedirs(self.default_cwd, exist_ok=True)
         self.started = iso()
         self.busy = {}          # seat name -> (day, message id, claim) being run
+        self.finishing = set()  # result PUT may already have committed; stop must not overwrite
         self.handled = set()    # message ids this process has claimed or skipped
         self.lock = threading.Lock()
         self.stopping = False
@@ -282,6 +283,7 @@ class Agent:
         with self.lock:
             if self.stopping:
                 return  # stop() already wrote this turn's result
+            self.finishing.add(seat_name)
         try:
             self.finish(day, mid, claim, fields)
             self.log(f"{mid} {fields['status']} on {seat_name}")
@@ -292,6 +294,7 @@ class Agent:
             self.log(error)
         finally:
             with self.lock:
+                self.finishing.discard(seat_name)
                 self.busy.pop(seat_name, None)
 
     def recover(self):
@@ -309,11 +312,14 @@ class Agent:
                 self.log(f"{r['id']} closed: orphaned by an earlier agent")
 
     def stop(self):
-        """On a clean stop, say so on every turn still running instead of leaving it claimed."""
+        """Close executing turns; leave in-flight final writes with their sole writer."""
         with self.lock:
             self.stopping = True
-            running = list(self.busy.values())
-            self.busy.clear()
+            running = [entry for seat, entry in self.busy.items() if seat not in self.finishing]
+            self.busy = {seat: entry for seat, entry in self.busy.items() if seat in self.finishing}
+            pending = len(self.finishing)
+        if pending:
+            self.log(f"stopping with {pending} final result write(s) in flight; inspect results, do not replay")
         for day, mid, claim in running:
             try:
                 self.finish(day, mid, claim, {"status": "error",

@@ -3,6 +3,7 @@ import copy
 import importlib.util
 from pathlib import Path
 import tempfile
+import time
 import threading
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,7 @@ class FakeBedrock:
         self.read_failure = False
         self.final_failures = 0
         self.final_attempts = 0
+        self.delay_done_response = False
         self.final_entered = threading.Event()
         self.final_release = threading.Event()
         self.final_release.set()
@@ -45,6 +47,15 @@ class FakeBedrock:
                 raise mesh.MeshError("synthetic response lost after write")
             return True
         self.final_attempts += 1
+        if self.delay_done_response and obj["status"] == "done":
+            self.docs[path] = copy.deepcopy(obj)
+            self.final_entered.set()
+            if not self.final_release.wait(3):
+                raise AssertionError("test did not release persisted result response")
+            return True
+        if self.delay_done_response:
+            self.docs[path] = copy.deepcopy(obj)
+            return True
         self.final_entered.set()
         if not self.final_release.wait(3):
             raise AssertionError("test did not release final write")
@@ -207,6 +218,46 @@ class RecoveryTests(unittest.TestCase):
         self.agent.poll()
         self.assertTrue(self.called.wait(1))
         self.assertEqual(self.calls, [mid, second])
+
+    def test_stop_during_final_response_does_not_overwrite_answer(self):
+        mid = self.message(1)
+        self.bedrock.delay_done_response = True
+        self.bedrock.final_release.clear()
+        self.run_async()
+        self.assertTrue(self.bedrock.final_entered.wait(1))
+        self.assertEqual(self.result(mid)["status"], "done")
+        started = time.monotonic()
+        self.agent.stop()
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(self.result(mid)["status"], "done")
+        self.assertEqual(self.result(mid)["stdout"], "answer")
+        self.bedrock.final_release.set()
+        self.runner.join(2)
+        self.assertFalse(self.runner.is_alive())
+        self.assertEqual(self.bedrock.final_attempts, 1)
+        self.assertEqual(self.calls, [mid])
+
+    def test_stop_running_seat_records_error_without_waiting_for_execution(self):
+        mid = self.message(1)
+        entered, release = threading.Event(), threading.Event()
+        def slow_seat(*args):
+            self.calls.append(mid)
+            entered.set()
+            release.wait(3)
+            return {"status": "done", "stdout": "late answer"}
+        with patch.object(mesh, "run_on_seat", side_effect=slow_seat):
+            self.run_async()
+            self.assertTrue(entered.wait(1))
+            started = time.monotonic()
+            self.agent.stop()
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertEqual(self.result(mid)["status"], "error")
+            self.assertIn("may still finish", self.result(mid)["error"])
+            release.set()
+            self.runner.join(2)
+        self.assertFalse(self.runner.is_alive())
+        self.assertEqual(self.result(mid)["status"], "error")
+        self.assertEqual(self.calls, [mid])
 
     def test_once_failed_claim_reports_failure_without_hanging(self):
         self.message(1)
