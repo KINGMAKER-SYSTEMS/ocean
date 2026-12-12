@@ -259,6 +259,9 @@ checks are green **and** a release binary builds **and** the daemon is idle.
 Idle requires a valid zero `ocean_turns_in_flight` gauge from `GET /metrics`
 and only cancelled, completed or errored requests from `GET /v1/requests`.
 The updater logs executing/nonterminal counts and available busy session IDs.
+Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
+macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
+in every case; with none of the three it exits 69 before doing anything.
 Unavailable or malformed observations block promotion. The monotonic
 `OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 1800 seconds) includes HTTP
 observations and the final recheck under the shared installer lock. Busy or

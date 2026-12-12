@@ -408,5 +408,46 @@ class UpdaterFixture(unittest.TestCase):
                 self.assert_rollback(promotion, recovery, reason, verified=False)
 
 
+class PortableTimeout(unittest.TestCase):
+    """The updater must run where no GNU `timeout` is installed (stock macOS)."""
+
+    def run_block(self, commands, *, tools):
+        text = SOURCE.read_text()
+        start = text.index("# --- portable timeout")
+        end = text.index("# --- end portable timeout")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            for tool in tools:
+                found = subprocess.run(
+                    ["/bin/bash", "-c", f"type -P {tool}"],
+                    capture_output=True, text=True, check=True,
+                ).stdout.strip()
+                (bin_dir / tool).symlink_to(found)
+            return subprocess.run(
+                ["/bin/bash", "-c", text[start:end] + commands],
+                env={"PATH": str(bin_dir)}, capture_output=True, text=True, timeout=30,
+            )
+
+    def test_perl_fallback_reports_expiry_as_gnu_does(self):
+        result = self.run_block(
+            "set -u\n"
+            "timeout 1 sleep 5; echo \"expired=$?\"\n"
+            "timeout 5 true; echo \"ok=$?\"\n"
+            "timeout 5 false; echo \"failed=$?\"\n"
+            "timeout 5 no-such-command; echo \"missing=$?\"\n",
+            tools=("perl", "sleep", "true", "false"),
+        )
+        self.assertEqual(
+            result.stdout.split(), ["expired=124", "ok=0", "failed=1", "missing=127"],
+            result.stderr,
+        )
+
+    def test_without_timeout_or_perl_the_updater_refuses_to_run(self):
+        result = self.run_block("echo reached\n", tools=())
+        self.assertEqual(result.returncode, 69)
+        self.assertIn("timeout (GNU coreutils) or perl is required", result.stderr)
+        self.assertNotIn("reached", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
