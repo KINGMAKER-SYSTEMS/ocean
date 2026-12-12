@@ -1916,6 +1916,7 @@ impl AgentRuntime {
         reuse_accepted_user: bool,
     ) -> anyhow::Result<TurnOutcome> {
         validate_dispatch_control(snapshot, &control, &req.cwd)?;
+        approve_sandboxed_native_cli(&snapshot.model, &control, &req.cwd).await?;
         #[cfg(test)]
         self.test_dispatch_attempts
             .lock()
@@ -5239,18 +5240,63 @@ fn validate_native_cli_control(
             && control.extra_tools.is_empty(),
         "native_cli_restricted_context_unsupported"
     );
-    anyhow::ensure!(
-        !control.permission.should_check(
-            "native_cli",
-            &serde_json::json!({
-                "provider": model.provider, "cwd": cwd,
-                "scope": "native tools including shell, writes and configured MCP servers"
-            }),
-            true
-        ),
-        "native_cli_requires_explicit_skip_all_permissions"
-    );
+    // A sandboxed native CLI (grok) is approved once per launch in
+    // `approve_sandboxed_native_cli`; every other native CLI runs unrestricted
+    // and needs the daemon's explicit skip-all policy.
+    if native_cli_sandbox(model).is_none() {
+        anyhow::ensure!(
+            !control.permission.should_check(
+                "native_cli",
+                &native_cli_permission_args(model, cwd),
+                true
+            ),
+            "native_cli_requires_explicit_skip_all_permissions"
+        );
+    }
     Ok(())
+}
+
+fn native_cli_sandbox(model: &Model) -> Option<&'static str> {
+    if model.api != "native-cli" {
+        return None;
+    }
+    ocean_protocol::providers::native_cli::native_cli_sandbox(&model.provider)
+}
+
+fn native_cli_permission_args(model: &Model, cwd: &str) -> serde_json::Value {
+    match native_cli_sandbox(model) {
+        Some(sandbox) => serde_json::json!({
+            "provider": model.provider, "cwd": cwd, "sandbox": sandbox,
+            "scope": "native tools including shell, inside a kernel sandbox that writes only the working directory and temp dirs"
+        }),
+        None => serde_json::json!({
+            "provider": model.provider, "cwd": cwd,
+            "scope": "native tools including shell, writes and configured MCP servers"
+        }),
+    }
+}
+
+/// One permission decision for a whole sandboxed native CLI launch. Under a
+/// skip-all policy it is allowed without asking; otherwise the turn's
+/// submitter (an operator, or AgentsWorld holding the decision token) decides.
+async fn approve_sandboxed_native_cli(
+    model: &Model,
+    control: &PromptControl,
+    cwd: &str,
+) -> anyhow::Result<()> {
+    if native_cli_sandbox(model).is_none() {
+        return Ok(());
+    }
+    let args = native_cli_permission_args(model, cwd);
+    if !control.permission.should_check("native_cli", &args, true) {
+        return Ok(());
+    }
+    match control.permission.check("native_cli", &args).await {
+        PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        PermissionDecision::Deny { reason } => {
+            anyhow::bail!("native_cli_permission_denied: {reason}")
+        }
+    }
 }
 
 fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> {
@@ -7512,6 +7558,11 @@ mod tests {
             for (restricted, unfinished) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
+                // Sandboxed grok is approved per launch instead of refused for
+                // a non-skip-all policy; only its restricted contexts refuse here.
+                if provider == "grok" && !restricted {
+                    continue;
+                }
                 // Keep readiness hermetic: only the resolved execution model is
                 // native; the synthetic provider selection never probes a CLI.
                 let rt = runtime_with_env(
@@ -14527,17 +14578,77 @@ mod native_cli_tests {
         }
     }
     fn model() -> Model {
-        let mut model = Model::openai_compat("grok", "grok-4.6", "", 200_000, 16_384);
+        native("grok", "grok-4.6")
+    }
+    fn native(provider: &str, id: &str) -> Model {
+        let mut model = Model::openai_compat(provider, id, "", 200_000, 16_384);
         model.api = "native-cli".into();
         model
+    }
+    struct Answer(Option<&'static str>, std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl PermissionPolicy for Answer {
+        async fn check(
+            &self,
+            tool: &str,
+            args: &serde_json::Value,
+        ) -> ocean_runtime::PermissionDecision {
+            assert_eq!(tool, "native_cli");
+            assert_eq!(args["sandbox"], "enabled");
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.0 {
+                None => ocean_runtime::PermissionDecision::Allow,
+                Some(reason) => ocean_runtime::PermissionDecision::Deny {
+                    reason: reason.into(),
+                },
+            }
+        }
+    }
+    #[test]
+    fn unsandboxed_native_cli_requires_explicit_skip_all() {
+        let c = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
+        for provider in ["cursor", "antigravity"] {
+            assert!(
+                validate_native_cli_control(&native(provider, "auto"), &c, "/tmp")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("skip_all")
+            );
+        }
+    }
+    #[tokio::test]
+    async fn sandboxed_grok_asks_once_instead_of_requiring_skip_all() {
+        let allow = Arc::new(Answer(None, Default::default()));
+        let c = PromptControl::new(allow.clone());
+        assert!(validate_native_cli_control(&model(), &c, "/tmp").is_ok());
+        approve_sandboxed_native_cli(&model(), &c, "/tmp")
+            .await
+            .unwrap();
+        assert_eq!(allow.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let deny = PromptControl::new(Arc::new(Answer(Some("no"), Default::default())));
+        let error = approve_sandboxed_native_cli(&model(), &deny, "/tmp")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+        // Skip-all never asks (its `check` panics), and unsandboxed routes are not asked here.
+        let skip = PromptControl::new(Arc::new(SkipAll));
+        approve_sandboxed_native_cli(&model(), &skip, "/tmp")
+            .await
+            .unwrap();
+        approve_sandboxed_native_cli(&native("cursor", "auto"), &deny, "/tmp")
+            .await
+            .unwrap();
     }
     #[test]
     fn native_cli_requires_explicit_skip_all_and_rejects_narrowing() {
         let mut c = PromptControl::new(Arc::new(ocean_runtime::AllowAllPolicy));
-        assert!(validate_native_cli_control(&model(), &c, "/tmp")
-            .unwrap_err()
-            .to_string()
-            .contains("skip_all"));
+        assert!(
+            validate_native_cli_control(&native("cursor", "auto"), &c, "/tmp")
+                .unwrap_err()
+                .to_string()
+                .contains("skip_all")
+        );
         c.permission = Arc::new(SkipAll);
         assert!(validate_native_cli_control(&model(), &c, "/tmp").is_ok());
         c.tools_disabled = true;
