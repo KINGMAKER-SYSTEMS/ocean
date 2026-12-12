@@ -182,9 +182,9 @@ The workspace currently contains 32 Rust packages.
 ## Child devlog Index
 
 - `ocean-board/` — room transcript card projection → `ocean-board/AGENTS.md`
-- `ocean-agent/` — session/history, system prompt loading and per-turn folder-agent system instructions → `ocean-agent/AGENTS.md`
+- `ocean-agent/` — session/history, alias-safe startup reconciliation, system prompt loading and per-turn folder-agent system instructions → `ocean-agent/AGENTS.md`
 - `ocean-core/` — shared protocol types → `ocean-core/AGENTS.md`
-- `ocean-daemon/` — HTTP daemon, API surface and named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
+- `ocean-daemon/` — HTTP daemon, process-lifetime session custody, API surface and named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
 - `ocean-dap/` — bounded debug adapter transport → `ocean-dap/AGENTS.md`
 - `ocean-extension/` — non-executing extension package schema validation → `ocean-extension/AGENTS.md`
 - `ocean-lsp/` — code intelligence over workspace language servers → `ocean-lsp/AGENTS.md`

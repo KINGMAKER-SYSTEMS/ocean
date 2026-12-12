@@ -141,9 +141,18 @@ target.
   regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
 - Startup reserves and retains the primary HTTP listener after config/cwd/
   supervision validation but before runtime/store initialization and every
-  restart-recovery sweep. An occupied port must fail without touching shared
-  durable state. Validate with `cargo test --locked -p ocean-daemon --test startup_bind`;
-  the fixture uses an occupied ephemeral port and isolated child environment.
+  restart-recovery sweep. It also acquires exclusive session-store file custody
+  before recovery and retains it until process exit, including runtime teardown
+  after a writer exceeds cancellation unwind, preventing a daemon
+  on another bind address from reconciling live shared sessions. An occupied
+  port or already-owned session store must fail without touching shared durable
+  state. After runtime creation, the daemon reconciles unfinished agent turns
+  before request intake; per-session recovery failures are logged independently
+  and do not stop later sessions. This does not replace Room or Observatory
+  stores' own restart sweeps. Validate with
+  `cargo test --locked -p ocean-daemon --test startup_bind`; the fixtures use
+  occupied/shared custody and isolated child environments, and assert a competing
+  daemon leaves the custody holder's running session byte-for-byte unchanged.
 
 - Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 
@@ -451,8 +460,9 @@ target.
 - Durable terminal session reads (#830) merge the latest settled marker into
   bounded, deduplicated `finished_requests` only when its registry entry is absent,
   never ahead of live bridge/steering settlement. With no registry match, its
-  terminal status supplies session state; persisted `failed`/`cancelled` maps to
-  cancellation. SDK turns
+  terminal status supplies session state. SDK turns and `active_turn` share one
+  registry snapshot, withholding terminal status until bridge/steering settlement;
+  persisted `failed`/`cancelled` maps to cancellation. SDK turns
   use the marker's request id, prompt and start/finish times, replacing only the
   accepted-user transcript checkpoint or appending one pre-transcript turn.
   Interrupted turns fail with fixed `daemon_restarted` context; markerless and

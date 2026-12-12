@@ -2376,29 +2376,26 @@ impl AgentRuntime {
     }
 
     /// Startup only: reconcile abandoned marked turns before accepting work.
-    /// Never infer an interruption from a historical markerless session.
-    pub fn interrupt_unfinished_turns(&self) -> anyhow::Result<Vec<SessionDetail>> {
-        let mut interrupted = Vec::new();
-        for summary in self.list_sessions(None)? {
-            let Some(mut session) = session::load_resumable(&self.config_dir, summary.id)? else {
-                continue;
-            };
-            let Some(turn) = session.durable_turn.as_mut() else {
-                continue;
-            };
-            if session.last_turn_status.as_deref() != Some("running") || turn.finished_ms.is_some()
-            {
-                continue;
-            }
+    /// Never infer an interruption from a historical markerless session. A
+    /// failure for one session is returned in the error list without stopping
+    /// recovery of later sessions.
+    pub fn interrupt_unfinished_turns(&self) -> Vec<anyhow::Error> {
+        let (sessions, mut errors) = match session::recovery_candidates(&self.config_dir) {
+            Ok(result) => result,
+            Err(error) => return vec![error],
+        };
+        for mut session in sessions {
+            let turn = session.durable_turn.as_mut().expect("unfinished candidate");
             let now = ocean_protocol::now_ms();
             turn.finished_ms = Some(now);
             session.updated_ms = now;
             session.last_turn_status = Some("interrupted".into());
             session.last_turn_error = Some("daemon_restarted".into());
-            session::save(&self.config_dir, &session)?;
-            interrupted.push(session::session_detail(session));
+            if let Err(error) = session::save(&self.config_dir, &session) {
+                errors.push(error.context(format!("recovering session {}", session.id)));
+            }
         }
-        Ok(interrupted)
+        errors
     }
 
     /// Save terminal status using the same lease as the turn transcript.
@@ -7795,9 +7792,9 @@ mod tests {
         drop(rt);
 
         let rt = boot();
-        let recovered = rt.interrupt_unfinished_turns().unwrap();
-        assert_eq!(recovered.len(), 1);
-        let after = &recovered[0];
+        let recovered = rt.interrupt_unfinished_turns();
+        assert!(recovered.is_empty());
+        let after = rt.session_detail(active).unwrap();
         assert_eq!(after.id, active);
         assert_eq!(after.transcript, before.transcript);
         assert_eq!(after.messages, before.messages);
@@ -7812,7 +7809,7 @@ mod tests {
         drop(rt);
 
         let rt = boot();
-        assert!(rt.interrupt_unfinished_turns().unwrap().is_empty());
+        assert!(rt.interrupt_unfinished_turns().is_empty());
         let lease = rt.try_session_operation(active).unwrap();
         assert!(rt
             .record_turn_started_with_lease(&lease, request_id, &req.prompt)
@@ -7821,7 +7818,7 @@ mod tests {
             .prompt_with_lease(req.clone(), PromptControl::yolo(false), &lease)
             .await;
         assert!(!duplicate.ok);
-        assert_eq!(rt.session_detail(active).unwrap(), *after);
+        assert_eq!(rt.session_detail(active).unwrap(), after);
         let successor = RequestId::new_v4();
         rt.record_turn_started_with_lease(&lease, successor, "next")
             .unwrap();
@@ -7833,6 +7830,108 @@ mod tests {
         assert_eq!(rt.session_detail(active).unwrap(), next);
         drop(lease);
         std::fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_turn_boot_recovery_aliases_and_broken_bucket() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let config_dir = fixture.path().to_path_buf();
+        let rt = runtime_with_env(
+            config_dir.clone(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(ProviderEnv::default()),
+        );
+        let root = session::sessions_dir(&config_dir);
+        let mut fixtures = Vec::new();
+        for status in ["running", "completed", "legacy"] {
+            let mut stored = session::Session::new_with_route(
+                SessionId::new_v4(),
+                "fake-ok".into(),
+                "fake".into(),
+            );
+            stored.replace_messages(vec![Message::user_text("preserve transcript")]);
+            AgentRuntime::mark_turn_started(
+                &mut stored,
+                RequestId::new_v4(),
+                "preserve transcript",
+            );
+            if status == "completed" {
+                stored.last_turn_status = Some(status.into());
+                stored.durable_turn.as_mut().unwrap().finished_ms = Some(42);
+            } else if status == "legacy" {
+                stored.durable_turn = None;
+            }
+            let path = session::save(&config_dir, &stored).unwrap();
+            fixtures.push((stored, path.clone(), std::fs::read(path).unwrap()));
+        }
+        // Aliases on both sides of the real bucket in lexical order.
+        for name in ["a-alias", "z-alias"] {
+            symlink(root.join("legacy"), root.join(name)).unwrap();
+        }
+        symlink(config_dir.join("missing"), root.join("dangling")).unwrap();
+        std::fs::write(root.join("not-a-bucket"), b"ignored").unwrap();
+        assert!(rt.interrupt_unfinished_turns().is_empty());
+        for (stored, path, bytes) in &fixtures {
+            let after = session::load(&config_dir, stored.id).unwrap();
+            assert_eq!(
+                session::session_detail(after.clone()).messages,
+                session::session_detail(stored.clone()).messages
+            );
+            for bucket in ["a-alias", "legacy", "z-alias"] {
+                assert!(root.join(bucket).join(path.file_name().unwrap()).exists());
+            }
+            if stored.last_turn_status.as_deref() == Some("completed")
+                || stored.durable_turn.is_none()
+            {
+                assert_eq!(std::fs::read(path).unwrap(), *bytes);
+            } else {
+                assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
+            }
+        }
+        // A newer settled copy wins over an unfinished stale copy, and is not queued.
+        let (stored, path, _) = &fixtures[0];
+        session::save(&config_dir, stored).unwrap();
+        let settled = root.join("settled");
+        std::fs::create_dir(&settled).unwrap();
+        let mut done = stored.clone();
+        done.updated_ms += 1;
+        done.durable_turn.as_mut().unwrap().finished_ms = Some(42);
+        std::fs::write(
+            settled.join(path.file_name().unwrap()),
+            serde_json::to_vec(&done).unwrap(),
+        )
+        .unwrap();
+        assert!(session::recovery_candidates(&config_dir)
+            .unwrap()
+            .0
+            .is_empty());
+        std::fs::remove_dir_all(settled).unwrap();
+        // Recovery also follows a bucket whose only real path is outside the store.
+        let external = config_dir.join("external");
+        std::fs::rename(root.join("legacy"), &external).unwrap();
+        symlink(&external, root.join("legacy")).unwrap();
+        // ENOTDIR is an error, not a dangling link. Normal resume stays fail-closed.
+        let file = config_dir.join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let broken = root.join("broken");
+        symlink(file.join("child"), &broken).unwrap();
+        assert!(session::load_resumable(&config_dir, stored.id).is_err());
+        assert_eq!(rt.interrupt_unfinished_turns().len(), 1);
+        let after: session::Session =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
+        assert_eq!(
+            session::session_detail(after.clone()).messages,
+            session::session_detail(stored.clone()).messages
+        );
+        std::fs::remove_file(broken).unwrap();
+        assert!(rt.interrupt_unfinished_turns().is_empty());
+        assert!(session::recovery_candidates(&config_dir)
+            .unwrap()
+            .0
+            .is_empty());
     }
 
     #[test]

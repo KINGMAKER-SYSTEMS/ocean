@@ -71,7 +71,15 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib compact_session_replaces_transcript_with_summary_and_protected_window`.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
-  No daemon startup wiring or continuation is enabled here. Verify with
+  Recovery resolves authoritative copies in one alias-deduplicated scan and queues
+  only explicit unfinished running winners; settled transcripts are not rewritten.
+  It follows readable directory symlinks during recovery discovery, ignoring
+  dangling links and non-directory buckets while reporting other metadata errors.
+  Unrelated bucket errors do not block readable candidates or weaken normal resume.
+  It isolates load/save failures per session and returns them for individual
+  daemon logging, continuing recovery for subsequent sessions. Daemon startup
+  holds exclusive session-store custody around this sweep and through request
+  writer shutdown. Verify with
   `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round

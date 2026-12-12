@@ -1059,6 +1059,10 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
+    // Also reject another address sharing the same session directory before
+    // constructing runtime/store state. The lock remains held through drain.
+    let session_config_dir = ocean_agent::config_dir_from_env();
+    acquire_session_store_lock(&session_config_dir)?;
 
     // The Longhouse read-side topic registry. Built BEFORE the runtime so the
     // SAME handle is shared two ways (OCEAN-118): into the capability registry
@@ -1081,6 +1085,17 @@ async fn main() -> anyhow::Result<()> {
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await,
     );
+    // Startup recovery is safe only while this process owns the serving
+    // listener and exclusive access to the shared session store. Retain store
+    // custody until all request writers have drained during shutdown.
+    let recovery_errors = runtime.interrupt_unfinished_turns();
+    if recovery_errors.is_empty() {
+        tracing::info!("unfinished agent turn recovery complete");
+    } else {
+        for error in recovery_errors {
+            tracing::warn!(%error, "unfinished agent turn recovery failed");
+        }
+    }
 
     // Persistent rooms (OCEAN-107): open the durable SQLite store at startup so
     // rooms + transcripts survive a daemon restart. The DB lives under the same
@@ -1550,6 +1565,30 @@ async fn main() -> anyhow::Result<()> {
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
     plugin_shutdown.shutdown_plugins().await?;
+    Ok(())
+}
+
+/// Acquire process-wide custody for session persistence, independent of the
+/// configured HTTP address. Keep this file lock alive until request writers
+/// have drained so another daemon using the same config directory cannot run
+/// startup recovery concurrently. Custody lasts until process exit, including
+/// runtime teardown: timed-out join handles may still have live writers.
+fn acquire_session_store_lock(config_dir: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(config_dir)
+        .with_context(|| format!("creating session config directory {}", config_dir.display()))?;
+    let lock_path = config_dir.join("sessions.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening session store lock {}", lock_path.display()))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .with_context(|| format!("session store already owned: {}", config_dir.display()))?;
+    // Deliberately retain the descriptor even on an early main error. The OS
+    // releases it at process exit, never before Tokio workers have stopped.
+    std::mem::forget(lock);
     Ok(())
 }
 
@@ -9067,7 +9106,6 @@ async fn agent_session(
                 );
             }
 
-            let turns = turns_from_detail(&session);
             // A still-running session surfaces its in-flight turn as active.
             // Derive it from the live request registry via the shared helper so
             // the LIST and DETAIL endpoints can't drift (OCEAN-205).
@@ -9076,6 +9114,7 @@ async fn agent_session(
                 guard.values().map(|ctl| ctl.status.clone()).collect()
             };
             let active_turn = active_request_for_session(&requests, core_id).map(|(id, _)| id);
+            let turns = turns_from_detail(&session, &requests);
             (
                 StatusCode::OK,
                 Json(AgentSessionResponse {
@@ -10006,7 +10045,7 @@ fn durable_terminal_status(session: &SessionDetail) -> Option<AgentTurnStatus> {
 /// records messages by role; each `user`-role entry begins a turn whose prompt
 /// is that entry's text. The turn is considered completed once the session is
 /// no longer running. Returned newest-first to match the documented contract.
-fn turns_from_detail(session: &SessionDetail) -> Vec<AgentTurn> {
+fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec<AgentTurn> {
     let sid = sdk_sid(session.id);
     let session_running = matches!(
         session.state,
@@ -10051,14 +10090,31 @@ fn turns_from_detail(session: &SessionDetail) -> Vec<AgentTurn> {
             .durable_turn
             .as_ref()
             .expect("checked durable marker");
+        // Persistence can settle before bridge/steering drain. The same live
+        // snapshot that supplies active_turn must suppress premature completion.
+        let live = requests.iter().any(|request| {
+            request.session_id == Some(session.id)
+                && request.request_id == marker.request_id
+                && !request.state.is_terminal()
+        });
         let turn = AgentTurn {
             id: AgentTurnId(marker.request_id),
             session_id: sid,
             prompt: marker.prompt.clone(),
-            status,
+            status: if live {
+                AgentTurnStatus::Running
+            } else {
+                status
+            },
             started_at: ms_to_datetime(marker.started_ms),
-            finished_at: marker.finished_ms.map(ms_to_datetime),
-            error: if session.last_turn_status.as_deref() == Some("interrupted") {
+            finished_at: if live {
+                None
+            } else {
+                marker.finished_ms.map(ms_to_datetime)
+            },
+            error: if live {
+                None
+            } else if session.last_turn_status.as_deref() == Some("interrupted") {
                 Some("daemon_restarted".into())
             } else {
                 session.last_turn_error.clone()
@@ -14048,7 +14104,7 @@ mod tests {
     #[test]
     fn turns_from_detail_maps_user_entries_newest_first() {
         let detail = detail_fixture(SessionRunState::Completed);
-        let turns = turns_from_detail(&detail);
+        let turns = turns_from_detail(&detail, &[]);
         assert_eq!(turns.len(), 2, "one turn per user transcript entry");
         // Newest first.
         assert_eq!(turns[0].prompt, "second ask");
@@ -14060,7 +14116,7 @@ mod tests {
     #[test]
     fn turns_from_detail_marks_running_last_turn() {
         let detail = detail_fixture(SessionRunState::Running);
-        let turns = turns_from_detail(&detail);
+        let turns = turns_from_detail(&detail, &[]);
         // The newest (running) turn is in-flight; the earlier one is done.
         assert_eq!(turns[0].status, AgentTurnStatus::Running);
         assert!(turns[0].finished_at.is_none());
@@ -14091,7 +14147,7 @@ mod tests {
             .transcript
             .push(transcript_entry("user", "later ask", 5_000));
         let marker = detail.durable_turn.as_ref().unwrap().clone();
-        let turns = turns_from_detail(&detail);
+        let turns = turns_from_detail(&detail, &[]);
         assert_eq!(turns.len(), 3);
         assert_eq!(turns[0].prompt, "later ask");
         let turn = &turns[1];
@@ -14105,7 +14161,7 @@ mod tests {
         assert_eq!(turns[2].status, AgentTurnStatus::Completed);
         // Session metadata changes and repeated reads cannot move finish time.
         detail.updated_ms = 99_000;
-        let again = turns_from_detail(&detail);
+        let again = turns_from_detail(&detail, &[]);
         assert_eq!(
             serde_json::to_value(&again[1]).unwrap(),
             serde_json::to_value(turn).unwrap()
@@ -14122,7 +14178,7 @@ mod tests {
             }
             let before = detail.clone();
             for _ in 0..2 {
-                let turns = turns_from_detail(&detail);
+                let turns = turns_from_detail(&detail, &[]);
                 assert_eq!(turns.len(), if empty { 1 } else { 3 });
                 assert_eq!(
                     turns[0].id,
@@ -14147,7 +14203,7 @@ mod tests {
             let mut detail = interrupted_detail_fixture();
             detail.last_turn_status = Some(status.into());
             detail.last_turn_error = error.map(str::to_owned);
-            let turns = turns_from_detail(&detail);
+            let turns = turns_from_detail(&detail, &[]);
             assert_eq!(turns.len(), 2);
             assert_eq!(turns[0].status, expected);
             assert_eq!(turns[0].error.as_deref(), error);
@@ -14158,7 +14214,7 @@ mod tests {
         }
         let mut legacy = interrupted_detail_fixture();
         legacy.durable_turn = None;
-        assert!(turns_from_detail(&legacy)
+        assert!(turns_from_detail(&legacy, &[])
             .iter()
             .all(|turn| { turn.status == AgentTurnStatus::Completed && turn.error.is_none() }));
         // An unfinished successor must not inherit the prior interruption.
@@ -14166,11 +14222,44 @@ mod tests {
         legacy.durable_turn.as_mut().unwrap().finished_ms = None;
         legacy.last_turn_status = Some("running".into());
         legacy.state = SessionRunState::Running;
-        let turns = turns_from_detail(&legacy);
+        let turns = turns_from_detail(&legacy, &[]);
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].status, AgentTurnStatus::Running);
         assert!(turns[0].finished_at.is_none());
         assert!(turns[0].error.is_none());
+    }
+
+    #[test]
+    fn turns_from_detail_defers_terminal_marker_until_registry_settles() {
+        let mut detail = interrupted_detail_fixture();
+        let id = detail.durable_turn.as_ref().unwrap().request_id;
+        for boundary in [Some(3), None] {
+            detail.durable_turn.as_mut().unwrap().accepted_user_boundary = boundary;
+            for state in [
+                RequestState::Running,
+                RequestState::WaitingForPermission,
+                RequestState::Cancelling,
+                RequestState::Errored,
+            ] {
+                let mut request = status(id, state).status;
+                request.session_id = Some(detail.id);
+                let requests = [request];
+                let active = active_request_for_session(&requests, detail.id);
+                let turns = turns_from_detail(&detail, &requests);
+                let turn = turns.iter().find(|t| t.id == AgentTurnId(id)).unwrap();
+                assert_eq!(active.is_some(), !state.is_terminal());
+                assert_eq!(
+                    turn.status,
+                    if active.is_some() {
+                        AgentTurnStatus::Running
+                    } else {
+                        AgentTurnStatus::Failed
+                    }
+                );
+                assert_eq!(turn.finished_at.is_none(), active.is_some());
+                assert_eq!(turn.error.is_none(), active.is_some());
+            }
+        }
     }
 
     #[tokio::test]
@@ -14254,7 +14343,7 @@ mod tests {
         enrich_session_detail(&state, &mut detail).await;
         assert_eq!(detail.state, SessionRunState::Cancelled);
         assert_eq!(detail.finished_requests, vec![request_id]);
-        let turns = turns_from_detail(&detail);
+        let turns = turns_from_detail(&detail, &[]);
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].id, AgentTurnId(request_id));
         assert_eq!(turns[0].status, AgentTurnStatus::Cancelled);
@@ -14303,14 +14392,9 @@ mod tests {
             let path = bucket.join(format!("{id}.json"));
             std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
             let before = state.runtime.session_detail(id).unwrap();
-            let recovered = state.runtime.interrupt_unfinished_turns().unwrap();
-            assert_eq!(recovered.len(), usize::from(status == "running"));
+            assert!(state.runtime.interrupt_unfinished_turns().is_empty());
             let recovered_bytes = std::fs::read(&path).unwrap();
-            assert!(state
-                .runtime
-                .interrupt_unfinished_turns()
-                .unwrap()
-                .is_empty());
+            assert!(state.runtime.interrupt_unfinished_turns().is_empty());
             assert_eq!(std::fs::read(&path).unwrap(), recovered_bytes);
             let mut detail = state.runtime.session_detail(id).unwrap();
             if status != "running" {
@@ -14331,7 +14415,7 @@ mod tests {
                         vec![request_id]
                     }
                 );
-                let turns = turns_from_detail(&detail);
+                let turns = turns_from_detail(&detail, &[]);
                 assert_eq!(turns.len(), 1);
                 if status == "running" {
                     assert_eq!(detail.state, SessionRunState::Errored);
@@ -14373,7 +14457,7 @@ mod tests {
                 enrich_session_detail(&state, &mut next).await;
                 assert!(next.finished_requests.is_empty());
                 assert!(next.last_turn_error.is_none());
-                assert!(turns_from_detail(&next)
+                assert!(turns_from_detail(&next, &[])
                     .iter()
                     .all(|turn| turn.status != AgentTurnStatus::Failed));
                 // Settle this successor so the next fixture's recovery is isolated.
@@ -14979,6 +15063,36 @@ mod tests {
         // Keep the client socket alive until after shutdown so the connection was
         // genuinely open across the drain (not closed early by a dropped client).
         drop(sockets);
+    }
+
+    #[test]
+    fn session_store_custody_survives_runtime_teardown() {
+        const CHILD: &str = "OCEAN_TEST_SESSION_CUSTODY";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let path = std::path::PathBuf::from(path);
+            acquire_session_store_lock(&path).unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.spawn_blocking(move || {
+                // Runtime drop joins blocking writers; custody must still exist.
+                if acquire_session_store_lock(&path).is_ok() {
+                    std::process::exit(1);
+                }
+            });
+            drop(runtime);
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::session_store_custody_survives_runtime_teardown",
+            ])
+            .env(CHILD, fixture.path())
+            .status()
+            .unwrap();
+        assert!(child.success());
+        // Only process exit releases custody, even after the runtime is gone.
+        acquire_session_store_lock(fixture.path()).unwrap();
     }
 
     // ---- OCEAN-301: shutdown watchdog + second-signal force-exit -------------
