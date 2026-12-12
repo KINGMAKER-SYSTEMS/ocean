@@ -21,5 +21,6 @@ Validation from `platform/ocean-os`:
 
 - `cargo check -p ocean-daemon --tests` on this branch.
 - New tests: `metrics::tests::mesh_peers_render_as_labelled_gauges`,
-  `local_model_discovery::tests::each_configured_peer_reports_how_it_stands`
-  (run by CI).
+  `local_model_discovery::tests::each_configured_peer_reports_how_it_stands`,
+  `local_model_discovery::tests::a_peer_is_reported_silent_only_past_the_offline_window`
+  (run by CI's daemon test step).
