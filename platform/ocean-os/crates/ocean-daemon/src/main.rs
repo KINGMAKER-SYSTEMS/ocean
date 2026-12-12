@@ -151,6 +151,7 @@ mod longhouse_turn_preparation;
 /// In-process turn counters, Prometheus rendering, and in-flight RAII guard.
 mod metrics;
 mod model_catalog;
+mod model_picker;
 /// Immutable startup model-role loading and pure turn/advisor role resolution.
 mod model_roles;
 /// Read-only Observatory data routes (snapshot, SSE events, replay).
@@ -16955,8 +16956,8 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            6,
-            "legacy keys plus auth routes, native status and native sandbox"
+            7,
+            "legacy keys plus auth routes, picker, native status and native sandbox"
         );
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
@@ -17221,22 +17222,19 @@ esac
             }
             let ready = sign_in == Some(true);
             let mut expected = vec![("antigravity/auto", "Antigravity (CLI default)")];
+            // One entry per model; the listed efforts become its effort levels.
             let discovered = [
                 (
                     "antigravity/gemini-4-hydrogen-high",
-                    "Gemini 4 Hydrogen (High) (Antigravity)",
-                ),
-                (
-                    "antigravity/gemini-4-hydrogen-medium",
-                    "Gemini 4 Hydrogen (Medium) (Antigravity)",
+                    "Gemini 4 Hydrogen (Antigravity)",
                 ),
                 (
                     "antigravity/gemini-4-neon-high",
-                    "Gemini 4 Neon (High) (Antigravity)",
+                    "Gemini 4 Neon (Antigravity)",
                 ),
                 (
                     "antigravity/claude-sonnet-5-5-high",
-                    "Claude Sonnet 5.5 (High) (Antigravity)",
+                    "Claude Sonnet 5.5 (Antigravity)",
                 ),
             ];
             if ready {
@@ -17604,8 +17602,8 @@ esac
         assert_eq!(&models[..expected_static.len()], &expected_static[..]);
         assert_eq!(
             body.as_object().unwrap().len(),
-            6,
-            "response keys: legacy keys plus auth routes, native status and native sandbox"
+            7,
+            "response keys: legacy keys plus auth routes, picker, native status and native sandbox"
         );
 
         // Tool-capable models are listed; the embedder and the model without
@@ -17641,6 +17639,39 @@ esac
             ]
         );
         assert!(local_routes.iter().all(|route| route["ready"] == true));
+        // The picker offers the served models under Local and nothing that
+        // is not ready (the placeholder-key `openai` routes).
+        let picker = body["picker"].as_array().expect("picker array");
+        let local = picker
+            .iter()
+            .find(|group| group["group"] == "Local")
+            .expect("a Local group");
+        let mut picked: Vec<_> = local["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        picked.sort_unstable();
+        assert_eq!(
+            picked,
+            [
+                "openai-compatible/mimo-v2.6:9b-nvfp4",
+                "openai-compatible/qwen3.8:27b-nvfp4"
+            ]
+        );
+        for entry in picker
+            .iter()
+            .flat_map(|group| group["models"].as_array().unwrap())
+        {
+            assert_eq!(entry["ready"], true, "{entry}");
+            // Every offered id is one session create accepts as a pin.
+            let id = entry["id"].as_str().unwrap();
+            assert!(
+                ocean_providers::catalog_model(id).is_some(),
+                "picker offers {id}, which session create would refuse"
+            );
+        }
         let listed = body.to_string();
         assert!(!listed.contains("embeddinggemma"));
         assert!(!listed.contains("hf.co/Org"));
