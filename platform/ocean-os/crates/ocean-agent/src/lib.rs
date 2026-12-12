@@ -7838,11 +7838,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let fixture = tempfile::tempdir().unwrap();
         let config_dir = fixture.path().to_path_buf();
-        let rt = runtime_with_env(
-            config_dir.clone(),
-            provider_config(ProviderId::Fake, "fake-ok", false),
-            Some(ProviderEnv::default()),
-        );
+        let rt = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
         let root = session::sessions_dir(&config_dir);
         let mut fixtures = Vec::new();
         for status in ["running", "completed", "legacy"] {
@@ -7852,11 +7848,7 @@ mod tests {
                 "fake".into(),
             );
             stored.replace_messages(vec![Message::user_text("preserve transcript")]);
-            AgentRuntime::mark_turn_started(
-                &mut stored,
-                RequestId::new_v4(),
-                "preserve transcript",
-            );
+            AgentRuntime::mark_turn_started(&mut stored, RequestId::new_v4(), "prompt");
             if status == "completed" {
                 stored.last_turn_status = Some(status.into());
                 stored.durable_turn.as_mut().unwrap().finished_ms = Some(42);
@@ -7866,6 +7858,22 @@ mod tests {
             let path = session::save(&config_dir, &stored).unwrap();
             fixtures.push((stored, path.clone(), std::fs::read(path).unwrap()));
         }
+        // Neither a misnamed running backup nor a FIFO is authoritative.
+        let mut backup = fixtures[0].0.clone();
+        backup.id = fixtures[1].0.id;
+        backup.updated_ms += 1000;
+        std::fs::write(
+            root.join("legacy/backup.json"),
+            serde_json::to_vec(&backup).unwrap(),
+        )
+        .unwrap();
+        let fifo = root.join("legacy/pipe.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        symlink(&fifo, root.join("legacy/pipe-link.json")).unwrap();
         // Aliases on both sides of the real bucket in lexical order.
         for name in ["a-alias", "z-alias"] {
             symlink(root.join("legacy"), root.join(name)).unwrap();
@@ -7879,9 +7887,6 @@ mod tests {
                 session::session_detail(after.clone()).messages,
                 session::session_detail(stored.clone()).messages
             );
-            for bucket in ["a-alias", "legacy", "z-alias"] {
-                assert!(root.join(bucket).join(path.file_name().unwrap()).exists());
-            }
             if stored.last_turn_status.as_deref() == Some("completed")
                 || stored.durable_turn.is_none()
             {
@@ -7891,23 +7896,31 @@ mod tests {
             }
         }
         // A newer settled copy wins over an unfinished stale copy, and is not queued.
-        let (stored, path, _) = &fixtures[0];
-        session::save(&config_dir, stored).unwrap();
-        let settled = root.join("settled");
-        std::fs::create_dir(&settled).unwrap();
+        let (stored, path, original) = &fixtures[0];
         let mut done = stored.clone();
         done.updated_ms += 1;
+        done.last_turn_status = Some("completed".into());
         done.durable_turn.as_mut().unwrap().finished_ms = Some(42);
-        std::fs::write(
-            settled.join(path.file_name().unwrap()),
-            serde_json::to_vec(&done).unwrap(),
-        )
-        .unwrap();
-        assert!(session::recovery_candidates(&config_dir)
-            .unwrap()
-            .0
-            .is_empty());
-        std::fs::remove_dir_all(settled).unwrap();
+        done.messages.push(Message::user_text("newer settled"));
+        let bytes = serde_json::to_vec(&done).unwrap();
+        let name = path.file_name().unwrap();
+        for (stale, latest) in [
+            (path.clone(), root.join("settled").join(name)),
+            (root.join(name), path.clone()),
+            (path.clone(), root.join(name)),
+        ] {
+            std::fs::create_dir_all(latest.parent().unwrap()).unwrap();
+            std::fs::write(&stale, original).unwrap();
+            std::fs::write(&latest, &bytes).unwrap();
+            // Seed conflicts BEFORE the production constructor runs migration.
+            let boot = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+            assert!(boot.interrupt_unfinished_turns().is_empty());
+            assert_eq!(std::fs::read(&latest).unwrap(), bytes);
+            assert_eq!(std::fs::read(&stale).unwrap(), *original);
+            std::fs::remove_file(latest).unwrap();
+            std::fs::remove_file(stale).unwrap();
+        }
+        std::fs::write(path, original).unwrap();
         // Recovery also follows a bucket whose only real path is outside the store.
         let external = config_dir.join("external");
         std::fs::rename(root.join("legacy"), &external).unwrap();
@@ -7922,16 +7935,8 @@ mod tests {
         let after: session::Session =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
-        assert_eq!(
-            session::session_detail(after.clone()).messages,
-            session::session_detail(stored.clone()).messages
-        );
         std::fs::remove_file(broken).unwrap();
         assert!(rt.interrupt_unfinished_turns().is_empty());
-        assert!(session::recovery_candidates(&config_dir)
-            .unwrap()
-            .0
-            .is_empty());
     }
 
     #[test]

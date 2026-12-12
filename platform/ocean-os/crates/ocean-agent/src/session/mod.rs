@@ -303,7 +303,10 @@ pub fn migrate_legacy_sessions(config_dir: &Path) {
             made_dir = true;
         }
         if let Some(name) = path.file_name() {
-            let _ = std::fs::rename(&path, legacy.join(name));
+            // Publish without replacing collisions; recovery ranks both copies.
+            if std::fs::hard_link(&path, legacy.join(name)).is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -999,21 +1002,17 @@ pub(crate) fn recovery_candidates(
             }
         };
         let path = bucket.path();
-        // Match resumable discovery: follow directory symlinks, treating only
-        // vanished entries and dangling links as absent.
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                errors.push(anyhow::anyhow!(
-                    "reading session bucket metadata {}: {error}",
-                    path.display()
-                ));
-                continue;
+        // Include loose legacy files alongside buckets, following directory
+        // symlinks and treating only vanished entries/dangling links as absent.
+        let entries = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                std::fs::read_dir(&path).map(|entries| entries.collect::<Vec<_>>())
             }
-        }
-        let entries = match std::fs::read_dir(&path) {
+            Ok(_) => Ok(vec![Ok(bucket)]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
+        };
+        let entries = match entries {
             Ok(entries) => entries,
             Err(error) => {
                 errors.push(anyhow::anyhow!(
@@ -1035,13 +1034,18 @@ pub(crate) fn recovery_candidates(
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
+            let name = entry.file_name();
             let resolved = path.canonicalize().and_then(|path| {
-                if !seen.insert(path.clone()) {
+                if !path.metadata()?.is_file() || seen.contains(&path) {
                     return Ok(None);
                 }
                 let text = std::fs::read_to_string(&path)?;
                 let session =
                     serde_json::from_str::<Session>(&text).map_err(std::io::Error::other)?;
+                if name != format!("{}.json", session.id).as_str() {
+                    return Ok(None);
+                }
+                seen.insert(path.clone());
                 Ok(Some((path, session)))
             });
             match resolved {

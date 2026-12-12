@@ -9,13 +9,27 @@ fn shared_session_store_is_exclusive_across_listener_addresses() {
 
     let fixture = tempfile::tempdir().unwrap();
     let config = fixture.path().join("config");
-    std::fs::create_dir_all(&config).unwrap();
+    let store = config.join("sessions");
+    std::fs::create_dir_all(&store).unwrap();
+    #[cfg(unix)]
+    let contender = fixture.path().join("contender");
+    #[cfg(unix)]
+    {
+        std::fs::rename(&store, fixture.path().join("store")).unwrap();
+        for root in [&config, &contender] {
+            std::fs::create_dir_all(root).unwrap();
+            std::os::unix::fs::symlink(fixture.path().join("store"), root.join("sessions"))
+                .unwrap();
+        }
+    }
+    #[cfg(not(unix))]
+    let contender = config.clone();
     let custody = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(config.join("sessions.lock"))
+        .open(store.join("sessions.lock"))
         .unwrap();
     custody.lock_exclusive().unwrap();
 
@@ -46,7 +60,7 @@ fn shared_session_store_is_exclusive_across_listener_addresses() {
         .env_clear()
         .env("HOME", fixture.path())
         .env("USERPROFILE", fixture.path())
-        .env("OCEAN_CONFIG_DIR", &config)
+        .env("OCEAN_CONFIG_DIR", &contender)
         .env("OCEAN_BIND", "127.0.0.1:0")
         .env("OCEAN_UNSUPERVISED", "1")
         .env("GIT_CEILING_DIRECTORIES", fixture.path().parent().unwrap())

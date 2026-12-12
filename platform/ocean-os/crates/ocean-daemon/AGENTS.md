@@ -139,20 +139,14 @@ target.
   together with admitted package skills and room settings. Keep Agent's
   `strip_folder_agent_block` for legacy transcript display. The shared delivery
   regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
-- Startup reserves and retains the primary HTTP listener after config/cwd/
-  supervision validation but before runtime/store initialization and every
-  restart-recovery sweep. It also acquires exclusive session-store file custody
-  before recovery and retains it until process exit, including runtime teardown
-  after a writer exceeds cancellation unwind, preventing a daemon
-  on another bind address from reconciling live shared sessions. An occupied
-  port or already-owned session store must fail without touching shared durable
-  state. After runtime creation, the daemon reconciles unfinished agent turns
-  before request intake; per-session recovery failures are logged independently
-  and do not stop later sessions. This does not replace Room or Observatory
-  stores' own restart sweeps. Validate with
-  `cargo test --locked -p ocean-daemon --test startup_bind`; the fixtures use
-  occupied/shared custody and isolated child environments, and assert a competing
-  daemon leaves the custody holder's running session byte-for-byte unchanged.
+- Startup holds the primary listener before runtime/store initialization or any
+  restart sweep. Exclusive file custody inside the resolved session store lasts
+  until process exit (including runtime teardown), so distinct config roots or
+  bind addresses cannot reconcile live shared work. Contenders fail without
+  modifying session records. Agent recovery precedes intake, isolates/logs
+  per-session errors, and leaves Room/Observatory sweeps authoritative. Verify
+  `cargo test --locked -p ocean-daemon --test startup_bind`: occupied listeners
+  and shared-store symlinks reject a competing child without changing live bytes.
 
 - Longhouse convene requires an explicit nonempty `models` list and validates every id against the live ready-model catalog before starting a council. There is no fallback council.
 

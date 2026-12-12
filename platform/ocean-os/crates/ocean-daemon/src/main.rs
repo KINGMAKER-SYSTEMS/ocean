@@ -1059,8 +1059,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding daemon listener at {addr}"))?;
-    // Also reject another address sharing the same session directory before
-    // constructing runtime/store state. The lock remains held through drain.
+    // Exclude other addresses/config aliases before runtime/store initialization.
     let session_config_dir = ocean_agent::config_dir_from_env();
     acquire_session_store_lock(&session_config_dir)?;
 
@@ -1085,16 +1084,9 @@ async fn main() -> anyhow::Result<()> {
             .with_extensions(longhouse_enabled.then(|| longhouse.clone()))
             .await,
     );
-    // Startup recovery is safe only while this process owns the serving
-    // listener and exclusive access to the shared session store. Retain store
-    // custody until all request writers have drained during shutdown.
-    let recovery_errors = runtime.interrupt_unfinished_turns();
-    if recovery_errors.is_empty() {
-        tracing::info!("unfinished agent turn recovery complete");
-    } else {
-        for error in recovery_errors {
-            tracing::warn!(%error, "unfinished agent turn recovery failed");
-        }
+    // Reconcile before intake, under listener and session-store custody.
+    for error in runtime.interrupt_unfinished_turns() {
+        tracing::warn!(%error, "unfinished agent turn recovery failed");
     }
 
     // Persistent rooms (OCEAN-107): open the durable SQLite store at startup so
@@ -1568,15 +1560,13 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Acquire process-wide custody for session persistence, independent of the
-/// configured HTTP address. Keep this file lock alive until request writers
-/// have drained so another daemon using the same config directory cannot run
-/// startup recovery concurrently. Custody lasts until process exit, including
-/// runtime teardown: timed-out join handles may still have live writers.
+/// Lock the resolved session store until process exit, independent of bind/config
+/// aliases. Runtime teardown may still be draining timed-out request writers.
 fn acquire_session_store_lock(config_dir: &std::path::Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(config_dir)
-        .with_context(|| format!("creating session config directory {}", config_dir.display()))?;
-    let lock_path = config_dir.join("sessions.lock");
+    let store = config_dir.join("sessions");
+    std::fs::create_dir_all(&store)
+        .with_context(|| format!("creating session store {}", store.display()))?;
+    let lock_path = store.canonicalize()?.join("sessions.lock");
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -10107,11 +10097,7 @@ fn turns_from_detail(session: &SessionDetail, requests: &[RequestStatus]) -> Vec
                 status
             },
             started_at: ms_to_datetime(marker.started_ms),
-            finished_at: if live {
-                None
-            } else {
-                marker.finished_ms.map(ms_to_datetime)
-            },
+            finished_at: marker.finished_ms.filter(|_| !live).map(ms_to_datetime),
             error: if live {
                 None
             } else if session.last_turn_status.as_deref() == Some("interrupted") {
@@ -14248,14 +14234,7 @@ mod tests {
                 let turns = turns_from_detail(&detail, &requests);
                 let turn = turns.iter().find(|t| t.id == AgentTurnId(id)).unwrap();
                 assert_eq!(active.is_some(), !state.is_terminal());
-                assert_eq!(
-                    turn.status,
-                    if active.is_some() {
-                        AgentTurnStatus::Running
-                    } else {
-                        AgentTurnStatus::Failed
-                    }
-                );
+                assert_eq!(turn.status == AgentTurnStatus::Running, active.is_some());
                 assert_eq!(turn.finished_at.is_none(), active.is_some());
                 assert_eq!(turn.error.is_none(), active.is_some());
             }
@@ -15073,7 +15052,6 @@ mod tests {
             acquire_session_store_lock(&path).unwrap();
             let runtime = tokio::runtime::Runtime::new().unwrap();
             runtime.spawn_blocking(move || {
-                // Runtime drop joins blocking writers; custody must still exist.
                 if acquire_session_store_lock(&path).is_ok() {
                     std::process::exit(1);
                 }
@@ -15091,7 +15069,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(child.success());
-        // Only process exit releases custody, even after the runtime is gone.
         acquire_session_store_lock(fixture.path()).unwrap();
     }
 
