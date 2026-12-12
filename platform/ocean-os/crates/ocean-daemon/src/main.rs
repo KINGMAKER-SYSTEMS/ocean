@@ -9187,7 +9187,7 @@ async fn agent_session_config_patch(
                     .into_iter()
                     .map(|model| model.id),
             )
-            .chain(model_catalog::discovered_local_route_ids().await)
+            .chain(model_catalog::discovered_route_ids().await)
             .collect();
         return (
             StatusCode::BAD_REQUEST,
@@ -16418,9 +16418,16 @@ mod tests {
             )
         );
 
+        let static_models: Vec<_> = top["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["provider"] != "antigravity" || entry["id"] == "auto")
+            .cloned()
+            .collect();
         assert_eq!(
-            top.get("models"),
-            Some(&expected_models),
+            json!(static_models),
+            expected_models,
             "daemon picker ordering, ids, labels, readiness, and credential provenance must match the canonical owner"
         );
         let routes = top["routes"].as_array().expect("auth routes array");
@@ -16615,6 +16622,108 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_catalog_discovers_antigravity_models_only_when_signed_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_discovers_antigravity_models_only_when_signed_in",
+        ) {
+            return;
+        }
+        let state = permission_test_state();
+        for sign_in in [Some(true), Some(false), None] {
+            let bin = tempfile::tempdir().unwrap();
+            std::env::set_var("PATH", bin.path());
+            if let Some(signed_in) = sign_in {
+                let agy = bin.path().join("agy");
+                let notice = if signed_in {
+                    "Signed in as fixture@example.invalid"
+                } else {
+                    "Please sign in"
+                };
+                std::fs::write(
+                    &agy,
+                    format!(
+                        r#"#!/bin/sh
+case "$*" in
+    'login --status') echo '{notice}' ;;
+    models)
+        echo ran >> "$HOME/listings"
+        printf '%s\n' 'Fetching models...' \
+            'gemini-4-hydrogen-high     Gemini 4 Hydrogen (High)' \
+            'gemini-4-hydrogen-medium   Gemini 4 Hydrogen (Medium)' \
+            'gemini-4-neon-high         Gemini 4 Neon (High)' \
+            'claude-sonnet-5-5-high     Claude Sonnet 5.5 (High)' ;;
+    *) exit 9 ;;
+esac
+"#
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let ready = sign_in == Some(true);
+            let mut expected = vec![("antigravity/auto", "Antigravity (CLI default)")];
+            let discovered = [
+                (
+                    "antigravity/gemini-4-hydrogen-high",
+                    "Gemini 4 Hydrogen (High) (Antigravity)",
+                ),
+                (
+                    "antigravity/gemini-4-hydrogen-medium",
+                    "Gemini 4 Hydrogen (Medium) (Antigravity)",
+                ),
+                (
+                    "antigravity/gemini-4-neon-high",
+                    "Gemini 4 Neon (High) (Antigravity)",
+                ),
+                (
+                    "antigravity/claude-sonnet-5-5-high",
+                    "Claude Sonnet 5.5 (High) (Antigravity)",
+                ),
+            ];
+            if ready {
+                expected.extend(discovered);
+            }
+            for _ in 0..2 {
+                let Json(body) = models_list(State(state.clone())).await;
+                for key in ["routes", "models"] {
+                    let entries: Vec<_> = body[key]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|entry| entry["provider"] == "antigravity")
+                        .collect();
+                    assert_eq!(entries.len(), expected.len());
+                    for (entry, (id, label)) in entries.into_iter().zip(&expected) {
+                        let expected_id = if key == "models" && *id == "antigravity/auto" {
+                            "auto"
+                        } else {
+                            id
+                        };
+                        assert_eq!(entry["id"], expected_id);
+                        assert_eq!(entry["label"], *label);
+                        assert_eq!(entry["ready"], ready);
+                    }
+                }
+            }
+            let ids = model_catalog::discovered_route_ids().await;
+            for (id, _) in discovered {
+                assert_eq!(ids.iter().any(|listed| listed == id), ready);
+            }
+            let calls =
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("listings");
+            if ready {
+                assert_eq!(std::fs::read_to_string(&calls).unwrap(), "ran\n");
+                std::fs::remove_file(calls).unwrap();
+            } else {
+                assert!(!calls.exists());
+            }
+        }
     }
 
     #[tokio::test]

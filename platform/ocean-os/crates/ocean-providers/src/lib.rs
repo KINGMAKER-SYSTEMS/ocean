@@ -9,7 +9,9 @@ mod native_claude;
 mod native_cli;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
-pub use native_cli::{native_cli_executable, native_cli_status, NativeCliStatus};
+pub use native_cli::{
+    antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
+};
 
 use std::{
     collections::BTreeMap,
