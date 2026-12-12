@@ -360,17 +360,62 @@ fn discovered_names(
     env: &ProviderEnv,
     source: &DiscoveredLocalModels,
     name: &str,
+    label_tag: &str,
 ) -> Option<(String, String)> {
     if source.provider != ProviderId::Mesh.as_str() {
-        return Some((name.to_string(), format!("{name} ({})", source.provider)));
+        let label = if source.provider == ProviderId::Ollama.as_str()
+            || source.ollama_tags.contains_key(name)
+        {
+            local_model_label(label_tag, "Local")
+        } else {
+            format!("{name} ({})", source.provider)
+        };
+        return Some((name.to_string(), label));
     }
     let peer = mesh_peers(env)
         .into_iter()
         .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
     Some((
         format!("{name}@{}", peer.name),
-        format!("{name} @ {} (mesh)", peer.name),
+        local_model_label(label_tag, &peer.name),
     ))
+}
+
+fn hugging_face_repo(tag: &str) -> Option<&str> {
+    let (_, repo_tag) = tag.strip_prefix("hf.co/")?.split_once('/')?;
+    let (repo, _) = repo_tag.rsplit_once(':')?;
+    (!repo.is_empty() && !repo.contains('/')).then_some(repo)
+}
+
+fn local_model_label(tag: &str, location: &str) -> String {
+    let (name, variant) = tag
+        .rsplit_once(':')
+        .filter(|(_, variant)| !variant.contains('/'))
+        .unwrap_or((tag, ""));
+    let name = hugging_face_repo(tag).map_or_else(
+        || name.to_owned(),
+        |repo| {
+            repo.strip_suffix("-GGUF")
+                .or_else(|| repo.strip_suffix("_GGUF"))
+                .unwrap_or(repo)
+                .replace(['-', '_'], " ")
+        },
+    );
+    let mut letters = location.chars();
+    let location = letters
+        .next()
+        .map(|first| format!("{}{}", first.to_uppercase(), letters.as_str()))
+        .unwrap_or_default();
+    if variant.is_empty() {
+        format!("{name} · {location}")
+    } else {
+        format!("{name} · {variant} · {location}")
+    }
+}
+
+fn registry_tag(tag: &str) -> bool {
+    tag.split_once('/')
+        .is_some_and(|(host, _)| host.contains(['.', ':']) || host == "localhost")
 }
 
 /// One endpoint whose served models the daemon may discover for the picker.
@@ -432,10 +477,39 @@ pub struct DiscoveredLocalModels {
     pub provider: String,
     pub base_url: String,
     pub models: Vec<String>,
+    /// Native Ollama digests for served tags. All tags remain in `models`.
+    pub ollama_tags: BTreeMap<String, String>,
     /// Whether the endpoint's latest refresh succeeded. `models` may be an
     /// older listing when it did not. Mesh routes are ready only when it is
     /// true, so a peer that went offline shows its models as unavailable.
     pub reachable: bool,
+}
+
+impl DiscoveredLocalModels {
+    /// Return (advertised id, label tag), in the order weights first appear.
+    fn picker_models(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut groups = BTreeMap::new();
+        for tag in &self.models {
+            if let Some(digest) = self.ollama_tags.get(tag) {
+                let (id, label_tag) = groups.entry(digest).or_insert((tag, tag));
+                if registry_tag(id) && !registry_tag(tag) {
+                    *id = tag;
+                }
+                if hugging_face_repo(label_tag).is_none() && hugging_face_repo(tag).is_some() {
+                    *label_tag = tag;
+                }
+            }
+        }
+        self.models.iter().filter_map(move |tag| {
+            if let Some(digest) = self.ollama_tags.get(tag) {
+                groups
+                    .remove(digest)
+                    .map(|(id, label_tag)| (id.as_str(), label_tag.as_str()))
+            } else {
+                Some((tag.as_str(), tag.as_str()))
+            }
+        })
+    }
 }
 
 fn same_base_url(left: &str, right: &str) -> bool {
@@ -478,11 +552,11 @@ pub fn discovered_model_routes(
     for source in discovered {
         let mut ready = None;
         let mesh = source.provider == ProviderId::Mesh.as_str();
-        for name in &source.models {
+        for (name, label_tag) in source.picker_models() {
             if !local_model_name(name) {
                 continue;
             }
-            let Some((model_id, label)) = discovered_names(env, source, name) else {
+            let Some((model_id, label)) = discovered_names(env, source, name, label_tag) else {
                 continue;
             };
             let id = format!("{}/{model_id}", source.provider);
@@ -523,11 +597,11 @@ pub fn discovered_ready_models(
     for source in discovered {
         let mut ready = None;
         let mesh = source.provider == ProviderId::Mesh.as_str();
-        for name in &source.models {
+        for (name, label_tag) in source.picker_models() {
             if !local_model_name(name) {
                 continue;
             }
-            let Some((id, label)) = discovered_names(env, source, name) else {
+            let Some((id, label)) = discovered_names(env, source, name, label_tag) else {
                 continue;
             };
             if !resolves_to(env, &id, &source.provider, &source.base_url, &id)
@@ -1681,7 +1755,7 @@ fn mesh_catalog_model(spec: &str) -> Option<KnownModel> {
     (local_model_name(model) && mesh_peer_name(peer)).then(|| KnownModel {
         id: id.to_string(),
         provider: ProviderId::Mesh.as_str().into(),
-        label: format!("{model} @ {peer} (mesh)"),
+        label: local_model_label(model, peer),
     })
 }
 
@@ -3665,6 +3739,7 @@ mod tests {
             provider: provider.into(),
             base_url: base_url.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
+            ollama_tags: BTreeMap::new(),
             reachable: true,
         }]
     }
@@ -3682,6 +3757,7 @@ mod tests {
             provider: "mesh".into(),
             base_url: STUDIO_PEER.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
+            ollama_tags: BTreeMap::new(),
             reachable,
         }]
     }
@@ -3804,6 +3880,50 @@ mod tests {
     }
 
     #[test]
+    fn discovered_local_model_labels_preserve_names_and_variants() {
+        for (tag, label) in [
+            ("ui-tars-1.5:7b-q8", "ui-tars-1.5 · 7b-q8"),
+            (
+                "hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q8_0",
+                "UI TARS 1.5 7B · Q8_0",
+            ),
+            (
+                "glm-4.7-flash-heretic:q4-k-m",
+                "glm-4.7-flash-heretic · q4-k-m",
+            ),
+            (
+                "hf.co/bartowski/jtl11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M",
+                "jtl11 GLM 4.7 Flash heretic · Q4_K_M",
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-q4km",
+                "qwen4-uncensored · 35b-a3b-q4km",
+            ),
+            (
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+                "Qwen4 35B A3B Uncensored · Q4_K_M",
+            ),
+            ("qwen38-oblit:27b-q4km", "qwen38-oblit · 27b-q4km"),
+            (
+                "hf.co/OBLITERATUS/Qwen3.8-27B-OBLITERATED:Q4_K_M",
+                "Qwen3.8 27B OBLITERATED · Q4_K_M",
+            ),
+            ("qwen3.8:27b-nvfp4", "qwen3.8 · 27b-nvfp4"),
+            (
+                "inkling-2-mini:26b-a5b-nvfp4",
+                "inkling-2-mini · 26b-a5b-nvfp4",
+            ),
+            ("mimo-v2.6:9b-nvfp4", "mimo-v2.6 · 9b-nvfp4"),
+            ("seatC", "seatC"),
+        ] {
+            assert_eq!(
+                local_model_label(tag, "studio"),
+                format!("{label} · Studio")
+            );
+        }
+    }
+
+    #[test]
     fn discovered_mesh_models_are_routes_that_round_trip_with_their_peer() {
         let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
         let found = mesh_found(&["qwen3.8:27b-nvfp4", "mimo-v2.6:9b-nvfp4"], true);
@@ -3819,7 +3939,7 @@ mod tests {
         for route in &routes {
             assert!(route.ready);
             assert_eq!(route.provider, "mesh");
-            assert!(route.label.ends_with(" @ studio (mesh)"), "{}", route.label);
+            assert!(route.label.ends_with(" · Studio"), "{}", route.label);
             // A session pin stores (model_id, provider) and rebuilds the route.
             let known = catalog_model(&route.id).expect("mesh route is a catalog id");
             assert_eq!(known.id, route.model_id);
