@@ -19,6 +19,12 @@ transcripts by session id.
 
 ## Local Contracts
 
+- `run_prompt` builds model identity from the effective provider attempt,
+  including retries after a reroute. The turn system prompt names the wire
+  model, provider route, and endpoint hostname or configured mesh peer when
+  available. It excludes URL credentials, paths, queries, and fragments.
+  Verify with `cargo test --locked -p ocean-agent --lib turn_model_context`.
+
 - Enroll global and per-turn subprocess launches in the runtime's
   `OwnedPlugins` before tool discovery. Skip occupied per-turn plugin
   namespaces before spawning. Retire an owned process after its exit receipt.
@@ -459,6 +465,10 @@ transcripts by session id.
   explicit filesystem `EILSEQ` rejection during synthetic creation; other
   creation/listing errors fail, and valid Unicode listing/read tests always run.
 - Keep prompt-loading behavior deterministic and easy for cold agents to reason about.
+- Turn system context names the provider and model from the dispatched runtime
+  snapshot on every attempt, including fallback. Mesh routes include the peer,
+  and native CLI routes distinguish automatic selection from an explicit request.
+  Validate with `cargo test --locked -p ocean-agent --lib serving_route_system_prompt`.
 - `src/system_prompt.rs` is one intact cohesion boundary. Prompt wording and literal bytes are behavior; do not mix wording changes with structural extraction.
 - `src/session/mod.rs` is the intact persistence boundary. Do not split it or change schema, atomic-save order, duplicate healing, or resume behavior without a separately approved design and compatibility tests.
 - Avoid client-specific assumptions; daemon, TUI, and surface clients share this session layer.

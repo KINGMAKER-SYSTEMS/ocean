@@ -3377,6 +3377,7 @@ dependencies = [
  "ocean-protocol",
  "ocean-providers",
  "ocean-runtime",
+ "reqwest 0.12.28",
  "rustix",
  "serde",
  "serde_json",
