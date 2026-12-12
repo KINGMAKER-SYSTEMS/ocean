@@ -117,6 +117,8 @@ pub enum ProviderId {
     Grok,
     /// Cursor subscription CLI; authentication remains CLI-owned.
     Cursor,
+    /// Antigravity subscription CLI; authentication remains CLI-owned.
+    Antigravity,
     OpenAiCompatible,
     Ollama,
     LlamaCpp,
@@ -144,6 +146,7 @@ impl ProviderId {
             Self::Xai => "xai",
             Self::Grok => "grok",
             Self::Cursor => "cursor",
+            Self::Antigravity => "antigravity",
             Self::OpenAiCompatible => "openai-compatible",
             Self::Ollama => "ollama",
             Self::LlamaCpp => "llama-cpp",
@@ -180,7 +183,7 @@ impl ProviderId {
             // check must accept the same set — otherwise an operator who set
             // only GEMINI_API_KEY fails preflight ("missing credential") and
             // Gemini is silently unroutable even though the provider could auth.
-            Self::Grok | Self::Cursor => &[],
+            Self::Grok | Self::Cursor | Self::Antigravity => &[],
             Self::Google => &["OCEAN_GOOGLE_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"],
             Self::Ollama | Self::LlamaCpp | Self::Mesh | Self::Fake => &[],
         }
@@ -189,7 +192,13 @@ impl ProviderId {
     pub fn requires_credential(&self) -> bool {
         !matches!(
             self,
-            Self::Ollama | Self::LlamaCpp | Self::Mesh | Self::Grok | Self::Cursor | Self::Fake
+            Self::Ollama
+                | Self::LlamaCpp
+                | Self::Mesh
+                | Self::Grok
+                | Self::Cursor
+                | Self::Antigravity
+                | Self::Fake
         )
     }
 }
@@ -831,7 +840,7 @@ fn provider_readiness(
     let credential_kind = config.credential.as_ref().map(|cred| cred.kind.clone());
     let native = matches!(
         config.selection.provider,
-        ProviderId::Grok | ProviderId::Cursor
+        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity
     );
     let ok = if native {
         native_status.is_ready()
@@ -1330,8 +1339,8 @@ pub struct KnownModel {
 /// omitted so they never surface in the public `GET /v1/models` menu. The
 /// `id` used here is the exact string the matching arm emits as
 /// `selection.model` (i.e. what `GET /v1/models` reports as `current.model`
-/// after that model is selected) — so `resolve_model_selection(id).model == id`
-/// holds for every entry. ocean-acp builds the advertised mode ids from these
+/// after that model is selected). Use a qualified route for Antigravity
+/// because Cursor also uses the wire ID `auto`. ocean-acp builds the advertised mode ids from these
 /// `id`s but sets the *selected* mode from `current.model`; if the two diverged
 /// (e.g. a lowercase `minimax-m2` id vs the API-cased `MiniMax-M2` the resolver
 /// returns) the selected mode would not appear in the advertised list and the
@@ -1350,6 +1359,7 @@ pub fn known_models() -> Vec<KnownModel> {
         m("grok-4.6", "grok", "Grok 4.6 (CLI)"),
         m("grok-4.5", "grok", "Grok 4.5 (CLI)"),
         m("auto", "cursor", "Cursor (CLI default)"),
+        m("auto", "antigravity", "Antigravity (CLI default)"),
         // The live DeepSeek API serves exactly these two (verified against
         // GET /models 2026-07-12). `deepseek-chat` / `deepseek-reasoner` were
         // advertised here until DeepSeek scheduled them for hard retirement on
@@ -1779,7 +1789,12 @@ pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
                 .entry(m.provider.clone())
                 .or_insert_with(|| {
                     let mut probe = env.clone();
-                    probe.vars.insert("OCEAN_MODEL".into(), m.id.clone());
+                    let spec = if m.provider == "antigravity" {
+                        format!("{}/{}", m.provider, m.id)
+                    } else {
+                        m.id.clone()
+                    };
+                    probe.vars.insert("OCEAN_MODEL".into(), spec);
                     probe.vars.remove("OCEAN_PROVIDER");
                     match resolve_provider_config(&probe) {
                         Ok(cfg) => {
@@ -1857,6 +1872,8 @@ pub fn model_routes() -> Vec<ModelRoute> {
                 vec!["grok".into(), "grok-auto".into(), model.id.clone()]
             } else if model.provider == "cursor" {
                 vec!["cursor".into(), "cursor-auto".into(), model.id.clone()]
+            } else if model.provider == "antigravity" {
+                vec!["antigravity".into(), "antigravity-auto".into()]
             } else if model.provider == "deepseek" && model.id == DEEPSEEK_FLASH_MODEL {
                 DEEPSEEK_FLASH_ALIASES
                     .iter()
@@ -2041,6 +2058,12 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
     let Some(chosen) = chosen else {
         return Err(ProviderConfigError::NoModelSelected);
     };
+    // Native Antigravity model IDs are passed to agy verbatim.
+    if let Some((provider, id)) = chosen.split_once('/') {
+        if provider.eq_ignore_ascii_case("antigravity") && !id.is_empty() {
+            return model_for_explicit_provider("antigravity", id, env);
+        }
+    }
     // A qualified ChatGPT-plan route is an explicit provider selection. Resolve
     // it before ambient OCEAN_PROVIDER so a saved ChatGPT-plan choice cannot be
     // silently routed through Codex or a metered API key. Other qualified
@@ -2631,6 +2654,9 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             200_000,
             16_384,
         )),
+        "antigravity" | "antigravity-auto" => {
+            model_for_explicit_provider("antigravity", "auto", env)
+        }
         "fake" | "fake-ok" => Ok(model_selection(
             ProviderId::Fake,
             "fake-ok",
@@ -2966,6 +2992,13 @@ fn model_for_explicit_provider(
             "native-cli://cursor",
             200_000,
             16_384,
+        )),
+        "antigravity" => Ok(model_selection(
+            ProviderId::Antigravity,
+            model,
+            "native-cli://antigravity",
+            1_000_000,
+            65_536,
         )),
         "openai-compatible" => {
             let base = env.get("OCEAN_OPENAI_BASE_URL").ok_or_else(|| {
@@ -4702,8 +4735,13 @@ mod tests {
         // Otherwise GET /v1/models lists a model that fails the moment it's
         // selected.
         for known in known_models() {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &known.id)]))
-                .unwrap_or_else(|e| panic!("known model {:?} is not routable: {e}", known.id));
+            let spec = if known.provider == "antigravity" {
+                format!("{}/{}", known.provider, known.id)
+            } else {
+                known.id.clone()
+            };
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &spec)]))
+                .unwrap_or_else(|e| panic!("known model {spec:?} is not routable: {e}"));
             assert_eq!(
                 selection.provider.as_str(),
                 known.provider,
@@ -4839,8 +4877,16 @@ mod tests {
             ]
         );
         for known in models {
-            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &known.id)]))
-                .unwrap_or_else(|e| panic!("known model {:?} is not routable: {e}", known.id));
+            let spec = if known.provider == "antigravity" {
+                format!("{}/{}", known.provider, known.id)
+            } else {
+                known.id.clone()
+            };
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &spec)]))
+                .unwrap_or_else(|e| panic!("known model {spec:?} is not routable: {e}"));
+            if known.provider == "antigravity" {
+                assert_eq!(selection.provider, ProviderId::Antigravity);
+            }
             assert_eq!(
                 selection.model, known.id,
                 "known_models() id {:?} != resolve_model_selection's current.model {:?} \
@@ -5749,6 +5795,16 @@ mod tests {
             ("grok/grok-4.5", ProviderId::Grok, "grok-4.5"),
             ("cursor", ProviderId::Cursor, "auto"),
             ("cursor/auto", ProviderId::Cursor, "auto"),
+            ("auto", ProviderId::Cursor, "auto"),
+            ("antigravity", ProviderId::Antigravity, "auto"),
+            ("antigravity-auto", ProviderId::Antigravity, "auto"),
+            ("antigravity/auto", ProviderId::Antigravity, "auto"),
+            (
+                "antigravity/gemini-4-hydrogen-medium",
+                ProviderId::Antigravity,
+                "gemini-4-hydrogen-medium",
+            ),
+            ("antigravity/Model_ID", ProviderId::Antigravity, "Model_ID"),
         ] {
             let config = resolve_provider_config(&env(&[("OCEAN_MODEL", spec)])).unwrap();
             assert_eq!(config.selection.provider, provider, "{spec}");
@@ -5758,6 +5814,12 @@ mod tests {
                 format!("native-cli://{}", provider.as_str())
             );
             assert!(config.credential.is_none(), "CLI owns auth for {spec}");
+            if provider == ProviderId::Antigravity {
+                assert_eq!(config.selection.context_window, 1_000_000);
+                assert_eq!(config.selection.max_output_tokens, 65_536);
+                assert!(!provider.requires_credential());
+                assert!(provider.credential_env_names().is_empty());
+            }
         }
     }
 
@@ -5770,11 +5832,19 @@ mod tests {
             "grok/grok-4.6",
             "grok/grok-4.5",
             "cursor/auto",
+            "antigravity/auto",
         ] {
             assert!(routes.iter().any(|route| route.id == id), "missing {id}");
         }
         assert_eq!(catalog_model("grok").unwrap().id, "grok-4.7");
         assert_eq!(catalog_model("cursor").unwrap().id, "auto");
+        assert_eq!(catalog_model("auto").unwrap().provider, "cursor");
+        for spec in ["antigravity", "antigravity-auto", "antigravity/auto"] {
+            let model = catalog_model(spec).unwrap();
+            assert_eq!(model.provider, "antigravity");
+            assert_eq!(model.id, "auto");
+            assert_eq!(model.label, "Antigravity (CLI default)");
+        }
         let models = known_models();
         assert!(models.iter().any(|m| m.provider == "grok"));
         assert!(models.iter().any(|m| m.provider == "cursor"));
@@ -5912,7 +5982,7 @@ mod native_readiness_tests {
     use super::*;
     #[test]
     fn native_cli_not_signed_in_is_explicit() {
-        for spec in ["grok/grok-4.6", "cursor/auto"] {
+        for spec in ["grok/grok-4.6", "cursor/auto", "antigravity/auto"] {
             let mut env = ProviderEnv::default();
             env.vars.insert("OCEAN_MODEL".into(), spec.into());
             let cfg = resolve_provider_config(&env).unwrap();
