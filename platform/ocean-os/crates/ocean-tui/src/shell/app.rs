@@ -5627,9 +5627,14 @@ impl App {
         let mut rows: Vec<Option<usize>> = Vec::new();
         let mut last: Option<(&str, bool)> = None;
         for (i, e) in self.models_entries.iter().enumerate() {
-            if last != Some((e.provider.as_str(), e.ready)) {
+            let heading = if e.group.is_empty() {
+                e.provider.as_str()
+            } else {
+                e.group.as_str()
+            };
+            if last != Some((heading, e.ready)) {
                 rows.push(None);
-                last = Some((e.provider.as_str(), e.ready));
+                last = Some((heading, e.ready));
             }
             rows.push(Some(i));
         }
@@ -5653,7 +5658,14 @@ impl App {
                     let (prov, ready) = rows[vi..]
                         .iter()
                         .find_map(|r| r.map(|i| &self.models_entries[i]))
-                        .map(|e| (e.provider.clone(), e.ready))
+                        .map(|e| {
+                            let heading = if e.group.is_empty() {
+                                &e.provider
+                            } else {
+                                &e.group
+                            };
+                            (heading.clone(), e.ready)
+                        })
                         .unwrap_or_default();
                     let style = if ready {
                         Style::default()
@@ -8602,6 +8614,7 @@ mod tests {
             provider: provider.into(),
             label: id.into(),
             ready,
+            group: String::new(),
             effort_levels: Vec::new(),
         }
     }
@@ -8709,6 +8722,7 @@ mod tests {
                 provider: "kimi".into(),
                 label: "Kimi K3".into(),
                 ready: true,
+                group: String::new(),
                 effort_levels: vec!["max".into()],
             },
             ModelEntry {
@@ -8716,6 +8730,7 @@ mod tests {
                 provider: "zhipu".into(),
                 label: "GLM 4.6".into(),
                 ready: true,
+                group: String::new(),
                 effort_levels: vec![],
             },
         ];
@@ -8761,6 +8776,7 @@ mod tests {
                 provider: "deepseek".into(),
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
+                group: String::new(),
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8768,6 +8784,7 @@ mod tests {
                 provider: "openai".into(),
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
+                group: String::new(),
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -8823,6 +8840,7 @@ mod tests {
             provider: "zhipu".into(),
             label: "GLM 4.6".into(),
             ready: true,
+            group: String::new(),
             effort_levels: vec![],
         }];
         app.thinking_override = Some(ThinkingLevel::High);
@@ -8845,6 +8863,7 @@ mod tests {
                 provider: "deepseek".into(),
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
+                group: String::new(),
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8852,6 +8871,7 @@ mod tests {
                 provider: "openai".into(),
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
+                group: String::new(),
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),

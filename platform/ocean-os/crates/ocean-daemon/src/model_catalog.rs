@@ -95,6 +95,8 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
             })
         })
         .collect();
+    let picker_env = env.clone();
+    let picker_discovered = discovered.clone();
     let (local_models, local_routes) = discovered_local_entries(env, discovered).await;
     models.extend(local_models);
     for route in local_routes {
@@ -141,6 +143,27 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     {
         route.ready = listed_ids.contains(&route.model_id);
     }
+    // A configured local route whose endpoint answered without it would fail
+    // when picked (a tag the server never pulled, a model since deleted), so
+    // the picker does not offer it. The route stays selectable by id.
+    let current_route = format!("{provider}/{model}");
+    let picker = tokio::task::spawn_blocking({
+        let routes = routes.clone();
+        move || {
+            let offered: Vec<_> = routes
+                .into_iter()
+                .filter(|route| {
+                    ocean_providers::local_route_listed(&picker_env, &route.id, &picker_discovered)
+                        != Some(false)
+                })
+                .collect();
+            let show = super::model_picker::id_list(picker_env.get(super::model_picker::SHOW_ENV));
+            let hide = super::model_picker::id_list(picker_env.get(super::model_picker::HIDE_ENV));
+            super::model_picker::build(&offered, &current_route, &show, &hide)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| json!([]));
     // Sandbox profile per native CLI route; a provider absent here runs
     // unrestricted. AgentsWorld routes grok work through Ocean only when this
     // says grok is sandboxed.
@@ -173,6 +196,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         "current": { "provider": provider, "model": model, "route": format!("{provider}/{model}") },
         "models": models,
         "routes": routes,
+        "picker": picker,
         "native_cli_status": native_status,
         "native_cli_sandbox": native_sandbox,
     }))
@@ -224,16 +248,78 @@ async fn discovered_local_entries(
 fn antigravity_routes(
     vars: &std::collections::BTreeMap<String, String>,
 ) -> Vec<ocean_providers::ModelRoute> {
-    ocean_providers::antigravity_models(vars)
+    collapse_antigravity_efforts(ocean_providers::antigravity_models(vars))
+}
+
+/// Effort suffixes `agy models` lists one id per (`gemini-4-neon-high`), in
+/// the order they are offered.
+const ANTIGRAVITY_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// One route per Antigravity model instead of one per effort. `agy` lists
+/// `gemini-4-neon-low`, `-medium`, `-high`, `-xhigh` as separate models; they
+/// become `antigravity/gemini-4-neon-high` (the default, else the highest
+/// listed below it) with `effort_levels` naming the listed efforts. The
+/// native CLI encoder swaps the suffix for the effort picked on a turn.
+/// Ids without an effort suffix stay as listed.
+fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_providers::ModelRoute> {
+    let split = |id: &str| {
+        ANTIGRAVITY_EFFORTS.iter().find_map(|effort| {
+            id.strip_suffix(effort)
+                .and_then(|base| base.strip_suffix('-'))
+                .map(|base| (base.to_owned(), *effort))
+        })
+    };
+    // base -> (label without the effort, listed efforts), in first-seen order.
+    let mut order: Vec<String> = Vec::new();
+    let mut found: std::collections::HashMap<String, (String, Vec<&str>)> =
+        std::collections::HashMap::new();
+    for (model_id, label) in models {
+        let (base, effort, label) = match split(&model_id) {
+            Some((base, effort)) => {
+                let trimmed = label
+                    .rsplit_once(" (")
+                    .filter(|(_, tail)| tail.trim_end_matches(')').eq_ignore_ascii_case(effort))
+                    .map_or(label.clone(), |(head, _)| head.to_owned());
+                (base, Some(effort), trimmed)
+            }
+            None => (model_id.clone(), None, label),
+        };
+        let entry = found.entry(base.clone()).or_insert_with(|| {
+            order.push(base.clone());
+            (label, Vec::new())
+        });
+        if let Some(effort) = effort {
+            entry.1.push(effort);
+        }
+    }
+    order
         .into_iter()
-        .map(|(model_id, label)| ocean_providers::ModelRoute {
-            id: format!("antigravity/{model_id}"),
-            model_id,
-            provider: "antigravity".into(),
-            label: format!("{label} (Antigravity)"),
-            ready: true,
-            effort_levels: Vec::new(),
-            aliases: Vec::new(),
+        .filter_map(|base| {
+            let (label, efforts) = found.remove(&base)?;
+            let efforts: Vec<&str> = ANTIGRAVITY_EFFORTS
+                .into_iter()
+                .filter(|effort| efforts.contains(effort))
+                .collect();
+            let default = if efforts.contains(&"high") {
+                Some("high")
+            } else {
+                efforts
+                    .iter()
+                    .rev()
+                    .find(|e| **e != "xhigh")
+                    .or(efforts.last())
+                    .copied()
+            };
+            let model_id = default.map_or(base.clone(), |effort| format!("{base}-{effort}"));
+            Some(ocean_providers::ModelRoute {
+                id: format!("antigravity/{model_id}"),
+                model_id,
+                provider: "antigravity".into(),
+                label: format!("{label} (Antigravity)"),
+                ready: true,
+                effort_levels: efforts.into_iter().map(str::to_owned).collect(),
+                aliases: Vec::new(),
+            })
         })
         .collect()
 }
@@ -370,6 +456,46 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_lists_each_model_once_with_its_efforts() {
+        let listed = [
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            ("claude-opus-5-5", "Claude Opus 5.5"),
+        ]
+        .map(|(id, label)| (id.to_owned(), label.to_owned()))
+        .to_vec();
+        let routes = collapse_antigravity_efforts(listed);
+        let got: Vec<_> = routes
+            .iter()
+            .map(|r| (r.id.as_str(), r.label.as_str(), r.effort_levels.join(",")))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "antigravity/gemini-4-neon-high",
+                    "Gemini 4 Neon (Antigravity)",
+                    "low,medium,high,xhigh".into()
+                ),
+                (
+                    "antigravity/gemini-4-carbon-medium",
+                    "Gemini 4 Carbon (Antigravity)",
+                    "low,medium".into()
+                ),
+                (
+                    "antigravity/claude-opus-5-5",
+                    "Claude Opus 5.5 (Antigravity)",
+                    String::new()
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn chatgpt_picker_only_marks_models_listed_for_the_account() {
