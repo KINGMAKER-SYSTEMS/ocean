@@ -651,6 +651,11 @@ target.
   slot resolver configuration; slot status and audit records never expose
   credential values. Focused fixtures cover member refusals, owner writes,
   restart readback, whole-response redaction and each pin validation rejection.
+
+- `room_github_read.rs` (#821) authorizes fixed GitHub GETs using the owner-local
+  profile's approved repository ID, environment slot, and profile revision.
+  Profile revisions and binding resume require re-grant. Provision a repository-scoped,
+  read-only fine-grained PAT. Verify with the fixture-only `github_read` daemon filter.
   `room_resources.rs` owns
   cwd/catalog selection plus scoped list/read authority and content-free audit
   callbacks. Return the stored canonical grant root unchanged to #24 descriptor

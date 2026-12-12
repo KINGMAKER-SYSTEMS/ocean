@@ -16,6 +16,11 @@
         "device:studio:status"
       ],
       "generation": "1",
+      "github_read": {
+        "effective": false,
+        "granted": false,
+        "requested": false
+      },
       "memory_scope": "room",
       "operator_intersection_capabilities": [
         "device:studio:status",
