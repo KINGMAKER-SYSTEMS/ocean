@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use ocean_core::{RoomKey, RoomMessage, RoomMessageKind, RoomParticipantKind};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -188,8 +188,11 @@ impl SqliteRoomStore {
     /// Unknown room is an error, not `None`, so a caller cannot mistake
     /// "no such room" for "no profile yet".
     pub fn room_profile(&self, key: &RoomKey) -> Result<Option<RoomProfile>> {
-        let exists: Option<i64> = self
-            .conn
+        Self::room_profile_on(&self.conn, key)
+    }
+
+    fn room_profile_on(conn: &Connection, key: &RoomKey) -> Result<Option<RoomProfile>> {
+        let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM rooms WHERE id = ?1",
                 params![key.as_str()],
@@ -199,69 +202,76 @@ impl SqliteRoomStore {
         if exists.is_none() {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        self.conn
-            .query_row(
-                "SELECT revision, repos, tools, credential_slots, default_resource_id,
+        conn.query_row(
+            "SELECT revision, repos, tools, credential_slots, default_resource_id,
                         agent_defaults, updated_by, updated_at, decision_id, request_digest,
                         (agent_mention_convening = 1 AND
                          COALESCE(agent_mention_convening_decision = decision_id, 0))
                    FROM room_profiles WHERE room_id = ?1",
-                params![key.as_str()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, bool>(10)?,
-                    ))
-                },
-            )
-            .optional()?
-            .map(
-                |(
-                    revision,
-                    repos,
-                    tools,
-                    slots,
+            params![key.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, bool>(10)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(
+            |(
+                revision,
+                repos,
+                tools,
+                slots,
+                default_resource_id,
+                agent_defaults,
+                updated_by,
+                updated_at,
+                decision_id,
+                request_digest,
+                agent_mention_convening,
+            )| {
+                Ok(RoomProfile {
+                    room_id: key.clone(),
+                    revision: parse_canonical_u64_text(&revision)?,
+                    repos: decode(&repos, "repos")?,
+                    tools: decode(&tools, "tools")?,
+                    credential_slots: decode(&slots, "credential_slots")?,
                     default_resource_id,
-                    agent_defaults,
+                    agent_defaults: decode(&agent_defaults, "agent_defaults")?,
+                    agent_mention_convening,
                     updated_by,
-                    updated_at,
+                    updated_at: parse_ts(&updated_at)?,
                     decision_id,
                     request_digest,
-                    agent_mention_convening,
-                )| {
-                    Ok(RoomProfile {
-                        room_id: key.clone(),
-                        revision: parse_canonical_u64_text(&revision)?,
-                        repos: decode(&repos, "repos")?,
-                        tools: decode(&tools, "tools")?,
-                        credential_slots: decode(&slots, "credential_slots")?,
-                        default_resource_id,
-                        agent_defaults: decode(&agent_defaults, "agent_defaults")?,
-                        agent_mention_convening,
-                        updated_by,
-                        updated_at: parse_ts(&updated_at)?,
-                        decision_id,
-                        request_digest,
-                    })
-                },
-            )
-            .transpose()
+                })
+            },
+        )
+        .transpose()
     }
 
     /// Stored policy for federation consumers. A room with no profile is default-off.
     pub fn room_agent_mention_convening(&self, key: &RoomKey) -> Result<bool> {
-        Ok(self
-            .room_profile(key)?
-            .is_some_and(|profile| profile.agent_mention_convening))
+        Self::room_agent_mention_convening_on(&self.conn, key)
+    }
+
+    pub(super) fn room_agent_mention_convening_on(
+        conn: &Connection,
+        key: &RoomKey,
+    ) -> Result<bool> {
+        Ok(
+            Self::room_profile_on(conn, key)?
+                .is_some_and(|profile| profile.agent_mention_convening),
+        )
     }
 
     /// Whether `decision_id` has already been consumed in this room by ANY
