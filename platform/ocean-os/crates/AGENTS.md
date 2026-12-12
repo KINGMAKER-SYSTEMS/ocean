@@ -28,7 +28,8 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   stderr, body-free session classification), ocean-core (optional request
   error and last error event), and ocean-daemon (atomic request settlement).
   Ocean Protocol owns byte-idle detection, Ocean Runtime owns round replay,
-  and Ocean Agent resolves the configured total ceiling. Verify with
+  and Ocean Agent resolves the configured total ceiling (native CLI defaults
+  to two hours and preserves reported usage on interrupted delegation). Verify with
   `cargo test --locked -p ocean-daemon --test terminal_provider_error`
   and `cargo test --locked -p ocean-runtime --test round_retry`.
 - Operator steering joins the daemon's HTTP and outcome ledger with
@@ -209,8 +210,10 @@ The workspace currently contains 32 Rust packages.
   strictly parses complete frontmatter with bounded string name/description,
   uses exact case-sensitive names, prefers Ocean/repo definitions, and excludes
   ambiguous project/home identities for supplied names with fixed source/path diagnostics.
-  Fresh snapshots compose over the native/home TTL cache; generic terms are recomputed
-  across the accepted library. Verify: `cargo test --locked -p ocean-longhouse --lib prepare::tests`.
+  The v1 query projects those diagnostics as strings, and skill briefs serialize
+  OpenCode project origins as `project_open_code`. Fresh snapshots compose over
+  the native/home TTL cache, and the index recomputes generic terms across the
+  accepted library. Verify: `cargo test --locked -p ocean-longhouse --lib prepare::tests`.
 
 - Confined grant-only skill snapshot API: `ocean-agent::project_instruction::project_skill_files`
   owns bounded discovery without daemon activation; see `ocean-agent/AGENTS.md`

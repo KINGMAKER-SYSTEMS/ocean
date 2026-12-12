@@ -118,6 +118,9 @@ target.
 
 ## Local Contracts
 
+- `AgentEvent::NativeUsage` is internal accounting, intentionally filtered from
+  SSE; Agent includes the latest CLI snapshot in failed-turn token figures.
+
 - After supervised turn drain, close subprocess plugin admission and await
   direct-child exit receipts through `AgentRuntime::shutdown_plugins`.
 
@@ -1157,8 +1160,11 @@ and `workflows_prepare_returns_matching_workflows_from_cwd`.
 Issue #531: turn consultation, skill query/fetch and prepare/inspect share
 operator-granted project skill snapshots via `longhouse_turn_preparation::skill_roots`. Fetch returns only a manifest
 discovered and validated for the current request; removed grants and links
-cannot reuse a cached import. Query diagnostics expose origin and error class,
-not malformed metadata text; rejected indexed origins return 409. Validate offline with
+cannot reuse a cached import. The v1 query returns diagnostic strings with
+source, path and error class. Fetch returns 409 with a structured origin for a
+rejected manifest. Both keep malformed metadata text out of diagnostics.
+The shared skill source serializes OpenCode project origins as `project_open_code`.
+Validate offline with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
 
 Issue #655 persists ordinary and legacy turn admissions before advisory

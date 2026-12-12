@@ -608,6 +608,10 @@ impl Model {
 /// Events emitted by streaming completions, matching `AssistantMessageEvent` in ocean-protocol.
 #[derive(Debug, Clone)]
 pub enum AssistantMessageEvent {
+    /// Native stdout activity; usage is the latest cumulative turn snapshot.
+    NativeProgress {
+        usage: Usage,
+    },
     /// Observational native activity, never an Ocean tool execution request.
     NativeToolStart {
         id: String,

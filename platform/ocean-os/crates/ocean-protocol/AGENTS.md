@@ -28,6 +28,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `antigravity CLI is not signed in`. A failed exit before a result also yields
   the sign-in error. The protocol fixture is derived from documented shapes.
 
+- Native stdout lines (including heartbeat/init metadata) emit `NativeProgress`
+  with the latest usage snapshot even before a terminal error. Grok interim
+  usage is summed per round; terminal summaries replace it. No usage is inferred
+  when a CLI does not report it. Verify with `cargo test --locked -p ocean-protocol --lib native_cli`.
+
 - Positive OCEAN_PROVIDER_CONNECT_SECS and OCEAN_PROVIDER_STALL_SECS override the streaming transport deadlines. Keep the historical defaults when unset or invalid.
 - xAI Chat Completions streams function calls through the shared collector.
   It uses top-level `reasoning_effort` and `max_completion_tokens`. Verify

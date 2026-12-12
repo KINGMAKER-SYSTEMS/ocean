@@ -3891,7 +3891,19 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
             Some(n) => index.prepare_top_n(&brief, n),
             None => index.prepare(&brief),
         };
-        (prep.skills, skills_indexed, index.diagnostics().to_vec())
+        // Keep the v1 query diagnostics as strings. Fetch uses the structured
+        // entries to look up and report a rejected origin.
+        let diagnostics = index
+            .diagnostics()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{:?} {:?}: {}",
+                    entry.source, entry.source_path, entry.diagnostic
+                )
+            })
+            .collect::<Vec<_>>();
+        (prep.skills, skills_indexed, diagnostics)
     })
     .await;
 
@@ -8028,6 +8040,7 @@ async fn agent_turn_admission(
                 | AgentEvent::AgentEnd { .. }
                 | AgentEvent::TurnStart { .. }
                 | AgentEvent::TurnEnd { .. }
+                | AgentEvent::NativeUsage { .. }
                 | AgentEvent::TurnCheckpoint { .. }
                 | AgentEvent::AssistantMessage { .. }
                 | AgentEvent::UserMessage { .. } => {}
@@ -10982,6 +10995,7 @@ mod tests {
             | AgentEvent::AgentEnd { .. }
             | AgentEvent::TurnStart { .. }
             | AgentEvent::TurnEnd { .. }
+            | AgentEvent::NativeUsage { .. }
             | AgentEvent::TurnCheckpoint { .. }
             | AgentEvent::AssistantMessage { .. }
             | AgentEvent::UserMessage { .. } => RelayClass::Filtered,
@@ -11002,6 +11016,10 @@ mod tests {
             },
             AgentEvent::TurnStart { session_id: None },
             AgentEvent::TurnEnd { session_id: None },
+            AgentEvent::NativeUsage {
+                session_id: None,
+                usage: Default::default(),
+            },
             AgentEvent::TurnCheckpoint {
                 session_id: None,
                 messages: vec![],
@@ -27568,6 +27586,7 @@ esac
             std::os::unix::fs::symlink(&codex, cwd.join(".agents/skills/link/SKILL.md")).unwrap();
         }
         let scope = Some(cwd.to_string_lossy().into_owned());
+        let mut opencode_query_wire = None;
         for (name, path) in [
             ("alpha", &codex),
             ("beta", &open),
@@ -27591,15 +27610,37 @@ esac
                 .as_str()
                 .unwrap()
                 .contains("Fixture body"));
+            if name == "beta" {
+                opencode_query_wire = Some((
+                    q["skills"][0]["source"].clone(),
+                    q["diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|d| d.is_string()),
+                    f["skill"]["source"].clone(),
+                ));
+            }
             let diagnostics = q["diagnostics"].to_string();
             assert!(diagnostics.contains("ambiguous foreign skill name"));
             assert!(diagnostics.contains("invalid SKILL.md metadata"));
             assert!(!diagnostics.contains("SECRET_FIXTURE"));
         }
-        let prep = longhouse_prep_for_turn("gamma".into(), scope.clone().unwrap())
+        let prep = longhouse_prep_for_turn("beta".into(), scope.clone().unwrap())
             .await
             .expect("advisory turn preparation");
-        assert_eq!(prep.skills[0].source_path, claude);
+        assert_eq!(prep.skills[0].source_path, open);
+        assert_eq!(
+            (
+                opencode_query_wire.unwrap(),
+                serde_json::to_value(&prep).unwrap()["skills"][0]["source"].clone(),
+            ),
+            (
+                (json!("project_open_code"), true, json!("project_open_code")),
+                json!("project_open_code"),
+            ),
+            "query source, string diagnostics, fetch source, and prepared-turn source"
+        );
         for (path, scope, expected) in [
             (duplicate, scope.clone(), StatusCode::CONFLICT),
             (duplicate_other, scope.clone(), StatusCode::CONFLICT),
