@@ -218,6 +218,19 @@ target.
   identity from the process user. The projection is local configuration, not
   caller authentication or permission to bypass Room/operator authority.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `model_picker.rs` builds the additive `/v1/models` `picker`: the one model
+  menu every client renders (TUI, Surface, AgentsWorld). Only ready routes,
+  minus local routes whose endpoint answered without them
+  (`ocean_providers::local_route_listed`); within a cloud provider an older
+  version of a model line is hidden when a newer one is offered; one entry per
+  id and per provider label; grouped as `[{group, models}]`, Local first. The
+  current default is always kept. `OCEAN_PICKER_SHOW` (route ids) keeps older
+  versions and `OCEAN_PICKER_HIDE` (route ids or `provider/*`) hides routes;
+  hidden routes stay selectable by id. Antigravity's per-effort `agy` ids
+  (`gemini-4-neon-high`) collapse to one route whose `effort_levels` name the
+  listed efforts; the native CLI encoder swaps the suffix for the turn's
+  thinking level. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon -- model_picker antigravity model_catalog_`.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance and
   additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
@@ -254,7 +267,7 @@ target.
   a peer reached through a relay; a peer that misses the inline budget on
   its first ask is retried the same way. A running daemon re-lists its mesh
   peers on a 10 s timer (`keep_mesh_peers_warm`), so a picker read after a
-  quiet minute reports a peer as it is rather than unavailable. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
+  quiet minute reports a peer as it is rather than unavailable. `/metrics` reports each configured peer from the discovery cache, without asking it (`ocean_mesh_peer_up`, `ocean_mesh_peer_models`, `ocean_mesh_peer_last_answer_age_seconds`, labelled by peer name only), and the log warns once when a peer is silent past the 60 s offline window (counted from the first ask for a peer that never answered) and says when it answers again. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
   stamp, so a refresh asks `/api/show` only about models it has not seen.
   Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
