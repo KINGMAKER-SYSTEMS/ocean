@@ -1495,7 +1495,19 @@ impl FederationSupervisor {
                     return Err(ocean_store::RoomStoreError::AlreadyExists(key.clone()))
                 }
                 (false, false) => {
-                    store.create(key.clone(), key.as_str(), None, chrono::Utc::now())?;
+                    // Invite responses carry no wake policy. Give a newly joined
+                    // room the standard conversation wakes, without rewriting
+                    // an existing room's explicit owner-local policy on retry.
+                    store.create(
+                        key.clone(),
+                        key.as_str(),
+                        Some(ocean_core::RoomTriggerPolicy {
+                            on_mention: true,
+                            on_thread_reply: true,
+                            ..Default::default()
+                        }),
+                        chrono::Utc::now(),
+                    )?;
                 }
                 (true, _) => {}
             }
@@ -7528,6 +7540,116 @@ mod tests {
 
         supervisor.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn p2c_redeem_without_policy_dispatches_named_mention() {
+        let key = RoomKey::new("redeem-wake-room");
+        let local_human = "22222222-2222-4222-8222-222222222222";
+        let remote_human = "11111111-1111-4111-8111-111111111111";
+        let target = "33333333-3333-4333-8333-333333333333";
+        let rooms = Arc::new(std::sync::Mutex::new(
+            ocean_store::SqliteRoomStore::open_in_memory().unwrap(),
+        ));
+        let fake = ControlBedrock::new(key.as_str());
+        let (base, server) = start_control_bedrock(fake).await;
+        let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
+        let supervisor = FederationSupervisor::for_test_with_trigger(
+            &base,
+            rooms.clone(),
+            RoomWakeBus::default(),
+            RoomAccessWakeBus::default(),
+            RoomReadCursorWakeBus::default(),
+            trigger_tx,
+            CancellationToken::new(),
+            Duration::from_secs(60),
+        );
+        // Fresh store, no policy in the invite response, and no PATCH.
+        supervisor.redeem_invite("share-code").await.unwrap();
+        // Stop the background receiver before installing the test roster.
+        supervisor.stop_room(&key).await;
+        let policy = with_rooms_handle(&rooms, |s| s.trigger_policy(&key))
+            .unwrap()
+            .expect("invite-created room must have conversation wakes");
+        assert_eq!(
+            policy,
+            ocean_core::RoomTriggerPolicy {
+                on_mention: true,
+                on_thread_reply: true,
+                ..Default::default()
+            }
+        );
+        let mut agent = p2c_projected_member(target, FederatedActorType::Agent, Some(local_human));
+        agent.display_name = "Foreman-Johnny".into();
+        let members = vec![
+            p2c_projected_member(local_human, FederatedActorType::User, None),
+            p2c_projected_member(remote_human, FederatedActorType::User, None),
+            agent,
+        ];
+        with_rooms_handle(&rooms, |s| {
+            s.bind_room_agent(&key, target, "Foreman-Johnny", "registration-key")?;
+            s.update_room_access_safe(&key, Some(RoomAccessState::Live), Some(&members), None)
+        })
+        .unwrap();
+        let credential = with_rooms_handle(&rooms, |s| s.room_credential(&key))
+            .unwrap()
+            .unwrap();
+        let body = "@Foreman-Johnny lets get that working for that device";
+        let mentions = resolve_federated_mentions(body, &members);
+        assert_eq!(mentions, vec![target]);
+        let mut row = p2c_message_row(&key, "ledger-invite-mention", 1, remote_human, mentions);
+        row.payload["body"] = json!(body);
+        // Top-level message: no thread reply can accidentally satisfy this test.
+        assert_eq!(
+            ingest_message_row(
+                &supervisor.inner,
+                supervisor.inner.client.as_ref().unwrap(),
+                &credential,
+                row,
+                &HashSet::new(),
+            )
+            .await
+            .unwrap(),
+            IngestDisposition::Committed
+        );
+        let dispatch = trigger_rx
+            .try_recv()
+            .expect("mention must wake the local agent");
+        assert_eq!(dispatch.target_member_id, target);
+        assert_eq!(dispatch.ledger_event_id, "ledger-invite-mention");
+        assert!(dispatch.reason.starts_with("on_mention:"));
+        assert!(trigger_rx.try_recv().is_err());
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn p2c_redeem_preserves_existing_local_policy() {
+        for policy in [
+            None,
+            Some(ocean_core::RoomTriggerPolicy::default()),
+            Some(ocean_core::RoomTriggerPolicy {
+                on_mention: true,
+                on_build_failure: true,
+                ..Default::default()
+            }),
+        ] {
+            let key = RoomKey::new("existing-redeem-room");
+            let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+            store
+                .create(key.clone(), "Existing", policy.clone(), chrono::Utc::now())
+                .unwrap();
+            let rooms = Arc::new(std::sync::Mutex::new(store));
+            let (base, server) = start_control_bedrock(ControlBedrock::new(key.as_str())).await;
+            let supervisor = test_control_supervisor(&base, rooms.clone());
+            supervisor.redeem_invite("share-code").await.unwrap();
+            assert_eq!(
+                with_rooms_handle(&rooms, |s| s.trigger_policy(&key)).unwrap(),
+                policy
+            );
+            supervisor.shutdown().await;
+            server.abort();
+        }
     }
 
     #[tokio::test]
