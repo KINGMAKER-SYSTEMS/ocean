@@ -118,6 +118,12 @@ target.
 
 ## Local Contracts
 
+- Room profile PUT/GET exposes `agent_mention_convening` (default false), with
+  operator decisions and transactional room-Owner proof. Policy-only Owner
+  decisions replicate through the shared stream; pending explicit non-self wakes
+  reserve the six-turn budget. Activation/admission and HTTP author rules are unchanged.
+  Verify: `cargo test --locked -p ocean-daemon --bin ocean-daemon agent_mention`.
+
 - After supervised turn drain, close subprocess plugin admission and await
   direct-child exit receipts through `AgentRuntime::shutdown_plugins`.
 
