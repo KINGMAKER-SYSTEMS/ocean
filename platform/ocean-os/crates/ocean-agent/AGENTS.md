@@ -95,8 +95,12 @@ transcripts by session id.
   for a provider or exact route, for example `glm = 1800` and
   `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then
   `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS`, then its `OCEAN_TURN_TIMEOUT_SECS` alias.
-  The runtime's default ceiling is 1,800 seconds. The byte-level idle timeout
-  remains controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default).
+  Defaults are 1,800 seconds for HTTP rounds and 7,200 seconds for a delegated
+  `native-cli` turn; the same overrides apply to both. The idle timeout remains
+  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default). Native
+  heartbeat lines reset it and open native commands suspend it (not the ceiling).
+  Native failures retain the latest CLI-reported usage snapshot without saving
+  a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins

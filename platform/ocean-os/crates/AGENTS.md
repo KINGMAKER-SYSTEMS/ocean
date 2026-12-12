@@ -28,7 +28,8 @@ This child doc governs `crates/` and is the canonical ownership, entry-point, an
   stderr, body-free session classification), ocean-core (optional request
   error and last error event), and ocean-daemon (atomic request settlement).
   Ocean Protocol owns byte-idle detection, Ocean Runtime owns round replay,
-  and Ocean Agent resolves the configured total ceiling. Verify with
+  and Ocean Agent resolves the configured total ceiling (native CLI defaults
+  to two hours and preserves reported usage on interrupted delegation). Verify with
   `cargo test --locked -p ocean-daemon --test terminal_provider_error`
   and `cargo test --locked -p ocean-runtime --test round_retry`.
 - Operator steering joins the daemon's HTTP and outcome ledger with

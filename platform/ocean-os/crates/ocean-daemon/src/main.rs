@@ -8027,6 +8027,7 @@ async fn agent_turn_admission(
                 | AgentEvent::AgentEnd { .. }
                 | AgentEvent::TurnStart { .. }
                 | AgentEvent::TurnEnd { .. }
+                | AgentEvent::NativeUsage { .. }
                 | AgentEvent::TurnCheckpoint { .. }
                 | AgentEvent::AssistantMessage { .. }
                 | AgentEvent::UserMessage { .. } => {}
@@ -10981,6 +10982,7 @@ mod tests {
             | AgentEvent::AgentEnd { .. }
             | AgentEvent::TurnStart { .. }
             | AgentEvent::TurnEnd { .. }
+            | AgentEvent::NativeUsage { .. }
             | AgentEvent::TurnCheckpoint { .. }
             | AgentEvent::AssistantMessage { .. }
             | AgentEvent::UserMessage { .. } => RelayClass::Filtered,
@@ -11001,6 +11003,10 @@ mod tests {
             },
             AgentEvent::TurnStart { session_id: None },
             AgentEvent::TurnEnd { session_id: None },
+            AgentEvent::NativeUsage {
+                session_id: None,
+                usage: Default::default(),
+            },
             AgentEvent::TurnCheckpoint {
                 session_id: None,
                 messages: vec![],

@@ -566,6 +566,8 @@ pub struct AgentConfig {
 impl AgentConfig {
     /// Default total ceiling for a provider round attempt when `turn_timeout_secs` is `None`.
     pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 1800;
+    /// A native provider round delegates an entire coding turn.
+    pub const DEFAULT_NATIVE_TURN_TIMEOUT_SECS: u32 = 7200;
     pub const DEFAULT_MAX_TURNS: u32 = 200;
 
     pub fn new(model: Model, system_prompt: impl Into<String>) -> Self {
@@ -612,7 +614,11 @@ impl AgentConfig {
     /// Resolved provider round ceiling in seconds (configured value or the default).
     pub fn turn_timeout_secs(&self) -> u32 {
         self.turn_timeout_secs
-            .unwrap_or(Self::DEFAULT_TURN_TIMEOUT_SECS)
+            .unwrap_or(if self.model.api == "native-cli" {
+                Self::DEFAULT_NATIVE_TURN_TIMEOUT_SECS
+            } else {
+                Self::DEFAULT_TURN_TIMEOUT_SECS
+            })
     }
 
     pub fn with_turn_timeout_secs(mut self, secs: Option<u32>) -> Self {
@@ -686,6 +692,11 @@ impl RetryScope {
 /// fact. It is `None` only for ad-hoc runs with no session (tests, embedded use).
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    /// Latest native usage snapshot, independent of transcript completion.
+    NativeUsage {
+        session_id: Option<String>,
+        usage: ocean_protocol::Usage,
+    },
     AgentStart {
         session_id: Option<String>,
     },
@@ -857,7 +868,8 @@ impl AgentEvent {
             | AgentEvent::SurfacePatch { .. }
             | AgentEvent::SlackCanvas { .. }
             | AgentEvent::SteeringDelivered { .. } => true,
-            AgentEvent::AgentStart { .. }
+            AgentEvent::NativeUsage { .. }
+            | AgentEvent::AgentStart { .. }
             | AgentEvent::AgentEnd { .. }
             | AgentEvent::TurnStart { .. }
             | AgentEvent::TurnEnd { .. }
@@ -870,7 +882,8 @@ impl AgentEvent {
     /// The session this event belongs to, if the run had one.
     pub fn session_id(&self) -> Option<&str> {
         match self {
-            AgentEvent::AgentStart { session_id }
+            AgentEvent::NativeUsage { session_id, .. }
+            | AgentEvent::AgentStart { session_id }
             | AgentEvent::AgentEnd { session_id, .. }
             | AgentEvent::TurnStart { session_id }
             | AgentEvent::TurnEnd { session_id }
@@ -973,6 +986,17 @@ mod tests {
             "unset resolves to the default"
         );
         assert_eq!(AgentConfig::DEFAULT_TURN_TIMEOUT_SECS, 1800);
+    }
+
+    #[test]
+    fn native_timeout_default_and_explicit_override() {
+        let mut c = cfg();
+        c.model.api = "native-cli".into();
+        assert_eq!(c.turn_timeout_secs(), 7200);
+        assert_eq!(
+            c.with_turn_timeout_secs(Some(2400)).turn_timeout_secs(),
+            2400
+        );
     }
 
     #[test]

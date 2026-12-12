@@ -118,6 +118,9 @@ target.
 
 ## Local Contracts
 
+- `AgentEvent::NativeUsage` is internal accounting, intentionally filtered from
+  SSE; Agent includes the latest CLI snapshot in failed-turn token figures.
+
 - After supervised turn drain, close subprocess plugin admission and await
   direct-child exit receipts through `AgentRuntime::shutdown_plugins`.
 
