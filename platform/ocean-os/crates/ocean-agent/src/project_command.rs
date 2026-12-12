@@ -39,13 +39,13 @@ fn expand_with_grants(
     );
     let (catalog, bodies, enumeration_incomplete) = load(cwd, grants)?;
     ensure!(
+        catalog.root == intent.root,
+        "project command workspace changed; refresh catalog"
+    );
+    ensure!(
         !enumeration_incomplete,
         "project command catalog has an incompletely enumerated source: {}",
         catalog.diagnostics.join("; ")
-    );
-    ensure!(
-        catalog.root == intent.root,
-        "project command workspace changed; refresh catalog"
     );
     let body = bodies.get(&intent.name).with_context(|| {
         format!(
@@ -87,16 +87,61 @@ fn load(
             continue;
         }
         let dir = project.root.join(relative);
+        let parent = dir.parent().unwrap();
+        // Inspect the source parent first: metadata on the child follows
+        // intermediate symlinks, so a dangling or linked parent could otherwise
+        // disguise a failed source as a compatible missing optional directory.
+        let parent_meta = match fs::symlink_metadata(parent) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                incomplete_source = true;
+                catalog
+                    .diagnostics
+                    .push(format!("{label} {relative}: {error}"));
+                continue;
+            }
+        };
+        if let Some(meta) = &parent_meta {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                incomplete_source = true;
+                catalog.diagnostics.push(format!(
+                    "{label} {relative}: expected unlinked command directory"
+                ));
+                continue;
+            }
+        }
+        // A missing optional directory is compatible only when both its parent
+        // and its absence are established before scanning. Any later NotFound is
+        // a partial scan.
+        let initial_dir_meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                incomplete_source = true;
+                catalog
+                    .diagnostics
+                    .push(format!("{label} {relative}: {error}"));
+                continue;
+            }
+        };
+        let Some(initial_dir_meta) = initial_dir_meta else {
+            continue;
+        };
         let scan = || -> Result<Vec<std::path::PathBuf>> {
             // Do not enumerate linked directories. Actual file reads use the
             // descriptor-anchored, no-follow instruction reader as well.
-            for parent in [dir.parent().unwrap(), dir.as_path()] {
-                let meta = fs::symlink_metadata(parent)?;
-                ensure!(
-                    meta.is_dir() && !meta.file_type().is_symlink(),
-                    "expected unlinked command directory"
-                );
-            }
+            // Parent metadata was validated before checking whether the optional
+            // child directory exists. Recheck it to detect replacement before scan.
+            let current_parent_meta = fs::symlink_metadata(parent)?;
+            ensure!(
+                current_parent_meta.is_dir() && !current_parent_meta.file_type().is_symlink(),
+                "expected unlinked command directory"
+            );
+            ensure!(
+                initial_dir_meta.is_dir() && !initial_dir_meta.file_type().is_symlink(),
+                "expected unlinked command directory"
+            );
             let mut paths = Vec::new();
             for entry in fs::read_dir(&dir)?.take(MAX_FILES + 1) {
                 paths.push(entry?.path());
@@ -110,13 +155,6 @@ fn load(
         };
         let paths = match scan() {
             Ok(paths) => paths,
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                continue
-            }
             Err(error) => {
                 incomplete_source = true;
                 catalog
@@ -241,6 +279,34 @@ mod tests {
             .any(|item| item.contains("exceeds 128")));
         assert!(catalog.commands.is_empty());
         assert!(!bodies.contains_key("/deploy"));
+        assert!(expand_with_grants(&root, &grants, &intent).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_granted_source_parent_is_not_a_missing_optional_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::write(root.join(".claude/commands/deploy.md"), "deploy").unwrap();
+        symlink(root.join("missing-target"), root.join(".opencode")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let grants = [ProjectCompatibility {
+            root: root.clone(),
+            sources: vec![ProjectSource::Claude, ProjectSource::Opencode],
+        }];
+        let intent = ProjectCommandIntent {
+            root: root.to_string_lossy().into_owned(),
+            name: "/deploy".into(),
+            arguments: String::new(),
+        };
+        let (catalog, bodies, incomplete) = load(&root, &grants).unwrap();
+        assert!(incomplete);
+        assert!(catalog.commands.is_empty());
+        assert!(bodies.is_empty());
         assert!(expand_with_grants(&root, &grants, &intent).is_err());
     }
 
