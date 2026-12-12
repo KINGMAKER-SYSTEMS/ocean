@@ -21,10 +21,9 @@
 //!
 //! ## Namespacing
 //!
-//! Tools are exposed to the agent as `plugin__<plugin-name>__<tool>`, so a plugin
-//! can never collide with a built-in (`bash`) or an MCP tool (`mcp__…`), and two
-//! plugins can't collide with each other. The registry's first-wins dedup makes
-//! built-ins unshadowable regardless.
+//! Tools are exposed to the agent as `plugin__<plugin-name>__<tool>`.
+//! The agent checks for an occupied namespace before launching a per-turn
+//! plugin. The capability registry keeps the first tool for each exact name.
 //!
 //! ## Caching
 //!
@@ -61,6 +60,11 @@ pub struct PluginProvider {
 }
 
 impl PluginProvider {
+    /// Names exposed to the runtime, including the plugin namespace.
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().map(|tool| tool.name())
+    }
+
     /// Discover a plugin's tools once and wrap them as runtime tools.
     ///
     /// Never returns `Err` for a plugin-side failure: a plugin that can't list

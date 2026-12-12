@@ -77,4 +77,10 @@ fn main() {
         writeln!(stdout, "{response}").ok();
         stdout.flush().ok();
     }
+
+    if std::env::args().any(|arg| arg == "--ignore-eof") {
+        loop {
+            std::thread::park();
+        }
+    }
 }

@@ -14,6 +14,11 @@ The daemon's discovery + registration of plugins (OCEAN-110) lives in
 (or `$OCEAN_PLUGINS_DIR`), parses each manifest, launches each plugin, and
 namespaces its tools as `plugin__<name>__<tool>` — permission-gated like `bash`.
 
+The process owner closes stdin on release, gives the child 500 ms to exit,
+and kills and waits for a child that lingers. The exit receipt records the
+direct child's PID, observed exit status, and observation time after reaping.
+The daemon uses this release path for both global and per-turn plugins.
+
 ## Key types
 
 - `Plugin` — the capability seam (`name`, `version`, `list_tools`, `invoke_tool`).
