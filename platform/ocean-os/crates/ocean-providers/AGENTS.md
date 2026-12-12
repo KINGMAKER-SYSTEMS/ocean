@@ -60,13 +60,17 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug not in the static list is added as `<display_name> (Codex)`, hidden entries included; the context window and effort list come from `context_window` / `supported_reasoning_levels` (efforts `ThinkingLevel` cannot express, such as `ultra`, are dropped). Hard-coded ids keep their own limits. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
 - Explicit `openai-codex` and `codex` routes for GPT-6.2 Sol, GPT-6.1 Sol
   and GPT-6.1 Terra use 500K context / 128K output. Other explicit Codex ids
-  use the 400K / 128K fallback with a provider pin. GPT-6.2 Astra, GPT-Reserve
-  and Codex Auto Review use 272K / 128K under their bare and picker ids.
-- The Codex menu includes GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6
-  Sol/Luna/Astra, GPT-5.6 Sol/Terra/Luna, GPT-Reserve and Codex Auto Review.
-  The four December additions were verified on Codex CLI 0.169.0 with a
-  ChatGPT account and offer Low through Max in Ocean. GPT-5.5 left the menu
-  2026-11-13 after live Codex requests started returning 400. It stays routable.
+  use the 400K / 128K fallback with a provider pin. GPT-6.3 Astra, GPT-6.2
+  Astra, GPT-Reserve and Codex Auto Review use 272K / 128K under their bare
+  and picker ids.
+- The Codex menu includes GPT-6.3 Astra, GPT-6.2 Sol/Astra, GPT-6.1
+  Sol/Terra, GPT-6 Sol/Luna/Astra, GPT-5.6 Sol/Terra/Luna, GPT-Reserve and
+  Codex Auto Review. GPT-6.3 Astra was verified on Codex CLI 0.177.3 with a
+  ChatGPT account; the four December additions were verified on 0.169.0. Each
+  offers Low through Max in Ocean (the catalog's `ultra` and `persistent`
+  efforts are beyond `ThinkingLevel::Max`). GPT-6.3 Sol/Terra/Luna do not exist
+  on Codex and must not be added. GPT-5.5 left the menu 2026-11-13 after live
+  Codex requests started returning 400. It stays routable.
 - Claude Opus aliases track 5.5, Fable aliases track 5.2 and Haiku aliases
   track 5.5 (all 1M/128K); explicit older
   ids remain routable for pinned sessions. Explicit Anthropic/Claude Code

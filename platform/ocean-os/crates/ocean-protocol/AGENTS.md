@@ -57,7 +57,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   form-encoded public-client grant with the issued client id and
   `resource=https://api.openai.com/v1`.
 - Codex OAuth requests using the `codex_cli_rs` originator must carry a current
-  `version` header. GPT-6.2 Sol/Astra require the updated 0.169.0 wire version.
+  `version` header. GPT-6.3 Astra requires 0.177.3; it is absent from the
+  0.169.0 catalog. Keep this aligned with the current open-source Codex CLI.
 - Current Fable/Opus/Sonnet adaptive models use `thinking.type=adaptive` and
   `output_config.effort`, never `budget_tokens`; legacy Off/Minimal requests
   normalize to low only on always-thinking models. Sonnet 5 and Opus 4.8/4.7
@@ -116,8 +117,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   Codex GPT-6/5.6 encode max directly; older provider vocabularies retain their
   existing bounded highest-effort fallback.
 - Codex GPT-6/5.6, GPT-Reserve and Codex Auto Review preserve xhigh and max.
-  GPT-6.2 Sol/Astra, GPT-6.1 Sol, GPT-6 Astra, GPT-Reserve and Codex Auto Review
-  normalize Off/Minimal to low. Other GPT-6/5.6 models encode Off as none.
+  GPT-6.3 Astra, GPT-6.2 Sol/Astra, GPT-6.1 Sol, GPT-6 Astra, GPT-Reserve and
+  Codex Auto Review normalize Off/Minimal to low. Other GPT-6/5.6 models encode
+  Off as none.
 - Usage is what the provider reported, mapped onto one shape. Anthropic
   `message_delta` usage is cumulative for the message: replace the running
   counts, never add, and never let a report that omits the input side erase

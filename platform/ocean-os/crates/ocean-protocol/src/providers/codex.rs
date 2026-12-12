@@ -39,7 +39,7 @@ const ORIGINATOR: &str = "codex_cli_rs";
 const OPENAI_BETA: &str = "responses=experimental";
 // ChatGPT's Codex backend version-gates newly released models. Keep this aligned
 // with the current open-source Codex CLI wire version.
-const CODEX_VERSION: &str = "0.169.0";
+const CODEX_VERSION: &str = "0.177.3";
 
 fn apply_request_headers(
     request: reqwest::RequestBuilder,
@@ -248,7 +248,8 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
 fn reasoning_effort(model: &str, level: ThinkingLevel) -> Option<&'static str> {
     let always_thinks = matches!(
         model,
-        "gpt-6.2-sol"
+        "gpt-6.3-astra"
+            | "gpt-6.2-sol"
             | "gpt-6.2-astra"
             | "gpt-reserve"
             | "codex-auto-review"
@@ -1363,7 +1364,7 @@ mod tests {
 
         assert_eq!(
             built.headers().get("version").and_then(|v| v.to_str().ok()),
-            Some("0.169.0"),
+            Some("0.177.3"),
             "new Codex models are version-gated by this header"
         );
     }
@@ -2089,6 +2090,7 @@ mod tests {
             ..Default::default()
         };
         for id in [
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-reserve",
