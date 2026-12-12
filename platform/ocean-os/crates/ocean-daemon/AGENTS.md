@@ -449,8 +449,9 @@ target.
   the legacy `message` in `GET /v1/requests`; successful/cancelled requests have
   no error field. Session detail projects the latest retained terminal error
   only when no turn is active, while durable session storage retains the
-  body-free classification. Verify the actual retry-exhausted GLM 429 and round timeout
-  against a loopback fixture using `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
+  body-free classification. Verify retry-exhausted GLM 429, the configured
+  total ceiling, and the byte-idle stall against a loopback fixture using
+  `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
 - Durable terminal session reads (#830) merge the latest settled marker into
   bounded, deduplicated `finished_requests` only when its registry entry is absent,
   never ahead of live bridge/steering settlement. With no registry match, its

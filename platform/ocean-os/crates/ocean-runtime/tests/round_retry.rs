@@ -1,26 +1,19 @@
 //! In-loop round retry tests.
 //!
-//! The provider layer retries the *initial request*; the agent loop adds a
-//! bounded retry for streams that fail transiently mid-flight — but ONLY on a
-//! clean round (nothing emitted to the event sink yet), so a retry is invisible
-//! rather than a duplicated partial. These tests script a provider that fails
-//! with a transport-shaped error on the first call(s) and assert:
-//!
-//! 1. a clean-round transient failure is retried and the turn succeeds,
-//! 2. a round that already streamed text is NOT retried (fails as before),
-//! 3. a non-transient error (provider `Error` frame) is NOT retried,
-//! 4. the retry budget is bounded — persistent failure still fails the turn.
+//! Provider round timing and replay through the runtime's normal entry point.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::stream;
+use futures::{stream, StreamExt};
 use ocean_protocol::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Content, Context,
     Error as ProtocolError, Message, Model, Provider, StopReason, StreamOptions, Usage,
 };
-use ocean_runtime::types::{AgentConfig, AgentEvent};
+use ocean_runtime::types::{AgentConfig, AgentEvent, AgentTool, AgentToolResult, RetryScope};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 fn assistant_msg(content: Vec<Content>, stop: StopReason) -> AssistantMessage {
@@ -257,7 +250,7 @@ async fn persistent_transient_failure_exhausts_budget_and_fails() {
 }
 
 /// Exercise the actual HTTP/SSE collector rather than substituting a 5xx for
-/// reqwest's body error. Once text is visible, the same drop must not replay.
+/// reqwest's body error, both before and after a visible delta.
 async fn socket_drop_round(partial: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -266,7 +259,7 @@ async fn socket_drop_round(partial: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let server_calls = calls.clone();
     let server = async move {
-        for attempt in 0..if partial { 1 } else { 2 } {
+        for attempt in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
             server_calls.fetch_add(1, Ordering::SeqCst);
             let mut request = Vec::new();
@@ -312,30 +305,35 @@ async fn socket_drop_round(partial: bool) {
     cfg.stream_options.api_key = Some("synthetic-key".into());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let probe = async {
-        let result = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)).await;
-        if partial {
-            assert!(result.is_err(), "visible text forbids replay");
-        } else {
-            result.expect("a clean transport drop must be retried");
-        }
+        ocean_runtime::run_agent(&cfg, user("hi"), Some(tx))
+            .await
+            .expect("a transport drop must be retried");
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(server, probe);
     })
     .await
     .expect("local round retry fixture timed out");
-    assert_eq!(calls.load(Ordering::SeqCst), if partial { 1 } else { 2 });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     let mut text = String::new();
     let mut retries = 0;
     while let Ok(event) = rx.try_recv() {
         match event {
             AgentEvent::TextDelta { delta, .. } => text.push_str(&delta),
-            AgentEvent::ProviderRetrying { .. } => retries += 1,
+            AgentEvent::ProviderRetrying {
+                scope: RetryScope::Round,
+                reason,
+                ..
+            } => {
+                assert_eq!(reason, "stream dropped");
+                text.clear();
+                retries += 1;
+            }
             _ => {}
         }
     }
-    assert_eq!(text, if partial { "partial" } else { "recovered" });
-    assert_eq!(retries, if partial { 0 } else { 1 });
+    assert_eq!(text, "recovered");
+    assert_eq!(retries, 1);
 }
 
 #[tokio::test]
@@ -344,6 +342,149 @@ async fn clean_round_socket_drop_is_retried() {
 }
 
 #[tokio::test]
-async fn partially_streamed_socket_drop_is_not_retried() {
+async fn partially_streamed_socket_drop_is_retried() {
     socket_drop_round(true).await;
+}
+
+#[derive(Clone, Copy)]
+enum Interruption {
+    Silence,
+    Drop,
+}
+
+#[derive(Default)]
+struct EchoTool(AtomicUsize);
+
+#[async_trait]
+impl AgentTool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn description(&self) -> &str {
+        "Return a fixture result"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _tool_call_id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(AgentToolResult::text("tool completed"))
+    }
+}
+
+struct TimedProvider {
+    calls: AtomicUsize,
+    interruption: Option<Interruption>,
+}
+
+#[async_trait]
+impl Provider for TimedProvider {
+    async fn stream(
+        &self,
+        _model: &Model,
+        context: &Context,
+        _options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let Some(interruption) = self.interruption else {
+            let deltas = stream::iter(0..40).then(|_| async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(text_delta("x"))
+            });
+            return Ok(Box::pin(deltas.chain(stream::iter([Ok(done(
+                vec![Content::text("x".repeat(40))],
+                StopReason::Stop,
+            ))]))));
+        };
+        if call == 0 {
+            return Ok(Box::pin(stream::iter([Ok(done(
+                vec![Content::ToolCall {
+                    id: "echo-1".into(),
+                    name: "echo".into(),
+                    arguments: json!({}),
+                }],
+                StopReason::ToolUse,
+            ))])));
+        }
+        assert!(matches!(
+            context.messages.as_slice(),
+            [Message::User { .. }, Message::Assistant(_), Message::ToolResult(result)]
+                if result.tool_call_id == "echo-1"
+                    && !result.is_error
+                    && result.content[0].as_text() == Some("tool completed")
+        ));
+        let partial = stream::iter([Ok(text_delta("abandoned"))]);
+        Ok(match (call, interruption) {
+            (1, Interruption::Silence) => Box::pin(partial.chain(stream::pending())),
+            (1, Interruption::Drop) => Box::pin(partial),
+            _ => Box::pin(stream::iter([Ok(done(
+                vec![Content::text("recovered")],
+                StopReason::Stop,
+            ))])),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_stream_finishes_after_400_seconds() {
+    let provider = Arc::new(TimedProvider {
+        calls: AtomicUsize::new(0),
+        interruption: None,
+    });
+    let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+        .with_provider(provider.clone());
+    let started = tokio::time::Instant::now();
+    let run = ocean_runtime::run_agent(&cfg, user("hi"), None)
+        .await
+        .expect("regular deltas keep the round alive");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() >= Duration::from_secs(400));
+    assert!(
+        matches!(run.messages.last(), Some(Message::Assistant(answer))
+        if answer.content[0].as_text() == Some("x".repeat(40).as_str()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfinished_round_retries_once_with_completed_tool_result() {
+    for (interruption, expected_reason) in [
+        (Interruption::Silence, "provider idle stall"),
+        (Interruption::Drop, "stream dropped"),
+    ] {
+        let provider = Arc::new(TimedProvider {
+            calls: AtomicUsize::new(0),
+            interruption: Some(interruption),
+        });
+        let tool = Arc::new(EchoTool::default());
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_tools(vec![tool.clone()])
+            .with_provider(provider.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let run = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx))
+            .await
+            .expect("only the unfinished round should replay");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(tool.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            run.messages.as_slice(),
+            [Message::User { .. }, Message::Assistant(_), Message::ToolResult(result), Message::Assistant(answer)]
+                if result.tool_call_id == "echo-1"
+                    && answer.content[0].as_text() == Some("recovered")
+        ));
+        let mut retries = vec![];
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ProviderRetrying {
+                reason,
+                scope: RetryScope::Round,
+                ..
+            } = event
+            {
+                retries.push(reason);
+            }
+        }
+        assert_eq!(retries, [expected_reason]);
+    }
 }

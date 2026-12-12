@@ -793,68 +793,63 @@ pub async fn run_agent_with_history(
         let mut stop = StopReason::Stop;
         let mut streamed_text = String::new();
 
-        // Bound the entire round — provider request + full stream consumption,
-        // across transient retries. A clean hang can refresh this total
-        // per-round deadline once, even if the attempt streamed thinking.
         let timeout_secs = config.turn_timeout_secs();
-        let mut round_deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs as u64);
-        let mut hang_retried = false;
-
-        // In-loop retry for transient stream failures (OMP-port). The provider
-        // layer already retries the *initial request* (ocean-protocol::retry),
-        // but a stream that drops mid-flight — connection reset while the model
-        // was typing — surfaced here as a hard turn failure. We re-attempt the
-        // round ONLY when it is clean: nothing was emitted to the event sink this
-        // attempt (no text/thinking reached a client, no tool ran, so a retry is
-        // invisible rather than a duplicated partial). A round that already
-        // streamed output fails as before — replaying it would re-show text and
-        // re-bill the tokens. `RetryExhausted` is deliberately NOT retried here:
-        // the provider layer already spent its budget on that request, and the
-        // daemon's model-failover (OCEAN-275) is the right next step, not more
-        // waiting.
-        let mut attempt: u32 = 0;
+        let idle = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        // HTTP uses the transport's byte-level read timeout, including SSE
+        // keepalives and incomplete frames. Other providers expose only events.
+        let event_idle = config.provider.is_some() || config.model.api == "native-cli";
+        let mut interrupted_round_retried = false;
+        let mut attempt = 0;
         loop {
             attempt += 1;
-            // Reset per-attempt round state. `final_message` needs no reset — a
-            // `Done` breaks the stream loop with `Ok`, so a failed attempt can
-            // never have set it — and `total_usage` is only touched on `Done`,
-            // so failed attempts never double-count.
             streamed_text.clear();
-            let mut attempt_emitted_text_or_tool = false;
-            let mut attempt_emitted_thinking = false;
+            let mut attempt_emitted_delta = false;
+            let mut native_activity_observed = false;
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
-                // Stream from the injected provider when one is set (the e2e-test
-                // seam), otherwise dispatch to the real provider via `stream_simple`
-                // (`model.api` → Anthropic/OpenAI/…). Production never sets the
-                // override, so this is an unconditional `stream_simple` in practice.
-                let mut stream = match &config.provider {
-                    Some(provider) => provider.stream(&config.model, &ctx, &options).await?,
-                    None => stream_simple(&config.model, &ctx, &options).await?,
+                let open_stream = async {
+                    match &config.provider {
+                        Some(provider) => provider.stream(&config.model, &ctx, &options).await,
+                        None => stream_simple(&config.model, &ctx, &options).await,
+                    }
+                };
+                let mut stream = tokio::select! {
+                    biased;
+                    () = cancelled(config) => return Err(AgentError::Cancelled),
+                    () = tokio::time::sleep(idle), if event_idle => {
+                        return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
+                    }
+                    stream = open_stream => stream?,
                 };
                 loop {
-                    // Race the blocking read against the cancel token.
-                    // `cancelled()` is `pending()` when no token is wired
-                    // (ad-hoc/embedded runs), so this select! reduces to a
-                    // plain `stream.next().await` on the no-cancel path. With
-                    // a token, cancel is polled first each iteration (biased),
-                    // so a Halt that lands on a silent socket breaks out
-                    // immediately rather than waiting on any transport or
-                    // deadline bound.
                     let next = tokio::select! {
                         biased;
                         () = cancelled(config) => return Err(AgentError::Cancelled),
+                        () = tokio::time::sleep(idle), if event_idle => {
+                            return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
+                        }
                         ev = stream.next() => ev,
                     };
-                    let Some(ev) = next else { break };
+                    let Some(ev) = next else {
+                        return Err(ocean_protocol::Error::StreamDropped(
+                            "stream ended without a terminal event".into(),
+                        )
+                        .into());
+                    };
                     let ev = match ev {
                         Ok(ev) => ev,
                         // The provider maps a cancel-token trip to `Error::Cancelled`;
                         // normalize it to the agent-level `Cancelled` so callers see a
                         // single cancellation type regardless of where it tripped.
                         Err(ocean_protocol::Error::Cancelled) => return Err(AgentError::Cancelled),
+                        Err(ocean_protocol::Error::Http(ref e))
+                            if e.is_timeout() && !e.is_connect() =>
+                        {
+                            return Err(AgentError::IdleTimeout {
+                                secs: idle.as_secs(),
+                            });
+                        }
                         Err(e) => return Err(AgentError::from(e)),
                     };
                     match ev {
@@ -863,7 +858,7 @@ pub async fn run_agent_with_history(
                             name,
                             arguments,
                         } => {
-                            attempt_emitted_text_or_tool = true;
+                            native_activity_observed = true;
                             if native_activity.contains_key(&id) {
                                 continue;
                             }
@@ -882,7 +877,7 @@ pub async fn run_agent_with_history(
                             if native_activity.remove(&id).is_none() {
                                 continue;
                             }
-                            attempt_emitted_text_or_tool = true;
+                            native_activity_observed = true;
                             emit(
                                 &events,
                                 AgentEvent::ToolExecutionEnd {
@@ -924,7 +919,7 @@ pub async fn run_agent_with_history(
                             return Err(ocean_protocol::Error::InvalidResponse(detail).into());
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
-                            attempt_emitted_text_or_tool = true;
+                            attempt_emitted_delta = true;
                             streamed_text.push_str(&delta);
                             emit(
                                 &events,
@@ -935,7 +930,7 @@ pub async fn run_agent_with_history(
                             );
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                            attempt_emitted_thinking = true;
+                            attempt_emitted_delta = true;
                             emit(
                                 &events,
                                 AgentEvent::ThinkingDelta {
@@ -952,9 +947,12 @@ pub async fn run_agent_with_history(
 
             // Drive the provider stream inside the round span so `provider_stream`
             // (emitted by `stream_simple`) nests under `round` → `agent_loop`.
-            let result = match tokio::time::timeout_at(round_deadline, stream_work)
-                .instrument(round_span.clone())
-                .await
+            let result = match tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs.into()),
+                stream_work,
+            )
+            .instrument(round_span.clone())
+            .await
             {
                 Ok(result) => result,
                 Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
@@ -977,19 +975,24 @@ pub async fn run_agent_with_history(
             match result {
                 Ok(()) => break,
                 Err(e) => {
-                    // The reserved final synthesis round is read-only: tools are
-                    // hidden and nothing from a clean failed attempt reached the
-                    // operator. Retry any non-cancellation failure here so a
-                    // one-off provider terminal/error-frame glitch cannot discard
-                    // several already-completed tool rounds and leave no answer.
-                    // Ordinary rounds keep the narrower transient-only policy.
-                    let timed_out = matches!(&e, AgentError::Timeout { .. });
+                    let interruption = match &e {
+                        AgentError::IdleTimeout { .. } => Some("provider idle stall"),
+                        AgentError::Timeout { .. } => Some("provider total ceiling"),
+                        AgentError::Provider(
+                            ocean_protocol::Error::Http(_)
+                            | ocean_protocol::Error::StreamDropped(_),
+                        ) => Some("stream dropped"),
+                        _ => None,
+                    };
+                    // Ocean tools run only after Done. Native tools can have
+                    // effects while the reply is streaming, so never replay them.
                     let retryable = attempt < MAX_ROUND_ATTEMPTS
-                        && !attempt_emitted_text_or_tool
-                        && if timed_out {
-                            !hang_retried
+                        && !native_activity_observed
+                        && !interrupted_round_retried
+                        && if interruption.is_some() {
+                            config.model.api != "native-cli" || !attempt_emitted_delta
                         } else {
-                            !attempt_emitted_thinking
+                            !attempt_emitted_delta
                                 && (is_transient_stream_error(&e)
                                     || (final_answer_round && !matches!(&e, AgentError::Cancelled)))
                         };
@@ -1002,11 +1005,7 @@ pub async fn run_agent_with_history(
                         );
                         return Err(e);
                     }
-                    if timed_out {
-                        hang_retried = true;
-                        round_deadline = tokio::time::Instant::now()
-                            + std::time::Duration::from_secs(timeout_secs as u64);
-                    }
+                    interrupted_round_retried |= interruption.is_some();
                     // Exponential backoff (500ms, 1s, …), racing the cancel token
                     // so a user halt during the wait still lands promptly.
                     let delay =
@@ -1016,7 +1015,7 @@ pub async fn run_agent_with_history(
                         attempt,
                         final_answer_round,
                         delay_ms = delay.as_millis() as u64,
-                        "clean provider round failed; retrying"
+                        "provider round failed; retrying"
                     );
                     // Announce the replay so the operator knows why the
                     // answer is delayed. Use a fixed reason to keep provider
@@ -1026,14 +1025,13 @@ pub async fn run_agent_with_history(
                         AgentEvent::ProviderRetrying {
                             session_id: sid.clone(),
                             attempt,
-                            max_attempts: MAX_ROUND_ATTEMPTS,
-                            delay_ms: delay.as_millis() as u64,
-                            reason: if timed_out {
-                                "no response"
+                            max_attempts: if interruption.is_some() {
+                                attempt + 1
                             } else {
-                                "stream dropped"
-                            }
-                            .to_string(),
+                                MAX_ROUND_ATTEMPTS
+                            },
+                            delay_ms: delay.as_millis() as u64,
+                            reason: interruption.unwrap_or("provider error").into(),
                             scope: RetryScope::Round,
                         },
                     );
@@ -1656,35 +1654,22 @@ pub async fn run_agent_with_history(
 }
 
 /// Max attempts for one provider round (initial try + retries). Kept small:
-/// this only covers transient *stream* failures on clean rounds — the provider
-/// layer has its own request-level retry budget, and the daemon's model
-/// failover is the recovery path beyond this.
+/// interrupted streams get at most one replay within this shared budget.
+/// The provider layer has its own request-level retry budget.
 const MAX_ROUND_ATTEMPTS: u32 = 3;
 /// First-step backoff between round retries, in milliseconds (doubles per
 /// attempt: 500ms, 1s).
 const ROUND_RETRY_BASE_MS: u64 = 500;
 
-/// Whether a round failure is a transient transport/availability error worth
-/// re-attempting in-loop (given the round was clean — nothing streamed).
-///
-/// `true` only for raw transport failures (`Http`: connection reset, broken
-/// pipe, TLS drop mid-stream) and upstream-degraded statuses (429/5xx) that
-/// arrive as stream items. Everything else is NOT retried here:
-/// - `RetryExhausted` — the provider layer already spent its request-level
-///   budget; the daemon's model failover (OCEAN-275) is the right next step.
-/// - `MissingApiKey` — a credential problem; failover material, not transient.
-/// - `Cancelled`, content/4xx, invalid responses — deterministic or user-driven.
+/// Upstream availability statuses eligible for retry before a delta.
 fn is_transient_stream_error(err: &AgentError) -> bool {
-    match err {
-        AgentError::Provider(pe) => match pe {
-            ocean_protocol::Error::Http(_) => true,
-            ocean_protocol::Error::ProviderError { status, .. } => {
-                *status == 429 || (500..=599).contains(status)
-            }
-            _ => false,
-        },
-        _ => false,
-    }
+    matches!(
+        err,
+        AgentError::Provider(ocean_protocol::Error::ProviderError {
+            status: 429 | 500..=599,
+            ..
+        })
+    )
 }
 
 /// A tool call after the permission gate: either cleared to run or denied.
@@ -2987,7 +2972,7 @@ mod tests {
         assert_eq!(calls, 2);
         assert!(events.iter().any(|e| matches!(
             e,
-            AgentEvent::ProviderRetrying { reason, .. } if reason == "no response"
+            AgentEvent::ProviderRetrying { reason, .. } if reason == "provider total ceiling"
         )));
     }
 
@@ -2999,10 +2984,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_hang_is_not_retried() {
+    async fn text_hang_is_retried() {
         let (out, calls, events) = run_hang(vec![HangStep::TextThenHang, HangStep::Answer]).await;
-        assert!(matches!(out, Err(AgentError::Timeout { .. })));
-        assert_eq!(calls, 1);
+        out.expect("second attempt should complete the turn");
+        assert_eq!(calls, 2);
         assert!(events.iter().any(|event| matches!(
             event,
             AgentEvent::TextDelta { delta, .. } if delta == "partial"
@@ -3023,7 +3008,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            AgentEvent::ProviderRetrying { reason, .. } if reason == "no response"
+            AgentEvent::ProviderRetrying { reason, .. } if reason == "provider total ceiling"
         )));
     }
 

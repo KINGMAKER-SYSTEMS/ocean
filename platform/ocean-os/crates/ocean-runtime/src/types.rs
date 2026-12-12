@@ -523,10 +523,8 @@ pub struct AgentConfig {
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_options: StreamOptions,
     pub max_turns: u32,
-    /// Total wall-clock deadline for a single turn's LLM stream
-    /// (provider request + full stream consumption). `None` falls back to
-    /// [`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`]. A hung or slow provider that
-    /// exceeds this window aborts the turn with [`crate::error::AgentError::Timeout`].
+    /// Total wall-clock ceiling for one provider round attempt, including
+    /// request setup and streaming. The idle timeout applies independently.
     pub turn_timeout_secs: Option<u32>,
     pub tools: Vec<Arc<dyn AgentTool>>,
     /// Use bounded discovery for large catalogs on standard tool-call routes.
@@ -566,8 +564,8 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Default total per-turn deadline when `turn_timeout_secs` is `None`.
-    pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 300;
+    /// Default total ceiling for a provider round attempt when `turn_timeout_secs` is `None`.
+    pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 1800;
     pub const DEFAULT_MAX_TURNS: u32 = 200;
 
     pub fn new(model: Model, system_prompt: impl Into<String>) -> Self {
@@ -611,7 +609,7 @@ impl AgentConfig {
         self
     }
 
-    /// Resolved per-turn deadline in seconds (configured value or the default).
+    /// Resolved provider round ceiling in seconds (configured value or the default).
     pub fn turn_timeout_secs(&self) -> u32 {
         self.turn_timeout_secs
             .unwrap_or(Self::DEFAULT_TURN_TIMEOUT_SECS)
@@ -661,13 +659,12 @@ impl AgentConfig {
 ///
 /// Ocean retries in two independent places and they mean different things to an
 /// operator: the provider layer never got a response at all, whereas the agent
-/// loop had a stream that dropped part-way and is replaying a round it knows
-/// emitted nothing. Collapsing them would make "retrying 2/8" ambiguous.
+/// loop is replaying an unfinished provider round. Collapsing them would make "retrying 2/8" ambiguous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryScope {
     /// `ocean-protocol` is re-issuing the HTTP request.
     Request,
-    /// The agent loop is re-running a clean round after a mid-stream drop.
+    /// The agent loop is re-running an unfinished provider round.
     Round,
 }
 
@@ -967,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_timeout_defaults_to_300s_when_unset() {
+    fn turn_timeout_defaults_to_1800s_when_unset() {
         let c = cfg();
         assert_eq!(c.turn_timeout_secs, None, "field starts unset");
         assert_eq!(
@@ -975,7 +972,7 @@ mod tests {
             AgentConfig::DEFAULT_TURN_TIMEOUT_SECS,
             "unset resolves to the default"
         );
-        assert_eq!(AgentConfig::DEFAULT_TURN_TIMEOUT_SECS, 300);
+        assert_eq!(AgentConfig::DEFAULT_TURN_TIMEOUT_SECS, 1800);
     }
 
     #[test]
