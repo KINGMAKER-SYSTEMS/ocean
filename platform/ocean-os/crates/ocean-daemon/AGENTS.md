@@ -1076,6 +1076,11 @@ optional trigger/thread sequences and requires owned Axum fixture captures.
 Verify test-target compilation with
 `cargo test --locked -p ocean-daemon --no-run`.
 
+Issue #811 admits granted `file_issue`, `room_post` and `web_fetch` on
+federated turns through the same daemon-owned tool handle used for local
+threaded turns. Federated final replies still use the outbox. Validate with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon federated_turn_offers_and_enforces_outbound_grants`.
+
 Issue #693 keeps `room_tools.rs` outbound URL validation platform-independent:
 `web_fetch` refuses the full IPv6 unique-local range, alongside the existing
 loopback and link-local checks. The existing private IPv4 allowance remains.
