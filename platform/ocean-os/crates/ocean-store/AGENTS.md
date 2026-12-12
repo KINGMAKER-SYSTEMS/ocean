@@ -29,6 +29,9 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   Exact retries are unchanged. The daemon must separately validate the URL and
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
+- `room_prefs` stores owner-local mute and archive flags in its JSON body.
+  `list_page_by_archive` applies the archive filter before the cursor page
+  limit. Missing preferences and legacy bodies default to unarchived.
 - `rooms`, `participants`, `messages` — durable rooms, rosters and transcripts.
   `messages.attachment_id` is nullable; migration preserves existing rows.
 - `room_agent_owners` records local attribution; `room_local_roles` separately

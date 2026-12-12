@@ -4725,93 +4725,7 @@ impl RoomStore for SqliteRoomStore {
     }
 
     fn list_page(&self, after: Option<&str>, limit: Option<usize>) -> Result<RoomPage> {
-        let effective_limit = clamp_list_limit(limit);
-        // Keyset pagination over the stable `updated_at DESC, id ASC` order. The
-        // current cursor carries the exact `(updated_at, id)` boundary observed on
-        // the previous page. Re-resolving `updated_at` by id would move the boundary
-        // when that room changed between requests, duplicating rows already seen.
-        // A legacy room-id cursor is still accepted via one indexed point lookup;
-        // an absent/closed legacy id falls back to the first page as before.
-        let anchor: Option<(String, String)> = match after {
-            Some(cursor) => match decode_room_list_cursor(cursor) {
-                Some(anchor) => Some(anchor),
-                None => self
-                    .conn
-                    .query_row(
-                        "SELECT updated_at, id FROM rooms WHERE id = ?1 AND closed_at IS NULL",
-                        params![cursor],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()?,
-            },
-            None => None,
-        };
-
-        // Fetch one extra row as the "is there a next page?" sentinel, then drop it.
-        let fetch = effective_limit.saturating_add(1) as i64;
-        let keys: Vec<(String, String)> = match &anchor {
-            // Strictly-after predicate for `updated_at DESC, id ASC`:
-            //   updated_at < u_c  OR  (updated_at = u_c AND id > id_c)
-            Some((u_c, id_c)) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, updated_at FROM rooms
-                     WHERE closed_at IS NULL
-                       AND (updated_at < ?1 OR (updated_at = ?1 AND id > ?2))
-                     ORDER BY updated_at DESC, id ASC
-                     LIMIT ?3",
-                )?;
-                let keys = stmt
-                    .query_map(params![u_c, id_c, fetch], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<_, _>>()?;
-                keys
-            }
-            None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, updated_at FROM rooms WHERE closed_at IS NULL
-                     ORDER BY updated_at DESC, id ASC LIMIT ?1",
-                )?;
-                let keys = stmt
-                    .query_map(params![fetch], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<_, _>>()?;
-                keys
-            }
-        };
-
-        // If we got the sentinel back, there is at least one more page. Drop it so
-        // the page holds exactly `effective_limit` keys.
-        let has_more = keys.len() > effective_limit;
-        let kept = if has_more {
-            &keys[..effective_limit]
-        } else {
-            &keys[..]
-        };
-        let next_cursor = if has_more {
-            kept.last()
-                .map(|(id, updated_at)| encode_room_list_cursor(updated_at, id))
-        } else {
-            None
-        };
-
-        let mut rooms = Vec::with_capacity(kept.len());
-        for (k, _) in kept {
-            let key = RoomKey::new(k.clone());
-            // Roster only, never the transcript: a page of `Room` cards used to
-            // hydrate the oldest MAX_TRANSCRIPT_LIMIT rows per room and drop them
-            // on the floor one line later (up to a million decoded rows on a
-            // full page), all under the daemon's single store lock.
-            if let Some(room) = self.load_room(&key, false)? {
-                rooms.push(room);
-            }
-        }
-        Ok(RoomPage {
-            rooms,
-            next_cursor,
-            has_more,
-        })
+        self.list_page_by_archive(after, limit, None)
     }
 
     fn update(
@@ -6772,6 +6686,107 @@ impl SqliteRoomStore {
             [],
         )?;
         Ok(removed)
+    }
+
+    /// List open rooms, filtering owner-local archive preferences before pagination.
+    pub fn list_page_by_archive(
+        &self,
+        after: Option<&str>,
+        limit: Option<usize>,
+        archived: Option<bool>,
+    ) -> Result<RoomPage> {
+        let effective_limit = clamp_list_limit(limit);
+        // Keyset pagination over the stable `updated_at DESC, id ASC` order. The
+        // current cursor carries the exact `(updated_at, id)` boundary observed on
+        // the previous page. Re-resolving `updated_at` by id would move the boundary
+        // when that room changed between requests, duplicating rows already seen.
+        // A legacy room-id cursor is still accepted via one indexed point lookup;
+        // an absent/closed legacy id falls back to the first page as before.
+        let anchor: Option<(String, String)> = match after {
+            Some(cursor) => match decode_room_list_cursor(cursor) {
+                Some(anchor) => Some(anchor),
+                None => self
+                    .conn
+                    .query_row(
+                        "SELECT updated_at, id FROM rooms WHERE id = ?1 AND closed_at IS NULL",
+                        params![cursor],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?,
+            },
+            None => None,
+        };
+
+        // Fetch one extra row as the "is there a next page?" sentinel, then drop it.
+        let fetch = effective_limit.saturating_add(1) as i64;
+        let keys: Vec<(String, String)> = match &anchor {
+            // Strictly-after predicate for `updated_at DESC, id ASC`:
+            //   updated_at < u_c  OR  (updated_at = u_c AND id > id_c)
+            Some((u_c, id_c)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT rooms.id, updated_at FROM rooms
+                     LEFT JOIN room_prefs ON room_prefs.room_id = rooms.id
+                     WHERE closed_at IS NULL
+                       AND (?4 IS NULL OR COALESCE(json_extract(room_prefs.body, '$.archived'), 0) = ?4)
+                       AND (updated_at < ?1 OR (updated_at = ?1 AND id > ?2))
+                     ORDER BY updated_at DESC, id ASC
+                     LIMIT ?3",
+                )?;
+                let keys = stmt
+                    .query_map(params![u_c, id_c, fetch, archived], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<_, _>>()?;
+                keys
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT rooms.id, updated_at FROM rooms
+                     LEFT JOIN room_prefs ON room_prefs.room_id = rooms.id
+                     WHERE closed_at IS NULL
+                       AND (?2 IS NULL OR COALESCE(json_extract(room_prefs.body, '$.archived'), 0) = ?2)
+                     ORDER BY updated_at DESC, id ASC LIMIT ?1",
+                )?;
+                let keys = stmt
+                    .query_map(params![fetch, archived], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<_, _>>()?;
+                keys
+            }
+        };
+
+        // If we got the sentinel back, there is at least one more page. Drop it so
+        // the page holds exactly `effective_limit` keys.
+        let has_more = keys.len() > effective_limit;
+        let kept = if has_more {
+            &keys[..effective_limit]
+        } else {
+            &keys[..]
+        };
+        let next_cursor = if has_more {
+            kept.last()
+                .map(|(id, updated_at)| encode_room_list_cursor(updated_at, id))
+        } else {
+            None
+        };
+
+        let mut rooms = Vec::with_capacity(kept.len());
+        for (k, _) in kept {
+            let key = RoomKey::new(k.clone());
+            // Roster only, never the transcript: a page of `Room` cards used to
+            // hydrate the oldest MAX_TRANSCRIPT_LIMIT rows per room and drop them
+            // on the floor one line later (up to a million decoded rows on a
+            // full page), all under the daemon's single store lock.
+            if let Some(room) = self.load_room(&key, false)? {
+                rooms.push(room);
+            }
+        }
+        Ok(RoomPage {
+            rooms,
+            next_cursor,
+            has_more,
+        })
     }
 
     /// The room's owner preferences; default when never set (team-platform
@@ -18174,9 +18189,26 @@ mod tests {
         let key = RoomKey::new("prefs");
         s.create(key.clone(), "prefs", None, now()).unwrap();
         assert_eq!(s.room_prefs(&key).unwrap(), RoomPrefs::default());
-        let muted = RoomPrefs { muted: true };
-        s.put_room_prefs(&key, &muted).unwrap();
+        let muted = RoomPrefs {
+            muted: true,
+            ..Default::default()
+        };
+        s.conn
+            .execute(
+                "INSERT INTO room_prefs (room_id, body) VALUES (?1, ?2)",
+                params![key.as_str(), r#"{"muted":true}"#],
+            )
+            .unwrap();
         assert_eq!(s.room_prefs(&key).unwrap(), muted);
+        let active = s.list_page_by_archive(None, None, Some(false)).unwrap();
+        assert_eq!(active.rooms[0].id, key);
+
+        let archived = RoomPrefs {
+            archived: true,
+            ..muted.clone()
+        };
+        s.put_room_prefs(&key, &archived).unwrap();
+        assert_eq!(s.room_prefs(&key).unwrap(), archived);
         s.put_room_prefs(&key, &RoomPrefs::default()).unwrap();
         assert_eq!(s.room_prefs(&key).unwrap(), RoomPrefs::default());
         assert!(s.room_prefs(&RoomKey::new("nope")).is_err());
