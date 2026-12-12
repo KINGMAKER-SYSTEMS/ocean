@@ -414,7 +414,12 @@ transcripts by session id.
   error, timeout, empty summary) leaves the stored transcript untouched, and
   corrupt storage is an `Err`, never a wipe.
 
-- P4 Room voice tools use an opaque final-admission handle for only `room_post_update` and `room_ask`, appended after the unchanged ambient capability intersection. Reserve both names against ambient providers. The daemon implementations own exact generation/session/cancellation validation for every write; `without_tools()` suppresses the handle too. The same handle may carry the reserved `device_action` name (#526), at most once and only beside the two voice tools; the daemon decides from the admitted binding whether to include it, and this crate never learns what it does. `device_action` is stripped from ambient providers like the other reserved names. The same handle may carry the reserved `device_action` name (#526), at most once and only beside the two voice tools; the daemon decides from the admitted binding whether to include it, and this crate never learns what it does. `device_action` is stripped from ambient providers like the other reserved names.
+- The opaque final-admission Room tool handle appends thread voice, owner-granted
+  outbound tools, device actions and AgentsWorld floor levers after the ambient
+  capability intersection. `ROOM_TURN_TOOL_NAMES` reserves their exact names
+  against ambient providers. The daemon checks authority for each operation,
+  and `without_tools()` suppresses the handle. Verify reservation with
+  `cargo test --locked -p ocean-agent --lib room_turn_tool`.
 
 ## Work Guidance
 

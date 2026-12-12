@@ -28,6 +28,8 @@
 //! Hard rule: no payment or payout path exists for any room agent. A request
 //! whose text names one is refused here, before it reaches any outbound rail.
 
+pub(crate) mod agentsworld;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
