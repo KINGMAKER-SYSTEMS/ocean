@@ -5277,6 +5277,7 @@ fn native_cli_launch_permission_args(
     args
 }
 
+/// One permission decision for a sandboxed native CLI's first launch. Under a
 /// skip-all policy it is allowed without asking; otherwise the turn's
 /// submitter (an operator, or AgentsWorld holding the decision token) decides.
 /// Later launches in the same turn (steering rounds) are gated again in the

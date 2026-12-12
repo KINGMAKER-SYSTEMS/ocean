@@ -22,3 +22,10 @@ Validation from `platform/ocean-os`:
 - `cargo test --locked -p ocean-protocol --lib native_cli` (18 passed).
 - `cargo test --locked -p ocean-agent native_cli` (7 passed).
 - `cargo check --locked -p ocean-daemon`.
+
+Review follow-ups (same branch): every native Grok round after the first takes
+its own `native_cli` decision in the runtime loop (steering continuations),
+and each launch's permission args carry a fresh `launch_id` so the daemon's
+tool+args dedupe never reuses an earlier launch's permission id. Validated with
+`cargo test --locked -p ocean-runtime --lib native_relaunch` and
+`cargo test --locked -p ocean-agent native_cli`.
