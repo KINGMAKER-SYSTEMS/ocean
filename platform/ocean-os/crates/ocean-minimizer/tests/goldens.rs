@@ -41,6 +41,52 @@ fn preserved_upstream_cargo_fixture() {
 }
 
 #[test]
+fn cargo_test_failure_preserves_diagnostics() {
+    assert_golden(
+        Invocation::new(Program::Cargo, ["test", "--lib", "--", "--test-threads=1"]),
+        "cargo/test-fail.raw",
+        "cargo/test-fail.min",
+        101,
+    );
+}
+
+#[test]
+fn cargo_test_aggregates_multiple_suites() {
+    assert_golden(
+        Invocation::new(
+            Program::Cargo,
+            ["test", "--", "--skip", "skipped", "--test-threads=1"],
+        ),
+        "cargo/test-multi.raw",
+        "cargo/test-multi.min",
+        0,
+    );
+}
+
+#[test]
+fn cargo_build_preserves_warnings() {
+    assert_golden(
+        Invocation::new(Program::Cargo, ["build"]),
+        "cargo/build.raw",
+        "cargo/build.min",
+        0,
+    );
+}
+
+#[test]
+fn cargo_clippy_preserves_warnings_and_errors() {
+    assert_golden(
+        Invocation::new(
+            Program::Cargo,
+            ["clippy", "--", "-D", "clippy::needless_return"],
+        ),
+        "cargo/clippy.raw",
+        "cargo/clippy.min",
+        101,
+    );
+}
+
+#[test]
 fn preserved_upstream_git_fixtures() {
     for case in ["status", "status-long"] {
         assert_golden(

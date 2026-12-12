@@ -1,0 +1,15 @@
+warning: function `unused_one` is never used
+ --> src/lib.rs:8:4
+  |
+8 | fn unused_one() {}
+  |    ^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+warning: function `unused_two` is never used
+ --> src/lib.rs:9:4
+  |
+9 | fn unused_two() {}
+  |    ^^^^^^^^^^
+warning: `cargo-fixture` (lib test) generated 2 warnings (2 duplicates)
+test tests::selected_slow ... ignored
+cargo test: 3 passed (3 suites, 1 ignored, 3 filtered, 2 warnings, 0.04s)
