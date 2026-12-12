@@ -118,6 +118,12 @@ target.
 
 ## Local Contracts
 
+- `PUT /v1/rooms/persistent/{key}/prefs` accepts `{"archived":true}` or
+  `{"archived":false}` and retains the mute value in archive-only requests.
+  The persistent room list includes both archive states by default and accepts
+  `?archived=false` or `?archived=true`. Archive toggles only owner-local prefs.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon room_archive`.
+
 - For every named folder-agent turn through `/v1/agent/turns`, `resolve_turn_agent`
   reads `instructions.md` anew and `agent_turn` passes `resolved.instructions_layer`
   through `PromptControl::with_agent_instructions`, without prepending it to the

@@ -488,6 +488,154 @@ fn settle_fixtures(fixtures: BTreeMap<&'static str, Value>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn room_archive_round_trip_preserves_history_and_roster() {
+    let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+    let _restore = TestEnvRestore::capture(&[
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+        "OCEAN_AGENTS_DIR",
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let state = fake_convene_state(&tmp);
+    let list_uri = "/v1/rooms/persistent";
+    let room_uri = format!("{list_uri}/{ROOM}");
+    let prefs_uri = format!("{room_uri}/prefs");
+    let message_uri = format!("{room_uri}/messages");
+    with_rooms(&state, |store| {
+        for id in [ANNEX, "wire-second-active"] {
+            store.create(RoomKey::new(id), id, None, fixed_instant())?;
+        }
+        store.create(
+            RoomKey::new(ROOM),
+            ROOM,
+            None,
+            fixed_instant() + chrono::Duration::days(1),
+        )
+    })
+    .unwrap();
+
+    let put_prefs = |body| send_json(&state, Method::PUT, &prefs_uri, &[], body);
+    let post = |body| {
+        send_json(
+            &state,
+            Method::POST,
+            &message_uri,
+            &[],
+            json!({ "author_kind": "human", "body": body }),
+        )
+    };
+    let joined = send_json(
+        &state,
+        Method::POST,
+        &format!("{room_uri}/participants"),
+        &[],
+        json!({ "kind": "human" }),
+    )
+    .await;
+    assert!(joined.0.is_success(), "{joined:?}");
+    let posted = post("Before archival").await;
+    assert!(posted.0.is_success(), "{posted:?}");
+    let before = expect_status(
+        get(&state, &room_uri).await,
+        StatusCode::OK,
+        "before archive",
+    );
+    let muted = put_prefs(json!({ "muted": true })).await;
+    assert_eq!(muted.0, StatusCode::OK);
+    let archived = expect_status(
+        put_prefs(json!({ "archived": true })).await,
+        StatusCode::OK,
+        "archive",
+    );
+    assert_eq!(
+        archived["prefs"],
+        json!({ "archived": true, "muted": true })
+    );
+    let archived_detail = expect_status(
+        get(&state, &room_uri).await,
+        StatusCode::OK,
+        "while archived",
+    );
+    assert_eq!(archived_detail, before);
+
+    let list = expect_status(get(&state, list_uri).await, StatusCode::OK, "all rooms");
+    assert_eq!(list["rooms"][0]["id"], ROOM);
+    assert_eq!(list["rooms"][0]["archived"], true);
+    let filtered = expect_status(
+        get(&state, &format!("{list_uri}?archived=false&limit=1")).await,
+        StatusCode::OK,
+        "first active page",
+    );
+    assert_eq!(filtered["rooms"][0]["id"], ANNEX);
+    assert_eq!(filtered["rooms"][0]["archived"], false);
+    assert_eq!(filtered["read_states"][0]["room_id"], ANNEX);
+    assert_eq!(filtered["has_more"], true);
+    let cursor = query_value(filtered["next_cursor"].as_str().unwrap());
+    let next = expect_status(
+        get(
+            &state,
+            &format!("{list_uri}?archived=false&limit=1&cursor={cursor}"),
+        )
+        .await,
+        StatusCode::OK,
+        "second active page",
+    );
+    assert_eq!(next["rooms"][0]["id"], "wire-second-active");
+    assert_eq!(next["has_more"], false);
+    let only_archived = expect_status(
+        get(&state, &format!("{list_uri}?archived=true")).await,
+        StatusCode::OK,
+        "archived rooms",
+    );
+    assert_eq!(only_archived["rooms"], json!([list["rooms"][0]]));
+
+    let legacy = expect_status(
+        put_prefs(json!({ "muted": false })).await,
+        StatusCode::OK,
+        "legacy mute update",
+    );
+    assert_eq!(legacy["prefs"], json!({ "archived": true, "muted": false }));
+    let unarchived = expect_status(
+        put_prefs(json!({ "archived": false })).await,
+        StatusCode::OK,
+        "unarchive",
+    );
+    assert_eq!(unarchived["prefs"]["archived"], false);
+    let after = expect_status(
+        get(&state, &room_uri).await,
+        StatusCode::OK,
+        "after archive",
+    );
+    assert_eq!(after, before);
+    let active = expect_status(
+        get(&state, &format!("{list_uri}?archived=false")).await,
+        StatusCode::OK,
+        "active rooms after unarchive",
+    );
+    assert_eq!(active["rooms"][0]["id"], ROOM);
+    assert_eq!(active["rooms"][0]["archived"], false);
+
+    // Exercise writes in a separate archive cycle, keeping the history
+    // comparison above independent of deliberate changes to the transcript.
+    assert_eq!(
+        put_prefs(json!({ "archived": true })).await.0,
+        StatusCode::OK
+    );
+    let posted = post("While archived").await;
+    assert!(posted.0.is_success(), "{posted:?}");
+    let written = expect_status(get(&state, &room_uri).await, StatusCode::OK, "after write");
+    assert_eq!(
+        written["transcript"].as_array().unwrap().len(),
+        before["transcript"].as_array().unwrap().len() + 1
+    );
+    assert_eq!(
+        written["room"]["participants"],
+        before["room"]["participants"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn room_wire_fixtures_match_the_daemon_serializers() {
     let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
     let _restore = TestEnvRestore::capture(&[

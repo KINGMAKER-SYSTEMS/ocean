@@ -25191,6 +25191,7 @@ mod tests {
             Query(RoomsListQuery {
                 limit: Some(5),
                 cursor: None,
+                archived: None,
             }),
         )
         .await;
@@ -25216,6 +25217,7 @@ mod tests {
                 Query(RoomsListQuery {
                     limit: Some(5),
                     cursor: after.take(),
+                    archived: None,
                 }),
             )
             .await;
@@ -25244,6 +25246,7 @@ mod tests {
             Query(RoomsListQuery {
                 limit: None,
                 cursor: None,
+                archived: None,
             }),
         )
         .await;

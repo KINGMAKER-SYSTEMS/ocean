@@ -85,6 +85,8 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 
 ### Rooms persistence parity
 
+- `RoomPrefs.archived` is an owner-local boolean and defaults to false in
+  legacy preference bodies.
 - The persisted Rooms foundation follows running source
   `0abb558179af3ff848d3bd19ac67aff246299ce1`. Store APIs and wire additions
   alone do not restore daemon execution authority or lift the migration hold.

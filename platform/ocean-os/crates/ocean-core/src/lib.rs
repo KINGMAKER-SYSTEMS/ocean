@@ -1381,6 +1381,9 @@ pub struct RoomPrefs {
     /// Suppress unread/attention signals for this room.
     #[serde(default)]
     pub muted: bool,
+    /// Hide this room in views of unarchived rooms.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

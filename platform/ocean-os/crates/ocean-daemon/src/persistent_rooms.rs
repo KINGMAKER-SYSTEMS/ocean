@@ -1517,6 +1517,8 @@ pub(super) struct RoomsListQuery {
     /// the first page. Replay `next_cursor` here for the following page.
     #[serde(default)]
     pub(super) cursor: Option<String>,
+    /// Omitted includes both archived and unarchived rooms.
+    pub(super) archived: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -1541,7 +1543,7 @@ struct PersistentRoomsListResponse {
     has_more: bool,
 }
 
-/// `GET /v1/rooms/persistent?limit=&cursor=` — list open persistent rooms, one
+/// `GET /v1/rooms/persistent?limit=&cursor=&archived=` — list open persistent rooms, one
 /// bounded page at a time (OCEAN-250). Rooms are ordered most-recently-updated
 /// first; the `rooms` array shape is unchanged, with additive
 /// `next_cursor`/`has_more` so a poller doesn't re-serialize every room each call.
@@ -1550,7 +1552,7 @@ pub(super) async fn rooms_list_persistent(
     Query(q): Query<RoomsListQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     match with_rooms(&state, |reg| {
-        let page = reg.list_page(q.cursor.as_deref(), q.limit)?;
+        let page = reg.list_page_by_archive(q.cursor.as_deref(), q.limit, q.archived)?;
         let read_states = page
             .rooms
             .iter()
@@ -1594,10 +1596,10 @@ pub(super) async fn rooms_list_persistent(
                 })
             })
             .collect::<Result<Vec<_>, ocean_store::RoomStoreError>>()?;
-        let muted = page
+        let prefs = page
             .rooms
             .iter()
-            .map(|room| reg.room_prefs(&room.id).map(|prefs| prefs.muted))
+            .map(|room| reg.room_prefs(&room.id))
             .collect::<Result<Vec<_>, ocean_store::RoomStoreError>>()?;
         Ok::<_, ocean_store::RoomStoreError>((
             PersistentRoomsListResponse {
@@ -1607,17 +1609,17 @@ pub(super) async fn rooms_list_persistent(
                 next_cursor: page.next_cursor,
                 has_more: page.has_more,
             },
-            muted,
+            prefs,
         ))
     }) {
-        Ok((response, muted)) => {
+        Ok((response, prefs)) => {
             let mut body = serde_json::to_value(response).unwrap();
-            // Team-platform P6: additive per-room `muted`, alongside the
-            // unchanged `ocean_core::Room` fields.
+            // Project owner-local preferences alongside the room metadata.
             if let Some(rooms) = body.get_mut("rooms").and_then(|r| r.as_array_mut()) {
-                for (room, muted) in rooms.iter_mut().zip(muted) {
+                for (room, prefs) in rooms.iter_mut().zip(prefs) {
                     if let Some(obj) = room.as_object_mut() {
-                        obj.insert("muted".into(), json!(muted));
+                        obj.insert("muted".into(), json!(prefs.muted));
+                        obj.insert("archived".into(), json!(prefs.archived));
                     }
                 }
             }
@@ -1829,21 +1831,39 @@ pub(super) async fn room_prefs_get(
     }
 }
 
-/// `PUT /v1/rooms/persistent/{key}/prefs` — replace the owner's per-room prefs.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoomPrefsUpdate {
+    muted: Option<bool>,
+    archived: Option<bool>,
+}
+
+/// `PUT /v1/rooms/persistent/{key}/prefs` — update owner-local preferences.
 pub(super) async fn room_prefs_put(
     State(state): State<AppState>,
     Path(key): Path<String>,
-    body: Result<Json<RoomPrefs>, JsonRejection>,
+    body: Result<Json<RoomPrefsUpdate>, JsonRejection>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let Ok(Json(prefs)) = body else {
+    let Ok(Json(update)) = body else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "invalid_request" })),
         );
     };
     let key = RoomKey::new(key.trim());
-    match with_rooms(&state, |store| store.put_room_prefs(&key, &prefs)) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "prefs": prefs }))),
+    match with_rooms(&state, |store| {
+        let current = store.room_prefs(&key)?;
+        let prefs = RoomPrefs {
+            // An empty legacy PUT cleared mute. Archive-only updates retain it.
+            muted: update
+                .muted
+                .unwrap_or(update.archived.is_some() && current.muted),
+            archived: update.archived.unwrap_or(current.archived),
+        };
+        store.put_room_prefs(&key, &prefs)?;
+        Ok(prefs)
+    }) {
+        Ok(prefs) => (StatusCode::OK, Json(json!({ "ok": true, "prefs": prefs }))),
         Err(e) => room_store_error_response(e),
     }
 }
@@ -6800,6 +6820,7 @@ mod tests {
             Query(RoomsListQuery {
                 limit: Some(10),
                 cursor: None,
+                archived: None,
             }),
         )
         .await;
@@ -7229,16 +7250,25 @@ mod tests {
 
         let (status, Json(body)) = room_prefs_get(State(state.clone()), path()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({ "ok": true, "prefs": { "muted": false } }));
+        assert_eq!(
+            body,
+            json!({ "ok": true, "prefs": { "muted": false, "archived": false } })
+        );
 
         let (status, Json(body)) = room_prefs_put(
             State(state.clone()),
             path(),
-            Ok(Json(RoomPrefs { muted: true })),
+            Ok(Json(RoomPrefsUpdate {
+                muted: Some(true),
+                archived: None,
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({ "ok": true, "prefs": { "muted": true } }));
+        assert_eq!(
+            body,
+            json!({ "ok": true, "prefs": { "muted": true, "archived": false } })
+        );
         let (_, Json(body)) = room_prefs_get(State(state.clone()), path()).await;
         assert_eq!(body["prefs"]["muted"], json!(true));
 
@@ -7248,7 +7278,10 @@ mod tests {
         let (status, _) = room_prefs_put(
             State(state.clone()),
             Path("p6-none".into()),
-            Ok(Json(RoomPrefs { muted: true })),
+            Ok(Json(RoomPrefsUpdate {
+                muted: Some(true),
+                archived: None,
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -7260,6 +7293,7 @@ mod tests {
             Query(RoomsListQuery {
                 limit: Some(10),
                 cursor: None,
+                archived: None,
             }),
         )
         .await;
@@ -7297,6 +7331,7 @@ mod tests {
             Query(RoomsListQuery {
                 limit: Some(10),
                 cursor: None,
+                archived: None,
             }),
         )
         .await;
