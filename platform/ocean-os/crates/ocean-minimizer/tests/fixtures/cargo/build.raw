@@ -1,0 +1,3 @@
+   Compiling cargo-fixture v0.1.0 (/tmp/cargo-fixture)
+warning: cargo-fixture@0.1.0: using a fallback fixture configuration
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.65s
