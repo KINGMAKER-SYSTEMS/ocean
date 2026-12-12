@@ -225,7 +225,11 @@ target.
   Unreachable means the listing has not answered for 60 s (`OFFLINE_AFTER`):
   a busy peer whose capability lookups run past the refresh budget, or whose
   listing misses a refresh while it loads a model, keeps its last good
-  listing and stays ready. Capabilities are cached per endpoint, model id and listed `created`
+  listing and stays ready. A mesh peer with a listing is refreshed in the
+  background (one refresh per peer at a time, 10 s per request, 20 s per
+  refresh) and its listing is served at once, so the picker never waits on
+  a peer reached through a relay; a peer that misses the inline budget on
+  its first ask is retried the same way. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
   stamp, so a refresh asks `/api/show` only about models it has not seen.
   Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable

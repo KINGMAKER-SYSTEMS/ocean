@@ -5,7 +5,9 @@
 //! ([`ocean_providers::local_model_sources`]) and how a discovered id routes;
 //! this module owns the HTTP requests and their cache. Discovery is advisory:
 //! it never blocks the picker for longer than [`REFRESH_TIMEOUT`], and an
-//! endpoint that is down contributes nothing rather than an error.
+//! endpoint that is down contributes nothing rather than an error. A mesh
+//! peer with a listing never blocks it at all: it is refreshed in the
+//! background, with a budget sized for a peer reached through a relay.
 //!
 //! A mesh peer (`OCEAN_MESH_PEERS`) is the exception: its last good listing is
 //! kept for the life of the process and reported with `reachable: false`, so a
@@ -17,7 +19,7 @@
 //! `created` stamp, so a refresh asks only about models it has not seen.
 
 use ocean_providers::{DiscoveredLocalModels, LocalModelSource, ProviderId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,12 @@ use std::time::{Duration, Instant};
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Upper bound on one endpoint's whole refresh (listing plus capabilities).
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+/// A mesh peer with a listing is refreshed in the background while that
+/// listing is served, so nothing waits on it and it gets a patient budget: a
+/// peer reached through a relay pays most of a second per round trip, and a
+/// busy one adds seconds on top.
+const BACKGROUND_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const BACKGROUND_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a successful listing is served before it is refreshed.
 const FRESH_FOR: Duration = Duration::from_secs(30);
 /// How long a failed refresh is remembered before the endpoint is retried.
@@ -40,6 +48,28 @@ const KEEP_LAST_GOOD_FOR: Duration = Duration::from_secs(300);
 const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
+
+/// Time limits for one refresh: each request, and the whole refresh.
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    request: Duration,
+    refresh: Duration,
+}
+
+/// A refresh the picker waits on.
+const INLINE: Budget = Budget {
+    request: REQUEST_TIMEOUT,
+    refresh: REFRESH_TIMEOUT,
+};
+/// A mesh peer's refresh that nobody waits on.
+const BACKGROUND: Budget = Budget {
+    request: BACKGROUND_REQUEST_TIMEOUT,
+    refresh: BACKGROUND_REFRESH_TIMEOUT,
+};
+
+/// `(provider, normalized base url)`.
+type SourceKey = (String, String);
+type Entries = Arc<Mutex<HashMap<SourceKey, Entry>>>;
 
 struct Entry {
     checked_at: Instant,
@@ -70,12 +100,16 @@ type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, Vec<String>>>>;
 /// Cached, time-bounded model discovery keyed by provider and base URL.
 pub(super) struct LocalModelDiscovery {
     client: reqwest::Client,
-    entries: Mutex<HashMap<(String, String), Entry>>,
+    entries: Entries,
+    /// Mesh peers with a background refresh under way; at most one each.
+    in_background: Arc<Mutex<HashSet<SourceKey>>>,
     capabilities: CapabilityCache,
     fresh_for: Duration,
     retry_after_failure: Duration,
     keep_last_good_for: Duration,
     offline_after: Duration,
+    inline: Budget,
+    background: Budget,
 }
 
 /// The daemon's process-wide discovery cache.
@@ -97,12 +131,37 @@ impl LocalModelDiscovery {
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .unwrap_or_default(),
-            entries: Mutex::new(HashMap::new()),
+            entries: Entries::default(),
+            in_background: Arc::default(),
             capabilities: CapabilityCache::default(),
             fresh_for,
             retry_after_failure,
             keep_last_good_for,
             offline_after: OFFLINE_AFTER,
+            inline: INLINE,
+            background: BACKGROUND,
+        }
+    }
+
+    /// Use these budgets for refreshes the picker waits on and for mesh
+    /// peers' background refreshes.
+    #[cfg(test)]
+    fn with_budgets(mut self, inline: Budget, background: Budget) -> Self {
+        self.inline = inline;
+        self.background = background;
+        self
+    }
+
+    /// Wait until no background refresh is under way.
+    #[cfg(test)]
+    async fn settle(&self) {
+        while !self
+            .in_background
+            .lock()
+            .expect("discovery cache poisoned")
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -115,6 +174,12 @@ impl LocalModelDiscovery {
 
     /// Tool-capable models per source, refreshing any source whose cached
     /// listing has expired. A source with no usable listing is omitted.
+    ///
+    /// A local endpoint is refreshed while the caller waits, within
+    /// [`INLINE`]. A mesh peer that already has a listing (or a refresh under
+    /// way) is refreshed in the background within [`BACKGROUND`] and its
+    /// listing is served at once; one that misses the inline budget on its
+    /// first ask is retried in the background too.
     pub(super) async fn discovered(
         &self,
         sources: &[LocalModelSource],
@@ -124,19 +189,30 @@ impl LocalModelDiscovery {
             if !self.needs_refresh(source) {
                 continue;
             }
+            if source.provider == ProviderId::Mesh
+                && (self.usable(source).is_some() || self.refreshing_in_background(source))
+            {
+                self.refresh_in_background(source);
+                continue;
+            }
             let client = self.client.clone();
             let source = source.clone();
             let capabilities = self.capabilities.clone();
+            let budget = self.inline;
             refreshes.spawn(async move {
                 (
                     index,
-                    fetch_tool_capable_models(&client, &source, &capabilities).await,
+                    fetch_tool_capable_models(&client, &source, &capabilities, budget).await,
                 )
             });
         }
         while let Some(joined) = refreshes.join_next().await {
             if let Ok((index, refresh)) = joined {
-                self.store(&sources[index], refresh);
+                let missed = !matches!(refresh, Refresh::Listed(_));
+                store(&self.entries, &sources[index], refresh);
+                if missed && sources[index].provider == ProviderId::Mesh {
+                    self.refresh_in_background(&sources[index]);
+                }
             }
         }
         sources
@@ -165,33 +241,45 @@ impl LocalModelDiscovery {
         })
     }
 
-    fn store(&self, source: &LocalModelSource, refresh: Refresh) {
-        let now = Instant::now();
-        let mut entries = self.entries.lock().expect("discovery cache poisoned");
-        let entry = entries.entry(key(source)).or_insert(Entry {
-            checked_at: now,
-            refresh_failed: false,
-            last_answered: None,
-            last_good: None,
+    fn refreshing_in_background(&self, source: &LocalModelSource) -> bool {
+        self.in_background
+            .lock()
+            .expect("discovery cache poisoned")
+            .contains(&key(source))
+    }
+
+    /// Start a background refresh of `source` unless one is under way.
+    fn refresh_in_background(&self, source: &LocalModelSource) {
+        /// Clears the in-flight mark however the task ends.
+        struct InFlight(Arc<Mutex<HashSet<SourceKey>>>, SourceKey);
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.1);
+            }
+        }
+        let source_key = key(source);
+        if !self
+            .in_background
+            .lock()
+            .expect("discovery cache poisoned")
+            .insert(source_key.clone())
+        {
+            return;
+        }
+        let in_flight = InFlight(self.in_background.clone(), source_key);
+        let client = self.client.clone();
+        let entries = self.entries.clone();
+        let capabilities = self.capabilities.clone();
+        let budget = self.background;
+        let source = source.clone();
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            let refresh = fetch_tool_capable_models(&client, &source, &capabilities, budget).await;
+            store(&entries, &source, refresh);
         });
-        entry.checked_at = now;
-        entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
-        if !matches!(refresh, Refresh::Unreachable) {
-            entry.last_answered = Some(now);
-        }
-        match refresh {
-            Refresh::Listed(models) => entry.last_good = Some((now, models)),
-            Refresh::Unverified => tracing::debug!(
-                provider = source.provider.as_str(),
-                base_url = %source.base_url,
-                "local model discovery left models unverified; keeping the last good listing"
-            ),
-            Refresh::Unreachable => tracing::debug!(
-                provider = source.provider.as_str(),
-                base_url = %source.base_url,
-                "local model discovery failed; serving the catalog without it"
-            ),
-        }
     }
 
     /// The listing to serve for `source` and whether it answered within
@@ -209,7 +297,37 @@ impl LocalModelDiscovery {
     }
 }
 
-fn key(source: &LocalModelSource) -> (String, String) {
+/// Record what one refresh of `source` learned.
+fn store(entries: &Mutex<HashMap<SourceKey, Entry>>, source: &LocalModelSource, refresh: Refresh) {
+    let now = Instant::now();
+    let mut entries = entries.lock().expect("discovery cache poisoned");
+    let entry = entries.entry(key(source)).or_insert(Entry {
+        checked_at: now,
+        refresh_failed: false,
+        last_answered: None,
+        last_good: None,
+    });
+    entry.checked_at = now;
+    entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    if !matches!(refresh, Refresh::Unreachable) {
+        entry.last_answered = Some(now);
+    }
+    match refresh {
+        Refresh::Listed(models) => entry.last_good = Some((now, models)),
+        Refresh::Unverified => tracing::debug!(
+            provider = source.provider.as_str(),
+            base_url = %source.base_url,
+            "local model discovery left models unverified; keeping the last good listing"
+        ),
+        Refresh::Unreachable => tracing::debug!(
+            provider = source.provider.as_str(),
+            base_url = %source.base_url,
+            "local model discovery failed; serving the catalog without it"
+        ),
+    }
+}
+
+fn key(source: &LocalModelSource) -> SourceKey {
     (
         source.provider.as_str().to_string(),
         source.base_url.trim().trim_end_matches('/').to_string(),
@@ -240,16 +358,17 @@ enum Capabilities {
 
 /// `GET {base}/models`, narrowed to models that can call tools when the
 /// backend can say so. The listing decides whether the endpoint answered; the
-/// capability lookups that follow share what is left of [`REFRESH_TIMEOUT`].
+/// capability lookups that follow share what is left of `budget.refresh`.
 async fn fetch_tool_capable_models(
     client: &reqwest::Client,
     source: &LocalModelSource,
     cache: &CapabilityCache,
+    budget: Budget,
 ) -> Refresh {
     let started = Instant::now();
     let base = source.base_url.trim().trim_end_matches('/');
     let bearer = source.bearer.as_ref().map(|secret| secret.expose());
-    let mut request = client.get(format!("{base}/models"));
+    let mut request = client.get(format!("{base}/models")).timeout(budget.request);
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
     }
@@ -309,13 +428,13 @@ async fn fetch_tool_capable_models(
             .insert(cache_key(&models[index]), known.to_vec());
     };
 
-    let budget = REFRESH_TIMEOUT.saturating_sub(started.elapsed());
+    let remaining = budget.refresh.saturating_sub(started.elapsed());
     let lookups = async {
         // With nothing cached for this endpoint, one probe decides whether it
         // has a capability endpoint at all, so a gateway listing hundreds of
         // models is asked exactly once.
         if capabilities.iter().all(Option::is_none) {
-            match show_capabilities(client, root, bearer, &models[0].0).await {
+            match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
                 Capabilities::NoEndpoint => return Some(Refresh::Listed(ids())),
                 Capabilities::Failed => return Some(Refresh::Unverified),
                 Capabilities::Known(known) => {
@@ -338,7 +457,8 @@ async fn fetch_tool_capable_models(
                 lookups.spawn(async move {
                     (
                         index,
-                        show_capabilities(&client, &root, bearer.as_deref(), &id).await,
+                        show_capabilities(&client, budget.request, &root, bearer.as_deref(), &id)
+                            .await,
                     )
                 });
             }
@@ -355,7 +475,7 @@ async fn fetch_tool_capable_models(
         }
         None
     };
-    match tokio::time::timeout(budget, lookups).await {
+    match tokio::time::timeout(remaining, lookups).await {
         Ok(Some(early)) => return early,
         Ok(None) => {}
         Err(_) => return Refresh::Unverified,
@@ -386,12 +506,14 @@ async fn fetch_tool_capable_models(
 
 async fn show_capabilities(
     client: &reqwest::Client,
+    timeout: Duration,
     root: &str,
     bearer: Option<&str>,
     model: &str,
 ) -> Capabilities {
     let mut request = client
         .post(format!("{root}/api/show"))
+        .timeout(timeout)
         .json(&serde_json::json!({ "model": model }));
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
@@ -424,7 +546,7 @@ pub(super) mod tests {
     use super::*;
     use axum::{routing::get, routing::post, Json, Router};
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     /// A stub endpoint. `capabilities` maps a model id to what `/api/show`
@@ -433,6 +555,8 @@ pub(super) mod tests {
         pub(crate) base_url: String,
         pub(crate) list_requests: Arc<AtomicUsize>,
         pub(crate) show_requests: Arc<AtomicUsize>,
+        /// How long `/v1/models` takes to answer, in milliseconds.
+        pub(crate) listing_delay_ms: Arc<AtomicU64>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -462,13 +586,19 @@ pub(super) mod tests {
             "object": "list",
             "data": models.iter().map(|id| json!({"id": id, "object": "model"})).collect::<Vec<_>>(),
         });
+        let listing_delay_ms = Arc::new(AtomicU64::new(0));
         let counter = list_requests.clone();
+        let delay = listing_delay_ms.clone();
         let mut app = Router::new().route(
             "/v1/models",
             get(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let listing = listing.clone();
-                async move { Json(listing) }
+                let delay = Duration::from_millis(delay.load(Ordering::SeqCst));
+                async move {
+                    tokio::time::sleep(delay).await;
+                    Json(listing)
+                }
             }),
         );
         if let Some(capabilities) = capabilities {
@@ -515,6 +645,7 @@ pub(super) mod tests {
             base_url,
             list_requests,
             show_requests,
+            listing_delay_ms,
             server,
         }
     }
@@ -649,6 +780,7 @@ pub(super) mod tests {
         assert_eq!(stub.show_requests.load(Ordering::SeqCst), 4);
         for _ in 0..3 {
             assert_eq!(discovery.discovered(&sources).await, first);
+            discovery.settle().await;
         }
         assert_eq!(
             stub.list_requests.load(Ordering::SeqCst),
@@ -669,7 +801,11 @@ pub(super) mod tests {
         let first = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         let address = first.address();
         let sources = [source(ProviderId::Mesh, &first.base_url)];
-        let discovery = cache(Duration::ZERO);
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
         let up = discovery.discovered(&sources).await;
         assert!(up[0].reachable);
         first.stop();
@@ -693,14 +829,15 @@ pub(super) mod tests {
         let busy = busy.expect("the stub address is free again");
 
         let started = Instant::now();
-        let found = discovery.discovered(&sources).await;
-        assert!(started.elapsed() < REFRESH_TIMEOUT + Duration::from_secs(1));
-        assert_eq!(found.len(), 1);
-        assert_eq!(
-            found[0].models, up[0].models,
-            "the last good listing stands"
+        assert_eq!(discovery.discovered(&sources).await, up);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "nothing waits on the peer"
         );
-        assert!(found[0].reachable, "and the peer stays ready");
+        discovery.settle().await;
+        let (models, reachable) = discovery.usable(&sources[0]).expect("still listed");
+        assert_eq!(models, up[0].models, "the last good listing stands");
+        assert!(reachable, "and the peer stays ready");
         assert_eq!(
             busy.show_requests.load(Ordering::SeqCst),
             1,
@@ -732,6 +869,64 @@ pub(super) mod tests {
             !gone[0].reachable,
             "a peer silent past the grace is unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_mesh_peer_is_refreshed_without_waiting_on_it() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let discovery = cache(Duration::ZERO);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].reachable);
+
+        // Far slower than the inline budget, well within the background one.
+        stub.listing_delay_ms.store(2_000, Ordering::SeqCst);
+        for _ in 0..3 {
+            let started = Instant::now();
+            assert_eq!(discovery.discovered(&sources).await, up);
+            assert!(started.elapsed() < Duration::from_millis(100));
+        }
+        discovery.settle().await;
+        assert_eq!(
+            stub.list_requests.load(Ordering::SeqCst),
+            2,
+            "one background refresh at a time"
+        );
+        assert_eq!(discovery.discovered(&sources).await, up);
+    }
+
+    #[tokio::test]
+    async fn a_slow_mesh_peer_is_listed_after_a_patient_retry() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        stub.listing_delay_ms.store(400, Ordering::SeqCst);
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let inline = Budget {
+            request: Duration::from_millis(100),
+            refresh: Duration::from_millis(200),
+        };
+        let discovery = cache(Duration::from_secs(60)).with_budgets(inline, BACKGROUND);
+
+        let started = Instant::now();
+        assert!(
+            discovery.discovered(&sources).await.is_empty(),
+            "the first ask cannot wait for this peer"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        discovery.settle().await;
+        let found = discovery.discovered(&sources).await;
+        assert_eq!(found[0].models, ["qwen3.8:27b-nvfp4", "mimo-v2.6:9b-nvfp4"]);
+        assert!(found[0].reachable);
+    }
+
+    #[tokio::test]
+    async fn a_local_endpoint_is_still_refreshed_inline() {
+        let stub = stub_endpoint(&["seatC"], None).await;
+        let sources = [source(ProviderId::LlamaCpp, &stub.base_url)];
+        let discovery = cache(Duration::ZERO);
+        discovery.discovered(&sources).await;
+        discovery.discovered(&sources).await;
+        assert_eq!(stub.list_requests.load(Ordering::SeqCst), 2);
+        assert!(discovery.in_background.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
