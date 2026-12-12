@@ -37,7 +37,11 @@ pub struct EditorTab {
 
 impl EditorTab {
     pub fn open(path: PathBuf, hl: &Highlighter) -> std::io::Result<Self> {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err),
+        };
         let lines: Vec<String> = if text.is_empty() {
             vec![String::new()]
         } else {
@@ -369,5 +373,114 @@ impl EditorTab {
         self.mark_edited();
         let row = self.cursor_row;
         self.highlight_line(row, hl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::SystemTime;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let timestamp = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ocean-tui-editor-{}-{timestamp}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn missing_path_opens_as_one_empty_line() {
+        let dir = TestDir::new();
+        let path = dir.0.join("missing.txt");
+        let tab = EditorTab::open(path.clone(), &Highlighter::new()).unwrap();
+
+        assert_eq!(tab.lines, [""]);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn invalid_utf8_is_rejected_without_changing_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("invalid.txt");
+        let bytes = b"caf\xe9\n";
+        fs::write(&path, bytes).unwrap();
+
+        let result = EditorTab::open(path.clone(), &Highlighter::new());
+        assert!(matches!(result, Err(err) if err.kind() == ErrorKind::InvalidData));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn directory_path_is_rejected() {
+        let dir = TestDir::new();
+        assert!(EditorTab::open(dir.0.clone(), &Highlighter::new()).is_err());
+    }
+
+    #[test]
+    fn editing_multibyte_text_uses_character_columns() {
+        let dir = TestDir::new();
+        let path = dir.0.join("edit.txt");
+        fs::write(&path, "êx").unwrap();
+        let hl = Highlighter::new();
+        let mut tab = EditorTab::open(path, &hl).unwrap();
+
+        tab.insert_char('é', &hl);
+        assert_eq!(tab.lines, ["éêx"]);
+        assert_eq!(tab.cursor_col, 1);
+
+        tab.insert_newline(&hl);
+        assert_eq!(tab.lines, ["é", "êx"]);
+        assert_eq!((tab.cursor_row, tab.cursor_col), (1, 0));
+
+        tab.backspace(&hl);
+        assert_eq!(tab.lines, ["éêx"]);
+        assert_eq!((tab.cursor_row, tab.cursor_col), (0, 1));
+
+        tab.delete_forward(&hl);
+        assert_eq!(tab.lines, ["éx"]);
+        assert_eq!(tab.cursor_col, 1);
+
+        tab.insert_newline(&hl);
+        tab.move_cursor(-1, 1, 2);
+        tab.delete_forward(&hl);
+        assert_eq!(tab.lines, ["éx"]);
+        assert_eq!((tab.cursor_row, tab.cursor_col), (0, 1));
+
+        tab.backspace(&hl);
+        assert_eq!(tab.lines, ["x"]);
+        assert_eq!(tab.cursor_col, 0);
+    }
+
+    #[test]
+    fn save_round_trips_text_with_trailing_newline() {
+        let dir = TestDir::new();
+        let path = dir.0.join("round-trip.txt");
+        let text = "café\nsecond line\n";
+        fs::write(&path, text).unwrap();
+        let mut tab = EditorTab::open(path.clone(), &Highlighter::new()).unwrap();
+
+        tab.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 }
