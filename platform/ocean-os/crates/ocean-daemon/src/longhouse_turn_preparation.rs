@@ -362,7 +362,7 @@ pub(crate) fn add_project_skills(
             source: match file.source {
                 ocean_agent::ProjectSource::Codex => ocean_longhouse::SkillSource::ProjectCodex,
                 ocean_agent::ProjectSource::Opencode => {
-                    ocean_longhouse::SkillSource::ProjectOpencode
+                    ocean_longhouse::SkillSource::ProjectOpenCode
                 }
                 ocean_agent::ProjectSource::Claude => ocean_longhouse::SkillSource::ProjectClaude,
             },
