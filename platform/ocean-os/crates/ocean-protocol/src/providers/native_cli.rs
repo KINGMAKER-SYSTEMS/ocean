@@ -3,8 +3,10 @@
 use crate::{types::*, AssistantMessageEventStream, Error, Result};
 use serde_json::Value;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -13,11 +15,14 @@ use tokio::{
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
+const ANTIGRAVITY_SIGN_IN: &str = "antigravity CLI is not signed in";
+const TURN_FAILED: &str = "native CLI turn failed (check CLI login/status)";
 
 fn executable(provider: &str) -> Result<PathBuf> {
     let name = match provider {
         "grok" => "grok",
         "cursor" => "cursor-agent",
+        "antigravity" => "agy",
         _ => return Err(Error::UnsupportedProvider(provider.into())),
     };
     for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
@@ -78,6 +83,19 @@ fn args(provider: &str, model: &str, cwd: &Path, prompt: &str) -> Result<Vec<Str
         .into_iter()
         .map(str::to_owned)
         .collect(),
+        "antigravity" => [
+            "--add-dir",
+            cwd,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
         _ => return Err(Error::UnsupportedProvider(provider.into())),
     };
     if model != "auto" {
@@ -85,7 +103,7 @@ fn args(provider: &str, model: &str, cwd: &Path, prompt: &str) -> Result<Vec<Str
     }
     if provider == "grok" {
         args.extend(["--prompt-file".into(), prompt.into()]);
-    } else {
+    } else if provider == "cursor" {
         // Cursor consumes piped stdin in print mode. Never expose history in argv.
         args.push("-p".into());
     }
@@ -97,7 +115,11 @@ struct Parser {
     text: String,
     partial: bool,
     cursor: bool,
-    tools: std::collections::BTreeMap<String, String>,
+    tools: BTreeMap<String, String>,
+    antigravity: bool,
+    antigravity_text_steps: BTreeSet<u64>,
+    // Retain finished steps so repeated updates cannot reopen a tool.
+    antigravity_tools: BTreeMap<u64, Option<String>>,
     /// Authoritative final text when the CLI's terminal summary disagrees with
     /// the streamed chunks (e.g. a cursor snapshot after partial deltas).
     final_text: Option<String>,
@@ -155,10 +177,138 @@ impl Parser {
     fn final_text(&self) -> String {
         self.final_text.clone().unwrap_or_else(|| self.text.clone())
     }
+    fn text_after_tool(&mut self, text: &str, out: &mut Vec<AssistantMessageEvent>) -> Result<()> {
+        if std::mem::take(&mut self.after_tool)
+            && !text.is_empty()
+            && !self.text.is_empty()
+            && !self.text.ends_with('\n')
+        {
+            self.text("\n\n", out)?;
+        }
+        self.text(text, out)
+    }
+
+    fn finish_text(&mut self, response: &str, out: &mut Vec<AssistantMessageEvent>) -> Result<()> {
+        if self.text.is_empty() {
+            self.text(response, out)?;
+        } else if !response.is_empty() && response.trim() != self.text.trim() {
+            // The CLI's summary is authoritative when snapshots and deltas disagree.
+            self.final_text = Some(response.to_owned());
+        }
+        Ok(())
+    }
+
+    fn antigravity_step(
+        &mut self,
+        step: &Value,
+        out: &mut Vec<AssistantMessageEvent>,
+    ) -> Result<()> {
+        let Some(index) = step["step_index"].as_u64() else {
+            return Ok(());
+        };
+        let state = step["state"].as_str().unwrap_or_default();
+        match (step["step_type"].as_str(), state) {
+            (Some("agent_response"), "ACTIVE" | "DONE" | "ERROR") => {
+                if let Some(delta) = step["text_delta"].as_str() {
+                    self.antigravity_text_steps.insert(index);
+                    if !delta.is_empty() {
+                        self.text_after_tool(delta, out)?;
+                    }
+                } else if let Some(text) =
+                    step["response_text"].as_str().filter(|_| state == "DONE")
+                {
+                    if self.antigravity_text_steps.insert(index) {
+                        self.text_after_tool(text, out)?;
+                    }
+                }
+            }
+            (Some("tool"), "ACTIVE" | "DONE" | "ERROR") => {
+                let id = format!("step-{index}");
+                let info = &step["tool_info"];
+                let name = step["tool_name"]
+                    .as_str()
+                    .or(info["name"].as_str())
+                    .unwrap_or("tool");
+                use std::collections::btree_map::Entry;
+
+                let entry = self.antigravity_tools.entry(index);
+                if state == "ACTIVE" {
+                    if let Entry::Vacant(entry) = entry {
+                        self.after_tool = true;
+                        entry.insert(Some(name.into()));
+                        out.push(AssistantMessageEvent::NativeToolStart {
+                            id,
+                            name: name.into(),
+                            arguments: info["parameters"].clone(),
+                        });
+                    }
+                } else {
+                    let name = match entry {
+                        Entry::Vacant(entry) => {
+                            entry.insert(None);
+                            name.into()
+                        }
+                        Entry::Occupied(mut entry) => match entry.get_mut().take() {
+                            Some(name) => name,
+                            None => return Ok(()),
+                        },
+                    };
+                    self.after_tool = true;
+                    out.push(AssistantMessageEvent::NativeToolEnd {
+                        id,
+                        name,
+                        is_error: state == "ERROR"
+                            || info
+                                .as_object()
+                                .is_some_and(|info| info.contains_key("error")),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn antigravity_line(
+        &mut self,
+        event: &Value,
+        out: &mut Vec<AssistantMessageEvent>,
+    ) -> Result<()> {
+        match event["event"].as_str() {
+            Some("step_update") => self.antigravity_step(&event["step_update"], out)?,
+            Some("result") if event["result"].is_object() => {
+                let result = &event["result"];
+                self.done = true;
+                if !matches!(result["status"].as_str(), Some("SUCCESS" | "OK")) {
+                    return Err(Error::Other(TURN_FAILED.into()));
+                }
+                let response = result["response"].as_str().unwrap_or_default();
+                if let Some(notice) =
+                    antigravity_notice(response).filter(|_| self.antigravity_tools.is_empty())
+                {
+                    return Err(Error::Other(notice));
+                }
+                self.finish_text(response, out)?;
+                let n = |key: &str| result["usage"][key].as_u64().unwrap_or_default();
+                self.usage.input = n("input_tokens");
+                self.usage.output = n("output_tokens");
+                self.usage.cache_read = n("cache_read_tokens");
+                self.usage.reasoning = n("thinking_tokens");
+                self.usage.total_tokens = n("total_tokens");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn line(&mut self, line: &str) -> Result<Vec<AssistantMessageEvent>> {
         let v: Value = serde_json::from_str(line)
             .map_err(|_| Error::InvalidResponse("invalid native CLI JSON".into()))?;
         let mut out = vec![];
+        if self.antigravity {
+            self.antigravity_line(&v, &mut out)?;
+            return Ok(out);
+        }
         match v["type"].as_str().unwrap_or("") {
             "stream_event" => {
                 if let Some(block) = v
@@ -207,14 +357,7 @@ impl Parser {
             // per-round {"type":"usage"}, then {"type":"end","stopReason","sessionId","usage"}.
             "text" if v["data"].is_string() => {
                 let data = v["data"].as_str().unwrap_or("");
-                if std::mem::take(&mut self.after_tool)
-                    && !data.is_empty()
-                    && !self.text.is_empty()
-                    && !self.text.ends_with('\n')
-                {
-                    self.text("\n\n", &mut out)?;
-                }
-                self.text(data, &mut out)?;
+                self.text_after_tool(data, &mut out)?;
             }
             "thought" | "usage" | "available_commands" => {}
             "tool_call" if v["toolCallId"].is_string() => {
@@ -249,9 +392,7 @@ impl Parser {
             "end" => {
                 let stop = v["stopReason"].as_str().unwrap_or("end_turn");
                 if matches!(stop, "error" | "refusal") {
-                    return Err(Error::Other(
-                        "native CLI turn failed (check CLI login/status)".into(),
-                    ));
+                    return Err(Error::Other(TURN_FAILED.into()));
                 }
                 self.read_usage(&v["usage"]);
                 self.done = true;
@@ -300,18 +441,10 @@ impl Parser {
                         Some("error" | "error_during_execution" | "error_max_turns")
                     )
                 {
-                    return Err(Error::Other(
-                        "native CLI turn failed (check CLI login/status)".into(),
-                    ));
+                    return Err(Error::Other(TURN_FAILED.into()));
                 }
                 let result = v["result"].as_str().unwrap_or("");
-                if self.text.is_empty() {
-                    self.text(result, &mut out)?;
-                } else if !result.is_empty() && result.trim() != self.text.trim() {
-                    // Streamed chunks and the terminal summary disagree (snapshot
-                    // repeats or missed deltas): keep the CLI's summary as final.
-                    self.final_text = Some(result.to_owned());
-                }
+                self.finish_text(result, &mut out)?;
                 self.read_usage(&v["usage"]);
                 self.done = true;
             }
@@ -325,6 +458,59 @@ impl Parser {
         }
         Ok(out)
     }
+}
+
+fn antigravity_notice(response: &str) -> Option<String> {
+    let response = response.trim();
+    if response.chars().count() > 400 {
+        return None;
+    }
+    let response = response.to_ascii_lowercase();
+    let notice = response
+        .strip_prefix('⚠')
+        .unwrap_or(&response)
+        .trim_start_matches('\u{fe0f}')
+        .trim_start();
+    let after_word = notice
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, rest)| rest.trim_start());
+    let starts_with = |prefix| {
+        [notice, after_word].into_iter().any(|text| {
+            text.strip_prefix(prefix)
+                .is_some_and(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+    };
+    if starts_with("authentication required") || starts_with("not logged in to antigravity") {
+        return Some(ANTIGRAVITY_SIGN_IN.into());
+    }
+    if ![
+        "quota reached",
+        "quota exhausted",
+        "quota exceeded",
+        "quota limit reached",
+    ]
+    .into_iter()
+    .any(starts_with)
+    {
+        return None;
+    }
+
+    let mut error = "antigravity quota exhausted".to_owned();
+    if let Some((_, tail)) = notice.split_once("resets in ") {
+        let tail = tail.trim_start();
+        let mut rest = tail;
+        while let Some(unit) = rest.find(|c: char| !c.is_ascii_digit()) {
+            if unit == 0 || !rest[unit..].starts_with(['h', 'm', 's', 'd']) {
+                break;
+            }
+            rest = &rest[unit + 1..];
+        }
+        if rest.len() < tail.len() && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            error.push_str("; resets in ");
+            error.push_str(&tail[..tail.len() - rest.len()]);
+        }
+    }
+    Some(error)
 }
 
 // A dropped provider stream must not leave shell/tool descendants running.
@@ -344,6 +530,15 @@ pub async fn stream(
     model: &Model,
     context: &Context,
     options: &StreamOptions,
+) -> Result<AssistantMessageEventStream> {
+    stream_with_executable(model, context, options, executable)
+}
+
+fn stream_with_executable(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+    executable: impl FnOnce(&str) -> Result<PathBuf>,
 ) -> Result<AssistantMessageEventStream> {
     if !cfg!(unix) {
         return Err(Error::UnsupportedProvider(
@@ -366,25 +561,45 @@ pub async fn stream(
         "system": context.system_prompt, "conversation": context.messages,
         "instruction": "Continue this Ocean conversation. Use your native tools as needed."
     }))?;
-    // NamedTempFile is create-new, mode 0600, and removes its owned file on drop.
-    // grok parses `*.json` prompt files as ACP content blocks; force plain text.
-    let mut prompt_file = tempfile::Builder::new()
-        .prefix("ocean-native-")
-        .suffix(".txt")
-        .tempfile()?;
-    if model.provider == "grok" {
+    let antigravity = model.provider == "antigravity";
+    let prompt_file = if model.provider == "grok" {
+        // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
         use std::io::Write;
-        prompt_file.write_all(prompt.as_bytes())?;
-        prompt_file.flush()?;
-    }
-    let prompt_path = prompt_file
-        .path()
-        .to_str()
-        .ok_or_else(|| Error::Other("native prompt path requires UTF-8".into()))?;
+        let mut file = tempfile::Builder::new()
+            .prefix("ocean-native-")
+            .suffix(".txt")
+            .tempfile()?;
+        file.write_all(prompt.as_bytes())?;
+        file.flush()?;
+        Some(file)
+    } else {
+        None
+    };
+    let prompt_path = match &prompt_file {
+        Some(file) => file
+            .path()
+            .to_str()
+            .ok_or_else(|| Error::Other("native prompt path requires UTF-8".into()))?,
+        None => "",
+    };
+    let input = if antigravity {
+        serde_json::json!({
+            "event": "user", "message": {"role": "user", "content": prompt}
+        })
+        .to_string()
+            + "\n"
+    } else {
+        prompt
+    };
     let mut cmd = Command::new(executable(&model.provider)?);
+    if antigravity {
+        for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "OCEAN_GOOGLE_API_KEY"] {
+            cmd.env_remove(key);
+        }
+    }
     cmd.args(args(&model.provider, &model.id, cwd, prompt_path)?)
         .current_dir(cwd)
-        .stdin(if model.provider == "cursor" {
+        .stdin(if antigravity || model.provider == "cursor" {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -406,18 +621,22 @@ pub async fn stream(
         let _group = ProcessGroup(child.id());
         let _prompt_file = prompt_file; // keep private input alive through execution
         if let Some(mut stdin) = child.stdin.take() {
-            let write = async { stdin.write_all(prompt.as_bytes()).await?; stdin.shutdown().await };
+            let write = async { stdin.write_all(input.as_bytes()).await?; stdin.shutdown().await };
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                result = tokio::time::timeout(std::time::Duration::from_secs(10), write) =>
+                result = tokio::time::timeout(Duration::from_secs(10), write) =>
                     result.map_err(|_| Error::Other("native CLI input timeout".into())).and_then(|r| r.map_err(Error::Io)),
             };
-            result?;
+            // agy can exit before consuming input. Read any result and check its status.
+            if !antigravity || !matches!(&result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+                result?;
+            }
         }
         let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut parser = Parser { cursor: model.provider == "cursor", ..Default::default() };
+        let mut parser = Parser { cursor: model.provider == "cursor", antigravity, ..Default::default() };
         let mut line = Vec::new();
+        let mut terminal_error = None;
         loop {
             line.clear();
             // fill_buf/consume bounds allocation even without a newline.
@@ -437,14 +656,40 @@ pub async fn stream(
             if line.is_empty() { break; }
             let line = std::str::from_utf8(&line).map_err(|_| Error::InvalidResponse("invalid native CLI UTF-8".into()))?.trim();
             if line.is_empty() { continue; }
-            for event in parser.line(line)? { yield event; }
+            let events = match parser.line(line) {
+                Err(error) if antigravity && parser.done => {
+                    terminal_error = Some(error);
+                    break;
+                }
+                result => result?,
+            };
+            for event in events { yield event; }
+            if antigravity && parser.done { break; }
         }
-        let status = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            status = child.wait() => status.map_err(Error::Io),
-        }?;
-        if !status.success() { Err(Error::Other("native CLI exited unsuccessfully (check CLI login/status)".into()))?; }
+        if antigravity && parser.done {
+            drop(reader);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Error::Cancelled),
+                _ = tokio::time::timeout(Duration::from_secs(5), child.wait()) => Ok(()),
+            }?;
+            drop(_group);
+            if let Some(error) = terminal_error { Err(error)?; }
+        } else {
+            let status = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Error::Cancelled),
+                status = child.wait() => status.map_err(Error::Io),
+            }?;
+            if !status.success() {
+                let message = if antigravity {
+                    ANTIGRAVITY_SIGN_IN
+                } else {
+                    "native CLI exited unsuccessfully (check CLI login/status)"
+                };
+                Err(Error::Other(message.into()))?;
+            }
+        }
         if !parser.done { Err(Error::InvalidResponse("native CLI ended without a result".into()))?; }
         yield AssistantMessageEvent::NativeToolEnd { id: "native-cli".into(), name: "delegation".into(), is_error: false };
         let message = AssistantMessage { content: vec![Content::text(parser.final_text())], api: model.api,
@@ -459,7 +704,7 @@ mod tests {
     use super::*;
     #[test]
     fn commands_are_headless_and_prompt_is_not_an_option() {
-        for provider in ["grok", "cursor"] {
+        for provider in ["grok", "cursor", "antigravity"] {
             let a = args(
                 provider,
                 "auto",
@@ -478,6 +723,243 @@ mod tests {
             assert!(a.windows(2).any(|a| a == ["--model", "test-model"]));
         }
     }
+    const ANTIGRAVITY_FIXTURE: &str =
+        include_str!("../../tests/fixtures/antigravity_stream_json.jsonl");
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_stream_yields_fixture_and_stops_reading_at_result() {
+        use futures::TryStreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let agy = cwd.join("agy");
+        fs::write(cwd.join("fixture.jsonl"), ANTIGRAVITY_FIXTURE).unwrap();
+        fs::write(
+            &agy,
+            r#"#!/bin/sh
+set -eu
+test -z "${GEMINI_API_KEY+x}${GOOGLE_API_KEY+x}${OCEAN_GOOGLE_API_KEY+x}"
+printf '%s\n' "$@" > argv
+cat > stdin
+cat fixture.jsonl
+printf 'this is after the result and must be ignored\n'
+exit 17
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Model::openai_compat("antigravity", "auto", "", 100, 100);
+        let context = Context {
+            system_prompt: Some("prompt with \n and \"quotes\"".into()),
+            ..Default::default()
+        };
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd.clone()),
+            ..Default::default()
+        };
+        let run = || {
+            stream_with_executable(&model, &context, &options, |provider| {
+                assert_eq!(provider, "antigravity");
+                Ok(agy.clone())
+            })
+            .unwrap()
+        };
+        let events: Vec<_> = run().try_collect().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(cwd.join("argv"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "--add-dir",
+                cwd.to_str().unwrap(),
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
+            ]
+        );
+        let stdin = fs::read_to_string(cwd.join("stdin")).unwrap();
+        let [line] = stdin.lines().collect::<Vec<_>>()[..] else {
+            panic!("expected one JSON line");
+        };
+        assert!(stdin.ends_with('\n'));
+        let user: Value = serde_json::from_str(line).unwrap();
+        let prompt: Value =
+            serde_json::from_str(user["message"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            user,
+            serde_json::json!({
+                "event": "user", "message": {
+                    "role": "user", "content": prompt.to_string()
+                }
+            })
+        );
+        assert_eq!(prompt["system"], context.system_prompt.as_deref().unwrap());
+        let deltas: String = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, "Looking at the file.\n\nDone.");
+        assert!(events.iter().any(|event| matches!(event,
+            AssistantMessageEvent::NativeToolStart { id, name, arguments }
+                if id == "step-2" && name == "view_file" && arguments["path"] == "README.md"
+        )));
+        assert!(events.iter().any(|event| matches!(event,
+            AssistantMessageEvent::NativeToolEnd { id, name, is_error: false }
+                if id == "step-2" && name == "view_file"
+        )));
+        let Some(AssistantMessageEvent::Done { message, .. }) = events.last() else {
+            panic!("expected a completed turn");
+        };
+        assert_eq!(message.content, vec![Content::text(deltas)]);
+        let usage = &message.usage;
+        assert_eq!(
+            (
+                usage.input,
+                usage.output,
+                usage.cache_read,
+                usage.reasoning,
+                usage.total_tokens
+            ),
+            (1200, 40, 800, 12, 1252)
+        );
+
+        fs::write(
+            &agy,
+            "#!/bin/sh\ncat >/dev/null\ncat fixture.jsonl\nexec sleep 30\n",
+        )
+        .unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(10), run().try_collect::<Vec<_>>())
+            .await
+            .expect("agy must be cleaned up after the result")
+            .unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(AssistantMessageEvent::Done { .. })
+        ));
+
+        fs::write(&agy, "#!/bin/sh\nexit 17\n").unwrap();
+        let error = run().try_collect::<Vec<_>>().await.unwrap_err();
+        assert_eq!(error.to_string(), "antigravity CLI is not signed in");
+    }
+
+    fn antigravity_parser() -> Parser {
+        Parser {
+            antigravity: true,
+            ..Default::default()
+        }
+    }
+
+    fn antigravity_result(status: &str, response: &str) -> String {
+        serde_json::json!({
+            "event": "result", "result": {"status": status, "response": response}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn antigravity_ignores_unknown_events_and_uses_text_fallback_once() {
+        let mut parser = antigravity_parser();
+        assert!(parser
+            .line(r#"{"event":"future_event","type":"error"}"#)
+            .unwrap()
+            .is_empty());
+        parser.line(r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"hello"}}"#).unwrap();
+        assert!(parser.line(r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","response_text":"hello"}}"#).unwrap().is_empty());
+        parser.line(r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","response_text":" world"}}"#).unwrap();
+        assert_eq!(parser.text, "hello world");
+        parser
+            .line(&antigravity_result("OK", "corrected answer"))
+            .unwrap();
+        assert_eq!(parser.final_text(), "corrected answer");
+    }
+
+    #[test]
+    fn antigravity_tool_errors_and_repeated_updates() {
+        for (state, info) in [
+            ("ERROR", serde_json::json!({})),
+            ("DONE", serde_json::json!({"error": "private error"})),
+        ] {
+            let mut parser = antigravity_parser();
+            let start = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"run_command"}}}"#;
+            assert_eq!(parser.line(start).unwrap().len(), 1);
+            assert!(parser.line(start).unwrap().is_empty());
+            let end = serde_json::json!({
+                "event": "step_update", "step_update": {
+                    "step_index": 3, "step_type": "tool", "state": state, "tool_info": info
+                }
+            })
+            .to_string();
+            assert!(matches!(
+                parser.line(&end).unwrap().as_slice(),
+                [AssistantMessageEvent::NativeToolEnd { id, name, is_error: true }]
+                    if id == "step-3" && name == "run_command"
+            ));
+            assert!(parser.line(&end).unwrap().is_empty());
+            assert!(parser.line(start).unwrap().is_empty());
+            parser
+                .line(&antigravity_result("SUCCESS", "Quota reached"))
+                .unwrap();
+            assert_eq!(parser.final_text(), "Quota reached");
+        }
+    }
+
+    #[test]
+    fn antigravity_failed_results_and_notices() {
+        for (status, response, expected) in [
+            ("CANCELED", "private failure", TURN_FAILED),
+            ("SUCCESS", "Quota reached.", "antigravity quota exhausted"),
+            (
+                "OK",
+                "⚠️ Model QUOTA EXHAUSTED. Resets in 4h12m3s.",
+                "antigravity quota exhausted; resets in 4h12m3s",
+            ),
+            ("SUCCESS", "Quota exceeded!", "antigravity quota exhausted"),
+            (
+                "SUCCESS",
+                "Quota limit reached.",
+                "antigravity quota exhausted",
+            ),
+            (
+                "SUCCESS",
+                "Authentication required.",
+                "antigravity CLI is not signed in",
+            ),
+            (
+                "SUCCESS",
+                "⚠ Error not logged in to Antigravity",
+                "antigravity CLI is not signed in",
+            ),
+        ] {
+            let error = antigravity_parser()
+                .line(&antigravity_result(status, response))
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        for response in [
+            format!(
+                "Quota reached is mentioned here. {}",
+                "Normal answer. ".repeat(40)
+            ),
+            "The test mentions quota reached.".into(),
+        ] {
+            let mut parser = antigravity_parser();
+            parser
+                .line(&antigravity_result("SUCCESS", &response))
+                .unwrap();
+            assert_eq!(parser.final_text(), response);
+        }
+    }
+
     /// Real `grok -p .. --output-format streaming-json --always-approve` output
     /// (grok 1.0.97, grok-4.7-build) for a list_dir + read_file turn.
     const GROK_FIXTURE: &str = include_str!("../../tests/fixtures/grok_streaming_json.jsonl");

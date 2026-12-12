@@ -11,7 +11,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
 - `src/native_claude.rs` owns read-only native Claude login discovery.
-- `src/native_cli.rs` owns Grok/Cursor executable discovery and safe readiness
+- `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
 
 ## Local Contracts
@@ -38,17 +38,19 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   absolute HOME (`std::env::temp_dir()`): Windows refuses a rooted-but-not-
   absolute path there and falls to `USERPROFILE` or no directory, which would
   fail the shared precedence test on that platform.
-- Grok and Cursor are subscription-native CLI routes with CLI-owned auth and no
-  Ocean credential. Discover `grok` / `cursor-agent` on PATH, then selected-home
-  `.local/bin`. Readiness may run only bounded, output-capped `grok models` or
-  `cursor-agent status`; never read their credential files or send a prompt.
+- Grok, Cursor and Antigravity are subscription-native CLI routes with CLI-owned auth and no
+  Ocean credential. Discover `grok`, `cursor-agent` and `agy` on PATH, then selected-home
+  `.local/bin`. Readiness may run only bounded, output-capped `grok models`,
+  `cursor-agent status` or `agy login --status`; never read their credential files
+  or send a prompt. Antigravity requires a successful exit and a case-insensitive
+  `Signed in as` marker. Discard the account output and cache only the status.
   A probe's result stands for 60 s per provider, executable and HOME
   (`STATUS_FRESH_FOR`): the catalog asks several times per `/v1/models`, and
   `grok models` can take seconds where it reaches xAI. Signing in or out
   through the CLI shows within that window.
   Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
-  `grok-4.6` and `grok-4.5`; Cursor uses
-  its CLI-owned `auto` model until its safe status surface reports model ids.
+  `grok-4.6` and `grok-4.5`; Cursor and Antigravity advertise their CLI-owned `auto` models.
+  Bare `auto` selects Cursor. Use `antigravity/auto` for Antigravity.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible

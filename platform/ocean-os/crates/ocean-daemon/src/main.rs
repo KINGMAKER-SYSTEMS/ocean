@@ -16383,7 +16383,7 @@ mod tests {
         let state = permission_test_state();
         let (provider, model) = state.runtime.current_model();
 
-        let Json(body) = models_list(State(state)).await;
+        let Json(body) = models_list(State(state.clone())).await;
         let expected_models = tokio::task::spawn_blocking(|| {
             let env = ocean_agent::ProviderEnv::from_process();
             ocean_agent::known_models_with_readiness(&env)
@@ -16424,6 +16424,41 @@ mod tests {
         assert!(routes
             .iter()
             .any(|r| r["id"] == "anthropic/claude-opus-5-5"));
+        let antigravity = routes
+            .iter()
+            .find(|route| route["id"] == "antigravity/auto")
+            .expect("Antigravity CLI route");
+        assert_eq!(antigravity["model_id"], "auto");
+        let status = native["antigravity"]
+            .as_str()
+            .expect("Antigravity CLI status");
+        assert!(matches!(
+            status,
+            "signed in" | "not signed in" | "CLI unavailable"
+        ));
+        assert_eq!(antigravity["ready"], status == "signed in");
+        let Json(selected) = model_set(
+            State(state.clone()),
+            Json(ModelSetRequest {
+                model: "antigravity/auto".into(),
+            }),
+        )
+        .await;
+        match status {
+            "signed in" => assert_eq!(
+                selected,
+                json!({"ok": true, "provider": "antigravity", "model": "auto"})
+            ),
+            _ => {
+                let message = if status == "not signed in" {
+                    "native antigravity CLI is not signed in"
+                } else {
+                    "native antigravity CLI executable is unavailable"
+                };
+                assert_eq!(selected, json!({"ok": false, "error": message}));
+                assert_eq!(state.runtime.current_model(), (provider, model));
+            }
+        }
         let ids: std::collections::HashSet<_> =
             routes.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids.len(), routes.len());

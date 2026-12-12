@@ -100,16 +100,20 @@ fn native_cli_status_within(
         return NativeCliStatus::Unavailable;
     };
     let key_name = match provider {
-        ProviderId::Grok => "XAI_API_KEY",
-        ProviderId::Cursor => "CURSOR_API_KEY",
-        _ => "",
+        ProviderId::Grok => Some("XAI_API_KEY"),
+        ProviderId::Cursor => Some("CURSOR_API_KEY"),
+        _ => None,
     };
-    if vars.get(key_name).is_some_and(|v| !v.trim().is_empty()) {
+    if key_name
+        .and_then(|name| vars.get(name))
+        .is_some_and(|v| !v.trim().is_empty())
+    {
         return NativeCliStatus::Ready;
     }
     let args: &[&str] = match provider {
         ProviderId::Grok => &["models"],
         ProviderId::Cursor => &["status"],
+        ProviderId::Antigravity => &["login", "--status"],
         _ => return NativeCliStatus::Unavailable,
     };
     let key = (provider.as_str(), executable, vars.get("HOME").cloned());
@@ -122,7 +126,7 @@ fn native_cli_status_within(
     if let Some(status) = cached {
         return status;
     }
-    let status = probe_status(&key.1, args);
+    let status = probe_status(provider, &key.1, args);
     status_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -130,11 +134,18 @@ fn native_cli_status_within(
     status
 }
 
-fn probe_status(executable: &Path, args: &[&str]) -> NativeCliStatus {
+fn probe_status(provider: &ProviderId, executable: &Path, args: &[&str]) -> NativeCliStatus {
     let Some((success, output)) = bounded_status_output(executable, args) else {
         return NativeCliStatus::Unavailable;
     };
     let output = output.to_ascii_lowercase();
+    if *provider == ProviderId::Antigravity {
+        return if success && output.contains("signed in as") {
+            NativeCliStatus::Ready
+        } else {
+            NativeCliStatus::Unauthenticated
+        };
+    }
     if output.contains("not authenticated") || output.contains("not logged in") {
         NativeCliStatus::Unauthenticated
     } else if success {
@@ -148,6 +159,7 @@ fn command_name(provider: &ProviderId) -> Option<&'static str> {
     match provider {
         ProviderId::Grok => Some("grok"),
         ProviderId::Cursor => Some("cursor-agent"),
+        ProviderId::Antigravity => Some("agy"),
         _ => None,
     }
 }
@@ -312,6 +324,80 @@ mod tests {
             native_cli_status_with(&ProviderId::Cursor, &vars),
             NativeCliStatus::Unauthenticated
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_status_and_catalog_require_cli_sign_in() {
+        let codex_cache = tempfile::tempdir().unwrap();
+        crate::TEST_CODEX_HOME.with(|home| home.replace(Some(codex_cache.path().into())));
+        for (body, api_key, expected) in [
+            (
+                Some("echo 'sIgNeD iN aS fixture@example.invalid'"),
+                false,
+                NativeCliStatus::Ready,
+            ),
+            (
+                Some("echo 'Signed in as fixture@example.invalid' >&2; exit 1"),
+                false,
+                NativeCliStatus::Unauthenticated,
+            ),
+            (Some("exit 0"), false, NativeCliStatus::Unauthenticated),
+            (
+                Some("echo 'Signed out'"),
+                true,
+                NativeCliStatus::Unauthenticated,
+            ),
+            (None, false, NativeCliStatus::Unavailable),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().to_string_lossy().into_owned();
+            if let Some(body) = body {
+                script(
+                    &temp.path().join("agy"),
+                    &format!(
+                        "[ \"$#\" = 2 ] && [ \"$1\" = login ] && [ \"$2\" = --status ] || exit 9\n{body}"
+                    ),
+                );
+            }
+            let mut env = crate::ProviderEnv {
+                vars: BTreeMap::from([
+                    ("PATH".into(), home.clone()),
+                    ("HOME".into(), home),
+                    ("OCEAN_MODEL".into(), "antigravity".into()),
+                ]),
+                ..Default::default()
+            };
+            if api_key {
+                env.vars.insert("GEMINI_API_KEY".into(), "fixture".into());
+            }
+            let status = native_cli_status_with(&ProviderId::Antigravity, &env.vars);
+            assert_eq!(status, expected, "{body:?}");
+            let route = crate::model_routes_with_readiness(&env)
+                .into_iter()
+                .find(|route| route.id == "antigravity/auto")
+                .unwrap();
+            assert_eq!(route.ready, expected.is_ready());
+            let model = crate::known_models_with_readiness(&env)
+                .into_iter()
+                .find(|entry| entry.model.provider == "antigravity")
+                .unwrap();
+            assert_eq!(model.ready, expected.is_ready());
+
+            let config = crate::resolve_provider_config(&env).unwrap();
+            let readiness = crate::provider_readiness(&config, status);
+            let error = readiness.error.map(|error| error.to_string());
+            assert_eq!(
+                error.as_deref(),
+                match expected {
+                    NativeCliStatus::Ready => None,
+                    NativeCliStatus::Unauthenticated =>
+                        Some("native antigravity CLI is not signed in"),
+                    NativeCliStatus::Unavailable =>
+                        Some("native antigravity CLI executable is unavailable"),
+                },
+            );
+        }
     }
 
     #[cfg(unix)]
