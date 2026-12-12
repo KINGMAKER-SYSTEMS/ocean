@@ -60,6 +60,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   quantization when available, followed by the peer name or `Local`. All
   served tags keep their original qualified selection ids.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
+- Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K2.8 Preview and K2.7
+  Code Highspeed. The `kimi-coding` and `kimi-code` aliases select K3.1 Pro.
+  K3 and K3-256K remain routable for pinned sessions ahead of their 2026-12-18
+  retirement. The models use the subscription endpoint and its own catalog.
 - Preserve forward model/catalog routes and feature credential isolation.
 - The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug not in the static list is added as `<display_name> (Codex)`, hidden entries included; the context window and effort list come from `context_window` / `supported_reasoning_levels` (efforts `ThinkingLevel` cannot express, such as `ultra`, are dropped). Hard-coded ids keep their own limits. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
 - Explicit `openai-codex` and `codex` routes for GPT-6.2 Sol, GPT-6.1 Sol
