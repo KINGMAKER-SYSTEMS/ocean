@@ -118,6 +118,9 @@ target.
 
 ## Local Contracts
 
+- After supervised turn drain, close subprocess plugin admission and await
+  direct-child exit receipts through `AgentRuntime::shutdown_plugins`.
+
 - `PUT /v1/rooms/persistent/{key}/prefs` accepts `{"archived":true}` or
   `{"archived":false}` and retains the mute value in archive-only requests.
   The persistent room list includes both archive states by default and accepts
