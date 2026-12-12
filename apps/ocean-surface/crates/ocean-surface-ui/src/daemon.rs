@@ -2413,6 +2413,17 @@ pub struct ModelInfo {
     pub ready: Option<bool>,
     #[serde(default)]
     pub effort_levels: Option<Vec<String>>,
+    /// Picker heading from the daemon's `picker` (`Claude`, `Local`, ...);
+    /// empty for entries read from `routes`/`models`.
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Deserialize)]
+struct PickerGroup {
+    group: String,
+    #[serde(default)]
+    models: Vec<ModelInfo>,
 }
 
 #[derive(Deserialize)]
@@ -2429,6 +2440,9 @@ struct ModelsResponse {
     models: Vec<ModelInfo>,
     #[serde(default)]
     routes: Option<Vec<ModelInfo>>,
+    /// Daemon-built picker: only models that can run, grouped by provider.
+    #[serde(default)]
+    picker: Option<Vec<PickerGroup>>,
     #[serde(default)]
     current: Option<CurrentModel>,
 }
@@ -4922,7 +4936,23 @@ impl Daemon {
                 self.model.set(Some(current.model));
             }
         }
-        self.models.set(response.routes.unwrap_or(response.models));
+        let picker: Vec<ModelInfo> = response
+            .picker
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|group| {
+                let name = group.group;
+                group.models.into_iter().map(move |mut model| {
+                    model.group = name.clone();
+                    model
+                })
+            })
+            .collect();
+        self.models.set(if picker.is_empty() {
+            response.routes.unwrap_or(response.models)
+        } else {
+            picker
+        });
         true
     }
 

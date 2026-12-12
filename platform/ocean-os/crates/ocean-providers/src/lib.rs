@@ -786,6 +786,41 @@ pub fn check_local_selection(
     }
 }
 
+/// Whether a local, OpenAI-compatible or mesh selection is in its endpoint's
+/// current listing. `Some(false)` only when the endpoint answered on its latest
+/// refresh and does not list the model, so a picker can hide a route that
+/// would fail (an operator-named tag the server never pulled, a model that was
+/// deleted). `None` for non-local selections and endpoints with no fresh
+/// listing: nothing can be said, so nothing is hidden.
+pub fn local_route_listed(
+    env: &ProviderEnv,
+    spec: &str,
+    discovered: &[DiscoveredLocalModels],
+) -> Option<bool> {
+    let mut probe = env.clone();
+    probe.vars.insert("OCEAN_MODEL".into(), spec.trim().into());
+    let selection = resolve_model_selection(&probe).ok()?;
+    if !matches!(
+        selection.provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::OpenAiCompatible | ProviderId::Mesh
+    ) {
+        return None;
+    }
+    let source = discovered.iter().find(|source| {
+        source.provider == selection.provider.as_str()
+            && same_base_url(&source.base_url, &selection.base_url)
+    })?;
+    if !source.reachable {
+        return None;
+    }
+    let served_id = if selection.provider == ProviderId::Mesh {
+        mesh_wire_model(&selection.model)
+    } else {
+        selection.model.as_str()
+    };
+    Some(source.models.iter().any(|model| model == served_id))
+}
+
 /// An env OpenAI key on a daemon whose `OCEAN_OPENAI_BASE_URL` names another
 /// host is that endpoint's key (often a placeholder such as `ollama`). It is
 /// not evidence of an api.openai.com credential, which is where `openai`
@@ -1850,6 +1885,10 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
         // only the three distinct settings are offered (see
         // `glm_reasoning_effort` in ocean-protocol's OpenAI encoder).
         &["off", "medium", "high"]
+    } else if id.starts_with("gemini-3") || id.starts_with("gemini-4") {
+        // Gemini 3+ thinks by `thinkingLevel` and cannot switch thinking off
+        // (see `gemini_thinking_level` in ocean-protocol's Google encoder).
+        &["low", "medium", "high"]
     } else if id.starts_with("MiniMax-")
         || id.starts_with("gemini-")
         || id.starts_with("kimi-k3.1")
@@ -5611,7 +5650,10 @@ mod tests {
             model_effort_levels("claude-fable-5-2"),
             &["low", "medium", "high", "xhigh", "max"]
         );
-        assert!(model_effort_levels("gemini-4-argon").is_empty());
+        assert_eq!(
+            model_effort_levels("gemini-4-argon"),
+            &["low", "medium", "high"]
+        );
 
         let routes = model_routes();
         for (id, window) in [

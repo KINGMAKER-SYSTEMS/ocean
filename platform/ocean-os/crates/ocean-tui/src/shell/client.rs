@@ -910,6 +910,20 @@ pub struct ModelEntry {
     /// the field and deserialize to empty.
     #[serde(default)]
     pub effort_levels: Vec<String>,
+    /// Picker group heading from the daemon's `picker` (`Claude`, `Local`, …).
+    /// Empty for entries read from `routes`/`models`; the provider id heads
+    /// those instead.
+    #[serde(default)]
+    pub group: String,
+}
+
+/// One heading of the daemon's `picker`: the models of one provider (or all
+/// local models) that can run on this daemon, newest first.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PickerGroup {
+    pub group: String,
+    #[serde(default)]
+    pub models: Vec<ModelEntry>,
 }
 
 impl ModelEntry {
@@ -958,10 +972,27 @@ pub struct ModelsResponse {
     pub models: Vec<ModelEntry>,
     #[serde(default)]
     pub routes: Option<Vec<ModelEntry>>,
+    /// The daemon-built picker: only routes that can run, grouped, one entry
+    /// per model. Older daemons omit it and the full `routes` list is shown.
+    #[serde(default)]
+    pub picker: Option<Vec<PickerGroup>>,
 }
 
 impl ModelsResponse {
     pub fn into_choices(self) -> (String, Vec<ModelEntry>) {
+        if let Some(groups) = self.picker.filter(|groups| !groups.is_empty()) {
+            let entries = groups
+                .into_iter()
+                .flat_map(|group| {
+                    let name = group.group;
+                    group.models.into_iter().map(move |mut entry| {
+                        entry.group = name.clone();
+                        entry
+                    })
+                })
+                .collect();
+            return (self.current.route.unwrap_or(self.current.model), entries);
+        }
         match self.routes {
             Some(routes) => (self.current.route.unwrap_or(self.current.model), routes),
             None => (self.current.model, self.models),
@@ -1746,6 +1777,31 @@ mod tests {
             parse_observatory_frame("event: message\ndata: {\"schema_version\":1}"),
             ObservatoryFrame::Rebaseline
         ));
+    }
+
+    #[test]
+    fn daemon_picker_replaces_the_full_route_list_with_its_groups() {
+        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "current": {"model": "glm-5.4", "route": "glm/glm-5.4"},
+            "models": [],
+            "routes": [
+                {"id":"glm/glm-5.4","provider":"glm","label":"GLM 5.4","ready":true},
+                {"id":"glm/glm-5.3","provider":"glm","label":"GLM 5.3","ready":true},
+                {"id":"anthropic/claude-opus-5-5","provider":"anthropic","label":"Opus","ready":false}
+            ],
+            "picker": [
+                {"group":"Local","models":[{"id":"ollama/qwen4","provider":"ollama","label":"qwen4 · Studio","ready":true}]},
+                {"group":"GLM","models":[{"id":"glm/glm-5.4","provider":"glm","label":"GLM 5.4","ready":true}]}
+            ]
+        }))
+        .unwrap();
+        let (current, choices) = response.into_choices();
+        assert_eq!(current, "glm/glm-5.4");
+        let shown: Vec<_> = choices
+            .iter()
+            .map(|c| (c.group.as_str(), c.id.as_str()))
+            .collect();
+        assert_eq!(shown, [("Local", "ollama/qwen4"), ("GLM", "glm/glm-5.4")]);
     }
 
     #[test]

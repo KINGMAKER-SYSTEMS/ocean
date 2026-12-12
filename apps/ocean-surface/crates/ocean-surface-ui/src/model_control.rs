@@ -68,10 +68,32 @@ fn available_efforts(models: &[ModelInfo], id: &str) -> Vec<String> {
 }
 
 fn model_choices(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    // The daemon's picker arrives already grouped and ordered.
+    if models.iter().any(|model| !model.group.is_empty()) {
+        return models;
+    }
     models.sort_by(|a, b| {
         (a.ready == Some(false), &a.provider).cmp(&(b.ready == Some(false), &b.provider))
     });
     models
+}
+
+/// Consecutive runs of one heading: the daemon picker's groups, or the
+/// provider id for an older daemon's flat route list.
+fn model_groups(models: Vec<ModelInfo>) -> Vec<(String, Vec<ModelInfo>)> {
+    let mut groups: Vec<(String, Vec<ModelInfo>)> = Vec::new();
+    for model in models {
+        let heading = if model.group.is_empty() {
+            model.provider.clone()
+        } else {
+            model.group.clone()
+        };
+        match groups.last_mut() {
+            Some((last, members)) if *last == heading => members.push(model),
+            _ => groups.push((heading, vec![model])),
+        }
+    }
+    groups
 }
 
 /// The live catalog entry for a rendered option id, falling back to the
@@ -249,7 +271,9 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
                                 {move || selected.get().unwrap_or_default()}
                             </option>
                         </Show>
-                        <For each=move || model_choices(models.get()) key=|model| model.id.clone() children=move |model| {
+                        <For each=move || model_groups(model_choices(models.get())) key=|(group, ids)| (group.clone(), ids.iter().map(|m| m.id.clone()).collect::<Vec<_>>()) children=move |(group, members)| view! {
+                        <optgroup label=group>
+                        <For each=move || members.clone() key=|model| model.id.clone() children=move |model| {
                             // `<For>` never re-runs `children` for a key it has
                             // already seen, so keying by id alone froze each
                             // option's label/readiness at first paint: a same-id
@@ -270,6 +294,8 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
                                     {move || option_text(&models.get(), &text_id, &model)}
                                 </option>
                             }
+                        } />
+                        </optgroup>
                         } />
                     </select>
                 </label>
@@ -315,6 +341,36 @@ mod tests {
             assert!(effort_levels(id).contains(&"xhigh"));
         }
         assert!(effort_levels("gpt-6-luna").contains(&"off"));
+    }
+
+    #[test]
+    fn daemon_picker_order_and_headings_are_kept() {
+        let models: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
+            {"id":"ollama/qwen4", "provider":"ollama", "label":"qwen4", "ready":true, "group":"Local"},
+            {"id":"openai-compatible/qwen4-fast", "provider":"openai-compatible", "label":"fast", "ready":true, "group":"Local"},
+            {"id":"claude-code/claude-opus-5-5", "provider":"claude-code", "label":"Opus", "ready":true, "group":"Claude"}
+        ]))
+        .unwrap();
+        let groups: Vec<_> = model_groups(model_choices(models))
+            .into_iter()
+            .map(|(group, members)| (group, members.into_iter().map(|m| m.id).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    "Local".to_string(),
+                    vec![
+                        "ollama/qwen4".to_string(),
+                        "openai-compatible/qwen4-fast".to_string()
+                    ]
+                ),
+                (
+                    "Claude".to_string(),
+                    vec!["claude-code/claude-opus-5-5".to_string()]
+                ),
+            ]
+        );
     }
 
     #[test]
