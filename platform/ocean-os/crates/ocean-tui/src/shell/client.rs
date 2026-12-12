@@ -973,14 +973,15 @@ pub struct ModelsResponse {
     #[serde(default)]
     pub routes: Option<Vec<ModelEntry>>,
     /// The daemon-built picker: only routes that can run, grouped, one entry
-    /// per model. Older daemons omit it and the full `routes` list is shown.
+    /// per model. Older daemons omit it and the full `routes` list is shown;
+    /// a present empty picker (everything hidden) stays empty.
     #[serde(default)]
     pub picker: Option<Vec<PickerGroup>>,
 }
 
 impl ModelsResponse {
     pub fn into_choices(self) -> (String, Vec<ModelEntry>) {
-        if let Some(groups) = self.picker.filter(|groups| !groups.is_empty()) {
+        if let Some(groups) = self.picker {
             let entries = groups
                 .into_iter()
                 .flat_map(|group| {
@@ -1802,6 +1803,18 @@ mod tests {
             .map(|c| (c.group.as_str(), c.id.as_str()))
             .collect();
         assert_eq!(shown, [("Local", "ollama/qwen4"), ("GLM", "glm/glm-5.4")]);
+    }
+
+    #[test]
+    fn a_present_empty_picker_hides_everything_instead_of_falling_back() {
+        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "current": {"model": "glm-5.4", "route": "glm/glm-5.4"},
+            "models": [],
+            "routes": [{"id":"glm/glm-5.4","provider":"glm","label":"GLM 5.4","ready":true}],
+            "picker": []
+        }))
+        .unwrap();
+        assert!(response.into_choices().1.is_empty());
     }
 
     #[test]

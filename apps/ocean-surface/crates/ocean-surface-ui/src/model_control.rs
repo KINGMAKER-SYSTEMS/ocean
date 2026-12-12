@@ -217,6 +217,7 @@ pub fn NativeStartup(
 #[component]
 pub fn ModelControl(daemon: Daemon) -> impl IntoView {
     let models = daemon.models;
+    let catalog = daemon.model_catalog;
     let current = daemon.default_model;
     let selected = daemon.model_override;
     let effort = daemon.thinking_level;
@@ -259,7 +260,7 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
                             let id = event_target_value(&event);
                             let effective = if id.is_empty() { current.get_untracked().unwrap_or_default() } else { id.clone() };
                             daemon.with_value(|daemon| {
-                                if effort.get_untracked().is_some_and(|level| !available_efforts(&models.get_untracked(), &effective).contains(&level)) {
+                                if effort.get_untracked().is_some_and(|level| !available_efforts(&catalog.get_untracked(), &effective).contains(&level)) {
                                     daemon.set_thinking_level(None);
                                 }
                                 daemon.set_model_override((!id.is_empty()).then_some(id));
@@ -307,12 +308,12 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
                             daemon.with_value(|daemon| daemon.set_thinking_level((!value.is_empty()).then_some(value)));
                         }>
                         <option value="" prop:selected=move || effort.get().is_none()>"Default"</option>
-                        <Show when=move || effort.get().is_some_and(|level| !available_efforts(&models.get(), &effective_id()).contains(&level))>
+                        <Show when=move || effort.get().is_some_and(|level| !available_efforts(&catalog.get(), &effective_id()).contains(&level))>
                             <option prop:value=move || effort.get().unwrap_or_default() prop:selected=true>
                                 {move || effort.get().unwrap_or_default()}
                             </option>
                         </Show>
-                        <For each=move || available_efforts(&models.get(), &effective_id()) key=|level| level.clone() children=move |level| {
+                        <For each=move || available_efforts(&catalog.get(), &effective_id()) key=|level| level.clone() children=move |level| {
                             let value = level.clone();
                             let selected_level = level.clone();
                             view! { <option value=value prop:selected=move || effort.get().as_deref() == Some(selected_level.as_str())>{level}</option> }
