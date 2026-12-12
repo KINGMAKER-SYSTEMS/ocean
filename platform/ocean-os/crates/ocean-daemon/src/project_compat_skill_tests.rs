@@ -57,7 +57,7 @@ fn project_compat_skill_trusted_ranking_and_fetch_all_sources() {
         (
             ".opencode",
             "opencode-fixture",
-            SkillSource::ProjectOpencode,
+            SkillSource::ProjectOpenCode,
         ),
         (".claude", "claude-fixture", SkillSource::ProjectClaude),
     ] {
