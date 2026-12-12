@@ -19,6 +19,12 @@ transcripts by session id.
 
 ## Local Contracts
 
+- `run_prompt` builds model identity from the effective provider attempt,
+  including retries after a reroute. The turn system prompt names the wire
+  model, provider route, and endpoint hostname or configured mesh peer when
+  available. It excludes URL credentials, paths, queries, and fragments.
+  Verify with `cargo test --locked -p ocean-agent --lib turn_model_context`.
+
 - Enroll global and per-turn subprocess launches in the runtime's
   `OwnedPlugins` before tool discovery. Skip occupied per-turn plugin
   namespaces before spawning. Retire an owned process after its exit receipt.
