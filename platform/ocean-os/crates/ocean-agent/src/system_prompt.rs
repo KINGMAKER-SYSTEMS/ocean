@@ -66,6 +66,36 @@ pub(crate) fn build_turn_system_prompt(
     prompt
 }
 
+pub(crate) fn append_turn_model_context(
+    prompt: &mut String,
+    model: &Model,
+    selection: &ocean_providers::ModelSelection,
+) {
+    use std::fmt::Write as _;
+
+    let _ = write!(
+        prompt,
+        "\n## Model serving this turn\nModel: {:?}\nProvider route: {}\n",
+        model.id,
+        selection.provider.as_str(),
+    );
+    if let (ProviderId::Mesh, Some((_, peer))) =
+        (&selection.provider, selection.model.rsplit_once('@'))
+    {
+        let _ = writeln!(prompt, "Mesh host: {peer:?}");
+    }
+    if let Ok(endpoint) = reqwest::Url::parse(&selection.base_url) {
+        if let ("http" | "https", Some(host)) = (endpoint.scheme(), endpoint.host_str()) {
+            let _ = writeln!(prompt, "Endpoint host: {host:?}");
+        }
+    }
+    prompt.push_str(
+        "Use this route to answer questions about your own model, provider, or host. \
+         The daemon's /health backend describes its default route and may differ from this turn. \
+         If the serving engine or physical host is unspecified, say so.\n",
+    );
+}
+
 fn append_room_memory_context(prompt: &mut String) {
     prompt.push_str(
         "\n## Room memory\n\

@@ -3445,6 +3445,8 @@ impl AgentRuntime {
             &self.config_dir,
             prompt_memory,
         );
+        let selection = &snapshot.provider_config.selection;
+        system_prompt::append_turn_model_context(&mut system_prompt, &snapshot.model, selection);
         // A retained handle is not an advertised capability when the caller
         // selected the stronger fail-closed `without_tools()` boundary.
         if room_history.is_some() && !tools_disabled {
@@ -3459,7 +3461,6 @@ impl AgentRuntime {
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
         }
-        let selection = &snapshot.provider_config.selection;
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
             &self.provider_round_timeout_secs,
@@ -6197,6 +6198,56 @@ mod tests {
                 },
             )])))
         }
+    }
+
+    #[tokio::test]
+    async fn turn_model_context_uses_the_selected_mesh_model_and_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            (
+                "OCEAN_MESH_PEERS",
+                "studio=http://studio.example.test/v1?token=private",
+            ),
+            (
+                "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                r#"{"mesh/qwen4-uncensored:35b-a3b-q4km@studio":32768}"#,
+            ),
+        ]);
+        let mut runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::OpenAiCodex, "gpt-5.6-sol", true),
+            Some(env),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let question = "what model are you and where do you run?";
+        let mut req = prompt_req(question, None);
+        req.cwd = dir.path().display().to_string();
+        let response = runtime
+            .prompt(
+                req,
+                PromptControl::yolo(false)
+                    .without_tools()
+                    .with_model_id(Some("qwen4-uncensored:35b-a3b-q4km@studio".into())),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+
+        let turns = seen.lock().unwrap();
+        let [(system, users)] = turns.as_slice() else {
+            panic!("expected one provider call");
+        };
+        assert!(system.contains(concat!(
+            "Model: \"qwen4-uncensored:35b-a3b-q4km\"\n",
+            "Provider route: mesh\n",
+            "Mesh host: \"studio\"\n",
+            "Endpoint host: \"studio.example.test\"\n",
+        )));
+        assert!(!system.contains("gpt-5.6-sol"));
+        assert!(!system.contains("token=private"));
+        assert_eq!(users, &[format!("[?] {question}")]);
     }
 
     /// Folder-as-agent rules ride in the system prompt, rebuilt every turn, and
