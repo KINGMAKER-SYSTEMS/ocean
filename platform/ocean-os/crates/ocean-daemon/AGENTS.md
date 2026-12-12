@@ -448,6 +448,17 @@ target.
   only when no turn is active, while durable session storage retains the
   body-free classification. Verify the actual retry-exhausted GLM 429 and round timeout
   against a loopback fixture using `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
+- Durable terminal session reads (#830) merge the latest settled marker into
+  bounded, deduplicated `finished_requests` only when its registry entry is absent,
+  never ahead of live bridge/steering settlement. With no registry match, its
+  terminal status supplies session state; persisted `failed`/`cancelled` maps to
+  cancellation. SDK turns
+  use the marker's request id, prompt and start/finish times, replacing only the
+  accepted-user transcript checkpoint or appending one pre-transcript turn.
+  Interrupted turns fail with fixed `daemon_restarted` context; markerless and
+  unfinished successor admissions are not inferred to be interrupted. Verify
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon turns_from_detail`
+  and the same command with the `durable_session_detail` filter.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition, call persistence/retries and LiveKit authorization in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.
@@ -520,8 +531,9 @@ target.
   and the bridge drains, the turn task settles pending entries as dropped before
   the terminal request transition. `GET /v1/sessions/{id}` exposes bounded
   terminal `steering` records (oldest first) and `finished_requests` (newest
-  first) for reconciliation by steer ID and turn ID. A restart loses this
-  in-memory ledger. Clients treat a missing record as unresolved.
+  first) for reconciliation by steer ID and turn ID. A restart loses the
+  in-memory steering ledger and older finished IDs; the latest durable terminal
+  marker still projects its finished ID. Clients treat a missing record as unresolved.
   (PR #129 reconciliation: the desktop candidate's #148 daemon variant — client-minted
   steer ids with `steer_for_turn` admission, per-turn receipt snapshots on the session
   detail, and the typed 503 `session_snapshot_changed` churn guard — was an

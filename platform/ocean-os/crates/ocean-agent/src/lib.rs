@@ -2703,6 +2703,12 @@ impl AgentRuntime {
             history.compact(split, summary);
         } else {
             // Preserve the legacy compact format for sessions without checkpoint history.
+            if let Some(turn) = updated.durable_turn.as_mut() {
+                turn.accepted_user_boundary = turn
+                    .accepted_user_boundary
+                    .filter(|boundary| *boundary > split)
+                    .map(|boundary| boundary - split + 2);
+            }
             updated.messages.splice(
                 ..split,
                 [
@@ -3186,17 +3192,24 @@ impl AgentRuntime {
                 history.clone()
             }
         });
+        // Keep the checkpoint in uncapped coordinates while streaming; each
+        // save projects it into the retained suffix, including orphan removal.
+        let accepted_user_boundary = session.durable_turn.as_mut().map(|turn| {
+            *turn
+                .accepted_user_boundary
+                .get_or_insert(session.messages.len())
+        });
         // Acceptance is durable before any provider or tool can run.
         {
             let accept_span =
                 tracing::info_span!("checkpoint", kind = "accepted", messages = history.len());
             let _accept = accept_span.enter();
             if let Some(messages) = &capped_messages {
-                session.messages = cap_session_history(messages.clone());
-            }
-            if let Some(turn) = session.durable_turn.as_mut() {
-                turn.accepted_user_boundary
-                    .get_or_insert(session.messages.len());
+                replace_capped_session_history(
+                    &mut session,
+                    messages.clone(),
+                    accepted_user_boundary,
+                );
             }
             session.updated_ms = ocean_protocol::now_ms();
             session::save(&self.config_dir, &session)?;
@@ -3599,11 +3612,18 @@ impl AgentRuntime {
                         }
                         if let Some(prefix) = capped_messages.take() {
                             session.messages = prefix;
+                            if let Some(turn) = session.durable_turn.as_mut() {
+                                turn.accepted_user_boundary = accepted_user_boundary;
+                            }
                         }
                     }
                     if let Some(capped) = &mut capped_messages {
                         capped.extend(messages);
-                        session.messages = cap_session_history(capped.clone());
+                        replace_capped_session_history(
+                            &mut session,
+                            capped.clone(),
+                            accepted_user_boundary,
+                        );
                     } else {
                         session.messages.extend(messages);
                     }
@@ -5699,6 +5719,21 @@ fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
         }
     }
     elided
+}
+
+fn replace_capped_session_history(
+    session: &mut session::Session,
+    messages: Vec<Message>,
+    accepted_user_boundary: Option<usize>,
+) {
+    let original_len = messages.len();
+    session.messages = cap_session_history(messages);
+    let dropped = original_len - session.messages.len();
+    if let Some(turn) = session.durable_turn.as_mut() {
+        turn.accepted_user_boundary = accepted_user_boundary
+            .and_then(|boundary| boundary.checked_sub(dropped))
+            .filter(|boundary| *boundary > 0);
+    }
 }
 
 fn cap_session_history(mut messages: Vec<Message>) -> Vec<Message> {
@@ -8427,6 +8462,10 @@ mod tests {
         let expected_split = compact_protected_split(&original, rt.snapshot().model.context_window);
         assert!(expected_split > 0, "fixture must actually need compaction");
         let (id, _path) = seeded_session(&rt, original.clone());
+        let mut marked = session::load(&rt.config_dir, id).unwrap();
+        AgentRuntime::mark_turn_started(&mut marked, RequestId::new_v4(), "latest ask");
+        marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(original.len());
+        session::save(&rt.config_dir, &marked).unwrap();
 
         let res = rt.compact_session(id).await.expect("compact runs");
         assert!(res.ok, "compact must succeed: {}", res.stderr);
@@ -8454,6 +8493,16 @@ mod tests {
             summary.content[0].as_text(),
             Some("SUMMARY OF THE OLD CONVERSATION")
         );
+        assert_eq!(
+            saved.durable_turn.as_ref().unwrap().accepted_user_boundary,
+            Some(original.len() - expected_split + 2)
+        );
+        // A checkpoint removed with the prefix must never select the summary user.
+        marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(1);
+        session::save(&rt.config_dir, &marked).unwrap();
+        assert!(rt.compact_session(id).await.unwrap().ok);
+        let removed = rt.session_detail(id).unwrap();
+        assert_eq!(removed.durable_turn.unwrap().accepted_user_boundary, None);
         // The protected tail is the original suffix, verbatim.
         let tail = &saved.messages[2..];
         for (kept, orig) in tail.iter().zip(&original[expected_split..]) {
@@ -9558,6 +9607,33 @@ done
         assert_eq!(providers.len(), 1, "broken plugin skipped, good one loaded");
 
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn cap_session_history_keeps_accepted_user_checkpoint_aligned() {
+        let (rt, _) = compact_runtime("cap-accepted-checkpoint", vec![]);
+        let mut messages: Vec<_> = (0..MAX_SESSION_MESSAGES)
+            .map(|_| Message::user_text("repeated ask"))
+            .collect();
+        let (id, _) = seeded_session(&rt, messages.clone());
+        let mut stored = session::load(&rt.config_dir, id).unwrap();
+        AgentRuntime::mark_turn_started(&mut stored, RequestId::new_v4(), "latest ask");
+        let boundary = Some(messages.len());
+        for extra in 1..=MAX_SESSION_MESSAGES {
+            messages.push(Message::Assistant(scripted_assistant("reply")));
+            replace_capped_session_history(&mut stored, messages.clone(), boundary);
+            session::save(&rt.config_dir, &stored).unwrap();
+            let detail = rt.session_detail(id).unwrap();
+            let expected = MAX_SESSION_MESSAGES - extra;
+            assert_eq!(
+                detail.durable_turn.unwrap().accepted_user_boundary,
+                (expected > 0).then_some(expected)
+            );
+            if expected > 0 {
+                assert_eq!(detail.transcript[expected - 1].role, "user");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&rt.config_dir);
     }
 
     #[test]
