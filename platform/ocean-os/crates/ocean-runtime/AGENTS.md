@@ -21,6 +21,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   and the loop's own clean-round replay — emit `AgentEvent::ProviderRetrying`
   with a `RetryScope`. Silent retrying is what makes a degraded network
   indistinguishable from a hung agent; do not add a third quiet wait.
+- A round deadline permits one retry with a fresh deadline if the attempt was
+  silent or streamed only thinking. Text or native tool activity blocks
+  replay. For other failures, thinking still counts as emitted output.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
