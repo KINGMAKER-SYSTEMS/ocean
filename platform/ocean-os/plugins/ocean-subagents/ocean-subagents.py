@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import http.client
 import json
@@ -472,12 +474,42 @@ class JsonStore:
         self.root = root
         self.path = root / "runs.json"
         self.lock = threading.RLock()
+        self.lock_path = root / "runs.json.lock"
+        self._flock_fd: int | None = None
+        self._flock_depth = 0
         self.data: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "runs": {},
             "dispatches": {},
         }
         self._load()
+
+    @contextlib.contextmanager
+    def _txn(self):
+        """Exclusive custody of runs.json: an OS file lock held across a
+        re-read, the change and the atomic write. The kernel drops the lock
+        when its holder exits or is killed, so a dead holder never blocks the
+        next writer. No process republishes a stale cached map."""
+        with self.lock:
+            if self._flock_depth == 0:
+                self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._flock_fd = fd
+            self._flock_depth += 1
+            try:
+                if self._flock_depth == 1:
+                    self._load()
+                yield
+            finally:
+                self._flock_depth -= 1
+                if self._flock_depth == 0:
+                    fd, self._flock_fd = self._flock_fd, None
+                    os.close(fd)  # closing releases the flock
 
     def _load(self) -> None:
         with self.lock:
@@ -507,6 +539,8 @@ class JsonStore:
 
     def get(self, run_id: str) -> dict[str, Any]:
         with self.lock:
+            if not self._flock_depth:
+                self._load()
             run = self.data["runs"].get(run_id)
             if run is None:
                 raise PluginError(f"unknown run_id: {run_id}")
@@ -514,15 +548,21 @@ class JsonStore:
 
     def find(self, run_id: str) -> dict[str, Any] | None:
         with self.lock:
+            if not self._flock_depth:
+                self._load()
             run = self.data["runs"].get(run_id)
             return None if run is None else json.loads(json.dumps(run))
 
     def all(self) -> list[dict[str, Any]]:
         with self.lock:
+            if not self._flock_depth:
+                self._load()
             return json.loads(json.dumps(list(self.data["runs"].values())))
 
     def dispatches(self, phase: str | None = None) -> list[dict[str, Any]]:
         with self.lock:
+            if not self._flock_depth:
+                self._load()
             return json.loads(
                 json.dumps(
                     [
@@ -534,7 +574,7 @@ class JsonStore:
             )
 
     def put(self, run: dict[str, Any]) -> dict[str, Any]:
-        with self.lock:
+        with self._txn():
             run = json.loads(json.dumps(run))
             run["updated_at"] = now_iso()
             self.data["runs"][run["run_id"]] = run
@@ -546,7 +586,7 @@ class JsonStore:
         self, run: dict[str, Any], dispatch_id: str, expect_request: str | None = None
     ) -> None:
         """Publish the run and release its journal hold in one snapshot."""
-        with self.lock:
+        with self._txn():
             if expect_request is not None:
                 current = self.data["runs"].get(run["run_id"])
                 if current is None or current.get("request_id") != expect_request:
@@ -564,7 +604,7 @@ class JsonStore:
     def update(
         self, run_id: str, expect_request: str | None = None, **fields: Any
     ) -> dict[str, Any]:
-        with self.lock:
+        with self._txn():
             run = self.data["runs"].get(run_id)
             if run is None:
                 raise PluginError(f"unknown run_id: {run_id}")
@@ -587,14 +627,14 @@ class JsonStore:
         leaves proof that a turn may have reached the daemon. The exact request
         id is only known from the acknowledgement, which may never arrive.
         """
-        with self.lock:
+        with self._txn():
             self.data["dispatches"][dispatch["dispatch_id"]] = json.loads(json.dumps(dispatch))
             self._write_locked()
 
     def settle_dispatch(self, dispatch_id: str, **fields: Any) -> None:
         """Record the outcome of a sent dispatch: its acknowledged ids, or a
         durable unresolved hold."""
-        with self.lock:
+        with self._txn():
             dispatch = self.data["dispatches"].get(dispatch_id)
             if dispatch is None:
                 return
