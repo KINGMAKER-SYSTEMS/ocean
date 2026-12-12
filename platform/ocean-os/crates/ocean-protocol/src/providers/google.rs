@@ -342,6 +342,43 @@ fn body_options(model: &Model, options: &StreamOptions) -> StreamOptions {
     options
 }
 
+// Gemini's parameters field accepts an OpenAPI subset. Project each schema node
+// onto those fields to keep the existing wire format and preserve shared schemas.
+fn gemini_schema(schema: &Value) -> Value {
+    let mut cleaned = serde_json::Map::new();
+    if let Some(fields) = schema.as_object() {
+        for (key, value) in fields {
+            let value = match key.as_str() {
+                "properties" => {
+                    let Some(properties) = value.as_object() else {
+                        continue;
+                    };
+                    Value::Object(
+                        properties
+                            .iter()
+                            .map(|(name, schema)| (name.clone(), gemini_schema(schema)))
+                            .collect(),
+                    )
+                }
+                "items" if value.is_object() => gemini_schema(value),
+                "anyOf" => {
+                    let Some(alternatives) = value.as_array() else {
+                        continue;
+                    };
+                    Value::Array(alternatives.iter().map(gemini_schema).collect())
+                }
+                "type" | "format" | "title" | "description" | "nullable" | "enum" | "required"
+                | "minItems" | "maxItems" | "minProperties" | "maxProperties" | "minimum"
+                | "maximum" | "minLength" | "maxLength" | "pattern" | "propertyOrdering"
+                | "default" | "example" => value.clone(),
+                _ => continue,
+            };
+            cleaned.insert(key.clone(), value);
+        }
+    }
+    Value::Object(cleaned)
+}
+
 fn build_body(context: &Context, options: &StreamOptions) -> Value {
     let mut body = json!({
         "contents": convert_messages(&context.messages),
@@ -369,11 +406,15 @@ fn build_body(context: &Context, options: &StreamOptions) -> Value {
             .tools
             .iter()
             .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                })
+                let mut declaration = json!({"name": t.name, "description": t.description});
+                // Gemini accepts a declaration without parameters for zero-argument tools.
+                if t.parameters["properties"]
+                    .as_object()
+                    .is_some_and(|properties| !properties.is_empty())
+                {
+                    declaration["parameters"] = gemini_schema(&t.parameters);
+                }
+                declaration
             })
             .collect();
         body["tools"] = json!([{"functionDeclarations": decls}]);
@@ -865,6 +906,92 @@ mod tests {
                 timestamp: now_ms(),
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_body_filters_nested_tool_schemas_without_changing_shared_tools() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["filters"],
+            "properties": {
+                "filters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "entries": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "mode": {
+                                        "anyOf": [{"type": "string", "const": "all"}, {"type": "integer"}]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut context = empty_context();
+        context.tools.push(crate::types::Tool {
+            name: "search".into(),
+            description: "Search with filters".into(),
+            parameters: schema.clone(),
+        });
+
+        let body = build_body(&context, &StreamOptions::default());
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["parameters"],
+            json!({
+                "type": "object",
+                "required": ["filters"],
+                "properties": {
+                    "filters": {
+                        "type": "object",
+                        "properties": {
+                            "entries": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "mode": {
+                                            "anyOf": [{"type": "string"}, {"type": "integer"}]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        );
+        assert_eq!(context.tools[0].parameters, schema);
+    }
+
+    #[test]
+    fn build_body_omits_parameters_for_zero_argument_tools() {
+        for schema in [
+            json!({}),
+            json!({"type": "object", "additionalProperties": false}),
+            json!({"type": "object", "properties": {}}),
+        ] {
+            let mut context = empty_context();
+            context.tools.push(crate::types::Tool {
+                name: "ping".into(),
+                description: "Check status".into(),
+                parameters: schema,
+            });
+
+            let body = build_body(&context, &StreamOptions::default());
+            assert_eq!(
+                body["tools"][0]["functionDeclarations"][0],
+                json!({"name": "ping", "description": "Check status"})
+            );
         }
     }
 
