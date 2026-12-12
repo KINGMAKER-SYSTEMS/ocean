@@ -1434,6 +1434,7 @@ mod tests {
                 credential_slots: vec![],
                 default_resource_id: None,
                 agent_defaults: Default::default(),
+                agent_mention_convening: false,
                 updated_by: "operator-1".into(),
                 decision_id: "dec-p".into(),
                 request_digest: "dp".into(),

@@ -91,6 +91,8 @@ pub(super) struct PutProfileBody {
     default_resource_id: Option<String>,
     #[serde(default)]
     agent_defaults: BTreeMap<String, String>,
+    #[serde(default)]
+    agent_mention_convening: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +136,9 @@ struct ProfileDecisionDigestInput<'a> {
     credential_slots: &'a [CredentialSlot],
     default_resource_id: &'a Option<String>,
     agent_defaults: &'a BTreeMap<String, String>,
+    // Preserve pre-opt-in decision digests when the policy is default-off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    agent_mention_convening: bool,
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -244,6 +249,7 @@ struct ValidatedProfile {
     credential_slots: Vec<CredentialSlot>,
     default_resource_id: Option<String>,
     agent_defaults: BTreeMap<String, String>,
+    agent_mention_convening: bool,
 }
 
 fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError> {
@@ -376,6 +382,7 @@ fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError
             credential_slots,
             default_resource_id,
             agent_defaults,
+            agent_mention_convening: body.agent_mention_convening,
         },
     ))
 }
@@ -568,6 +575,7 @@ pub(super) fn profile_projection(profile: &RoomProfile) -> Value {
         "credential_slots": profile.credential_slots,
         "default_resource_id": profile.default_resource_id,
         "agent_defaults": profile.agent_defaults,
+        "agent_mention_convening": profile.agent_mention_convening,
         "updated_by": profile.updated_by,
         "updated_at": profile.updated_at,
         "decision_id": profile.decision_id,
@@ -598,10 +606,13 @@ pub(super) async fn room_profile_get(
     }
     match with_rooms(&state, |store| store.room_profile(&room)) {
         Ok(profile) => {
+            let enabled = with_rooms(&state, |s| s.agent_mention_convening(&room)).unwrap_or(false);
             let (profile, slots) = profile_with_slots(&state, profile.as_ref()).await;
             (
                 StatusCode::OK,
-                Json(json!({ "ok": true, "profile": profile, "credential_slots": slots })),
+                Json(
+                    json!({ "ok": true, "profile": profile, "credential_slots": slots, "agent_mention_convening": enabled }),
+                ),
             )
         }
         Err(error) => ApiError::from(error).response(),
@@ -629,6 +640,7 @@ pub(super) async fn room_profile_put(
             credential_slots: &validated.credential_slots,
             default_resource_id: &validated.default_resource_id,
             agent_defaults: &validated.agent_defaults,
+            agent_mention_convening: validated.agent_mention_convening,
         })?;
         let created_before = with_rooms(&state, |store| store.room_profile(&room))
             .map_err(ApiError::from)?
@@ -642,6 +654,7 @@ pub(super) async fn room_profile_put(
                     credential_slots: validated.credential_slots,
                     default_resource_id: validated.default_resource_id,
                     agent_defaults: validated.agent_defaults,
+                    agent_mention_convening: validated.agent_mention_convening,
                     updated_by: principal.id().to_string(),
                     decision_id,
                     request_digest: digest,
@@ -657,6 +670,7 @@ pub(super) async fn room_profile_put(
             }
             other => ApiError::from(other),
         })?;
+        state.room_federation.wake_sender(&room).await;
         if let Some(audit) = audit.as_ref() {
             publish_room_wake(&state, &room, audit);
         }
@@ -726,6 +740,54 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn agent_mention_profile_requires_operator_and_room_owner() {
+        use crate::tests::{isolated_room_fixture_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+        use ocean_store::RoomStore;
+        use tower::ServiceExt;
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let room = RoomKey::new("agent-mention-policy");
+        with_rooms(&state, |s| {
+            s.create(room.clone(), "Policy", None, Utc::now())?;
+            s.install_room_credential(&room, "bearer", "human")?;
+            Ok::<_, RoomStoreError>(())
+        })
+        .unwrap();
+        let app = crate::room_routes().with_state(state.clone());
+        let body =
+            json!({"decision_id":uuid::Uuid::new_v4().to_string(), "agent_mention_convening":true});
+        for header in [None, Some("wrong-operator")] {
+            let mut request =
+                axum::http::Request::put(format!("/v1/rooms/persistent/{room}/profile"))
+                    .header("content-type", "application/json");
+            if let Some(header) = header {
+                request = request.header("x-ocean-operator", header);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(!response.status().is_success());
+        }
+        let (status, result) = put_profile_route(app, &room, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(result["error"], "room_owner_required");
     }
 
     #[cfg(unix)]

@@ -4,7 +4,8 @@
 //!
 //! A profile DECLARES what a room's work depends on: repository references,
 //! tool references, and named credential slots with an ordered list of places
-//! to look. Nothing in it is authority and nothing in it is a secret. The
+//! to look. The owner-only agent-mention opt-in is the sole convening policy;
+//! declarations grant no execution authority and contain no secrets. The
 //! `resolvers` on a slot say *where to look*; what was found is computed by the
 //! daemon at read/admission time and never stored.
 //!
@@ -107,6 +108,8 @@ pub struct RoomProfile {
     pub default_resource_id: Option<String>,
     /// Per-agent folder, consulted before `default_resource_id` (ruling §11.4).
     pub agent_defaults: BTreeMap<String, String>,
+    /// Owner opt-in; does not grant target activation or admission authority.
+    pub agent_mention_convening: bool,
     /// Operator principal id that made the most recent write.
     pub updated_by: String,
     pub updated_at: DateTime<Utc>,
@@ -124,14 +127,22 @@ pub struct PutRoomProfileInput {
     pub credential_slots: Vec<CredentialSlot>,
     pub default_resource_id: Option<String>,
     pub agent_defaults: BTreeMap<String, String>,
+    /// Owner opt-in; does not grant target activation or admission authority.
+    pub agent_mention_convening: bool,
     pub updated_by: String,
     pub decision_id: String,
     pub request_digest: String,
 }
 
-/// DDL for the two Phase 2b tables. Appended to the store's idempotent
+/// DDL for profile decisions and the durable confirmed agent-turn guard. Appended to the store's idempotent
 /// `CREATE TABLE IF NOT EXISTS` batch by [`SqliteRoomStore::open`].
 pub(super) const ROOM_PROFILE_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS room_agent_convening (
+        room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        turns INTEGER NOT NULL CHECK(turns BETWEEN 0 AND 6),
+        reservations TEXT NOT NULL DEFAULT '[]'
+    );
     -- Rooms Phase 2b: one declarative profile per room. Every JSON column is
     -- a canonical serde encoding of the matching ocean-store type; nothing in
     -- this table is a secret and nothing in it is federated.
@@ -171,6 +182,83 @@ fn decode<T: for<'de> Deserialize<'de>>(raw: &str, what: &str) -> Result<T> {
 }
 
 impl SqliteRoomStore {
+    // Historical Human rows have no roster proof; none may seed a reset.
+    // This table replaces the profile-column migration: CREATE IF NOT EXISTS
+    // is serialized by SQLite and cannot race an ALTER on concurrent opens.
+    pub(super) fn agent_guard_on(
+        conn: &rusqlite::Connection,
+        key: &RoomKey,
+    ) -> Result<(usize, bool, Vec<String>)> {
+        conn.execute(
+            "INSERT OR IGNORE INTO room_agent_convening (room_id, turns)
+            SELECT ?1, MIN(6, COUNT(*)) FROM messages
+            WHERE room_id = ?1 AND federated IS NOT NULL AND author_kind = 'agent'",
+            params![key.as_str()],
+        )?;
+        let (turns, enabled, pending): (usize, bool, String) = conn.query_row(
+            "SELECT turns, enabled, reservations FROM room_agent_convening WHERE room_id = ?1",
+            params![key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((turns, enabled, decode(&pending, "reservations")?))
+    }
+
+    pub(super) fn ingest_agent_policy_on(
+        conn: &rusqlite::Connection,
+        key: &RoomKey,
+        event: &super::ConfirmedEvent,
+    ) -> Result<bool> {
+        let Some(value) = event.body.strip_prefix("ocean:agent-mention-policy:v1:") else {
+            return Ok(false);
+        };
+        // Only the authenticated Owner can project this policy-only decision.
+        if let Ok(enabled) = value.parse::<bool>() {
+            if event.author_kind_confirmed
+                && event.author_kind == RoomParticipantKind::Human
+                && Self::room_policy_owner_on(conn, key, Some(&event.author_id))?
+            {
+                conn.execute(
+                    "UPDATE room_agent_convening SET enabled = ?2 WHERE room_id = ?1",
+                    params![key.as_str(), enabled],
+                )?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Stored effective policy, including authenticated Owner projections.
+    pub fn agent_mention_convening(&self, key: &RoomKey) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((SELECT enabled FROM room_agent_convening WHERE room_id = ?1), 0)",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    // `member = None` proves the local credential (or Local room owner);
+    // a projected decision must instead prove its authenticated ledger author.
+    fn room_policy_owner_on(
+        conn: &rusqlite::Connection,
+        key: &RoomKey,
+        member: Option<&str>,
+    ) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_access a
+                LEFT JOIN room_federation f ON f.room_id = a.room_id,
+                json_each(a.member_projection) m
+             WHERE a.room_id = ?1 AND a.state IN ('live', 'recovering')
+               AND json_extract(m.value, '$.member_id') = COALESCE(?2, f.local_human_member_id)
+               AND json_extract(m.value, '$.actor_type') = 'user'
+               AND json_extract(m.value, '$.role_in_room') = 'owner')
+             OR (?2 IS NULL AND NOT EXISTS(SELECT 1 FROM room_access WHERE room_id = ?1 AND state != 'local')
+                 AND EXISTS(SELECT 1 FROM room_local_roles r JOIN participants p
+                     ON p.room_id = r.room_id AND p.id = r.member_id
+                     WHERE r.room_id = ?1 AND r.role = 'owner' AND p.kind = 'human'))",
+            params![key.as_str(), member], |r| r.get(0),
+        )?)
+    }
+
     /// The room's profile, or `None` when the room has never had one written.
     /// Unknown room is an error, not `None`, so a caller cannot mistake
     /// "no such room" for "no profile yet".
@@ -189,7 +277,8 @@ impl SqliteRoomStore {
         self.conn
             .query_row(
                 "SELECT revision, repos, tools, credential_slots, default_resource_id,
-                        agent_defaults, updated_by, updated_at, decision_id, request_digest
+                        agent_defaults, updated_by, updated_at, decision_id, request_digest,
+                        COALESCE((SELECT enabled FROM room_agent_convening WHERE room_id = ?1), 0)
                    FROM room_profiles WHERE room_id = ?1",
                 params![key.as_str()],
                 |row| {
@@ -204,6 +293,7 @@ impl SqliteRoomStore {
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
+                        row.get::<_, bool>(10)?,
                     ))
                 },
             )
@@ -220,6 +310,7 @@ impl SqliteRoomStore {
                     updated_at,
                     decision_id,
                     request_digest,
+                    agent_mention_convening,
                 )| {
                     Ok(RoomProfile {
                         room_id: key.clone(),
@@ -229,6 +320,7 @@ impl SqliteRoomStore {
                         credential_slots: decode(&slots, "credential_slots")?,
                         default_resource_id,
                         agent_defaults: decode(&agent_defaults, "agent_defaults")?,
+                        agent_mention_convening,
                         updated_by,
                         updated_at: parse_ts(&updated_at)?,
                         decision_id,
@@ -282,6 +374,21 @@ impl SqliteRoomStore {
             .optional()?;
         if exists.is_none() {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+
+        let current_opt_in: bool = tx.query_row(
+            "SELECT COALESCE((SELECT enabled FROM room_agent_convening WHERE room_id = ?1), 0)",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?;
+        if (input.agent_mention_convening || current_opt_in)
+            && !Self::room_policy_owner_on(&tx, key, None)?
+        {
+            return Err(RoomStoreError::InvalidAgentOwner {
+                agent: key.as_str().to_string(),
+                owner: input.updated_by.clone(),
+                reason: "room_owner_required".into(),
+            });
         }
 
         // Replay check FIRST, across both ledgers, before any content is
@@ -392,6 +499,36 @@ impl SqliteRoomStore {
             ],
         )?;
 
+        if input.agent_mention_convening != current_opt_in {
+            Self::agent_guard_on(&tx, key)?;
+            tx.execute(
+                "UPDATE room_agent_convening SET enabled = ?2 WHERE room_id = ?1",
+                params![key.as_str(), input.agent_mention_convening],
+            )?;
+            let local: Option<String> = tx
+                .query_row(
+                    "SELECT local_human_member_id FROM room_federation WHERE room_id = ?1",
+                    params![key.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(owner) = local {
+                let body = format!(
+                    "ocean:agent-mention-policy:v1:{}",
+                    input.agent_mention_convening
+                );
+                Self::allocate_outbox_pending_on(
+                    &tx,
+                    key,
+                    &owner,
+                    &format!("agent-policy:{}", input.decision_id),
+                    "message",
+                    serde_json::json!({"body":body}),
+                    vec![],
+                )?;
+            }
+        }
+
         // Content-minimal audit (manifest §8): actor, action, revision, and
         // COUNTS. No remote, no slot name, no resolver — the row is a ledger
         // of that a write happened, not a copy of what was written.
@@ -431,6 +568,7 @@ impl SqliteRoomStore {
             credential_slots: input.credential_slots,
             default_resource_id: input.default_resource_id,
             agent_defaults: input.agent_defaults,
+            agent_mention_convening: input.agent_mention_convening,
             updated_by: input.updated_by,
             updated_at: now,
             decision_id: input.decision_id,
@@ -499,6 +637,7 @@ mod tests {
             }],
             default_resource_id: None,
             agent_defaults: BTreeMap::new(),
+            agent_mention_convening: false,
             updated_by: "operator-1".into(),
             decision_id: decision.into(),
             request_digest: digest.into(),
@@ -558,6 +697,7 @@ mod tests {
             .unwrap();
         assert!(changed);
         assert_eq!(p.revision, 1);
+        assert!(!p.agent_mention_convening);
         let audit = audit.expect("a real write leaves an audit row");
         assert_eq!(audit.kind, RoomMessageKind::System);
         let body: serde_json::Value = serde_json::from_str(&audit.body).unwrap();
