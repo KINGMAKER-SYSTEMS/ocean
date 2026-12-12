@@ -45,6 +45,28 @@ export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.car
 command -v curl >/dev/null || { echo "FATAL: curl is required." >&2; exit 69; }
 command -v python3 >/dev/null || { echo "FATAL: python3 is required." >&2; exit 69; }
 
+# --- portable timeout ----------------------------------------------------------
+# Stock macOS ships no GNU `timeout`; coreutils provides it, sometimes only as
+# `gtimeout`. Without either, run the command under perl's alarm, which outlives
+# exec, and report expiry as 124 the way GNU timeout does. Only whole seconds
+# are passed here.
+if ! command -v timeout >/dev/null; then
+  if command -v gtimeout >/dev/null; then
+    timeout() { gtimeout "$@"; }
+  elif command -v perl >/dev/null; then
+    timeout() {
+      local status=0
+      perl -e 'alarm shift; exec @ARGV or exit 127' "$@" || status=$?
+      if (( status == 142 )); then return 124; fi
+      return "$status"
+    }
+  else
+    echo "FATAL: timeout (GNU coreutils) or perl is required." >&2
+    exit 69
+  fi
+fi
+# --- end portable timeout ------------------------------------------------------
+
 mkdir -p "$STATE_DIR"
 if ! mkdir "$RUN_LOCK" 2>/dev/null; then
   # launchd will not overlap a run with itself, but a hand-run must not race it.
