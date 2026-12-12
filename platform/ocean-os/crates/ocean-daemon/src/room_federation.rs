@@ -3300,9 +3300,9 @@ async fn ingest_message_row(
     {
         return Err(BridgeError::Protocol);
     }
-    let (author_kind, trigger_eligible, refreshed_roster) =
+    let (author_kind, author_kind_verified, refreshed_roster) =
         match author_kind(inner, &credential.room_id, &payload.author_member_id)? {
-            Some(kind) => (kind, kind == RoomParticipantKind::Human, None),
+            Some(kind) => (kind, true, None),
             None => {
                 // One immediate current-epoch roster fetch, then conservative
                 // Human. Do NOT commit/wake yet: Duplicate must remain a total
@@ -3320,14 +3320,14 @@ async fn ingest_message_row(
                     })?;
                 let mapped = author_kind_from_members(&members, &payload.author_member_id);
                 let kind = mapped.unwrap_or(RoomParticipantKind::Human);
-                (
-                    kind,
-                    mapped == Some(RoomParticipantKind::Human),
-                    Some((current_state, members)),
-                )
+                (kind, mapped.is_some(), Some((current_state, members)))
             }
         };
-    let trigger_targets = if trigger_eligible {
+    let trigger_targets = if author_kind == RoomParticipantKind::Agent {
+        // Ingest checks the stored opt-in and reserves turn budget in the
+        // same transaction as the claims. The dispatcher still owns admission.
+        payload.mention_member_ids.clone()
+    } else if author_kind_verified {
         let policy = with_rooms_handle(&inner.rooms, |store| {
             store.trigger_policy(&credential.room_id)
         })
@@ -3359,6 +3359,7 @@ async fn ingest_message_row(
         origin_member_id: actor_member_id,
         author_id: payload.author_member_id,
         author_kind,
+        author_kind_verified,
         kind: RoomMessageKind::Message,
         body: payload.body,
         mention_member_ids: payload.mention_member_ids,
@@ -4094,6 +4095,7 @@ fn ingest_workspace_row(
             .unwrap_or_else(|| WORKSPACE_MARKER_SOURCE_ID.into()),
         author_id: "system".into(),
         author_kind: RoomParticipantKind::System,
+        author_kind_verified: false,
         kind: RoomMessageKind::System,
         body,
         mention_member_ids: Vec::new(),
@@ -7164,6 +7166,199 @@ mod tests {
         .unwrap();
         assert!(trigger_rx.try_recv().is_err());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn p2c_agent_mentions_dispatch_only_until_the_shared_stream_cap() {
+        let key = RoomKey::new("agent-mention-cap");
+        let human = "owner";
+        let author = "local-author";
+        let target = "local-target";
+        let remote = "remote-agent";
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        let now = chrono::Utc::now();
+        store
+            .create(key.clone(), "Agent mentions", None, now)
+            .unwrap();
+        store
+            .install_room_credential(&key, "bearer", human)
+            .unwrap();
+        for member in [author, target] {
+            store
+                .bind_room_agent(&key, member, member, "registration")
+                .unwrap();
+        }
+        store
+            .update_room_access_safe(
+                &key,
+                Some(RoomAccessState::Live),
+                Some(&[
+                    p2c_projected_member(human, FederatedActorType::User, None),
+                    p2c_projected_member(author, FederatedActorType::Agent, Some(human)),
+                    p2c_projected_member(target, FederatedActorType::Agent, Some(human)),
+                    p2c_projected_member(remote, FederatedActorType::Agent, Some("remote-owner")),
+                ]),
+                None,
+            )
+            .unwrap();
+        let (binding, _, _) = store
+            .authorize_room_agent(
+                &key,
+                ocean_store::AuthorizeAgentInput {
+                    agent_member_id: author.into(),
+                    agent_package_id: author.into(),
+                    agent_definition_digest: "author-digest".into(),
+                    agent_definition_revision: None,
+                    display_name: author.into(),
+                    owner_member_id: human.into(),
+                    authorized_by: human.into(),
+                    activation_policy: Default::default(),
+                    context_policy: Default::default(),
+                    memory_scope: Default::default(),
+                    requested_capabilities: vec![],
+                    room_capability_grants: vec![],
+                    decision_id: "authorize".into(),
+                    request_digest: "authorize-digest".into(),
+                },
+                now,
+            )
+            .unwrap();
+        let rooms = Arc::new(std::sync::Mutex::new(store));
+        let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel();
+        let supervisor = FederationSupervisor::for_test_with_trigger(
+            "http://127.0.0.1:1",
+            rooms.clone(),
+            RoomWakeBus::default(),
+            RoomAccessWakeBus::default(),
+            RoomReadCursorWakeBus::default(),
+            trigger_tx,
+            CancellationToken::new(),
+            Duration::from_secs(60),
+        );
+        let credential = RoomCredential {
+            room_id: key.clone(),
+            bearer_token: "bearer".into(),
+            local_human_member_id: human.into(),
+        };
+        let ingest = |row| async {
+            ingest_message_row(
+                &supervisor.inner,
+                supervisor.inner.client.as_ref().unwrap(),
+                &credential,
+                row,
+                &HashSet::new(),
+            )
+            .await
+            .unwrap()
+        };
+        let remote_message = |seq| {
+            p2c_message_row(
+                &key,
+                &format!("remote-{seq}"),
+                seq,
+                remote,
+                vec![remote.into(), target.into()],
+            )
+        };
+        assert_eq!(
+            ingest(remote_message(1)).await,
+            IngestDisposition::Committed
+        );
+        assert!(trigger_rx.try_recv().is_err());
+
+        with_rooms_handle(&rooms, |store| {
+            store.put_room_profile(
+                &key,
+                ocean_store::PutRoomProfileInput {
+                    repos: vec![],
+                    tools: vec![],
+                    credential_slots: vec![],
+                    default_resource_id: None,
+                    agent_defaults: Default::default(),
+                    agent_mention_convening: true,
+                    updated_by: human.into(),
+                    decision_id: "enable".into(),
+                    request_digest: "enable-digest".into(),
+                },
+                now,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            ingest(remote_message(1)).await,
+            IngestDisposition::Duplicate
+        );
+        assert!(trigger_rx.try_recv().is_err());
+        assert_eq!(
+            ingest(remote_message(2)).await,
+            IngestDisposition::Committed
+        );
+        assert_eq!(trigger_rx.try_recv().unwrap().target_member_id, target);
+        assert!(trigger_rx.try_recv().is_err());
+
+        let authority = crate::room_agent_authority::RoomOperationAuthority {
+            rooms: rooms.clone(),
+            room: key.clone(),
+            member: author.into(),
+            generation: binding.generation,
+            digest: binding.agent_definition_digest,
+            cancel: CancellationToken::new(),
+        };
+        let projection = supervisor
+            .enqueue_authorized_federated_agent_message(
+                &key,
+                author,
+                binding.generation,
+                "admitted-turn",
+                "@local-author @remote-agent @local-target",
+                &authority,
+            )
+            .await
+            .unwrap();
+        let pending = &projection.outbox[0];
+        assert_eq!(pending.mention_member_ids, vec![author, remote, target]);
+        let mut reply =
+            p2c_message_row(&key, "reply", 3, author, pending.mention_member_ids.clone());
+        reply.source_id = Some(pending.source_id.clone());
+        reply.source_sequence = Some(pending.source_sequence.to_string());
+        reply.payload["client_event_id"] = json!(pending.client_event_id);
+        reply.payload["body"] = pending.payload["body"].clone();
+        assert_eq!(ingest(reply).await, IngestDisposition::Committed);
+        assert_eq!(trigger_rx.try_recv().unwrap().target_member_id, target);
+        assert!(trigger_rx.try_recv().is_err());
+        assert!(
+            with_rooms_handle(&rooms, |store| store.pending_outbox(&key))
+                .unwrap()
+                .is_empty()
+        );
+
+        for seq in 4..=5 {
+            assert_eq!(
+                ingest(remote_message(seq)).await,
+                IngestDisposition::Committed
+            );
+            assert_eq!(trigger_rx.try_recv().unwrap().target_member_id, target);
+        }
+        for seq in 6..=7 {
+            assert_eq!(
+                ingest(remote_message(seq)).await,
+                IngestDisposition::Committed
+            );
+            assert!(trigger_rx.try_recv().is_err());
+        }
+        let human_message = || p2c_message_row(&key, "human-reset", 8, human, vec![]);
+        assert_eq!(ingest(human_message()).await, IngestDisposition::Committed);
+        assert_eq!(
+            ingest(remote_message(9)).await,
+            IngestDisposition::Committed
+        );
+        assert_eq!(trigger_rx.try_recv().unwrap().target_member_id, target);
+        assert_eq!(ingest(human_message()).await, IngestDisposition::Duplicate);
+        assert_eq!(
+            ingest(remote_message(9)).await,
+            IngestDisposition::Duplicate
+        );
+        assert!(trigger_rx.try_recv().is_err());
     }
 
     /// Regression for PR #366 review comment 3727657452: the immediate
