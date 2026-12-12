@@ -794,16 +794,11 @@ pub async fn run_agent_with_history(
         let mut streamed_text = String::new();
 
         // Bound the entire round — provider request + full stream consumption,
-        // ACROSS retries — by a single wall-clock deadline. A hung or slow
-        // provider that never finishes streaming would otherwise block this turn
-        // forever; on elapse we abort with `AgentError::Timeout` and unwind the
-        // run. This is a *total* per-round deadline (not an idle/inter-chunk
-        // timeout, and retries do not extend it).
+        // across transient retries. A clean hang can refresh this total
+        // per-round deadline once, even if the attempt streamed thinking.
         let timeout_secs = config.turn_timeout_secs();
         let mut round_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs as u64);
-        // A model call that hangs with no output at all never answers, so one
-        // clean retry with a fresh deadline is allowed before the turn fails.
         let mut hang_retried = false;
 
         // In-loop retry for transient stream failures (OMP-port). The provider
@@ -826,7 +821,8 @@ pub async fn run_agent_with_history(
             // never have set it — and `total_usage` is only touched on `Done`,
             // so failed attempts never double-count.
             streamed_text.clear();
-            let mut attempt_emitted = false;
+            let mut attempt_emitted_text_or_tool = false;
+            let mut attempt_emitted_thinking = false;
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
@@ -867,7 +863,7 @@ pub async fn run_agent_with_history(
                             name,
                             arguments,
                         } => {
-                            attempt_emitted = true;
+                            attempt_emitted_text_or_tool = true;
                             if native_activity.contains_key(&id) {
                                 continue;
                             }
@@ -886,7 +882,7 @@ pub async fn run_agent_with_history(
                             if native_activity.remove(&id).is_none() {
                                 continue;
                             }
-                            attempt_emitted = true;
+                            attempt_emitted_text_or_tool = true;
                             emit(
                                 &events,
                                 AgentEvent::ToolExecutionEnd {
@@ -928,7 +924,7 @@ pub async fn run_agent_with_history(
                             return Err(ocean_protocol::Error::InvalidResponse(detail).into());
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
-                            attempt_emitted = true;
+                            attempt_emitted_text_or_tool = true;
                             streamed_text.push_str(&delta);
                             emit(
                                 &events,
@@ -939,7 +935,7 @@ pub async fn run_agent_with_history(
                             );
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                            attempt_emitted = true;
+                            attempt_emitted_thinking = true;
                             emit(
                                 &events,
                                 AgentEvent::ThinkingDelta {
@@ -987,17 +983,16 @@ pub async fn run_agent_with_history(
                     // one-off provider terminal/error-frame glitch cannot discard
                     // several already-completed tool rounds and leave no answer.
                     // Ordinary rounds keep the narrower transient-only policy.
-                    let clean_final_synthesis_failure = final_answer_round
-                        && !attempt_emitted
-                        && !matches!(&e, AgentError::Cancelled);
-                    let clean_hang = matches!(&e, AgentError::Timeout { .. })
-                        && !attempt_emitted
-                        && !hang_retried;
+                    let timed_out = matches!(&e, AgentError::Timeout { .. });
                     let retryable = attempt < MAX_ROUND_ATTEMPTS
-                        && !attempt_emitted
-                        && (is_transient_stream_error(&e)
-                            || clean_final_synthesis_failure
-                            || clean_hang);
+                        && !attempt_emitted_text_or_tool
+                        && if timed_out {
+                            !hang_retried
+                        } else {
+                            !attempt_emitted_thinking
+                                && (is_transient_stream_error(&e)
+                                    || (final_answer_round && !matches!(&e, AgentError::Cancelled)))
+                        };
                     if !retryable {
                         tracing::error!(
                             error = %e,
@@ -1007,7 +1002,7 @@ pub async fn run_agent_with_history(
                         );
                         return Err(e);
                     }
-                    if clean_hang {
+                    if timed_out {
                         hang_retried = true;
                         round_deadline = tokio::time::Instant::now()
                             + std::time::Duration::from_secs(timeout_secs as u64);
@@ -1023,11 +1018,9 @@ pub async fn run_agent_with_history(
                         delay_ms = delay.as_millis() as u64,
                         "clean provider round failed; retrying"
                     );
-                    // Same reasoning as the request-level observer: a clean-round
-                    // replay is invisible by design (nothing was emitted), which
-                    // is exactly why it needs to be *announced* — otherwise the
-                    // turn just appears to stall. The phrase is fixed, not the
-                    // error's text, so no provider body reaches a client.
+                    // Announce the replay so the operator knows why the
+                    // answer is delayed. Use a fixed reason to keep provider
+                    // error bodies out of client events.
                     emit(
                         &events,
                         AgentEvent::ProviderRetrying {
@@ -1035,7 +1028,7 @@ pub async fn run_agent_with_history(
                             attempt,
                             max_attempts: MAX_ROUND_ATTEMPTS,
                             delay_ms: delay.as_millis() as u64,
-                            reason: if clean_hang {
+                            reason: if timed_out {
                                 "no response"
                             } else {
                                 "stream dropped"
@@ -2905,12 +2898,12 @@ mod tests {
         );
     }
 
-    /// Scripted provider: per call, `Hang` never yields, `TextThenHang` streams
-    /// one text delta then stalls, `Answer` completes with a final message.
+    /// Scripted provider that stalls silently or after a delta, or answers.
     #[derive(Clone, Copy)]
     enum HangStep {
         Hang,
         TextThenHang,
+        ThinkingThenHang,
         Answer,
     }
 
@@ -2948,10 +2941,22 @@ mod tests {
                     })])
                     .chain(stream::pending()),
                 ),
-                HangStep::Answer => Box::pin(stream::iter(vec![Ok(AssistantMessageEvent::Done {
-                    reason: StopReason::Stop,
-                    message: message("answer"),
-                })])),
+                HangStep::ThinkingThenHang => Box::pin(
+                    stream::once(async {
+                        Ok(AssistantMessageEvent::ThinkingDelta {
+                            content_index: 0,
+                            delta: "thinking".into(),
+                        })
+                    })
+                    .chain(stream::pending()),
+                ),
+                HangStep::Answer => Box::pin(stream::once(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Ok(AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: message("answer"),
+                    })
+                })),
             })
         }
     }
@@ -2994,10 +2999,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_after_streaming_is_not_retried() {
-        let (out, calls, _) = run_hang(vec![HangStep::TextThenHang, HangStep::Answer]).await;
+    async fn text_hang_is_not_retried() {
+        let (out, calls, events) = run_hang(vec![HangStep::TextThenHang, HangStep::Answer]).await;
         assert!(matches!(out, Err(AgentError::Timeout { .. })));
         assert_eq!(calls, 1);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TextDelta { delta, .. } if delta == "partial"
+        )));
+    }
+
+    #[tokio::test]
+    async fn thinking_hang_is_retried_once_then_turn_completes() {
+        let (out, calls, events) =
+            run_hang(vec![HangStep::ThinkingThenHang, HangStep::Answer]).await;
+        let run = out.expect("second attempt should complete the turn");
+        assert_eq!(calls, 2);
+        assert!(matches!(run.messages.last(), Some(Message::Assistant(a))
+            if a.content.len() == 1 && a.content[0].as_text() == Some("answer")));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ThinkingDelta { delta, .. } if delta == "thinking"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::ProviderRetrying { reason, .. } if reason == "no response"
+        )));
+    }
+
+    #[tokio::test]
+    async fn thinking_hang_twice_fails_with_timeout() {
+        let (out, calls, _) = run_hang(vec![HangStep::ThinkingThenHang]).await;
+        assert!(matches!(out, Err(AgentError::Timeout { secs: 1 })));
+        assert_eq!(calls, 2, "exactly one retry");
     }
 
     #[tokio::test]
