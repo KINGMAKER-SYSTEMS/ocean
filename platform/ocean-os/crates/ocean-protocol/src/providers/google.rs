@@ -330,6 +330,41 @@ fn apply_reasoning(body: &mut Value, level: ThinkingLevel) {
     });
 }
 
+/// Gemini 3 and newer think by `thinkingLevel` (`low`, `medium`, `high`)
+/// rather than a token budget, and Gemini 4 refuses a budget sent beside a
+/// level. Thinking cannot be switched off on them, so `Off` sends nothing and
+/// the model's default applies; levels above `high` clamp to `high`.
+fn gemini_thinking_level(model_id: &str, level: ThinkingLevel) -> Option<&'static str> {
+    let id = model_id.rsplit('/').next().unwrap_or(model_id);
+    let leveled = ["gemini-3", "gemini-4"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix));
+    if !leveled {
+        return None;
+    }
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high"),
+    }
+}
+
+/// Replace any token budget with the model's `thinkingLevel` where the model
+/// thinks by level (see [`gemini_thinking_level`]).
+fn apply_thinking_level(body: &mut Value, model: &Model, options: &StreamOptions) {
+    let Some(name) = options
+        .reasoning
+        .and_then(|level| gemini_thinking_level(&model.id, level))
+    else {
+        return;
+    };
+    if !body["generationConfig"].is_object() {
+        body["generationConfig"] = json!({});
+    }
+    body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": name });
+}
+
 /// The options a request body is built from. A model that does not think
 /// rejects `thinkingConfig`, which fails the whole turn, so its reasoning
 /// level is dropped here rather than encoded.
@@ -465,7 +500,8 @@ impl Provider for GoogleProvider {
             model.id,
             api_key,
         );
-        let body = build_body(context, &body_options(model, options));
+        let mut body = build_body(context, &body_options(model, options));
+        apply_thinking_level(&mut body, model, options);
         crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
@@ -1091,6 +1127,42 @@ mod tests {
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             16384
         );
+    }
+
+    #[test]
+    fn gemini_3_and_4_send_a_thinking_level_never_a_budget() {
+        let model = Model::gemini("gemini-4-neon", 1_000_000, 8_192);
+        for (level, expected) in [
+            (ThinkingLevel::Low, json!({"thinkingLevel": "low"})),
+            (ThinkingLevel::Medium, json!({"thinkingLevel": "medium"})),
+            (ThinkingLevel::Xhigh, json!({"thinkingLevel": "high"})),
+        ] {
+            let options = StreamOptions {
+                reasoning: Some(level),
+                ..Default::default()
+            };
+            let mut body = build_body(&empty_context(), &body_options(&model, &options));
+            apply_thinking_level(&mut body, &model, &options);
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"], expected,
+                "{level:?}"
+            );
+        }
+        let off = StreamOptions {
+            reasoning: Some(ThinkingLevel::Off),
+            ..Default::default()
+        };
+        let mut body = build_body(&empty_context(), &body_options(&model, &off));
+        apply_thinking_level(&mut body, &model, &off);
+        assert!(body.get("generationConfig").is_none(), "{body}");
+        let old = Model::gemini_2_0_flash();
+        let high = StreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let mut body = build_body(&empty_context(), &body_options(&old, &high));
+        apply_thinking_level(&mut body, &old, &high);
+        assert!(body.get("generationConfig").is_none(), "{body}");
     }
 
     #[test]

@@ -34,11 +34,12 @@ pub(crate) enum PromptMemoryContext {
 /// Build a turn prompt using the operator config captured by this runtime.
 /// Read it afresh so removing an entry takes effect on the next turn, even
 /// for an existing session. A failed load leaves only native instructions.
-pub(crate) fn build_turn_system_prompt(
+pub(super) fn build_turn_system_prompt(
     cwd: &str,
     client_type: Option<&str>,
     config_dir: &Path,
     memory: PromptMemoryContext,
+    route: &RuntimeState,
 ) -> String {
     let config = DaemonConfig::load(config_dir).unwrap_or_else(|error| {
         tracing::warn!(%error, "project compatibility unavailable");
@@ -54,6 +55,7 @@ pub(crate) fn build_turn_system_prompt(
         assistants_root().as_deref(),
         memory_db,
         &config.project_compatibility,
+        Some(&serving_route_line(route)),
     );
     match memory {
         PromptMemoryContext::Room => append_room_memory_context(&mut prompt),
@@ -94,6 +96,27 @@ pub(crate) fn append_turn_model_context(
          The daemon's /health backend describes its default route and may differ from this turn. \
          If the serving engine or physical host is unspecified, say so.\n",
     );
+}
+
+fn serving_route_line(route: &RuntimeState) -> String {
+    let selection = &route.provider_config.selection;
+    let provider = selection.provider.as_str();
+    let model = route.model.id.replace(char::is_control, "�");
+    if route.model.api == "native-cli" {
+        return if model == "auto" {
+            format!("You are running on the {provider} native CLI route (auto). The CLI chooses the underlying model.")
+        } else {
+            format!(
+                "You are running on the {provider} native CLI route with requested model {model}."
+            )
+        };
+    }
+    if let (ProviderId::Mesh, Some((_, peer))) =
+        (&selection.provider, selection.model.rsplit_once('@'))
+    {
+        return format!("You are running on {model} (provider {provider}, peer {peer}).");
+    }
+    format!("You are running on {model} (provider {provider}).")
 }
 
 fn append_room_memory_context(prompt: &mut String) {
@@ -159,6 +182,7 @@ fn assemble_system_prompt(
     assistants_root: Option<&Path>,
     memory_db: Option<&Path>,
     grants: &[ProjectCompatibility],
+    serving_route: Option<&str>,
 ) -> String {
     let explicit_cwd = cwd.filter(|dir| !dir.is_empty()).map(Path::new);
     let project = explicit_cwd
@@ -169,6 +193,11 @@ fn assemble_system_prompt(
     if let Some(dir) = explicit_cwd {
         prompt.push('\n');
         prompt.push_str(&environment_block(dir));
+    }
+    if let Some(line) = serving_route {
+        prompt.push('\n');
+        prompt.push_str(line);
+        prompt.push('\n');
     }
     if let Some(path) = memory_db {
         append_memory_context(&mut prompt, path);
@@ -655,7 +684,9 @@ fn select_project_instruction(
 mod tests {
     use super::{
         append_room_history_context, append_room_mail_context, append_room_memory_context,
-        assemble_system_prompt, load_surface_profile_from, surface_dir, surface_flag,
+        assemble_system_prompt, build_turn_system_prompt, load_surface_profile_from,
+        serving_route_line, state_from_provider_config, surface_dir, surface_flag,
+        PromptMemoryContext, ProviderConfig, ProviderId, RuntimeState,
     };
     use ocean_context::{ClaimStatus, Provenance};
     use ocean_memory::{
@@ -664,13 +695,73 @@ mod tests {
     use std::path::Path;
     use tempfile::TempDir;
 
+    fn prompt_route(provider: ProviderId, model: &str) -> RuntimeState {
+        state_from_provider_config(ProviderConfig {
+            selection: ocean_providers::ModelSelection {
+                provider,
+                model: model.into(),
+                base_url: "http://localhost:1234/v1".into(),
+                context_window: 8192,
+                max_output_tokens: 1024,
+            },
+            credential: None,
+            account_id: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn serving_route_system_prompt_tracks_the_current_turn() {
+        let workspace = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        std::fs::write(config.path().join("last_model"), "gpt-5.6-sol").unwrap();
+        let prompt_for = |route: &RuntimeState| {
+            build_turn_system_prompt(
+                workspace.path().to_str().unwrap(),
+                Some("tui"),
+                config.path(),
+                PromptMemoryContext::None,
+                route,
+            )
+        };
+        let old = "qwen4-uncensored:35b-a3b-q4km";
+        let prompt = prompt_for(&prompt_route(ProviderId::OpenAiCompatible, old));
+        assert!(prompt.contains(&format!(
+            "You are running on {old} (provider openai-compatible)."
+        )));
+        assert!(!prompt.contains("gpt-5.6-sol"));
+
+        let prompt = prompt_for(&prompt_route(ProviderId::OpenAiCompatible, "qwen-next"));
+        assert!(prompt.contains("You are running on qwen-next (provider openai-compatible)."));
+        assert!(!prompt.contains(old));
+
+        let prompt = prompt_for(&prompt_route(ProviderId::Mesh, "qwen-next@lab"));
+        assert!(prompt.contains("You are running on qwen-next (provider mesh, peer lab)."));
+    }
+
+    #[test]
+    fn serving_route_system_prompt_describes_native_cli_model_selection() {
+        for provider in [
+            ProviderId::Grok,
+            ProviderId::Cursor,
+            ProviderId::Antigravity,
+        ] {
+            let expected = format!("{} native CLI route (auto)", provider.as_str());
+            let line = serving_route_line(&prompt_route(provider, "auto"));
+            assert!(line.contains(&expected));
+            assert!(line.contains("The CLI chooses the underlying model."));
+        }
+        let line = serving_route_line(&prompt_route(ProviderId::Grok, "grok-4.7"));
+        assert!(line.contains("grok native CLI route with requested model grok-4.7"));
+    }
+
     fn build_system_prompt_from(
         cwd: Option<&str>,
         client_type: Option<&str>,
         assistants_root: Option<&Path>,
         memory_db: Option<&Path>,
     ) -> String {
-        assemble_system_prompt(cwd, client_type, assistants_root, memory_db, &[])
+        assemble_system_prompt(cwd, client_type, assistants_root, memory_db, &[], None)
     }
 
     /// A fresh, empty, auto-cleaned assistants root. Building a system prompt
@@ -850,7 +941,6 @@ mod tests {
 
     #[test]
     fn project_instruction_turn_uses_current_config_and_workspace() {
-        use super::{build_turn_system_prompt, PromptMemoryContext};
         use std::fs;
 
         let sandbox = TempDir::new().unwrap();
@@ -879,6 +969,7 @@ mod tests {
                 None,
                 &config,
                 PromptMemoryContext::None,
+                &prompt_route(ProviderId::Fake, "fake-ok"),
             )
         };
 

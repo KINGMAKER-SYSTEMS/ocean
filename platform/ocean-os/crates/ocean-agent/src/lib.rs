@@ -3444,6 +3444,7 @@ impl AgentRuntime {
             req.client_type.as_deref(),
             &self.config_dir,
             prompt_memory,
+            snapshot,
         );
         let selection = &snapshot.provider_config.selection;
         system_prompt::append_turn_model_context(&mut system_prompt, &snapshot.model, selection);
@@ -6483,6 +6484,62 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
         assert_eq!(results[1]["matches"], serde_json::json!([]));
+        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serving_route_system_prompt_follows_fallback_and_session_switch() {
+        let mut runtime = provider_refusal_runtime(
+            "serving-route-fallback",
+            provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-tool")]),
+        );
+        runtime
+            .test_dispatch_status
+            .insert(ProviderId::Google.as_str(), 503);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let response = runtime
+            .prompt(
+                provider_refusal_prompt(&runtime),
+                PromptControl::yolo(false).without_tools(),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+        let session_id = response.session_id.expect("session id");
+        runtime
+            .set_session_model(session_id, "fake-surface".into(), "fake".into())
+            .await
+            .unwrap()
+            .expect("session model updated");
+        let mut next = provider_refusal_prompt(&runtime);
+        next.session_id = Some(session_id);
+        next.create_if_missing = false;
+        let config = runtime
+            .session_model_config_optional(session_id)
+            .unwrap()
+            .expect("session model config");
+        let response = runtime
+            .prompt(
+                next,
+                PromptControl::yolo(false)
+                    .without_tools()
+                    .with_model_id(Some(config.model_spec())),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0]
+            .0
+            .contains("You are running on fake-tool (provider fake)."));
+        assert!(!seen[0].0.contains("(provider google)"));
+        assert!(seen[1]
+            .0
+            .contains("You are running on fake-surface (provider fake)."));
+        assert!(!seen[1].0.contains("fake-tool"));
         std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }
 
