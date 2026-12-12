@@ -61,6 +61,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   served tags keep their original qualified selection ids.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
 - Preserve forward model/catalog routes and feature credential isolation.
+- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug not in the static list is added as `<display_name> (Codex)`, hidden entries included; the context window and effort list come from `context_window` / `supported_reasoning_levels` (efforts `ThinkingLevel` cannot express, such as `ultra`, are dropped). Hard-coded ids keep their own limits. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
 - Explicit `openai-codex` and `codex` routes for GPT-6.2 Sol, GPT-6.1 Sol
   and GPT-6.1 Terra use 500K context / 128K output. Other explicit Codex ids
   use the 400K / 128K fallback with a provider pin. GPT-6.2 Astra, GPT-Reserve
