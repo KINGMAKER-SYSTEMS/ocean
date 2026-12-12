@@ -225,8 +225,10 @@ target.
   to `/v1/models` as `<provider>/<wire id>` routes, plus legacy entries only
   for bare ids that resolve back to that endpoint. Ollama backends are
   narrowed to models whose `/api/show` capabilities include `tools`; a
-  backend with no capability endpoint lists what it serves. Discovery is
-  cached, time-bounded and advisory: a dead endpoint adds nothing and never
+  backend with no capability endpoint lists what it serves. Native
+  `/api/tags` digests travel with the cached discovery snapshot so the picker
+  can group Ollama aliases while selection still recognizes every served tag.
+  Discovery is cached, time-bounded and advisory: a dead endpoint adds nothing and never
   fails the listing. A mesh peer (`OCEAN_MESH_PEERS`) is the exception to
   expiry: its last good listing is kept while it is unreachable and its
   routes report `ready: false`, so the picker shows the peer's models as
