@@ -26,6 +26,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         let native_status = [
             ocean_providers::ProviderId::Grok,
             ocean_providers::ProviderId::Cursor,
+            ocean_providers::ProviderId::Antigravity,
         ]
         .into_iter()
         .map(|provider| {
@@ -342,7 +343,11 @@ pub(super) async fn model_set(
     if let Some(error) = unserved_local_selection(&req.model).await {
         return Json(json!({"ok": false, "error": error}));
     }
-    match state.runtime.set_model(&req.model) {
+    let selection = tokio::task::spawn_blocking(move || state.runtime.set_model(&req.model))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+    match selection {
         Ok((provider, model)) => {
             tracing::info!(provider, model, "model swapped");
             Json(json!({"ok": true, "provider": provider, "model": model}))

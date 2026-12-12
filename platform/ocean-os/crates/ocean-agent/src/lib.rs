@@ -1030,7 +1030,8 @@ impl AgentRuntime {
     /// Swap the active model. Resolves a fresh provider config from the
     /// process environment with `OCEAN_MODEL` overridden, then atomically
     /// replaces the runtime state. Fails (without mutating anything) if
-    /// the new selection doesn't resolve or has no credential.
+    /// the new selection doesn't resolve. Antigravity also requires the CLI
+    /// to report an active sign-in before the swap.
     pub fn set_model(&self, model_spec: &str) -> anyhow::Result<(String, String)> {
         let mut env = ProviderEnv::from_process();
         env.vars
@@ -1039,6 +1040,12 @@ impl AgentRuntime {
         // OCEAN_PROVIDER override carries through; we don't force-clear it.
         let provider_config = resolve_provider_config(&env)
             .map_err(|e| anyhow::anyhow!("failed to resolve model `{model_spec}`: {e}"))?;
+        if provider_config.selection.provider == ProviderId::Antigravity {
+            let readiness = provider_config.readiness();
+            if let Some(error) = readiness.error {
+                return Err(error.into());
+            }
+        }
         let state = state_from_provider_config(provider_config)?;
         let label = (
             state
@@ -5154,7 +5161,7 @@ fn validate_native_cli_control(
 fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> {
     let selection = &config.selection;
     match selection.provider {
-        ProviderId::Grok | ProviderId::Cursor => {
+        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => {
             let mut model = Model::openai_compat(
                 selection.provider.as_str(),
                 selection.model.clone(),
@@ -7377,7 +7384,7 @@ mod tests {
     async fn native_cli_refusal_preserves_durable_session_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let mut failures = Vec::new();
-        for provider in ["grok", "cursor"] {
+        for provider in ["grok", "cursor", "antigravity"] {
             for (restricted, unfinished) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
@@ -14226,13 +14233,24 @@ mod native_cli_tests {
     }
     #[test]
     fn native_cli_models_construct_the_native_transport() {
-        for spec in ["grok/grok-4.6", "cursor/auto"] {
+        for (spec, provider, model) in [
+            ("grok/grok-4.6", "grok", "grok-4.6"),
+            ("cursor/auto", "cursor", "auto"),
+            ("antigravity", "antigravity", "auto"),
+            ("antigravity/auto", "antigravity", "auto"),
+            (
+                "antigravity/gemini-4-hydrogen-medium",
+                "antigravity",
+                "gemini-4-hydrogen-medium",
+            ),
+        ] {
             let mut env = ocean_providers::ProviderEnv::default();
             env.vars.insert("OCEAN_MODEL".into(), spec.into());
             let config = ocean_providers::resolve_provider_config(&env).unwrap();
             let m = model_from_provider_config(&config).unwrap();
             assert_eq!(m.api, "native-cli");
-            assert!(matches!(m.provider.as_str(), "grok" | "cursor"));
+            assert_eq!(m.provider, provider);
+            assert_eq!(m.id, model);
         }
     }
 }
