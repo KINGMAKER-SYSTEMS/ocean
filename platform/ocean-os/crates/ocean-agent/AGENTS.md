@@ -19,6 +19,10 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Enroll global and per-turn subprocess launches in the runtime's
+  `OwnedPlugins` before tool discovery. Skip occupied per-turn plugin
+  namespaces before spawning. Retire an owned process after its exit receipt.
+
 - Named folder-agent turns through `/v1/agent/turns` receive the daemon's
   resolved `instructions.md` via `PromptControl::agent_instructions` /
   `with_agent_instructions`. `run_prompt` rebuilds the system prompt every turn

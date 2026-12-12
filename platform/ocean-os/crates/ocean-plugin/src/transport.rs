@@ -27,7 +27,7 @@ pub trait Transport: Send + Sync {
     /// Write one JSON line (the impl appends the newline).
     async fn send(&mut self, json_line: &str) -> Result<()>;
     /// Read the next JSON line. `Ok(None)` means the peer closed the stream
-    /// (EOF) — i.e. the plugin exited.
+    /// (EOF).
     async fn recv(&mut self) -> Result<Option<String>>;
     /// Best-effort shutdown: close stdin, then terminate the child.
     async fn close(&mut self) -> Result<()>;
@@ -38,7 +38,7 @@ pub trait Transport: Send + Sync {
 /// so its logs surface in the host's terminal (stderr is reserved for plugin
 /// logging, never for protocol messages).
 pub struct StdioTransport {
-    child: Child,
+    child: Option<Child>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     /// Bytes consumed from stdout that don't yet form a complete line. Persisted
@@ -159,11 +159,17 @@ impl StdioTransport {
             .context("plugin child stdout not captured")?;
 
         Ok(Self {
-            child,
+            child: Some(child),
             stdin,
             stdout: BufReader::new(stdout),
             pending: Vec::new(),
         })
+    }
+
+    pub(crate) fn take_child(&mut self) -> Child {
+        self.child
+            .take()
+            .expect("newly spawned transport owns child")
     }
 }
 
@@ -218,10 +224,10 @@ impl Transport for StdioTransport {
     }
 
     async fn close(&mut self) -> Result<()> {
-        // Closing stdin signals the plugin to shut down; kill_on_drop handles the
-        // hard stop if it lingers.
-        let _ = self.stdin.shutdown().await;
-        let _ = self.child.start_kill();
+        if let Some(child) = &mut self.child {
+            let _ = self.stdin.shutdown().await;
+            child.kill().await?;
+        }
         Ok(())
     }
 }
@@ -290,10 +296,6 @@ mod tests {
         })
         .await;
         transport.close().await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), transport.child.wait())
-            .await
-            .expect("fixture child must terminate")
-            .expect("reap fixture child");
         result.expect("bounded fixture receive must finish")
     }
 

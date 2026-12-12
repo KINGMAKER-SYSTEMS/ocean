@@ -1428,6 +1428,7 @@ async fn main() -> anyhow::Result<()> {
     // `with_graceful_shutdown` actually complete instead of hanging forever.
     let shutdown_token = state.shutdown.clone();
     let federation_shutdown = state.room_federation.clone();
+    let plugin_shutdown = state.runtime.clone();
     let app = app
         .with_state(state)
         .layer(axum::Extension(observatory_auth))
@@ -1542,6 +1543,7 @@ async fn main() -> anyhow::Result<()> {
     // being ignored. `supervised_drain` enforces both; on the happy path it just
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
+    plugin_shutdown.shutdown_plugins().await?;
     Ok(())
 }
 
