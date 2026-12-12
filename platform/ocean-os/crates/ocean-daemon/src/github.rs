@@ -317,6 +317,10 @@ async fn read_remote_stdout(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec
     }
 }
 
+pub(crate) fn validate_github_remote(raw: &str) -> Result<(), ApiError> {
+    parse_github_remote(raw).map(|_| ())
+}
+
 fn parse_github_remote(raw: &str) -> Result<RepoIdentity, ApiError> {
     if raw.is_empty()
         || raw

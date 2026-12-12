@@ -102,6 +102,10 @@ struct RepoRefBody {
     default_branch: Option<String>,
     #[serde(default)]
     resource_id: Option<String>,
+    #[serde(default)]
+    github_repository_id: Option<u64>,
+    #[serde(default)]
+    credential_slot: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,6 +303,12 @@ fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError
             remote,
             default_branch,
             resource_id,
+            github_repository_id: repo.github_repository_id,
+            credential_slot: repo
+                .credential_slot
+                .as_deref()
+                .map(|s| identifier(s, 64, "invalid_credential_slot_name"))
+                .transpose()?,
         });
     }
 
@@ -366,6 +376,28 @@ fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError
             required: slot.required,
             resolvers,
         });
+    }
+
+    let mut has_pin = false;
+    for repo in &repos {
+        match (repo.github_repository_id, repo.credential_slot.as_ref()) {
+            (None, None) => {}
+            (Some(id), Some(slot)) if id > 0 && slot_names.contains(slot) => {
+                if has_pin {
+                    return Err(ApiError::bad_request("duplicate_github_repository_pin"));
+                }
+                has_pin = true;
+            }
+            (Some(_), Some(_)) => {
+                return Err(ApiError::bad_request("invalid_github_repository_pin"))
+            }
+            _ => return Err(ApiError::bad_request("invalid_github_repository_pin")),
+        }
+        if repo.github_repository_id.is_some()
+            && crate::github::validate_github_remote(&repo.remote).is_err()
+        {
+            return Err(ApiError::bad_request("invalid_github_repository_pin"));
+        }
     }
 
     Ok((
@@ -557,7 +589,20 @@ pub(super) fn profile_projection(profile: &RoomProfile) -> Value {
     json!({
         "room_id": profile.room_id,
         "revision": profile.revision.to_string(),
-        "repos": profile.repos,
+        "repos": profile.repos.iter().map(|repo| {
+            if repo.github_repository_id.is_some() {
+                json!({
+                    "alias": repo.alias,
+                    "remote": repo.remote,
+                    "default_branch": repo.default_branch,
+                    "resource_id": repo.resource_id,
+                    "github_repository_id": repo.github_repository_id,
+                    "credential_slot": repo.credential_slot,
+                })
+            } else {
+                json!(repo)
+            }
+        }).collect::<Vec<_>>(),
         "tools": profile.tools.iter().map(|t| json!({
             "kind": t.kind.as_str(),
             "name": t.name,

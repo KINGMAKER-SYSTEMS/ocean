@@ -39,6 +39,10 @@ pub struct RepoRef {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repository_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_slot: Option<String>,
 }
 
 /// Which kind of tool surface a [`ToolRef`] names.
@@ -485,6 +489,8 @@ mod tests {
                 remote: "https://github.com/example/app.git".into(),
                 default_branch: Some("main".into()),
                 resource_id: None,
+                github_repository_id: None,
+                credential_slot: None,
             }],
             tools: vec![ToolRef {
                 kind: ToolRefKind::Mcp,
