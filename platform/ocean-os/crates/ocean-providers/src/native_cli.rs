@@ -104,7 +104,7 @@ fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
         .lines()
         .filter_map(|line| {
             let line = line.trim();
-            let (id, label) = line.split_once("  ").unwrap_or((line, ""));
+            let (id, label) = split_model_row(line);
             let (prefix, suffix) = id.split_once('-')?;
             let id_char = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_');
             if id.starts_with("gpt-oss-")
@@ -118,7 +118,6 @@ fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
             {
                 return None;
             }
-            let label = label.trim();
             Some((
                 id.to_owned(),
                 if label.is_empty() { id } else { label }.to_owned(),
@@ -126,6 +125,20 @@ fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
         })
         .take(100)
         .collect()
+}
+
+/// Split one `agy models` row into its id and label, both trimmed. `agy` 1.5.29
+/// separates them with a single TAB; only a row without one falls back to the
+/// first run of two or more spaces.
+fn split_model_row(line: &str) -> (&str, &str) {
+    let (id, label) = match line.split_once('\t') {
+        Some(parts) => parts,
+        None => match line.find("  ") {
+            Some(index) => (&line[..index], &line[index..]),
+            None => (line, ""),
+        },
+    };
+    (id.trim(), label.trim())
 }
 
 pub(crate) fn native_cli_executable_with(
@@ -509,6 +522,90 @@ model-without-label
         let parsed = parse_antigravity_models(&many_models.join("\n"));
         assert_eq!(parsed.len(), 100);
         assert_eq!(parsed[99].0, "model-99");
+    }
+
+    #[test]
+    fn antigravity_model_rows_split_on_a_tab() {
+        // Real `agy models` output (agy 1.5.29, signed in to a Google AI plan):
+        // one TAB between the id and the label.
+        let output = "\
+Fetching available models...
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-carbon-medium\tGemini 4 Carbon (Medium)
+gemini-4-carbon-high\tGemini 4 Carbon (High)
+gemini-4-carbon-low\tGemini 4 Carbon (Low)
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-pro-orchestrator\tOrchestrator (Carbon)
+gemini-pro-orchestrator-argon\tOrchestrator (Argon)
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
+claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
+";
+        let expected = [
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+            ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+            ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+            ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+            ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+            ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+            ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+            ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+        ];
+        assert_eq!(
+            parse_antigravity_models(output),
+            expected.map(|(id, label)| (id.to_owned(), label.to_owned()))
+        );
+        // A label is split on the first tab only; the parts are trimmed.
+        assert_eq!(
+            parse_antigravity_models("gemini-4-neon-high \t Gemini 4 Neon\t(High)"),
+            [(
+                "gemini-4-neon-high".to_owned(),
+                "Gemini 4 Neon\t(High)".to_owned()
+            )]
+        );
+        // Without a tab, the first run of two or more spaces still separates.
+        assert_eq!(
+            parse_antigravity_models(
+                "gemini-4-neon-high     Gemini 4 Neon (High)\n\
+                 gemini-pro-orchestrator\tOrchestrator (Carbon)   "
+            ),
+            [
+                (
+                    "gemini-4-neon-high".to_owned(),
+                    "Gemini 4 Neon (High)".to_owned()
+                ),
+                (
+                    "gemini-pro-orchestrator".to_owned(),
+                    "Orchestrator (Carbon)".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            split_model_row("gemini-4-neon-high Gemini"),
+            ("gemini-4-neon-high Gemini", "")
+        );
     }
 
     #[cfg(unix)]

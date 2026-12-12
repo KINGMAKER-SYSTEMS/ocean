@@ -16653,11 +16653,11 @@ case "$*" in
     'login --status') echo '{notice}' ;;
     models)
         echo ran >> "$HOME/listings"
-        printf '%s\n' 'Fetching models...' \
-            'gemini-4-hydrogen-high     Gemini 4 Hydrogen (High)' \
-            'gemini-4-hydrogen-medium   Gemini 4 Hydrogen (Medium)' \
-            'gemini-4-neon-high         Gemini 4 Neon (High)' \
-            'claude-sonnet-5-5-high     Claude Sonnet 5.5 (High)' ;;
+        printf '%b\n' 'Fetching models...' \
+            'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)' \
+            'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)' \
+            'gemini-4-neon-high\tGemini 4 Neon (High)' \
+            'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)' ;;
     *) exit 9 ;;
 esac
 "#
