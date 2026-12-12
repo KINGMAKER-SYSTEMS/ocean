@@ -1327,6 +1327,12 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    // Mesh peers' readiness counts from their last answer: re-list them on a
+    // timer so a quiet daemon's picker does not report them unavailable.
+    tokio::spawn(local_model_discovery::keep_mesh_peers_warm(
+        state.shutdown.clone(),
+    ));
+
     // The sovereign trigger receiver must exist before federation startup can
     // ingest and claim a confirmed mention. It only validates and spawns; agent
     // turns never block the ordered SSE ingest loop.

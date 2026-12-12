@@ -17,11 +17,16 @@
 //! or whose listing misses one refresh, keeps its last good listing and stays
 //! reachable. Each model's capabilities are remembered per endpoint and listed
 //! `created` stamp, so a refresh asks only about models it has not seen.
+//!
+//! A running daemon re-lists its mesh peers on a timer
+//! ([`keep_mesh_peers_warm`]), so readiness stays current while nobody opens
+//! the picker: the first read after a quiet minute reports the peer as it is.
 
 use ocean_providers::{DiscoveredLocalModels, LocalModelSource, ProviderId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// Per-request budget. The endpoints are local; a slow answer is a busy or
 /// absent server, and the picker must not wait on it.
@@ -46,6 +51,10 @@ const KEEP_LAST_GOOD_FOR: Duration = Duration::from_secs(300);
 /// (the Studio's Ollama sometimes takes seconds to answer while it loads a
 /// model); one miss must not flip the picker.
 const OFFLINE_AFTER: Duration = Duration::from_secs(60);
+/// How often a running daemon looks at its mesh peers. A peer is re-listed
+/// once its listing is older than [`FRESH_FOR`], so a reachable peer answers
+/// about every 30 to 40 seconds, well inside [`OFFLINE_AFTER`].
+const KEEP_WARM_EVERY: Duration = Duration::from_secs(10);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
 
@@ -147,6 +156,28 @@ pub(super) fn shared() -> &'static LocalModelDiscovery {
     SHARED.get_or_init(|| {
         LocalModelDiscovery::new(FRESH_FOR, RETRY_AFTER_FAILURE, KEEP_LAST_GOOD_FOR)
     })
+}
+
+/// Keep the configured mesh peers' readiness current until `shutdown`.
+/// Readiness counts from a peer's last answer, and a picker read refreshes a
+/// peer only in the background, so without this the first read after a quiet
+/// minute reports every peer model unavailable. Local endpoints are not
+/// polled: a read refreshes them inline.
+pub(super) async fn keep_mesh_peers_warm(shutdown: CancellationToken) {
+    let mesh_peers = || async {
+        tokio::task::spawn_blocking(|| {
+            let env = ocean_providers::ProviderEnv::from_process();
+            ocean_providers::local_model_sources(&env)
+                .into_iter()
+                .filter(|source| source.provider == ProviderId::Mesh)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
+    shared()
+        .keep_warm(mesh_peers, KEEP_WARM_EVERY, shutdown)
+        .await;
 }
 
 impl LocalModelDiscovery {
@@ -257,6 +288,27 @@ impl LocalModelDiscovery {
                 })
             })
             .collect()
+    }
+
+    /// Every `every` until `shutdown`, refresh each source `mesh_peers` names
+    /// whose listing is due, as a picker read would.
+    async fn keep_warm<F, Fut>(&self, mesh_peers: F, every: Duration, shutdown: CancellationToken)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Vec<LocalModelSource>>,
+    {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let sources = mesh_peers().await;
+            if !sources.is_empty() {
+                self.discovered(&sources).await;
+            }
+        }
     }
 
     fn needs_refresh(&self, source: &LocalModelSource) -> bool {
@@ -1032,6 +1084,55 @@ pub(super) mod tests {
             !gone[0].reachable,
             "a peer silent past the grace is unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_quiet_daemon_reports_its_mesh_peer_as_it_is() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let sources = vec![source(ProviderId::Mesh, &stub.base_url)];
+        let discovery = Arc::new(
+            LocalModelDiscovery::new(
+                Duration::from_millis(50),
+                Duration::ZERO,
+                Duration::from_secs(300),
+            )
+            .with_offline_after(Duration::from_millis(300)),
+        );
+        let shutdown = CancellationToken::new();
+        let warm = tokio::spawn({
+            let discovery = discovery.clone();
+            let sources = sources.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                let mesh_peers = move || {
+                    let sources = sources.clone();
+                    async move { sources }
+                };
+                discovery
+                    .keep_warm(mesh_peers, Duration::from_millis(20), shutdown)
+                    .await;
+            }
+        });
+
+        // Nobody reads for three offline windows.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (listing, reachable) = discovery.usable(&sources[0]).expect("listed");
+        assert_eq!(listing.models.len(), 2);
+        assert!(
+            reachable,
+            "a quiet daemon still reports an answering peer ready"
+        );
+
+        stub.stop();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (_, reachable) = discovery.usable(&sources[0]).expect("still listed");
+        assert!(!reachable, "...and a silent one unavailable");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), warm)
+            .await
+            .expect("the timer stops on shutdown")
+            .unwrap();
     }
 
     #[tokio::test]
