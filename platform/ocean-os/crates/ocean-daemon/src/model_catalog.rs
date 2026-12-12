@@ -119,12 +119,22 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     {
         route.ready = listed_ids.contains(&route.model_id);
     }
+    // Sandbox profile per native CLI route; a provider absent here runs
+    // unrestricted. AgentsWorld routes grok work through Ocean only when this
+    // says grok is sandboxed.
+    let native_sandbox: std::collections::BTreeMap<_, _> = ["grok", "cursor", "antigravity"]
+        .into_iter()
+        .filter_map(|p| {
+            ocean_protocol::providers::native_cli::native_cli_sandbox(p).map(|s| (p, s))
+        })
+        .collect();
     Json(json!({
         "ok": true,
         "current": { "provider": provider, "model": model, "route": format!("{provider}/{model}") },
         "models": models,
         "routes": routes,
         "native_cli_status": native_status,
+        "native_cli_sandbox": native_sandbox,
     }))
 }
 

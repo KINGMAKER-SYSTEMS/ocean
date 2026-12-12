@@ -16922,9 +16922,10 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            5,
-            "legacy keys plus auth routes and native status"
+            6,
+            "legacy keys plus auth routes, native status and native sandbox"
         );
+        assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
             .as_object()
             .expect("native status metadata");
@@ -17547,8 +17548,8 @@ esac
         assert_eq!(&models[..expected_static.len()], &expected_static[..]);
         assert_eq!(
             body.as_object().unwrap().len(),
-            5,
-            "response keys unchanged: legacy keys plus auth routes and native status"
+            6,
+            "response keys: legacy keys plus auth routes, native status and native sandbox"
         );
 
         // Tool-capable models are listed; the embedder and the model without
