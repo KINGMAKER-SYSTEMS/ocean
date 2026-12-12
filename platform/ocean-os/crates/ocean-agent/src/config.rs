@@ -57,6 +57,8 @@ pub struct DaemonConfig {
     /// Operator grants for importing named compatibility sources in a workspace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_compatibility: Vec<ProjectCompatibility>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_mcp: Vec<ProjectMcpApproval>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -64,6 +66,21 @@ pub struct DaemonConfig {
 pub struct ProjectCompatibility {
     pub root: PathBuf,
     pub sources: Vec<ProjectSource>,
+}
+
+/// Operator-owned launch approval, bound to an existing project source grant.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMcpApproval {
+    pub root: PathBuf,
+    pub source: ProjectSource,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Exact variable names to read from Ocean's operator-owned tools.env.
+    #[serde(default)]
+    pub credential_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -258,6 +275,7 @@ impl DaemonConfig {
                 );
             }
         }
+        crate::project_mcp::validate_approvals(self)?;
         let mut seen = HashSet::new();
         for s in &self.mcp.server {
             // Server names namespace tools as `mcp__<name>__<tool>`. Two servers
@@ -316,7 +334,7 @@ impl DaemonConfig {
     }
 }
 
-fn valid_search_name(name: &str) -> bool {
+pub(crate) fn valid_search_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 

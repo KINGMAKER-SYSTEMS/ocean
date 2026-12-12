@@ -571,6 +571,7 @@ pub struct AgentRuntime {
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
+    startup_native_mcp: std::collections::HashSet<String>,
     /// Per-session turn serialization. A turn against a session must hold this
     /// session's lock across load → run → save, so two concurrent turns on the
     /// same session can't both load the same history and clobber each other's
@@ -675,6 +676,7 @@ impl AgentRuntime {
             )])),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             memory_factory: None,
+            startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             hooks,
@@ -793,6 +795,7 @@ impl AgentRuntime {
             build_capability_registry(&self.config_dir, longhouse, &self.owned_plugins).await;
         self.capabilities = Arc::new(built.registry);
         self.memory_factory = built.memory_factory;
+        self.startup_native_mcp = built.startup_native_mcp;
         self
     }
 
@@ -3174,6 +3177,22 @@ impl AgentRuntime {
             .into());
         }
 
+        // Validate the complete approved set before connecting any server.
+        // Refused imports leave native and built-in tools available.
+        let project_cancel = control.cancel.clone().unwrap_or_default();
+        let (project_tools, project_mcp_leases) = project_mcp::connect(
+            &self.config_dir,
+            Path::new(&req.cwd),
+            &self.startup_native_mcp,
+            &project_cancel,
+            &control,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "project MCP import refused");
+            (Vec::new(), Vec::new())
+        });
+
         let PromptControl {
             permission,
             cancel,
@@ -3226,6 +3245,11 @@ impl AgentRuntime {
             mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        for tool in project_tools {
+            if !tools.iter().any(|existing| existing.name() == tool.name()) {
+                tools.push(tool);
+            }
+        }
         let local_memory = if matches!(memory, PromptMemory::Operator) && !tools_disabled {
             self.memory_factory.as_ref().and_then(|factory| {
                 let scope = self.local_memory_scope(&req.cwd);
@@ -3324,8 +3348,17 @@ impl AgentRuntime {
 
         // Final exact-name ceiling: includes extra tools and admitted Room tools,
         // so nothing appended above can escape a strict caller's captured policy.
-        tools =
-            apply_strict_tool_allowlist(tools, strict_tool_allowlist.as_deref(), tools_disabled)?;
+        let tools = match apply_strict_tool_allowlist(
+            tools,
+            strict_tool_allowlist.as_deref(),
+            tools_disabled,
+        ) {
+            Ok(tools) => tools,
+            Err(error) => {
+                project_mcp::close(project_mcp_leases).await;
+                return Err(error);
+            }
+        };
 
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
@@ -3532,13 +3565,18 @@ impl AgentRuntime {
                         tracing::info_span!("checkpoint", messages = session.messages.len());
                     let _checkpoint = checkpoint_span.enter();
                     session.updated_ms = ocean_protocol::now_ms();
-                    session::save(&self.config_dir, &session)?;
+                    if let Err(error) = session::save(&self.config_dir, &session) {
+                        project_mcp::close(project_mcp_leases).await;
+                        return Err(error);
+                    }
                 }
                 _ => {}
             }
         }
 
-        let run = match handle.join().await.context("agent task join failed")? {
+        let joined = handle.join().await;
+        project_mcp::close(project_mcp_leases).await;
+        let run = match joined.context("agent task join failed")? {
             Ok(run) => run,
             // The agent loop failed. Carry the `streamed_output` flag out so the
             // caller can decide whether failover is safe (only when nothing
@@ -4517,6 +4555,7 @@ impl PermissionPolicy for StaticPermissionPolicy {
 struct BuiltCapabilities {
     registry: CapabilityRegistry,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
+    startup_native_mcp: std::collections::HashSet<String>,
 }
 
 async fn build_capability_registry(
@@ -4580,6 +4619,7 @@ async fn build_capability_registry(
             return BuiltCapabilities {
                 registry: CapabilityRegistry::new(providers),
                 memory_factory,
+                startup_native_mcp: Default::default(),
             };
         }
     };
@@ -4675,6 +4715,12 @@ async fn build_capability_registry(
     BuiltCapabilities {
         registry: CapabilityRegistry::new(providers),
         memory_factory,
+        startup_native_mcp: cfg
+            .mcp
+            .server
+            .into_iter()
+            .map(|server| server.name)
+            .collect(),
     }
 }
 
@@ -9782,6 +9828,7 @@ done
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             memory_factory: None,
+            startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             hooks: ocean_hooks::HooksConfig::default(),
@@ -14084,6 +14131,7 @@ done
 
 pub mod project_command;
 pub mod project_instruction;
+mod project_mcp;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
 mod system_prompt;

@@ -180,6 +180,11 @@ transcripts by session id.
   `[[project_compatibility]]` allowlist enables named sources. Project records
   and session metadata confer no import authority. See the
   [operator migration guide](../../docs/OPERATIONS.md#project-instructions).
+- `src/project_mcp.rs` imports project stdio servers per turn. In operator
+  `ocean.toml`, add one `[[project_mcp]]` per server with `root`, `source`, `name`,
+  absolute `command`, and matching `args`. Use an existing project/source grant.
+  Optional `credential_env` lists exact names from Ocean's `tools.env`.
+  Verify with `cargo test --locked -p ocean-agent --lib project_compat_mcp`.
 - `src/project_command.rs` reuses exact canonical-root grants and confined
   reads for the read-only Claude/OpenCode command catalog; bounded top-level
   Markdown imports expose metadata only, reserving native names and rejecting
