@@ -228,17 +228,24 @@ fn render_table(props: &serde_json::Value) -> Option<String> {
     let columns = props.get("columns")?.as_array()?;
     let rows = props.get("rows")?.as_array()?;
 
-    let headers: Vec<String> = columns
+    let columns: Vec<(&str, &str)> = columns
         .iter()
-        .map(|c| {
-            c.get("label")
-                .or_else(|| c.get("key"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| c.as_str().unwrap_or("").to_string())
+        .map(|column| {
+            let key = column.get("key").and_then(serde_json::Value::as_str);
+            let header = column
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .or(key)
+                .or_else(|| column.as_str())
+                .unwrap_or_default();
+            (header, key.unwrap_or(header))
         })
         .collect();
 
+    let headers: Vec<String> = columns
+        .iter()
+        .map(|(header, _)| escape_table_text(header))
+        .collect();
     let mut out = String::from("\n| ");
     out.push_str(&headers.join(" | "));
     out.push_str(" |\n| ");
@@ -254,9 +261,9 @@ fn render_table(props: &serde_json::Value) -> Option<String> {
     for row in rows {
         let cells: Vec<String> = match row {
             serde_json::Value::Array(arr) => arr.iter().map(cell_to_string).collect(),
-            serde_json::Value::Object(_) => headers
+            serde_json::Value::Object(_) => columns
                 .iter()
-                .map(|h| row.get(h).map(cell_to_string).unwrap_or_default())
+                .map(|(_, key)| row.get(*key).map(cell_to_string).unwrap_or_default())
                 .collect(),
             other => vec![cell_to_string(other)],
         };
@@ -269,10 +276,18 @@ fn render_table(props: &serde_json::Value) -> Option<String> {
 
 fn cell_to_string(v: &serde_json::Value) -> String {
     match v {
-        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::String(s) => escape_table_text(s),
         serde_json::Value::Null => String::new(),
-        other => other.to_string(),
+        other => escape_table_text(&other.to_string()),
     }
+}
+
+fn escape_table_text(text: &str) -> String {
+    // Flatten line endings to one space so every Markdown row stays on one line.
+    text.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
 }
 
 fn fenced_json(kind: &str, props: &serde_json::Value) -> String {
@@ -292,5 +307,192 @@ pub fn stop_reason_for(status: &AgentTurnStatus) -> agent_client_protocol::schem
         // Queued/Running shouldn't appear on a TurnFinished, but if they do,
         // treat as a normal end so the editor isn't left hanging.
         AgentTurnStatus::Queued | AgentTurnStatus::Running => StopReason::EndTurn,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::schema::StopReason;
+    use ocean_agent_sdk::{AgentSessionId, AgentTurnId};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn object_rows_use_column_keys_with_display_labels() {
+        let props = json!({
+            "columns": [{"key": "name", "label": "Name"}, {"key": "score"}],
+            "rows": [{"name": "a", "Name": "wrong", "score": 7}, {"name": "b"}],
+        });
+        assert_eq!(
+            render_component_markdown("table", &props),
+            "\n| Name | score |\n| --- | --- |\n| a | 7 |\n| b |  |\n"
+        );
+    }
+
+    #[test]
+    fn object_rows_fall_back_to_display_headers_without_keys() {
+        let props = json!({
+            "columns": ["name", {"label": "Score"}],
+            "rows": [{"name": "a", "Score": 7}],
+        });
+        assert_eq!(
+            render_component_markdown("table", &props),
+            "\n| name | Score |\n| --- | --- |\n| a | 7 |\n"
+        );
+    }
+
+    #[test]
+    fn array_rows_use_position() {
+        let props = json!({
+            "columns": [{"key": "name", "label": "Name"}, "score", "active"],
+            "rows": [["a", 7, true], ["b", null, false]],
+        });
+        assert_eq!(
+            render_component_markdown("table", &props),
+            "\n| Name | score | active |\n| --- | --- | --- |\n| a | 7 | true |\n| b |  | false |\n"
+        );
+    }
+
+    #[test]
+    fn table_escapes_headers_and_cells_without_changing_lookup() {
+        let props = json!({
+            "columns": ["A|B\nC"],
+            "rows": [
+                {"A|B\nC": "first|second\r\nthird\rfourth\nfifth"},
+                ["backslash\\|pipe"],
+                [{"nested": "a|b"}],
+                "one|cell",
+            ],
+        });
+        assert_eq!(
+            render_component_markdown("table", &props),
+            concat!(
+                "\n| A\\|B C |\n| --- |\n",
+                "| first\\|second third fourth fifth |\n",
+                "| backslash",
+                r"\\\|",
+                "pipe |\n",
+                "| {\"nested\":\"a\\|b\"} |\n",
+                "| one\\|cell |\n",
+            )
+        );
+    }
+
+    #[test]
+    fn incomplete_tables_fall_back_to_fenced_json() {
+        for (props, expected) in [
+            (json!({"rows": []}), "{\n  \"rows\": []\n}"),
+            (json!({"columns": []}), "{\n  \"columns\": []\n}"),
+        ] {
+            assert_eq!(
+                render_component_markdown("table", &props),
+                format!("\n**[component: table]**\n```json\n{expected}\n```\n")
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_text_becomes_a_message_chunk() {
+        let update = event_to_update(&AgentTurnEvent::AssistantTextDelta {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            delta: "hello".into(),
+        });
+        let Some(SessionUpdate::AgentMessageChunk(chunk)) = update else {
+            panic!("expected an assistant message chunk");
+        };
+        assert_eq!(chunk.content, text_block("hello"));
+    }
+
+    #[test]
+    fn thinking_becomes_a_thought_chunk() {
+        let update = event_to_update(&AgentTurnEvent::ThinkingDelta {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            delta: "thinking".into(),
+        });
+        let Some(SessionUpdate::AgentThoughtChunk(chunk)) = update else {
+            panic!("expected an assistant thought chunk");
+        };
+        assert_eq!(chunk.content, text_block("thinking"));
+    }
+
+    #[test]
+    fn tool_call_starts_pending_with_classified_kind() {
+        let id = Uuid::from_u128(1);
+        let args = json!({"path": "file.txt"});
+        for (name, kind) in [
+            ("read_file", ToolKind::Read),
+            ("offshore_dispatch", ToolKind::Edit),
+            ("surface_patch", ToolKind::Edit),
+        ] {
+            let update = event_to_update(&AgentTurnEvent::ToolCallStarted {
+                session_id: AgentSessionId(Uuid::nil()),
+                turn_id: AgentTurnId(Uuid::nil()),
+                call: OceanToolCall {
+                    id: ocean_agent_sdk::ToolCallId(id),
+                    name: name.into(),
+                    args_json: args.clone(),
+                },
+            });
+            let Some(SessionUpdate::ToolCall(call)) = update else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(call.tool_call_id, ToolCallId::new(id.to_string()));
+            assert_eq!(call.title, name);
+            assert_eq!(call.kind, kind);
+            assert_eq!(call.status, ToolCallStatus::Pending);
+            assert_eq!(call.raw_input.as_ref(), Some(&args));
+        }
+    }
+
+    #[test]
+    fn finished_tool_call_reports_status_and_output() {
+        let id = Uuid::from_u128(1);
+        let metadata = json!({"count": 1});
+        for (ok, status) in [
+            (true, ToolCallStatus::Completed),
+            (false, ToolCallStatus::Failed),
+        ] {
+            let update = event_to_update(&AgentTurnEvent::ToolCallFinished {
+                session_id: AgentSessionId(Uuid::nil()),
+                turn_id: AgentTurnId(Uuid::nil()),
+                call_id: ocean_agent_sdk::ToolCallId(id),
+                result: ToolResult {
+                    ok,
+                    output: "result".into(),
+                    metadata_json: Some(metadata.clone()),
+                },
+            });
+            let Some(SessionUpdate::ToolCallUpdate(update)) = update else {
+                panic!("expected a tool call update");
+            };
+            assert_eq!(update.tool_call_id, ToolCallId::new(id.to_string()));
+            assert_eq!(update.fields.status, Some(status));
+            assert_eq!(update.fields.content, Some(vec![tool_content("result")]));
+            assert_eq!(update.fields.raw_output.as_ref(), Some(&metadata));
+        }
+    }
+
+    #[test]
+    fn turn_started_has_no_session_update() {
+        assert!(event_to_update(&AgentTurnEvent::TurnStarted {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            model: None,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn terminal_status_maps_to_acp_stop_reason() {
+        for (status, reason) in [
+            (AgentTurnStatus::Completed, StopReason::EndTurn),
+            (AgentTurnStatus::Cancelled, StopReason::Cancelled),
+            (AgentTurnStatus::Failed, StopReason::Refusal),
+        ] {
+            assert_eq!(stop_reason_for(&status), reason);
+        }
     }
 }
