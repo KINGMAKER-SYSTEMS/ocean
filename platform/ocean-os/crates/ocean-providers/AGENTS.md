@@ -84,6 +84,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Codex/OpenAI and GLM ids are live-verified with real turns; DeepSeek
   `deepseek-flash`, MiniMax M3/M3.1 Flash, Kimi K3.1 Pro and the Gemini 4 /
   3.8 Flash ids are docs-verified only (the local keys were revoked or absent).
+- The Google API-key menu lists Gemini 4 Neon, Hydrogen, Carbon and Gemini 3.8
+  Flash in that order. The 2026-12-11 Generative Language API check reported
+  Neon and Carbon in the model list and confirmed inference for Hydrogen and
+  3.8 Flash. Neon uses Hydrogen's 1M context and 8,192-token output cap.
+  The bare `gemini` alias and default Google fallback use Hydrogen.
+  Argon stays resolver-only for existing pins after Google stopped serving it
+  to new users.
 - Explicit OpenAI API-key GPT-6/5.6 routes retain API auth and published
   1,050,000/128,000 limits. `openai_uses_responses` is the shared exact-model
   selection predicate for runtime construction and history replay; bare ids
