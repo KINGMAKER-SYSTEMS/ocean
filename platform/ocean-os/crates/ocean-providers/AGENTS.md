@@ -51,6 +51,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Grok's verified signed-in catalog is `grok-4.7` (default), `grok-4.7-build-fast`,
   `grok-4.6` and `grok-4.5`; Cursor and Antigravity advertise their CLI-owned `auto` models.
   Bare `auto` selects Cursor. Use `antigravity/auto` for Antigravity.
+  For signed-in Antigravity model discovery, the catalog may run only the
+  bounded `agy models` through the same runner. Cache listings by executable
+  and HOME for 10 minutes, or 60 seconds when the listing fails or is empty.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible

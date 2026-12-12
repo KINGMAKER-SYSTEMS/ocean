@@ -8,7 +8,7 @@
 //! request (or on every picker open) runs the CLI at most once a minute.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     io::Read,
     path::{Path, PathBuf},
@@ -60,6 +60,72 @@ pub fn native_cli_executable(provider: &ProviderId) -> Option<PathBuf> {
 /// Run a bounded, non-inference login/readiness probe using current process env.
 pub fn native_cli_status(provider: &ProviderId) -> NativeCliStatus {
     native_cli_status_with(provider, &std::env::vars().collect())
+}
+
+/// Discover the signed-in Antigravity CLI's model IDs and display labels.
+pub fn antigravity_models(vars: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let provider = ProviderId::Antigravity;
+    if !native_cli_status_with(&provider, vars).is_ready() {
+        return Vec::new();
+    }
+    let Some(executable) = native_cli_executable_with(&provider, vars) else {
+        return Vec::new();
+    };
+
+    type ModelsCache = Mutex<HashMap<(PathBuf, Option<String>), (Instant, Vec<(String, String)>)>>;
+    static CACHE: OnceLock<ModelsCache> = OnceLock::new();
+    const MODELS_FRESH_FOR: Duration = Duration::from_secs(600);
+    let key = (executable, vars.get("HOME").cloned());
+    let mut cache = CACHE
+        .get_or_init(ModelsCache::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((listed_at, models)) = cache.get(&key) {
+        let fresh_for = if models.is_empty() {
+            STATUS_FRESH_FOR
+        } else {
+            MODELS_FRESH_FOR
+        };
+        if listed_at.elapsed() < fresh_for {
+            return models.clone();
+        }
+    }
+    let models = match bounded_cli_output(&key.0, &["models"]) {
+        Some((true, stdout, _)) => parse_antigravity_models(&String::from_utf8_lossy(&stdout)),
+        _ => Vec::new(),
+    };
+    cache.insert(key, (Instant::now(), models.clone()));
+    models
+}
+
+fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (id, label) = line.split_once("  ").unwrap_or((line, ""));
+            let (prefix, suffix) = id.split_once('-')?;
+            let id_char = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_');
+            if id.starts_with("gpt-oss-")
+                || !prefix
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                || !prefix.bytes().all(id_char)
+                || !suffix.bytes().all(|byte| id_char(byte) || byte == b'-')
+                || !seen.insert(id)
+            {
+                return None;
+            }
+            let label = label.trim();
+            Some((
+                id.to_owned(),
+                if label.is_empty() { id } else { label }.to_owned(),
+            ))
+        })
+        .take(100)
+        .collect()
 }
 
 pub(crate) fn native_cli_executable_with(
@@ -135,10 +201,15 @@ fn native_cli_status_within(
 }
 
 fn probe_status(provider: &ProviderId, executable: &Path, args: &[&str]) -> NativeCliStatus {
-    let Some((success, output)) = bounded_status_output(executable, args) else {
+    let Some((success, stdout, stderr)) = bounded_cli_output(executable, args) else {
         return NativeCliStatus::Unavailable;
     };
-    let output = output.to_ascii_lowercase();
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    )
+    .to_ascii_lowercase();
     if *provider == ProviderId::Antigravity {
         return if success && output.contains("signed in as") {
             NativeCliStatus::Ready
@@ -164,7 +235,7 @@ fn command_name(provider: &ProviderId) -> Option<&'static str> {
     }
 }
 
-fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, String)> {
+fn bounded_cli_output(executable: &Path, args: &[&str]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -190,7 +261,10 @@ fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, Stri
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (sender, receiver) = mpsc::sync_channel(2);
-    for mut pipe in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
+    for (index, mut pipe) in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)]
+        .into_iter()
+        .enumerate()
+    {
         let sender = sender.clone();
         thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -198,7 +272,7 @@ fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, Stri
                 .by_ref()
                 .take(STATUS_OUTPUT_LIMIT)
                 .read_to_end(&mut bytes);
-            let _ = sender.send(bytes);
+            let _ = sender.send((index, bytes));
         });
     }
     drop(sender);
@@ -217,13 +291,15 @@ fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, Stri
             }
         }
     };
-    let mut bytes = Vec::new();
+    let mut output = [Vec::new(), Vec::new()];
     for _ in 0..2 {
         let remaining = STATUS_DEADLINE.checked_sub(started.elapsed())?;
-        bytes.extend(receiver.recv_timeout(remaining).ok()?);
+        let (index, bytes) = receiver.recv_timeout(remaining).ok()?;
+        output[index] = bytes;
     }
-    bytes.truncate(STATUS_OUTPUT_LIMIT as usize);
-    Some((success, String::from_utf8_lossy(&bytes).into_owned()))
+    let [stdout, mut stderr] = output;
+    stderr.truncate(STATUS_OUTPUT_LIMIT as usize - stdout.len());
+    Some((success, stdout, stderr))
 }
 
 fn executable_candidate(path: PathBuf) -> Option<PathBuf> {
@@ -397,6 +473,96 @@ mod tests {
                         Some("native antigravity CLI executable is unavailable"),
                 },
             );
+        }
+    }
+
+    #[test]
+    fn antigravity_model_rows_are_filtered_and_capped() {
+        let output = r#"
+Fetching models...
+Please sign in to list models
+--flag-like               Flag
+_bad-id                   Bad prefix
+bad/id-test               Bad character
+gpt-oss-120b              GPT OSS
+gemini-4-hydrogen-high     Gemini 4 Hydrogen (High)
+gemini-4-hydrogen-medium   Gemini 4 Hydrogen (Medium)
+gemini-4-neon-high         Gemini 4 Neon (High)
+claude-sonnet-5-5-high     Claude Sonnet 5.5 (High)
+gemini-4-neon-high         Duplicate label
+model-without-label
+"#;
+        let expected = [
+            ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+            ("model-without-label", "model-without-label"),
+        ];
+        let parsed = parse_antigravity_models(output);
+        assert_eq!(
+            parsed,
+            expected.map(|(id, label)| (id.to_owned(), label.to_owned()))
+        );
+
+        let many_models = (0..110).map(|i| format!("model-{i}")).collect::<Vec<_>>();
+        let parsed = parse_antigravity_models(&many_models.join("\n"));
+        assert_eq!(parsed.len(), 100);
+        assert_eq!(parsed[99].0, "model-99");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_model_listing_is_gated_and_cached() {
+        for (status, listing, expected) in [
+            (
+                "Signed in as fixture@example.invalid",
+                "echo fixture-model",
+                Some("fixture-model"),
+            ),
+            (
+                "Signed in as fixture@example.invalid",
+                "echo fixture-model; exit 1",
+                None,
+            ),
+            (
+                "Signed in as fixture@example.invalid",
+                "echo 'Fetching models...'",
+                None,
+            ),
+            ("Please sign in", "echo fixture-model", None),
+        ] {
+            let bin = tempfile::tempdir().unwrap();
+            let calls = bin.path().join("calls");
+            script(
+                &bin.path().join("agy"),
+                &format!(
+                    r#"case "$*" in
+    'login --status') echo '{status}' ;;
+    models)
+        echo called >> '{}'
+        {listing} ;;
+    *) exit 9 ;;
+esac"#,
+                    calls.display()
+                ),
+            );
+            let vars = BTreeMap::from([("PATH".into(), bin.path().display().to_string())]);
+            for _ in 0..2 {
+                let listed = antigravity_models(&vars);
+                assert_eq!(
+                    listed,
+                    expected
+                        .into_iter()
+                        .map(|id| (id.to_owned(), id.to_owned()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if status.starts_with("Signed in") {
+                assert_eq!(fs::read_to_string(calls).unwrap(), "called\n");
+            } else {
+                assert!(!calls.exists());
+            }
         }
     }
 
