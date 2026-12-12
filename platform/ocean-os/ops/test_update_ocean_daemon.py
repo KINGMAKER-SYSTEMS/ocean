@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the updater with fixture-only build, network, and service commands."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -42,13 +43,15 @@ with (home / "calls").open("a") as log:
     log.write(json.dumps([name, selected, *args]) + "\n")
 
 if name == "git":
-    if args[2] == "rev-parse" and args[-1] in ("HEAD", "origin/main"):
+    if args[2] == "rev-parse" and args[-1] in ("origin/main", "refs/remotes/origin/main"):
+        print((home / "origin-main").read_text())
+    elif args[2] == "rev-parse" and args[-1] == "HEAD":
         print("1" * 40)
     elif args[2] not in ("rev-parse", "fetch", "checkout", "status"):
         sys.exit(98)
 elif name == "cargo":
     dest = Path(args[args.index("--target-dir") + 1]) / "release/ocean-daemon"
-    dest.parent.mkdir(parents=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text("#!/bin/sh\nprintf '%s\\n' 111111111111\n")
     dest.chmod(0o755)
 elif name == "launchctl":
@@ -125,6 +128,11 @@ elif name == "curl":
                     map(json.loads, (home / "calls").read_text().splitlines()))
         phase = "locked" if (libexec / ".install-lock").exists() else str(polls)
         observation = fixture["activity"].get(phase, fixture["activity"].get("default", {}))
+        busy = os.environ.get("FIXTURE_BUSY_FILE")
+        if endpoint == "metrics" and busy and Path(busy).exists():
+            observation = {"metrics": "ocean_turns_in_flight 1"}
+        if endpoint == "requests" and phase == "locked" and fixture["supersede_at_promotion"]:
+            (home / "origin-main").write_text("3" * 40)
         delay = observation.get(endpoint + "_delay", 0)
         limit = float(args[args.index("-m") + 1])
         time.sleep(min(delay, limit))
@@ -155,8 +163,10 @@ else:
 
 
 class UpdaterFixture(unittest.TestCase):
-    def run_update(self, checks, promotion="success", recovery="success",
-                   activity=None, idle_wait=5, unload="absent", override="false"):
+    @contextmanager
+    def updater(self, checks, promotion="success", recovery="success",
+                activity=None, idle_wait=5, unload="absent", override="false",
+                supersede_at_promotion=False):
         with tempfile.TemporaryDirectory(prefix="ocean-daemon-update-") as tmp:
             home = Path(tmp)
             script = home / SOURCE.name
@@ -174,6 +184,7 @@ class UpdaterFixture(unittest.TestCase):
             current.symlink_to(previous_bin.name)
             (home / "running").write_text(PREVIOUS[:12])
             (home / "job").write_text("loaded")
+            (home / "origin-main").write_text(TARGET)
             plist = home / "Library/LaunchAgents/dev.risingtides.ocean-daemon.plist"
             plist.parent.mkdir(parents=True)
             plist.touch()
@@ -181,6 +192,7 @@ class UpdaterFixture(unittest.TestCase):
                 "checks": checks, "promotion": promotion, "recovery": recovery,
                 "activity": activity or {},
                 "unload": unload, "override": override,
+                "supersede_at_promotion": supersede_at_promotion,
             }))
             mocks = home / ".cargo/bin"
             mocks.mkdir(parents=True)
@@ -199,20 +211,24 @@ class UpdaterFixture(unittest.TestCase):
             env["OCEAN_UPDATE_IDLE_MAX_WAIT"] = str(idle_wait)
             env["OCEAN_UPDATE_UNLOAD_TIMEOUT"] = "3"
             env["OCEAN_UPDATE_BOOTSTRAP_TIMEOUT"] = "3"
+            yield home, libexec, ["/bin/bash", str(script)], env
+
+    def run_update(self, *args, **kwargs):
+        with self.updater(*args, **kwargs) as (home, libexec, command, env):
             started = time.monotonic()
             completed = subprocess.run(
-                ["/bin/bash", str(script)], env=env, capture_output=True, text=True, timeout=30
+                command, env=env, capture_output=True, text=True, timeout=30
             )
             self.elapsed = time.monotonic() - started
             self.running = (home / "running").read_text()
             self.calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
             self.status = json.loads((libexec / "update/state.json").read_text())
-            self.selected = current.resolve().name
+            self.selected = (libexec / "current").resolve().name
             self.rejected = (libexec / "update/rejected" / TARGET).exists()
             self.assertFalse((home / "violation").exists(), completed.stderr)
             for action in ("kickstart", "enable", "disable"):
                 self.assertFalse(self.launch_calls(action))
-            self.assertTrue(previous_bin.exists())
+            self.assertTrue((libexec / f"ocean-daemon-{PREVIOUS}").exists())
             self.assertFalse((libexec / ".install-lock").exists())
             self.assertFalse((libexec / "update/.lock").exists())
             return completed
@@ -310,6 +326,62 @@ class UpdaterFixture(unittest.TestCase):
         restart = next(i for i, call in enumerate(self.calls) if call[:3] == ["launchctl", PREVIOUS, "bootout"])
         self.assertLess(max(i for i, call in enumerate(self.calls) if call in probes), restart)
         self.assertEqual(self.running, TARGET[:12])
+
+    def test_overlapping_idle_waits(self):
+        for superseded in (True, False):
+            with self.subTest(superseded=superseded):
+                with self.updater([BUILD_OCEAN, BUILD_SURFACE], idle_wait=30) as (
+                    home, libexec, command, env
+                ):
+                    runs = []
+                    try:
+                        for name in ("a", "b"):
+                            busy = home / f"busy-{name}"
+                            busy.touch()
+                            output = home / f"output-{name}"
+                            with output.open("w") as log:
+                                run = subprocess.Popen(
+                                    command, env={**env, "FIXTURE_BUSY_FILE": str(busy)},
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                )
+                            runs.append(run)
+                            deadline = time.monotonic() + 10
+                            while "executing=1" not in output.read_text():
+                                self.assertIsNone(run.poll(), output.read_text())
+                                self.assertLess(time.monotonic(), deadline, output.read_text())
+                                time.sleep(0.02)
+                        self.assertFalse((libexec / "update/.lock").exists())
+                        if superseded:
+                            (home / "next-main").write_text("3" * 40)
+                            (home / "next-main").replace(home / "origin-main")
+                        for name, run in zip(("a", "b"), runs):
+                            (home / f"busy-{name}").unlink()
+                            self.assertEqual(run.wait(timeout=10), 0,
+                                             (home / f"output-{name}").read_text())
+                        calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
+                        self.assertEqual(sum(call[0] == "cargo" for call in calls), 2)
+                        self.assertEqual(sum(call[0] == "launchctl" and call[2] == "bootout"
+                                             for call in calls), 0 if superseded else 1)
+                        status = json.loads((libexec / "update/state.json").read_text())
+                        self.assertEqual(status["result"], "skip")
+                        self.assertEqual(status["reason"], "target-superseded" if superseded
+                                         else "selection-changed-during-run")
+                        if superseded:
+                            self.assertIn("target-superseded", (home / "output-a").read_text())
+                            self.assertEqual((home / "running").read_text(), PREVIOUS[:12])
+                    finally:
+                        for run in runs:
+                            if run.poll() is None:
+                                run.kill()
+                                run.wait()
+
+    def test_main_moves_during_lock_held_idle_recheck(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], supersede_at_promotion=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["result"], "skip")
+        self.assertEqual(self.status["reason"], "target-superseded")
+        self.assertEqual(self.running, PREVIOUS[:12])
+        self.assertFalse(self.launch_calls("bootout"))
 
     def test_permanently_busy(self):
         for state in ("queued", "running", "waiting_for_permission", "cancelling"):

@@ -259,6 +259,10 @@ checks are green **and** a release binary builds **and** the daemon is idle.
 Idle requires a valid zero `ocean_turns_in_flight` gauge from `GET /metrics`
 and only cancelled, completed or errored requests from `GET /v1/requests`.
 The updater logs executing/nonterminal counts and available busy session IDs.
+It releases its run lock after preparing the binary so another run can build
+while it waits. It checks the local `origin/main` ref during the wait and again
+under the shared installer lock immediately before restarting. If the fetched
+ref has moved, it records `skip` with reason `target-superseded`.
 Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
 in every case; with none of the three it exits 69 before doing anything.

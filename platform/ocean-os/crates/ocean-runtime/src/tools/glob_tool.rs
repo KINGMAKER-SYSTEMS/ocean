@@ -48,7 +48,7 @@ impl AgentTool for GlobTool {
         crate::types::Concurrency::Shared
     }
     fn description(&self) -> &str {
-        "Expand a glob pattern (e.g. 'src/**/*.rs') and return matching paths."
+        "Expand a glob pattern (e.g. 'src/**/*.rs') and return matching paths. Interior './' after the first wildcard is omitted from output; interior literal-prefix dots are preserved. Unbound relative wildcard results omit leading './'."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -102,7 +102,9 @@ fn expand_pattern(
         match_pattern
     };
     // Normalize only separators and "." for matching; never resolve ".." or
-    // canonicalize a wildcard/symlink path. Keep the literal prefix for output.
+    // canonicalize a wildcard/symlink path. Output retains literal-prefix dots,
+    // but intentionally omits interior dots after the first wildcard (#358).
+    // This is a lexical contract, not exact glob::glob output compatibility.
     let normalize = |path: &std::path::Path| {
         path.components()
             .filter(|component| !matches!(component, std::path::Component::CurDir))
@@ -237,6 +239,24 @@ mod tests {
         assert_eq!(result.content[0].as_text().unwrap(), expected, "{supplied}");
     }
 
+    fn spelled_row(root: &std::path::Path, suffix: &str) -> String {
+        let mut path = root.to_path_buf();
+        // Push separately to use native separators without normalizing away dots.
+        for part in suffix.split('/') {
+            path.push(part);
+        }
+        format!("{}\n", path.display())
+    }
+
+    async fn assert_glob_spelling(tool: GlobTool, pattern: &str, expected: &str) {
+        let result = tool
+            .execute("fixture", json!({"pattern": pattern}))
+            .await
+            .unwrap();
+        // Compare strings: Path equality would hide the lexical dot difference.
+        assert_eq!(result.content[0].as_text().unwrap(), expected, "{pattern}");
+    }
+
     #[test]
     fn glob_patterns_unbound_use_process_cwd() {
         const CHILD: &str = "OCEAN_GLOB_CWD_FIXTURE_CHILD";
@@ -256,6 +276,12 @@ mod tests {
                     "",
                 ] {
                     assert_glob_matches_legacy(GlobTool::new(), pattern, pattern).await;
+                }
+                let expected = ["src/[x].rs", "src/lib.rs"]
+                    .map(|suffix| spelled_row(std::path::Path::new(""), suffix))
+                    .concat();
+                for pattern in ["*/./*.rs", "*/././*.rs", "*/.//*.rs", "./*/./*.rs"] {
+                    assert_glob_spelling(GlobTool::new(), pattern, &expected).await;
                 }
             });
             return;
@@ -313,6 +339,59 @@ mod tests {
             .await;
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn glob_tail_dots_have_normalized_output_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fixture").unwrap();
+        std::fs::write(root.join("src/nested/deep.rs"), "fixture").unwrap();
+        for (pattern, suffix) in [
+            ("*/./*.rs", "src/lib.rs"),
+            ("*/././*.rs", "src/lib.rs"),
+            ("*/.//*.rs", "src/lib.rs"),
+            ("**/./*.rs", "src/lib.rs\nsrc/nested/deep.rs"),
+            ("./*/./*.rs", "./src/lib.rs"),
+            ("src/./*.rs", "src/./lib.rs"),
+            ("src/../*/./*.rs", "src/../src/lib.rs"),
+        ] {
+            let expected = suffix
+                .lines()
+                .map(|suffix| spelled_row(&root, suffix))
+                .collect::<String>();
+            assert_glob_spelling(GlobTool::for_cwd(root.clone()), pattern, &expected).await;
+            let absolute = format!("{}/{pattern}", root.display());
+            assert_glob_spelling(GlobTool::new(), &absolute, &expected).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_tail_dots_preserve_symlink_and_parent_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("real/src")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("real/src/lib.rs"), "fixture").unwrap();
+        std::fs::write(
+            root.join("src/wrong.rs"),
+            "must not match via lexical parent folding",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real/src", root.join("linked")).unwrap();
+        for (pattern, suffix) in [
+            ("linked/../*/./*.rs", "linked/../src/lib.rs"),
+            ("*/./lib.rs", "linked/lib.rs"),
+        ] {
+            assert_glob_spelling(
+                GlobTool::for_cwd(root.clone()),
+                pattern,
+                &spelled_row(&root, suffix),
+            )
+            .await;
+        }
     }
 
     #[test]

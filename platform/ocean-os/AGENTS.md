@@ -69,6 +69,8 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 - The daemon must run from a neutral cwd (`$HOME` by default), never the repo. Its startup guard rejects repository cwd so unbound fallback turns cannot bind to ocean-os; do not bypass this with `OCEAN_ALLOW_REPO_CWD=1`.
 - Sessions live under daemon authority via `ocean-agent`; session bugs break TUI and ocean-surface together.
 
+- Updater concurrency (`ops/update-ocean-daemon.sh`): release the updater run lock before idle polling. Re-read the fetched `origin/main` ref during polling and immediately before restart under the shared installer lock. A superseded build exits successfully with `target-superseded`.
+
 ## Verification
 
 ### Fast edit loop
