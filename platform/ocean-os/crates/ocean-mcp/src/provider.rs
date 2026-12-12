@@ -9,6 +9,7 @@
 //! a turn. After connect, `tools()` serves the cached snapshot; calls go back
 //! to the live server through a `Mutex`-guarded client.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -47,6 +48,19 @@ pub struct McpProvider {
     tools: ToolCache,
     health: ProviderHealth,
     search_connection_error: BraveSearchError,
+}
+
+/// A turn owns this lease independently of any outstanding tool references.
+pub struct ProjectConnection {
+    stop: tokio::sync::oneshot::Sender<()>,
+    io: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl ProjectConnection {
+    pub async fn close(self) -> anyhow::Result<()> {
+        drop(self.stop);
+        self.io.await?
+    }
 }
 
 impl McpProvider {
@@ -210,6 +224,52 @@ impl McpProvider {
         }
     }
 
+    /// Connect a prevalidated project launch. Discovery is a fixed turn-local
+    /// snapshot, and the lease shuts down I/O even if tools retain the client.
+    pub async fn connect_project(
+        name: &str,
+        command: &str,
+        args: &[String],
+        env: &[(String, String)],
+        root: &std::path::Path,
+        timeout: Duration,
+        cancelled: impl Future<Output = ()> + Send + 'static,
+    ) -> anyhow::Result<(Vec<SharedTool>, ProjectConnection)> {
+        let mut cancelled = Box::pin(cancelled);
+        use futures_util::FutureExt;
+        anyhow::ensure!(
+            cancelled.as_mut().now_or_never().is_none(),
+            "project MCP cancelled"
+        );
+        anyhow::ensure!(
+            std::path::Path::new(command).is_absolute(),
+            "project MCP requires an absolute command"
+        );
+        let transport = StdioTransport::spawn_with_scope(command, args, env, Some(root))?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (client, io) = McpClient::start(Box::new(transport), async move {
+            tokio::select! {
+                _ = stopped => {}
+                _ = cancelled => {}
+            }
+        });
+        let lease = ProjectConnection { stop, io };
+        let client = Arc::new(client);
+        match tokio::time::timeout(timeout, Self::discover(&client)).await {
+            Ok(Ok(defs)) => {
+                let tools = build_tools(name, defs, &client)
+                    .into_iter()
+                    .map(|tool| tool as SharedTool)
+                    .collect();
+                Ok((tools, lease))
+            }
+            _ => {
+                lease.close().await?;
+                anyhow::bail!("project MCP discovery failed or timed out");
+            }
+        }
+    }
+
     fn empty(id: String, search_connection_error: BraveSearchError) -> Self {
         Self {
             id,
@@ -256,14 +316,15 @@ impl McpProvider {
     ) -> anyhow::Result<(Arc<McpClient>, Vec<McpToolDef>)> {
         let client = Arc::new(McpClient::new(transport));
 
-        let defs: Vec<McpToolDef> = tokio::time::timeout(connect_timeout, async {
-            client.initialize("ocean").await?;
-            client.list_tools().await
-        })
-        .await
-        .with_context(|| format!("MCP server `{server_name}` connect timed out"))??;
-
+        let defs = tokio::time::timeout(connect_timeout, Self::discover(&client))
+            .await
+            .with_context(|| format!("MCP server `{server_name}` connect timed out"))??;
         Ok((client, defs))
+    }
+
+    async fn discover(client: &McpClient) -> anyhow::Result<Vec<McpToolDef>> {
+        client.initialize("ocean").await?;
+        client.list_tools().await
     }
 }
 
