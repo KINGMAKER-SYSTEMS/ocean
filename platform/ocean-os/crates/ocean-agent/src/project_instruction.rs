@@ -306,6 +306,7 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
         return Vec::new();
     };
     let mut files = Vec::new();
+    let mut incomplete = Vec::new();
     for (source, folder) in [
         (ProjectSource::Codex, ".agents/skills"),
         (ProjectSource::Opencode, ".opencode/skills"),
@@ -315,19 +316,19 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
             continue;
         }
         let dir = project.root.join(folder);
-        if !matches!(dir.canonicalize(), Ok(path) if path == dir) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+        let entries = match dir.canonicalize() {
+            // Missing optional source directories are complete empty listings.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(path) if path == dir => fs::read_dir(&dir)
+                .and_then(|entries| entries.take(257).collect::<io::Result<Vec<_>>>()),
+            _ => Err(io::Error::other("unconfined project skill directory")),
         };
-        // Refuse an overflowing/unreadable listing rather than exposing a
-        // partial set which could hide an ambiguous name beyond the limit.
-        let entries = entries.take(257).collect::<io::Result<Vec<_>>>();
+        // One incomplete source can hide a duplicate of ANY project candidate.
+        // Keep only source diagnostics if any granted listing is incomplete.
         let entries = match entries {
             Ok(entries) if entries.len() <= 256 => entries,
             _ => {
-                files.push(ProjectSkillFile {
+                incomplete.push(ProjectSkillFile {
                     path: project.root.join(folder),
                     source,
                     markdown: Err(
@@ -362,6 +363,9 @@ pub fn project_skill_files(cwd: &Path, grants: &[ProjectCompatibility]) -> Vec<P
                 }
             }
         }
+    }
+    if !incomplete.is_empty() {
+        files = incomplete;
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files

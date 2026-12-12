@@ -2581,7 +2581,12 @@ async fn prompt(
     // advisory is prepended, and thread it to the runtime as the display title so
     // the first-turn label is the user's own words instead of the boilerplate.
     let display_title = req.prompt.clone();
-    let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
+    let consult = longhouse_prep_for_turn(
+        state.runtime.config_dir(),
+        req.prompt.clone(),
+        req.cwd.clone(),
+    )
+    .await;
     req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
 
     let control = build_prompt_control(
@@ -2759,7 +2764,12 @@ async fn create_request(
         // OCEAN-318: Longhouse pre-turn consult inside the spawned task so the
         // async await does not block the `create_request` response path. Same
         // default-ON, fail-open behaviour as `prompt` and `agent_turn`.
-        let consult = longhouse_prep_for_turn(req.prompt.clone(), req.cwd.clone()).await;
+        let consult = longhouse_prep_for_turn(
+            task_state.runtime.config_dir(),
+            req.prompt.clone(),
+            req.cwd.clone(),
+        )
+        .await;
         req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());
         let res = match session_lease.as_ref() {
             Some(lease) => {
@@ -3828,6 +3838,16 @@ fn longhouse_routes(enabled: bool) -> Router<AppState> {
 // doc-comment) the documented handle for fetching the body later. `query`
 // returns it as `id` on each brief; `fetch` takes it back as `id`.
 
+/// Directory-only authority for advisory skill adapters. No execution handle.
+#[derive(Clone)]
+struct SkillConfigDir(std::path::PathBuf);
+
+impl axum::extract::FromRef<AppState> for SkillConfigDir {
+    fn from_ref(state: &AppState) -> Self {
+        Self(state.runtime.config_dir().to_path_buf())
+    }
+}
+
 /// Request body for `POST /v1/skills/query` — the skill-librarian prefilter.
 ///
 /// Carries the same inputs as [`LonghousePrepareRequest`] (a query/prompt, an
@@ -3868,7 +3888,10 @@ struct SkillQueryRequest {
 /// execution, no permission gate; an empty/garbled library, an empty index, or
 /// an irrelevant query yields `ok: true` with an empty `skills` list — never an
 /// error. The disk walk runs on `spawn_blocking`.
-async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Value> {
+async fn skills_query(
+    State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
+    Json(req): Json<SkillQueryRequest>,
+) -> Json<serde_json::Value> {
     let SkillQueryRequest { query, cwd, top_n } = req;
 
     // Reuse the prep indexer verbatim: a TurnBrief whose `prompt` is the query.
@@ -3884,7 +3907,7 @@ async fn skills_query(Json(req): Json<SkillQueryRequest>) -> Json<serde_json::Va
     // librarian shares one index with the prep loop. Fail-open: a JoinError
     // collapses to an empty result.
     let result = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(brief.cwd.as_deref());
+        let roots = longhouse_turn_preparation::skill_roots(&config_dir, brief.cwd.as_deref());
         let index = ocean_longhouse::cached_index_for(&roots);
         let skills_indexed = index.len();
         let prep = match top_n {
@@ -4137,7 +4160,10 @@ fn open_nofollow_linux(path: &std::path::Path) -> Result<std::fs::File, String> 
     Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
 }
 
-async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<serde_json::Value>) {
+async fn skills_fetch(
+    State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
+    Json(req): Json<SkillFetchRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
     let SkillFetchRequest { id, cwd } = req;
 
     if id.trim().is_empty() {
@@ -4155,7 +4181,7 @@ async fn skills_fetch(Json(req): Json<SkillFetchRequest>) -> (StatusCode, Json<s
     // falls through to the `Unreadable` (TOCTOU) arm, exactly as before.
     let id_for_task = id.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(cwd.as_deref());
+        let roots = longhouse_turn_preparation::skill_roots(&config_dir, cwd.as_deref());
         resolve_skill_fetch(&id_for_task, &roots)
     })
     .await;
@@ -4332,7 +4358,10 @@ struct SubagentSpecRequest {
 /// no permission gate, no spawn. An empty/garbled role yields a minimal valid
 /// spec rather than an error. The disk walk runs on `spawn_blocking`; a task
 /// failure collapses to a spec assembled against an empty index (still valid).
-async fn subagent_spec(Json(req): Json<SubagentSpecRequest>) -> Json<serde_json::Value> {
+async fn subagent_spec(
+    State(SkillConfigDir(config_dir)): State<SkillConfigDir>,
+    Json(req): Json<SubagentSpecRequest>,
+) -> Json<serde_json::Value> {
     let SubagentSpecRequest {
         role,
         objective,
@@ -4362,7 +4391,7 @@ async fn subagent_spec(Json(req): Json<SubagentSpecRequest>) -> Json<serde_json:
     // stay off the async scheduler. Fail-open: a JoinError collapses to a spec
     // assembled against an empty index, which is still a valid minimal spec.
     let spec = tokio::task::spawn_blocking(move || {
-        let roots = longhouse_turn_preparation::skill_roots(request.cwd.as_deref());
+        let roots = longhouse_turn_preparation::skill_roots(&config_dir, request.cwd.as_deref());
         let index = ocean_longhouse::SkillIndex::load_from(&roots);
         ocean_longhouse::assemble_spec(&request, &index)
     })
@@ -7534,7 +7563,8 @@ async fn agent_turn_admission(
     // told. A `None` (opted out / empty / scan error / deadline) leaves
     // `guided_prompt` untouched, so a slow or missing skill library never taxes
     // or blocks the turn.
-    let consult = longhouse_prep_for_turn(prompt.clone(), cwd.clone()).await;
+    let consult =
+        longhouse_prep_for_turn(state.runtime.config_dir(), prompt.clone(), cwd.clone()).await;
     let guided_prompt = apply_longhouse_prep(&guided_prompt, consult.as_ref());
 
     // OCEAN-40 (Phase 2): for in-browser surfaces, fold the client-supplied
@@ -26764,7 +26794,7 @@ esac
             top_n: None,
         };
 
-        let Json(body) = longhouse_prepare(Json(req)).await;
+        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // The advisory contract is asserted on the wire: Longhouse recommends,
@@ -26826,7 +26856,7 @@ esac
             top_n: Some(2),
         };
 
-        let Json(body) = longhouse_prepare(Json(req)).await;
+        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
         let prep: ocean_longhouse::TurnPrep =
             serde_json::from_value(body["prep"].clone()).expect("valid TurnPrep");
         assert_eq!(prep.skills.len(), 2, "top_n=2 must cap the returned briefs");
@@ -26852,7 +26882,7 @@ esac
             top_n: None,
         };
 
-        let Json(body) = longhouse_prepare(Json(req)).await;
+        let Json(body) = longhouse_prepare(skill_config(), Json(req)).await;
         assert_eq!(body["ok"], json!(true), "must stay ok even with no matches");
         assert_eq!(body["advisory"], json!(true));
         let prep: ocean_longhouse::TurnPrep =
@@ -27338,6 +27368,8 @@ esac
         assert!(sections[2].contains("Vec::new()"));
 
         let boundary = &source[prepare_start..boundary_end];
+        assert_eq!(boundary.matches("State<SkillConfigDir>").count(), 3);
+        assert!(!boundary.contains("config_dir_from_env"));
         for forbidden in [
             "State<AppState>",
             ".emit(",
@@ -27399,7 +27431,7 @@ esac
             client_type: Some("test-client".to_string()),
             top_n: Some(1),
         };
-        let Json(body) = longhouse_inspect(Json(req)).await;
+        let Json(body) = longhouse_inspect(skill_config(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["advisory"], json!(true));
@@ -27472,7 +27504,7 @@ esac
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: None,
         };
-        let Json(body) = skills_query(Json(req)).await;
+        let Json(body) = skills_query(skill_config(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: the librarian only ranks.
@@ -27501,6 +27533,10 @@ esac
             id.ends_with("skills/blorptastic/skill.yaml"),
             "id is the source_path of the planted skill, got {id:?}"
         );
+    }
+
+    fn skill_config() -> State<SkillConfigDir> {
+        State(SkillConfigDir(ocean_agent::config_dir_from_env()))
     }
 
     // HOME is read by unrelated filesystem tests without a lock. Run these
@@ -27535,6 +27571,126 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[tokio::test]
+    async fn project_compat_skill_runtime_directory_and_live_revocation() {
+        if run_isolated_longhouse_fixture(
+            "tests::project_compat_skill_runtime_directory_and_live_revocation",
+        ) {
+            return;
+        }
+        use tower::ServiceExt;
+        let _guard = process_env_guard_async().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let _cache_env = TestEnvRestore::capture(&["OCEAN_LONGHOUSE_SKILL_TTL_SECS"]);
+        env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "600");
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let process_dir = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&runtime_dir);
+        let cwd = runtime_dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        let path = cwd.join(".agents/skills/runtime-grant/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "---\nname: runtime-grant\ndescription: runtime grant fixture\n---\nAdvisory body",
+        )
+        .unwrap();
+        let grant = format!(
+            "[[project_compatibility]]\nroot = {:?}\nsources = [\"codex\"]\n",
+            cwd.to_str().unwrap()
+        );
+        // Runtime starts without a grant. Only the unrelated process config grants access.
+        std::fs::write(process_dir.path().join("ocean.toml"), &grant).unwrap();
+        env::set_var("OCEAN_CONFIG_DIR", process_dir.path());
+        let app = longhouse_routes(true).with_state(state.clone());
+        for granted in [false, true, false] {
+            std::fs::write(
+                runtime_dir.path().join("ocean.toml"),
+                if granted { &grant } else { "" },
+            )
+            .unwrap();
+            std::fs::write(
+                process_dir.path().join("ocean.toml"),
+                if granted { "" } else { &grant },
+            )
+            .unwrap();
+            for (route, body) in [
+                (
+                    "/v1/skills/query",
+                    json!({"query":"runtime-grant", "cwd":cwd}),
+                ),
+                ("/v1/skills/fetch", json!({"id":path, "cwd":cwd})),
+                (
+                    "/v1/longhouse/prepare",
+                    json!({"prompt":"runtime-grant", "cwd":cwd}),
+                ),
+                (
+                    "/v1/longhouse/inspect",
+                    json!({"prompt":"runtime-grant", "cwd":cwd}),
+                ),
+                (
+                    "/v1/subagents/spec",
+                    json!({"role":"runtime-grant", "objective":"runtime-grant", "cwd":cwd}),
+                ),
+                (
+                    "/v1/workflows/prepare",
+                    json!({"prompt":"runtime-grant", "cwd":cwd}),
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(route)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if route.ends_with("/fetch") {
+                    assert_eq!(
+                        status,
+                        if granted {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    );
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(value["advisory"], true);
+                    if route != "/v1/workflows/prepare" {
+                        let selected = match route {
+                            "/v1/subagents/spec" => &value["spec"]["skill_ids"],
+                            "/v1/skills/query" => &value["skills"],
+                            _ => &value["prep"]["skills"],
+                        };
+                        assert_eq!(
+                            selected.to_string().contains("runtime-grant"),
+                            granted,
+                            "{route}: {value}"
+                        );
+                    }
+                }
+            }
+            let prep = longhouse_prep_for_turn(
+                state.runtime.config_dir(),
+                "runtime-grant".into(),
+                cwd.to_string_lossy().into_owned(),
+            )
+            .await;
+            assert_eq!(
+                prep.is_some_and(|p| p.skills.iter().any(|s| s.source_path == path)),
+                granted
+            );
+        }
     }
 
     #[tokio::test]
@@ -27594,17 +27750,23 @@ esac
             ("gamma", &claude),
             ("native", &native),
         ] {
-            let Json(q) = skills_query(Json(SkillQueryRequest {
-                query: name.into(),
-                cwd: scope.clone(),
-                top_n: Some(5),
-            }))
+            let Json(q) = skills_query(
+                skill_config(),
+                Json(SkillQueryRequest {
+                    query: name.into(),
+                    cwd: scope.clone(),
+                    top_n: Some(5),
+                }),
+            )
             .await;
             assert_eq!(q["skills"][0]["id"], path.to_string_lossy().as_ref());
-            let (status, Json(f)) = skills_fetch(Json(SkillFetchRequest {
-                id: path.to_string_lossy().into_owned(),
-                cwd: scope.clone(),
-            }))
+            let (status, Json(f)) = skills_fetch(
+                skill_config(),
+                Json(SkillFetchRequest {
+                    id: path.to_string_lossy().into_owned(),
+                    cwd: scope.clone(),
+                }),
+            )
             .await;
             assert_eq!(status, StatusCode::OK);
             assert!(f["skill"]["body"]
@@ -27627,9 +27789,13 @@ esac
             assert!(diagnostics.contains("invalid SKILL.md metadata"));
             assert!(!diagnostics.contains("SECRET_FIXTURE"));
         }
-        let prep = longhouse_prep_for_turn("beta".into(), scope.clone().unwrap())
-            .await
-            .expect("advisory turn preparation");
+        let prep = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
+            "beta".into(),
+            scope.clone().unwrap(),
+        )
+        .await
+        .expect("advisory turn preparation");
         assert_eq!(prep.skills[0].source_path, open);
         assert_eq!(
             (
@@ -27661,10 +27827,13 @@ esac
             ),
             (codex.clone(), None, StatusCode::NOT_FOUND),
         ] {
-            let (status, Json(response)) = skills_fetch(Json(SkillFetchRequest {
-                id: path.to_string_lossy().into_owned(),
-                cwd: scope,
-            }))
+            let (status, Json(response)) = skills_fetch(
+                skill_config(),
+                Json(SkillFetchRequest {
+                    id: path.to_string_lossy().into_owned(),
+                    cwd: scope,
+                }),
+            )
             .await;
             assert_eq!(status, expected);
             if status == StatusCode::CONFLICT {
@@ -27682,10 +27851,13 @@ esac
             let saved = std::fs::read(&codex).unwrap();
             std::fs::remove_file(&codex).unwrap();
             std::os::unix::fs::symlink(&claude, &codex).unwrap();
-            let (status, _) = skills_fetch(Json(SkillFetchRequest {
-                id: codex.to_string_lossy().into_owned(),
-                cwd: scope.clone(),
-            }))
+            let (status, _) = skills_fetch(
+                skill_config(),
+                Json(SkillFetchRequest {
+                    id: codex.to_string_lossy().into_owned(),
+                    cwd: scope.clone(),
+                }),
+            )
             .await;
             assert_eq!(status, StatusCode::CONFLICT);
             std::fs::remove_file(&codex).unwrap();
@@ -27693,10 +27865,13 @@ esac
         }
         // Revocation takes effect on the next request.
         std::fs::remove_file(config.join("ocean.toml")).unwrap();
-        let (status, _) = skills_fetch(Json(SkillFetchRequest {
-            id: codex.to_string_lossy().into_owned(),
-            cwd: scope,
-        }))
+        let (status, _) = skills_fetch(
+            skill_config(),
+            Json(SkillFetchRequest {
+                id: codex.to_string_lossy().into_owned(),
+                cwd: scope,
+            }),
+        )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -27716,11 +27891,14 @@ esac
         plant_repo_skill(cwd, "c", "Blorpquok Charlie", "a blorpquok skill charlie");
 
         let query = "blorpquok alpha blorpquok bravo blorpquok charlie";
-        let Json(uncapped) = skills_query(Json(SkillQueryRequest {
-            query: query.to_string(),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            top_n: Some(3),
-        }))
+        let Json(uncapped) = skills_query(
+            skill_config(),
+            Json(SkillQueryRequest {
+                query: query.to_string(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                top_n: Some(3),
+            }),
+        )
         .await;
         assert_eq!(uncapped["skills_indexed"], json!(3));
         assert_eq!(uncapped["skills"].as_array().unwrap().len(), 3);
@@ -27730,7 +27908,7 @@ esac
             cwd: Some(cwd.to_string_lossy().into_owned()),
             top_n: Some(2),
         };
-        let Json(body) = skills_query(Json(req)).await;
+        let Json(body) = skills_query(skill_config(), Json(req)).await;
         let skills = body["skills"].as_array().expect("skills array");
         assert_eq!(skills.len(), 2, "top_n=2 must cap the returned briefs");
         assert!(
@@ -27752,7 +27930,7 @@ esac
             cwd: Some(tmp.path().to_string_lossy().into_owned()),
             top_n: None,
         };
-        let Json(body) = skills_query(Json(req)).await;
+        let Json(body) = skills_query(skill_config(), Json(req)).await;
         assert_eq!(body["ok"], json!(true), "must stay ok with no matches");
         assert_eq!(body["advisory"], json!(true));
         assert!(
@@ -27786,11 +27964,14 @@ esac
         );
 
         // 1) query → get the fetchable id.
-        let Json(qbody) = skills_query(Json(SkillQueryRequest {
-            query: "operate the blizzcorp protocol manifold".to_string(),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            top_n: None,
-        }))
+        let Json(qbody) = skills_query(
+            skill_config(),
+            Json(SkillQueryRequest {
+                query: "operate the blizzcorp protocol manifold".to_string(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                top_n: None,
+            }),
+        )
         .await;
         let id = qbody["skills"]
             .as_array()
@@ -27803,10 +27984,13 @@ esac
             .to_string();
 
         // 2) fetch the id → full body.
-        let (status, Json(fbody)) = skills_fetch(Json(SkillFetchRequest {
-            id: id.clone(),
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-        }))
+        let (status, Json(fbody)) = skills_fetch(
+            skill_config(),
+            Json(SkillFetchRequest {
+                id: id.clone(),
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+            }),
+        )
         .await;
 
         assert_eq!(status, StatusCode::OK);
@@ -27840,10 +28024,13 @@ esac
         let outside = tmp.path().join("secret.txt");
         std::fs::write(&outside, "top secret, must never be returned").unwrap();
 
-        let (status, Json(body)) = skills_fetch(Json(SkillFetchRequest {
-            id: outside.to_string_lossy().into_owned(),
-            cwd: Some(tmp.path().to_string_lossy().into_owned()),
-        }))
+        let (status, Json(body)) = skills_fetch(
+            skill_config(),
+            Json(SkillFetchRequest {
+                id: outside.to_string_lossy().into_owned(),
+                cwd: Some(tmp.path().to_string_lossy().into_owned()),
+            }),
+        )
         .await;
 
         assert_eq!(
@@ -27861,10 +28048,13 @@ esac
 
     #[tokio::test]
     async fn skills_fetch_empty_id_is_400() {
-        let (status, Json(body)) = skills_fetch(Json(SkillFetchRequest {
-            id: "   ".to_string(),
-            cwd: None,
-        }))
+        let (status, Json(body)) = skills_fetch(
+            skill_config(),
+            Json(SkillFetchRequest {
+                id: "   ".to_string(),
+                cwd: None,
+            }),
+        )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["ok"], json!(false));
@@ -27968,7 +28158,7 @@ esac
             budget: None,
             extra_tools: Vec::new(),
         };
-        let Json(body) = subagent_spec(Json(req)).await;
+        let Json(body) = subagent_spec(skill_config(), Json(req)).await;
 
         assert_eq!(body["ok"], json!(true));
         // Advisory contract asserted on the wire: assembler only composes + returns.
@@ -28031,7 +28221,7 @@ esac
             budget: Some(42),
             extra_tools: vec!["custom_tool".to_string()],
         };
-        let Json(body) = subagent_spec(Json(req)).await;
+        let Json(body) = subagent_spec(skill_config(), Json(req)).await;
         let spec = &body["spec"];
         assert_eq!(spec["model_policy"], json!("frontier"));
         assert_eq!(spec["objective"], json!("a very specific objective"));
@@ -28064,7 +28254,7 @@ esac
             budget: None,
             extra_tools: Vec::new(),
         };
-        let Json(body) = subagent_spec(Json(req)).await;
+        let Json(body) = subagent_spec(skill_config(), Json(req)).await;
         assert_eq!(body["ok"], json!(true), "fail-open: ok with no error");
         assert_eq!(body["advisory"], json!(true));
         let spec = &body["spec"];
@@ -28829,6 +29019,7 @@ esac
 
         env::set_var("OCEAN_LONGHOUSE_MODE", "disabled");
         let disabled = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
         )
@@ -28842,6 +29033,7 @@ esac
         // None above is the mode and not an empty library or a mis-planted skill.
         env::set_var("OCEAN_LONGHOUSE_MODE", "embedded");
         let enabled = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
         )
@@ -28878,6 +29070,7 @@ esac
         // OCEAN-283: unset env → the consult runs by default.
         env::remove_var("OCEAN_LONGHOUSE_PREPARE");
         let prep = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
         )
@@ -28909,6 +29102,7 @@ esac
         // Explicit opt-out → consult nothing, even with a matching skill on disk.
         env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
         let prep = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
         )
@@ -28940,6 +29134,7 @@ esac
             "Use when building a zorptastic widget for the flux capacitor",
         );
         let prep = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
             "help me build a zorptastic widget".to_string(),
             cwd.to_string_lossy().into_owned(),
         )
@@ -28958,6 +29153,7 @@ esac
         // → no brief (None), never an error, so the turn proceeds untouched.
         let empty_tmp = tempfile::tempdir().expect("tempdir");
         let none = longhouse_prep_for_turn(
+            &ocean_agent::config_dir_from_env(),
             "qqzzxx-nonexistent-nonsense-token-7yt".to_string(),
             empty_tmp.path().to_string_lossy().into_owned(),
         )
@@ -28971,9 +29167,13 @@ esac
         // entirely → None.
         for empty in [String::new(), " \n\t ".to_string()] {
             assert!(
-                longhouse_prep_for_turn(empty, cwd.to_string_lossy().into_owned())
-                    .await
-                    .is_none(),
+                longhouse_prep_for_turn(
+                    &ocean_agent::config_dir_from_env(),
+                    empty,
+                    cwd.to_string_lossy().into_owned()
+                )
+                .await
+                .is_none(),
                 "an empty prompt can rank nothing and must inject nothing"
             );
         }
@@ -29086,13 +29286,14 @@ esac
             .find("tokio::task::spawn_blocking(move || {")
             .unwrap();
         let roots = prepare
-            .find("let roots = skill_roots(Some(&cwd));")
+            .find("let roots = skill_roots(&config_dir, Some(&cwd));")
             .unwrap();
         let root_resolver = function_item(&source, "pub(crate) fn skill_roots(");
         assert!(root_resolver.contains("cwd.filter(|cwd| !cwd.is_empty())"));
         assert!(root_resolver.contains("return ocean_longhouse::SkillRoots::default()"));
         assert!(root_resolver.contains("ocean_longhouse::SkillRoots::for_cwd(cwd)"));
-        assert!(root_resolver.contains("ocean_agent::DaemonConfig::load("));
+        assert!(root_resolver.contains("ocean_agent::DaemonConfig::load(config_dir)"));
+        assert!(!root_resolver.contains("config_dir_from_env"));
         assert!(root_resolver.contains("add_project_skills("));
         assert!(!root_resolver.contains("current_dir"));
         let cache = prepare
@@ -29227,7 +29428,8 @@ esac
         let (source, _) = include_str!("main.rs")
             .split_once("#[cfg(test)]\nmod tests")
             .expect("production main prefix");
-        let prep_call = "let consult = longhouse_prep_for_turn(";
+        let prep_call = "longhouse_prep_for_turn(";
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
         let apply_call = "= apply_longhouse_prep(";
         assert_eq!(source.matches("longhouse_prep_for_turn(").count(), 3);
         assert_eq!(source.matches("apply_longhouse_prep(").count(), 3);
@@ -29253,7 +29455,7 @@ esac
                 && prompt_apply < prompt_control
                 && prompt_control < prompt_runtime
         );
-        assert!(prompt.contains("req.prompt.clone(), req.cwd.clone()"));
+        assert!(compact(prompt).contains("req.prompt.clone(),req.cwd.clone()"));
         assert!(
             prompt.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
         );
@@ -29293,7 +29495,7 @@ esac
                 && create_runtime < spawned_end
                 && spawned_end < response
         );
-        assert!(create.contains("req.prompt.clone(), req.cwd.clone()"));
+        assert!(compact(create).contains("req.prompt.clone(),req.cwd.clone()"));
         assert!(
             create.contains("req.prompt = apply_longhouse_prep(&req.prompt, consult.as_ref());")
         );
@@ -29339,7 +29541,7 @@ esac
                 && terminal_guard < lifecycle_admission
                 && lifecycle_admission < turn_started
         );
-        assert!(agent.contains("prompt.clone(), cwd.clone()"));
+        assert!(compact(agent).contains("prompt.clone(),cwd.clone()"));
         assert!(agent.contains("apply_longhouse_prep(&guided_prompt, consult.as_ref())"));
 
         // TASK-40: every injection site must thread the ORIGINAL prompt as the

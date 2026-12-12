@@ -534,12 +534,14 @@ No child boundaries defined within `ocean-agent/` at this time.
   settings are loaded. See the operator guide's project instructions section.
 
 - `project_instruction::project_skill_files(cwd, grants)` is the independently
-  testable snapshot API: exact checkout grants, 256 entries per source (no
-  partial overflow), and 64 KiB nontruncated UTF-8 Markdown without forbidden
-  controls. Results carry source/path and text or fixed safe errors. It reuses
+  testable snapshot API: exact checkout grants, 256 entries per source (an
+  incomplete granted source withholds all combined project candidates), and
+  64 KiB nontruncated UTF-8 Markdown without forbidden controls. Results carry source/path and text or fixed safe errors. It reuses
   the instruction resolver and no-follow regular/single-link reads; it loads
   no config or home settings and grants no execution authority. This API is
-  not wired into daemon composition. Validate with
+  wired into daemon preparation and read-only skill adapters through fresh
+  runtime-directory grants. Native definitions survive incomplete project
+  listings; only fixed content-free source diagnostics remain. Validate with
   `cargo test --locked -p ocean-agent --lib project_skill` and
   `cargo test --locked -p ocean-agent --lib project_instruction`.
 

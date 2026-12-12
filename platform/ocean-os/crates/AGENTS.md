@@ -211,7 +211,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-tui/` — terminal steering cockpit → `ocean-tui/AGENTS.md`
 - `ocean-walker/` — standalone native filesystem traversal and scan caching → `ocean-walker/AGENTS.md`
 
-- Project skill compatibility: `ocean-daemon/src/longhouse_turn_preparation.rs::skill_roots` reloads
+- Project skill compatibility: `ocean-daemon/src/longhouse_turn_preparation.rs::skill_roots` reloads runtime-directory
   grants per request, resolves confined manifests, and
   supplies these snapshots to `ocean-longhouse::SkillRoots`. The index
   strictly parses complete frontmatter with bounded string name/description,
