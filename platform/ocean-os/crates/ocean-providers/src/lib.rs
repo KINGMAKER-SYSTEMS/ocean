@@ -9,6 +9,7 @@ mod native_claude;
 mod native_cli;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
+pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
 };
@@ -1152,6 +1153,23 @@ fn fallback_order(env: &ProviderEnv) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Whether a failed primary may use a Claude subscription fallback, even if
+/// its renewable login is currently expired. Shares the normal fallback policy.
+pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
+    if matches!(
+        primary,
+        ProviderId::ClaudeCode | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
+    ) {
+        return false;
+    }
+    fallback_order(env).iter().any(|alias| {
+        let mut probe = env.clone();
+        probe.vars.remove("OCEAN_PROVIDER");
+        probe.vars.insert("OCEAN_MODEL".into(), alias.clone());
+        resolve_model_selection(&probe).is_ok_and(|c| c.provider == ProviderId::ClaudeCode)
+    })
 }
 
 /// Resolve the ordered list of **ready alternate** provider configs for failover.

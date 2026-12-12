@@ -1,10 +1,10 @@
-//! Keep Ocean's `auth.json` OAuth blocks fresh.
+//! Keep Ocean OAuth blocks and the borrowed Claude CLI file login fresh.
 //!
 //! Ocean previously only *read* OAuth tokens that external CLIs (Claude Code,
 //! Codex) wrote — an expired block resolved to "missing credential" and the
 //! turn hard-failed until the user re-logged-in elsewhere. This module runs at
 //! the top of the turn path: for each known refreshable block in **Ocean's
-//! own** `auth.json` (never `~/.codex/auth.json` or any other CLI's file) that
+//! own** `auth.json` (never `~/.codex/auth.json`) that
 //! is expired or expiring inside the margin, it exchanges the refresh token at
 //! the issuer's public-client token endpoint and rewrites the block atomically
 //! (temp file + rename in the same directory — a crash never corrupts the
@@ -230,6 +230,124 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
                 Ok(Ok(_)) => unreachable!(),
             }
         }
+    }
+}
+
+/// Renew the borrowed Claude CLI file login before selection. Unlike the Ocean
+/// block pass, wait for another turn's renewal so it cannot cause a reroute.
+pub async fn ensure_native_claude_fresh(env: ocean_providers::ProviderEnv) {
+    use futures::FutureExt;
+    type Flight = futures::future::Shared<futures::future::BoxFuture<'static, Option<Instant>>>;
+    static FLIGHTS: OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Flight>>> =
+        OnceLock::new();
+    let probe_env = env.clone();
+    let Ok(Some(login)) = tokio::task::spawn_blocking(move || {
+        ocean_providers::native_claude_refresh(&probe_env, EXPIRY_MARGIN_SECS)
+    })
+    .await
+    else {
+        return;
+    };
+    let key = login.path().to_path_buf();
+    let done = {
+        let mut flights = FLIGHTS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Share only this resolved file's in-flight exchange or failure cooldown.
+        if let Some(flight) = flights.get(&key).filter(|f| {
+            f.peek()
+                .is_none_or(|failed| failed.is_some_and(|at| at.elapsed() < FAILURE_COOLDOWN))
+        }) {
+            flight.clone()
+        } else {
+            // JoinHandle detaches when a waiter is dropped: publication survives cancellation.
+            let flight = tokio::spawn(renew_native_claude(env, key.clone()))
+                .map(|result| (!result.unwrap_or(false)).then(Instant::now))
+                .boxed()
+                .shared();
+            flights.insert(key, flight.clone());
+            flight
+        }
+    };
+    let _ = done.await;
+}
+
+async fn renew_native_claude(env: ocean_providers::ProviderEnv, key: std::path::PathBuf) -> bool {
+    let endpoint = env
+        .get("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL")
+        .unwrap_or(BLOCKS[0].default_endpoint)
+        .to_owned();
+    let client_id = env
+        .get("OCEAN_OAUTH_ANTHROPIC_CLIENT_ID")
+        .unwrap_or(BLOCKS[0].default_client_id)
+        .to_owned();
+    let Ok(Some(login)) = tokio::task::spawn_blocking(move || {
+        ocean_providers::native_claude_refresh(&env, EXPIRY_MARGIN_SECS)
+    })
+    .await
+    else {
+        return true;
+    };
+    if login.path() != key {
+        // Profile link changed during discovery.
+        return true;
+    }
+    let result = tokio::time::timeout(
+        REFRESH_CALL_DEADLINE,
+        ocean_protocol::oauth::refresh_token(&endpoint, &client_id, login.refresh_token()),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(ocean_protocol::Error::InvalidResponse(
+            "refresh deadline".into(),
+        ))
+    });
+    let fresh = match result {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            let (class, status) = refresh_error_class(&error);
+            tracing::warn!(
+                credential_source = "claude_code_cli_auth_file",
+                class,
+                status,
+                "borrowed Claude login refresh failed (60s cooldown)"
+            );
+            return false;
+        }
+    };
+    let Some(expires_ms) = fresh
+        .expires_in_secs
+        .filter(|secs| *secs > 0)
+        .and_then(|secs| unix_secs().checked_add(secs))
+        .and_then(|secs| secs.checked_mul(1000))
+    else {
+        return false;
+    };
+    let published = tokio::task::spawn_blocking(move || {
+        login.publish(
+            &fresh.access_token,
+            fresh.refresh_token.as_deref(),
+            expires_ms,
+            fresh.scope.as_deref(),
+        )
+    })
+    .await;
+    let durability_unconfirmed = matches!(&published, Ok(Err(error)) if error
+        .downcast_ref::<ocean_providers::AuthFileWriteError>().is_some_and(|e| e.published()));
+    if matches!(published, Ok(Ok(true))) || durability_unconfirmed {
+        tracing::info!(
+            credential_source = "claude_code_cli_auth_file",
+            durability_unconfirmed,
+            "renewed borrowed Claude login"
+        );
+        true
+    } else {
+        tracing::warn!(
+            credential_source = "claude_code_cli_auth_file",
+            "borrowed Claude login renewal not published (60s cooldown)"
+        );
+        false
     }
 }
 
@@ -619,6 +737,43 @@ mod tests {
         assert_eq!(refresh_error_class(&error), ("provider_status", Some(401)));
         let error = ocean_protocol::Error::Other("synthetic arbitrary detail".into());
         assert_eq!(refresh_error_class(&error), ("other", None));
+    }
+
+    #[tokio::test]
+    async fn native_claude_failed_refresh_preserves_login_and_cools_down() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        let original = r#"{"claudeAiOauth":{"accessToken":"expired","refreshToken":"revoked","expiresAt":1,"scopes":["user:inference"]}}"#;
+        std::fs::write(&path, original).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars
+            .insert("CLAUDE_CONFIG_DIR".into(), dir.path().display().to_string());
+        env.vars.insert(
+            "OCEAN_OAUTH_ANTHROPIC_TOKEN_URL".into(),
+            format!("http://{}/token", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            listener
+        });
+        ensure_native_claude_fresh(env.clone()).await;
+        let listener = server.await.unwrap();
+        ensure_native_claude_fresh(env).await;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "cooldown must prevent a second grant"
+        );
     }
 
     /// End-to-end against a fake token endpoint: the expiring block is

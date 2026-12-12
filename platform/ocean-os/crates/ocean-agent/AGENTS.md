@@ -82,7 +82,14 @@ transcripts by session id.
   session detail; durable session storage keeps a body-free classification.
   See the daemon's `terminal_provider_error` integration test.
 - Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
-- OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
+- `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
+  only for a resolved Claude primary or eligible fallback after primary failure.
+  Bounded exchange/publication tasks survive cancelled waiters; singleflight and
+  60s failure cooldowns are scoped to the resolved credential file. Publish via
+  compare-before-write snapshots off async workers, leaving Ocean auth.json and
+  keychain logins untouched. Report published-but-not-durable results as success.
+  Selection logs identify the login source without paths or secrets.
+- Ocean auth-file OAuth refresh skips an in-flight refresh and bounds each exchange. Blocking auth-file reads and merge operations stay off async workers.
 - Turn-time OAuth refresh performs network work without auth-file custody, then
   fresh-reads under `ocean-providers::lock_auth_file` and merges only the exact
   original provider block/token identity. Removed or changed blocks/files are
@@ -466,6 +473,7 @@ transcripts by session id.
   alternate 401/403 sequences, later availability failures, exact expiry,
   successful recovery and runtime isolation without sleeps or provider calls.
 - `cargo test -p ocean-agent oauth_refresh --locked -- --test-threads=1`
+- `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
 - `cargo test -p ocean-agent system_prompt`
 - `cargo test -p ocean-agent session`
 - `cargo test -p ocean-agent load_resumable --locked` — missing/storage-error

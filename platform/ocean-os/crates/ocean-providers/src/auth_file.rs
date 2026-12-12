@@ -134,6 +134,21 @@ impl AuthFileGuard {
         std::fs::read(&self.auth_file)
     }
 
+    /// Check sibling creation/replacement before spending a rotating token.
+    /// Drop this guard before contacting the issuer; permissions can still change later.
+    pub fn check_publishable(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        if std::fs::metadata(&self.auth_file)?.permissions().readonly() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut source = create_private_temp(&self.auth_file)?;
+        let mut target = create_private_temp(&self.auth_file)?;
+        source.file.take().expect("new tempfile").sync_all()?;
+        drop(target.file.take());
+        std::fs::rename(&source.path, &target.path)?;
+        sync_parent(&self.auth_file)
+    }
+
     /// Publish through a unique create-new sibling. Unix mode0600 or a Windows
     /// protected current-user-only ACL is set before any bytes. Failures before
     /// replacement preserve the old file; post-rename directory-sync failure is
