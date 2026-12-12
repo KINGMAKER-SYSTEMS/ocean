@@ -26,6 +26,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         let native_status = [
             ocean_providers::ProviderId::Grok,
             ocean_providers::ProviderId::Cursor,
+            ocean_providers::ProviderId::Antigravity,
         ]
         .into_iter()
         .map(|provider| {
@@ -41,12 +42,21 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-        (
-            ocean_agent::known_models_with_readiness(&env),
-            ocean_providers::model_routes_with_readiness(&env),
-            env.auth_file,
-            native_status,
-        )
+        let mut models = ocean_agent::known_models_with_readiness(&env);
+        let mut routes = ocean_providers::model_routes_with_readiness(&env);
+        let antigravity = antigravity_routes(&env.vars);
+        models.extend(antigravity.iter().map(|route| ocean_providers::ReadyModel {
+            model: ocean_providers::KnownModel {
+                id: route.id.clone(),
+                provider: route.provider.clone(),
+                label: route.label.clone(),
+            },
+            ready: route.ready,
+            effort_levels: Vec::new(),
+            credential_source: None,
+        }));
+        routes.extend(antigravity);
+        (models, routes, env.auth_file, native_status)
     })
     .await
     .unwrap_or_default();
@@ -161,13 +171,34 @@ async fn discovered_local_entries(
     .unwrap_or_default()
 }
 
-/// Qualified ids of the discovered models, for "valid ids" error listings.
-pub(super) async fn discovered_local_route_ids() -> Vec<String> {
-    let (env, discovered) = discovered_local_models().await;
-    discovered_local_entries(env, discovered)
-        .await
-        .1
+fn antigravity_routes(
+    vars: &std::collections::BTreeMap<String, String>,
+) -> Vec<ocean_providers::ModelRoute> {
+    ocean_providers::antigravity_models(vars)
         .into_iter()
+        .map(|(model_id, label)| ocean_providers::ModelRoute {
+            id: format!("antigravity/{model_id}"),
+            model_id,
+            provider: "antigravity".into(),
+            label: format!("{label} (Antigravity)"),
+            ready: true,
+            effort_levels: Vec::new(),
+            aliases: Vec::new(),
+        })
+        .collect()
+}
+
+/// Qualified ids of the discovered models, for "valid ids" error listings.
+pub(super) async fn discovered_route_ids() -> Vec<String> {
+    let (env, discovered) = discovered_local_models().await;
+    let antigravity = tokio::task::spawn_blocking({
+        let vars = env.vars.clone();
+        move || antigravity_routes(&vars)
+    });
+    let (_, local_routes) = discovered_local_entries(env, discovered).await;
+    local_routes
+        .into_iter()
+        .chain(antigravity.await.unwrap_or_default())
         .map(|route| route.id)
         .collect()
 }
@@ -342,7 +373,11 @@ pub(super) async fn model_set(
     if let Some(error) = unserved_local_selection(&req.model).await {
         return Json(json!({"ok": false, "error": error}));
     }
-    match state.runtime.set_model(&req.model) {
+    let selection = tokio::task::spawn_blocking(move || state.runtime.set_model(&req.model))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+    match selection {
         Ok((provider, model)) => {
             tracing::info!(provider, model, "model swapped");
             Json(json!({"ok": true, "provider": provider, "model": model}))

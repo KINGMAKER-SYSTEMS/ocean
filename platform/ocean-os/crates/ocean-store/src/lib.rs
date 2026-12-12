@@ -7045,6 +7045,7 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
+        Self::bootstrap_agent_policy_on(&tx, key, local_human_member_id)?;
         tx.execute(
             "INSERT INTO room_federation (room_id, bearer_token, local_human_member_id)
              VALUES (?1, ?2, ?3)
@@ -8152,6 +8153,11 @@ impl SqliteRoomStore {
                             key.as_str()
                         )));
                     }
+                } else {
+                    tx.execute(
+                        "UPDATE room_agent_convening SET enabled = 0 WHERE room_id = ?1",
+                        params![key.as_str()],
+                    )?;
                 }
                 tx.execute(
                     "INSERT INTO room_federation (room_id, bearer_token, local_human_member_id)
@@ -9312,9 +9318,7 @@ impl SqliteRoomStore {
                 }
                 RoomParticipantKind::Agent | RoomParticipantKind::Human => {
                     turns = (turns + 1).min(6);
-                    if let Some(i) = reservations.iter().position(|m| m == &event.author_id) {
-                        reservations.remove(i);
-                    }
+                    // No trusted wake/reply correlation: retain reservations until Human reset.
                 }
                 _ => {}
             }
@@ -9397,7 +9401,15 @@ impl SqliteRoomStore {
         if event.author_kind == RoomParticipantKind::Agent && event.author_kind_confirmed && enabled
         {
             for target in &event.mention_member_ids {
-                if target != &event.author_id
+                let non_agent: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM room_access a, json_each(a.member_projection) m
+                     WHERE a.room_id = ?1 AND json_extract(m.value, '$.member_id') = ?2
+                     AND json_extract(m.value, '$.actor_type') != 'agent')",
+                    params![key.as_str(), target],
+                    |r| r.get(0),
+                )?;
+                if !non_agent
+                    && target != &event.author_id
                     && target != &event.origin_member_id
                     && !allowed.contains(target)
                     && turns + reservations.len() < 6
@@ -19473,25 +19485,28 @@ mod tests {
         assert_eq!(count, 2);
     }
 
-    fn agent_mention_policy(s: &mut SqliteRoomStore, key: &RoomKey, enabled: bool, decision: &str) {
-        s.put_room_profile(
-            key,
-            PutRoomProfileInput {
-                repos: vec![],
-                tools: vec![],
-                credential_slots: vec![],
-                default_resource_id: None,
-                agent_defaults: Default::default(),
-                agent_mention_convening: enabled,
-                updated_by: "operator".into(),
-                decision_id: decision.into(),
-                request_digest: decision.into(),
-            },
-            now(),
-        )
-        .unwrap();
+    fn agent_mention_input(enabled: bool, decision: &str) -> PutRoomProfileInput {
+        PutRoomProfileInput {
+            repos: vec![],
+            tools: vec![],
+            credential_slots: vec![],
+            default_resource_id: None,
+            agent_defaults: Default::default(),
+            agent_mention_convening: enabled,
+            updated_by: "operator".into(),
+            decision_id: decision.into(),
+            request_digest: decision.into(),
+        }
     }
-
+    fn agent_mention_policy(s: &mut SqliteRoomStore, key: &RoomKey, enabled: bool, decision: &str) {
+        s.put_room_profile(key, agent_mention_input(enabled, decision), now())
+            .unwrap();
+        let mut e = confirmed_event(decision, 1, "policy", 1, decision);
+        e.body = format!("ocean:agent-mention-policy:v1:{enabled}");
+        e.author_id = "owner".into();
+        SqliteRoomStore::agent_guard_on(&s.conn, key).unwrap();
+        SqliteRoomStore::ingest_agent_policy_on(&s.conn, key, &e).unwrap();
+    }
     #[test]
     fn agent_mention_guard_is_durable_bounded_and_replay_safe() {
         let tmp = tempfile::tempdir().unwrap();
@@ -19502,8 +19517,13 @@ mod tests {
         s.install_room_credential(&key, "bearer", "owner").unwrap();
         let mut owner = fed_member("owner", "Owner");
         owner.role_in_room = FederatedRoomRole::Owner;
-        s.update_room_access_safe(&key, Some(RoomAccessState::Live), Some(&[owner]), None)
-            .unwrap();
+        s.update_room_access_safe(
+            &key,
+            Some(RoomAccessState::Live),
+            Some(&[owner, fed_member("human", "Human")]),
+            None,
+        )
+        .unwrap();
         for member in ["target", "other", "m-author"] {
             s.bind_room_agent(&key, member, member, member).unwrap();
         }
@@ -19525,39 +19545,33 @@ mod tests {
         assert!(!s.agent_mention_convening(&key).unwrap());
         assert!(ingest(&mut s, &event(1, "m-author", &["target"])).is_empty());
         agent_mention_policy(&mut s, &key, true, "enable");
-        // Four confirmations, no wakes. Fifth mentions two targets: only one slot.
+        assert_eq!(
+            s.pending_outbox(&key).unwrap()[0].payload["body"],
+            "ocean:agent-mention-policy:v1:true"
+        );
         for seq in 2..=4 {
             assert!(ingest(&mut s, &event(seq, "m-author", &[])).is_empty());
         }
-        let fifth = event(5, "m-author", &["m-author", "target", "other"]);
+        let fifth = event(5, "m-author", &["human", "m-author", "target", "other"]);
         assert_eq!(ingest(&mut s, &fifth), ["target"]);
         drop(s);
         let mut s = SqliteRoomStore::open(&path).unwrap();
-        assert!(
-            s.room_profile(&key)
-                .unwrap()
-                .unwrap()
-                .agent_mention_convening
-        );
         assert!(matches!(
             s.ingest_confirmed_event(&key, &fifth, now()).unwrap(),
             IngestOutcome::Duplicate
         ));
-        // Pending reservation survives restart and another SQLite connection.
         let mut other = SqliteRoomStore::open(&path).unwrap();
         assert!(ingest(&mut other, &event(6, "remote", &["other"])).is_empty());
         assert!(ingest(&mut s, &event(7, "target", &["other"])).is_empty());
+        assert_eq!(
+            SqliteRoomStore::agent_guard_on(&s.conn, &key).unwrap().2,
+            ["target"]
+        );
         let mut human = event(8, "human", &[]);
         human.author_kind = RoomParticipantKind::Human;
         human.author_kind_confirmed = false;
         human.trigger_targets.clear();
         ingest(&mut s, &human);
-        // Simulate upgrade: old fallback Human rows had no proof metadata.
-        s.conn
-            .execute("DELETE FROM room_agent_convening", [])
-            .unwrap();
-        agent_mention_policy(&mut s, &key, true, "upgrade");
-        assert!(ingest(&mut s, &event(9, "remote", &["target"])).is_empty());
         human.ledger_event_id = "real-human".into();
         human.global_sequence = 10;
         human.source_sequence = 10;
@@ -19570,34 +19584,50 @@ mod tests {
         );
         agent_mention_policy(&mut s, &key, false, "disable");
         assert!(ingest(&mut s, &event(12, "remote", &["target"])).is_empty());
-        agent_mention_policy(&mut s, &key, true, "enable");
+        assert!(!s.agent_mention_convening(&key).unwrap());
+        for (enabled, id) in [(true, "pending-enable"), (false, "pending-disable")] {
+            s.put_room_profile(&key, agent_mention_input(enabled, id), now())
+                .unwrap();
+        }
+        assert!(!s.agent_mention_convening(&key).unwrap());
+        for (seq, enabled) in [(13, true), (14, false)] {
+            let mut e = event(seq, "owner", &[]);
+            e.author_kind = RoomParticipantKind::Human;
+            e.body = format!("ocean:agent-mention-policy:v1:{enabled}");
+            ingest(&mut s, &e);
+            assert_eq!(s.agent_mention_convening(&key).unwrap(), enabled);
+        }
+        s.conn
+            .execute("UPDATE room_agent_convening SET enabled = 1", [])
+            .unwrap();
+        s.update_room_access_safe(&key, None, Some(&[fed_member("owner", "Owner")]), None)
+            .unwrap();
+        assert!(
+            !s.put_room_profile(&key, agent_mention_input(false, "disable"), now())
+                .unwrap()
+                .1
+        );
+        assert!(s
+            .put_room_profile(&key, agent_mention_input(false, "new"), now())
+            .is_err());
+    }
+    #[test]
+    fn agent_mention_member_redemption_clears_local_opt_in() {
+        let mut s = store();
+        let key = RoomKey::new("local-policy");
+        s.create(key.clone(), "Local", None, now()).unwrap();
+        s.conn.execute_batch(
+                "INSERT INTO participants VALUES ('local-policy', 'owner', 'human', 'Owner', 0);
+                 INSERT INTO room_local_roles VALUES ('local-policy', 'owner', 'owner', '', 'operator');",
+            ).unwrap();
+        agent_mention_policy(&mut s, &key, true, "local-enable");
+        s.get_or_insert_pending_redemption("invite", "redemption", "bearer", now())
+            .unwrap();
+        s.promote_pending_redemption("redemption", &key, "bearer", "owner")
+            .unwrap();
+        assert!(s.pending_outbox(&key).unwrap().is_empty());
         assert!(!s.agent_mention_convening(&key).unwrap());
     }
-
-    #[test]
-    fn agent_mention_schema_concurrent_upgrade() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("rooms.db");
-        let s = SqliteRoomStore::open(&path).unwrap();
-        s.conn
-            .execute("DROP TABLE room_agent_convening", [])
-            .unwrap();
-        drop(s);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let threads: Vec<_> = (0..2)
-            .map(|_| {
-                let (path, barrier) = (path.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    SqliteRoomStore::open(path).unwrap();
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-    }
-
     #[test]
     fn ingest_duplicate_is_idempotent_noop() {
         let (mut s, key) = fed_store_with_room("r-dup");

@@ -8,7 +8,7 @@
 //! request (or on every picker open) runs the CLI at most once a minute.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     io::Read,
     path::{Path, PathBuf},
@@ -62,6 +62,72 @@ pub fn native_cli_status(provider: &ProviderId) -> NativeCliStatus {
     native_cli_status_with(provider, &std::env::vars().collect())
 }
 
+/// Discover the signed-in Antigravity CLI's model IDs and display labels.
+pub fn antigravity_models(vars: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let provider = ProviderId::Antigravity;
+    if !native_cli_status_with(&provider, vars).is_ready() {
+        return Vec::new();
+    }
+    let Some(executable) = native_cli_executable_with(&provider, vars) else {
+        return Vec::new();
+    };
+
+    type ModelsCache = Mutex<HashMap<(PathBuf, Option<String>), (Instant, Vec<(String, String)>)>>;
+    static CACHE: OnceLock<ModelsCache> = OnceLock::new();
+    const MODELS_FRESH_FOR: Duration = Duration::from_secs(600);
+    let key = (executable, vars.get("HOME").cloned());
+    let mut cache = CACHE
+        .get_or_init(ModelsCache::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((listed_at, models)) = cache.get(&key) {
+        let fresh_for = if models.is_empty() {
+            STATUS_FRESH_FOR
+        } else {
+            MODELS_FRESH_FOR
+        };
+        if listed_at.elapsed() < fresh_for {
+            return models.clone();
+        }
+    }
+    let models = match bounded_cli_output(&key.0, &["models"]) {
+        Some((true, stdout, _)) => parse_antigravity_models(&String::from_utf8_lossy(&stdout)),
+        _ => Vec::new(),
+    };
+    cache.insert(key, (Instant::now(), models.clone()));
+    models
+}
+
+fn parse_antigravity_models(output: &str) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (id, label) = line.split_once("  ").unwrap_or((line, ""));
+            let (prefix, suffix) = id.split_once('-')?;
+            let id_char = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_');
+            if id.starts_with("gpt-oss-")
+                || !prefix
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                || !prefix.bytes().all(id_char)
+                || !suffix.bytes().all(|byte| id_char(byte) || byte == b'-')
+                || !seen.insert(id)
+            {
+                return None;
+            }
+            let label = label.trim();
+            Some((
+                id.to_owned(),
+                if label.is_empty() { id } else { label }.to_owned(),
+            ))
+        })
+        .take(100)
+        .collect()
+}
+
 pub(crate) fn native_cli_executable_with(
     provider: &ProviderId,
     vars: &BTreeMap<String, String>,
@@ -100,16 +166,20 @@ fn native_cli_status_within(
         return NativeCliStatus::Unavailable;
     };
     let key_name = match provider {
-        ProviderId::Grok => "XAI_API_KEY",
-        ProviderId::Cursor => "CURSOR_API_KEY",
-        _ => "",
+        ProviderId::Grok => Some("XAI_API_KEY"),
+        ProviderId::Cursor => Some("CURSOR_API_KEY"),
+        _ => None,
     };
-    if vars.get(key_name).is_some_and(|v| !v.trim().is_empty()) {
+    if key_name
+        .and_then(|name| vars.get(name))
+        .is_some_and(|v| !v.trim().is_empty())
+    {
         return NativeCliStatus::Ready;
     }
     let args: &[&str] = match provider {
         ProviderId::Grok => &["models"],
         ProviderId::Cursor => &["status"],
+        ProviderId::Antigravity => &["login", "--status"],
         _ => return NativeCliStatus::Unavailable,
     };
     let key = (provider.as_str(), executable, vars.get("HOME").cloned());
@@ -122,7 +192,7 @@ fn native_cli_status_within(
     if let Some(status) = cached {
         return status;
     }
-    let status = probe_status(&key.1, args);
+    let status = probe_status(provider, &key.1, args);
     status_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -130,11 +200,23 @@ fn native_cli_status_within(
     status
 }
 
-fn probe_status(executable: &Path, args: &[&str]) -> NativeCliStatus {
-    let Some((success, output)) = bounded_status_output(executable, args) else {
+fn probe_status(provider: &ProviderId, executable: &Path, args: &[&str]) -> NativeCliStatus {
+    let Some((success, stdout, stderr)) = bounded_cli_output(executable, args) else {
         return NativeCliStatus::Unavailable;
     };
-    let output = output.to_ascii_lowercase();
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    )
+    .to_ascii_lowercase();
+    if *provider == ProviderId::Antigravity {
+        return if success && output.contains("signed in as") {
+            NativeCliStatus::Ready
+        } else {
+            NativeCliStatus::Unauthenticated
+        };
+    }
     if output.contains("not authenticated") || output.contains("not logged in") {
         NativeCliStatus::Unauthenticated
     } else if success {
@@ -148,11 +230,12 @@ fn command_name(provider: &ProviderId) -> Option<&'static str> {
     match provider {
         ProviderId::Grok => Some("grok"),
         ProviderId::Cursor => Some("cursor-agent"),
+        ProviderId::Antigravity => Some("agy"),
         _ => None,
     }
 }
 
-fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, String)> {
+fn bounded_cli_output(executable: &Path, args: &[&str]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -178,7 +261,10 @@ fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, Stri
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let (sender, receiver) = mpsc::sync_channel(2);
-    for mut pipe in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
+    for (index, mut pipe) in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)]
+        .into_iter()
+        .enumerate()
+    {
         let sender = sender.clone();
         thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -186,7 +272,7 @@ fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, Stri
                 .by_ref()
                 .take(STATUS_OUTPUT_LIMIT)
                 .read_to_end(&mut bytes);
-            let _ = sender.send(bytes);
+            let _ = sender.send((index, bytes));
         });
     }
     drop(sender);
@@ -205,13 +291,15 @@ fn bounded_status_output(executable: &Path, args: &[&str]) -> Option<(bool, Stri
             }
         }
     };
-    let mut bytes = Vec::new();
+    let mut output = [Vec::new(), Vec::new()];
     for _ in 0..2 {
         let remaining = STATUS_DEADLINE.checked_sub(started.elapsed())?;
-        bytes.extend(receiver.recv_timeout(remaining).ok()?);
+        let (index, bytes) = receiver.recv_timeout(remaining).ok()?;
+        output[index] = bytes;
     }
-    bytes.truncate(STATUS_OUTPUT_LIMIT as usize);
-    Some((success, String::from_utf8_lossy(&bytes).into_owned()))
+    let [stdout, mut stderr] = output;
+    stderr.truncate(STATUS_OUTPUT_LIMIT as usize - stdout.len());
+    Some((success, stdout, stderr))
 }
 
 fn executable_candidate(path: PathBuf) -> Option<PathBuf> {
@@ -312,6 +400,170 @@ mod tests {
             native_cli_status_with(&ProviderId::Cursor, &vars),
             NativeCliStatus::Unauthenticated
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_status_and_catalog_require_cli_sign_in() {
+        let codex_cache = tempfile::tempdir().unwrap();
+        crate::TEST_CODEX_HOME.with(|home| home.replace(Some(codex_cache.path().into())));
+        for (body, api_key, expected) in [
+            (
+                Some("echo 'sIgNeD iN aS fixture@example.invalid'"),
+                false,
+                NativeCliStatus::Ready,
+            ),
+            (
+                Some("echo 'Signed in as fixture@example.invalid' >&2; exit 1"),
+                false,
+                NativeCliStatus::Unauthenticated,
+            ),
+            (Some("exit 0"), false, NativeCliStatus::Unauthenticated),
+            (
+                Some("echo 'Signed out'"),
+                true,
+                NativeCliStatus::Unauthenticated,
+            ),
+            (None, false, NativeCliStatus::Unavailable),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().to_string_lossy().into_owned();
+            if let Some(body) = body {
+                script(
+                    &temp.path().join("agy"),
+                    &format!(
+                        "[ \"$#\" = 2 ] && [ \"$1\" = login ] && [ \"$2\" = --status ] || exit 9\n{body}"
+                    ),
+                );
+            }
+            let mut env = crate::ProviderEnv {
+                vars: BTreeMap::from([
+                    ("PATH".into(), home.clone()),
+                    ("HOME".into(), home),
+                    ("OCEAN_MODEL".into(), "antigravity".into()),
+                ]),
+                ..Default::default()
+            };
+            if api_key {
+                env.vars.insert("GEMINI_API_KEY".into(), "fixture".into());
+            }
+            let status = native_cli_status_with(&ProviderId::Antigravity, &env.vars);
+            assert_eq!(status, expected, "{body:?}");
+            let route = crate::model_routes_with_readiness(&env)
+                .into_iter()
+                .find(|route| route.id == "antigravity/auto")
+                .unwrap();
+            assert_eq!(route.ready, expected.is_ready());
+            let model = crate::known_models_with_readiness(&env)
+                .into_iter()
+                .find(|entry| entry.model.provider == "antigravity")
+                .unwrap();
+            assert_eq!(model.ready, expected.is_ready());
+
+            let config = crate::resolve_provider_config(&env).unwrap();
+            let readiness = crate::provider_readiness(&config, status);
+            let error = readiness.error.map(|error| error.to_string());
+            assert_eq!(
+                error.as_deref(),
+                match expected {
+                    NativeCliStatus::Ready => None,
+                    NativeCliStatus::Unauthenticated =>
+                        Some("native antigravity CLI is not signed in"),
+                    NativeCliStatus::Unavailable =>
+                        Some("native antigravity CLI executable is unavailable"),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_model_rows_are_filtered_and_capped() {
+        let output = r#"
+Fetching models...
+Please sign in to list models
+--flag-like               Flag
+_bad-id                   Bad prefix
+bad/id-test               Bad character
+gpt-oss-120b              GPT OSS
+gemini-4-hydrogen-high     Gemini 4 Hydrogen (High)
+gemini-4-hydrogen-medium   Gemini 4 Hydrogen (Medium)
+gemini-4-neon-high         Gemini 4 Neon (High)
+claude-sonnet-5-5-high     Claude Sonnet 5.5 (High)
+gemini-4-neon-high         Duplicate label
+model-without-label
+"#;
+        let expected = [
+            ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+            ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+            ("model-without-label", "model-without-label"),
+        ];
+        let parsed = parse_antigravity_models(output);
+        assert_eq!(
+            parsed,
+            expected.map(|(id, label)| (id.to_owned(), label.to_owned()))
+        );
+
+        let many_models = (0..110).map(|i| format!("model-{i}")).collect::<Vec<_>>();
+        let parsed = parse_antigravity_models(&many_models.join("\n"));
+        assert_eq!(parsed.len(), 100);
+        assert_eq!(parsed[99].0, "model-99");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_model_listing_is_gated_and_cached() {
+        for (status, listing, expected) in [
+            (
+                "Signed in as fixture@example.invalid",
+                "echo fixture-model",
+                Some("fixture-model"),
+            ),
+            (
+                "Signed in as fixture@example.invalid",
+                "echo fixture-model; exit 1",
+                None,
+            ),
+            (
+                "Signed in as fixture@example.invalid",
+                "echo 'Fetching models...'",
+                None,
+            ),
+            ("Please sign in", "echo fixture-model", None),
+        ] {
+            let bin = tempfile::tempdir().unwrap();
+            let calls = bin.path().join("calls");
+            script(
+                &bin.path().join("agy"),
+                &format!(
+                    r#"case "$*" in
+    'login --status') echo '{status}' ;;
+    models)
+        echo called >> '{}'
+        {listing} ;;
+    *) exit 9 ;;
+esac"#,
+                    calls.display()
+                ),
+            );
+            let vars = BTreeMap::from([("PATH".into(), bin.path().display().to_string())]);
+            for _ in 0..2 {
+                let listed = antigravity_models(&vars);
+                assert_eq!(
+                    listed,
+                    expected
+                        .into_iter()
+                        .map(|id| (id.to_owned(), id.to_owned()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if status.starts_with("Signed in") {
+                assert_eq!(fs::read_to_string(calls).unwrap(), "called\n");
+            } else {
+                assert!(!calls.exists());
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -1327,6 +1327,12 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    // Mesh peers' readiness counts from their last answer: re-list them on a
+    // timer so a quiet daemon's picker does not report them unavailable.
+    tokio::spawn(local_model_discovery::keep_mesh_peers_warm(
+        state.shutdown.clone(),
+    ));
+
     // The sovereign trigger receiver must exist before federation startup can
     // ingest and claim a confirmed mention. It only validates and spawns; agent
     // turns never block the ordered SSE ingest loop.
@@ -9181,7 +9187,7 @@ async fn agent_session_config_patch(
                     .into_iter()
                     .map(|model| model.id),
             )
-            .chain(model_catalog::discovered_local_route_ids().await)
+            .chain(model_catalog::discovered_route_ids().await)
             .collect();
         return (
             StatusCode::BAD_REQUEST,
@@ -16383,7 +16389,7 @@ mod tests {
         let state = permission_test_state();
         let (provider, model) = state.runtime.current_model();
 
-        let Json(body) = models_list(State(state)).await;
+        let Json(body) = models_list(State(state.clone())).await;
         let expected_models = tokio::task::spawn_blocking(|| {
             let env = ocean_agent::ProviderEnv::from_process();
             ocean_agent::known_models_with_readiness(&env)
@@ -16412,9 +16418,16 @@ mod tests {
             )
         );
 
+        let static_models: Vec<_> = top["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["provider"] != "antigravity" || entry["id"] == "auto")
+            .cloned()
+            .collect();
         assert_eq!(
-            top.get("models"),
-            Some(&expected_models),
+            json!(static_models),
+            expected_models,
             "daemon picker ordering, ids, labels, readiness, and credential provenance must match the canonical owner"
         );
         let routes = top["routes"].as_array().expect("auth routes array");
@@ -16424,6 +16437,41 @@ mod tests {
         assert!(routes
             .iter()
             .any(|r| r["id"] == "anthropic/claude-opus-5-5"));
+        let antigravity = routes
+            .iter()
+            .find(|route| route["id"] == "antigravity/auto")
+            .expect("Antigravity CLI route");
+        assert_eq!(antigravity["model_id"], "auto");
+        let status = native["antigravity"]
+            .as_str()
+            .expect("Antigravity CLI status");
+        assert!(matches!(
+            status,
+            "signed in" | "not signed in" | "CLI unavailable"
+        ));
+        assert_eq!(antigravity["ready"], status == "signed in");
+        let Json(selected) = model_set(
+            State(state.clone()),
+            Json(ModelSetRequest {
+                model: "antigravity/auto".into(),
+            }),
+        )
+        .await;
+        match status {
+            "signed in" => assert_eq!(
+                selected,
+                json!({"ok": true, "provider": "antigravity", "model": "auto"})
+            ),
+            _ => {
+                let message = if status == "not signed in" {
+                    "native antigravity CLI is not signed in"
+                } else {
+                    "native antigravity CLI executable is unavailable"
+                };
+                assert_eq!(selected, json!({"ok": false, "error": message}));
+                assert_eq!(state.runtime.current_model(), (provider, model));
+            }
+        }
         let ids: std::collections::HashSet<_> =
             routes.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids.len(), routes.len());
@@ -16574,6 +16622,108 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_catalog_discovers_antigravity_models_only_when_signed_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_discovers_antigravity_models_only_when_signed_in",
+        ) {
+            return;
+        }
+        let state = permission_test_state();
+        for sign_in in [Some(true), Some(false), None] {
+            let bin = tempfile::tempdir().unwrap();
+            std::env::set_var("PATH", bin.path());
+            if let Some(signed_in) = sign_in {
+                let agy = bin.path().join("agy");
+                let notice = if signed_in {
+                    "Signed in as fixture@example.invalid"
+                } else {
+                    "Please sign in"
+                };
+                std::fs::write(
+                    &agy,
+                    format!(
+                        r#"#!/bin/sh
+case "$*" in
+    'login --status') echo '{notice}' ;;
+    models)
+        echo ran >> "$HOME/listings"
+        printf '%s\n' 'Fetching models...' \
+            'gemini-4-hydrogen-high     Gemini 4 Hydrogen (High)' \
+            'gemini-4-hydrogen-medium   Gemini 4 Hydrogen (Medium)' \
+            'gemini-4-neon-high         Gemini 4 Neon (High)' \
+            'claude-sonnet-5-5-high     Claude Sonnet 5.5 (High)' ;;
+    *) exit 9 ;;
+esac
+"#
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let ready = sign_in == Some(true);
+            let mut expected = vec![("antigravity/auto", "Antigravity (CLI default)")];
+            let discovered = [
+                (
+                    "antigravity/gemini-4-hydrogen-high",
+                    "Gemini 4 Hydrogen (High) (Antigravity)",
+                ),
+                (
+                    "antigravity/gemini-4-hydrogen-medium",
+                    "Gemini 4 Hydrogen (Medium) (Antigravity)",
+                ),
+                (
+                    "antigravity/gemini-4-neon-high",
+                    "Gemini 4 Neon (High) (Antigravity)",
+                ),
+                (
+                    "antigravity/claude-sonnet-5-5-high",
+                    "Claude Sonnet 5.5 (High) (Antigravity)",
+                ),
+            ];
+            if ready {
+                expected.extend(discovered);
+            }
+            for _ in 0..2 {
+                let Json(body) = models_list(State(state.clone())).await;
+                for key in ["routes", "models"] {
+                    let entries: Vec<_> = body[key]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|entry| entry["provider"] == "antigravity")
+                        .collect();
+                    assert_eq!(entries.len(), expected.len());
+                    for (entry, (id, label)) in entries.into_iter().zip(&expected) {
+                        let expected_id = if key == "models" && *id == "antigravity/auto" {
+                            "auto"
+                        } else {
+                            id
+                        };
+                        assert_eq!(entry["id"], expected_id);
+                        assert_eq!(entry["label"], *label);
+                        assert_eq!(entry["ready"], ready);
+                    }
+                }
+            }
+            let ids = model_catalog::discovered_route_ids().await;
+            for (id, _) in discovered {
+                assert_eq!(ids.iter().any(|listed| listed == id), ready);
+            }
+            let calls =
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("listings");
+            if ready {
+                assert_eq!(std::fs::read_to_string(&calls).unwrap(), "ran\n");
+                std::fs::remove_file(calls).unwrap();
+            } else {
+                assert!(!calls.exists());
+            }
+        }
     }
 
     #[tokio::test]

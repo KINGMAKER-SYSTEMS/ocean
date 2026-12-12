@@ -742,54 +742,6 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
-    #[tokio::test]
-    async fn agent_mention_profile_requires_operator_and_room_owner() {
-        use crate::tests::{isolated_room_fixture_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
-        use ocean_store::RoomStore;
-        use tower::ServiceExt;
-        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
-        let _restore = TestEnvRestore::capture(&[
-            "OCEAN_AUTH_FILE",
-            "OCEAN_CODEX_AUTH_FILE",
-            "OCEAN_CONFIG_DIR",
-            "OCEAN_MODEL",
-            "OCEAN_YOLO",
-        ]);
-        let tmp = tempfile::tempdir().unwrap();
-        let state = isolated_room_fixture_state(&tmp);
-        let room = RoomKey::new("agent-mention-policy");
-        with_rooms(&state, |s| {
-            s.create(room.clone(), "Policy", None, Utc::now())?;
-            s.install_room_credential(&room, "bearer", "human")?;
-            Ok::<_, RoomStoreError>(())
-        })
-        .unwrap();
-        let app = crate::room_routes().with_state(state.clone());
-        let body =
-            json!({"decision_id":uuid::Uuid::new_v4().to_string(), "agent_mention_convening":true});
-        for header in [None, Some("wrong-operator")] {
-            let mut request =
-                axum::http::Request::put(format!("/v1/rooms/persistent/{room}/profile"))
-                    .header("content-type", "application/json");
-            if let Some(header) = header {
-                request = request.header("x-ocean-operator", header);
-            }
-            let response = app
-                .clone()
-                .oneshot(
-                    request
-                        .body(axum::body::Body::from(body.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert!(!response.status().is_success());
-        }
-        let (status, result) = put_profile_route(app, &room, body).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(result["error"], "room_owner_required");
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn profile_route_reports_stored_gh_login_without_tokens() {

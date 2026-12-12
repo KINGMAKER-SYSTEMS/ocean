@@ -183,7 +183,10 @@ transaction; top-level scheduled output still enforces the daily post cap.
   reserve a durable six-turn budget in the claim transaction; only a confirmed
   Human resets it, never legacy fallback rows. Owner decisions project only
   the policy through the shared stream; Member credentials cannot change it.
-  Verify: `cargo test --locked -p ocean-store agent_mention`.
+  Reservations without proven wake/reply correlation survive until Human reset.
+  Shared policy applies only in confirmed order; Member redemption clears Local
+  opt-in, and only Owner-proven installation publishes it. Indexed legacy seeding
+  is bounded; existing guards skip it. Verify: `cargo test --locked -p ocean-store agent_mention`.
 - **Producer counters never reuse a sequence.** Allocation is transactional
   across connections; exhaustion at `u64::MAX` fails closed.
 - **Credential custody.** `bearer_token`, `registration_key`, and pending

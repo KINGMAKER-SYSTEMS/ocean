@@ -1,0 +1,4 @@
+- worktree: `factory/803-add-owner-controlled-bounded-age-6584e3`; date: 2026-12-12; time: 01:24 EST
+- agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol); type: fix; area: ocean-store / federation
+- Change: confirmed-order shared policy, Owner-proven bootstrap, Member redemption reset, conservative wake reservations, non-agent exclusion, replay-first ownership and indexed legacy seeding.
+- Validation: store and daemon `agent_mention` filters, store credential/promot/profile filters, package rustfmt and Clippy; no providers or containers.

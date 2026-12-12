@@ -108,7 +108,6 @@ pub struct RoomProfile {
     pub default_resource_id: Option<String>,
     /// Per-agent folder, consulted before `default_resource_id` (ruling §11.4).
     pub agent_defaults: BTreeMap<String, String>,
-    /// Owner opt-in; does not grant target activation or admission authority.
     pub agent_mention_convening: bool,
     /// Operator principal id that made the most recent write.
     pub updated_by: String,
@@ -127,7 +126,6 @@ pub struct PutRoomProfileInput {
     pub credential_slots: Vec<CredentialSlot>,
     pub default_resource_id: Option<String>,
     pub agent_defaults: BTreeMap<String, String>,
-    /// Owner opt-in; does not grant target activation or admission authority.
     pub agent_mention_convening: bool,
     pub updated_by: String,
     pub decision_id: String,
@@ -137,6 +135,8 @@ pub struct PutRoomProfileInput {
 /// DDL for profile decisions and the durable confirmed agent-turn guard. Appended to the store's idempotent
 /// `CREATE TABLE IF NOT EXISTS` batch by [`SqliteRoomStore::open`].
 pub(super) const ROOM_PROFILE_DDL: &str = r#"
+    CREATE INDEX IF NOT EXISTS idx_messages_federated_agent ON messages(room_id)
+        WHERE federated IS NOT NULL AND author_kind = 'agent';
     CREATE TABLE IF NOT EXISTS room_agent_convening (
         room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
         enabled INTEGER NOT NULL DEFAULT 0,
@@ -189,18 +189,56 @@ impl SqliteRoomStore {
         conn: &rusqlite::Connection,
         key: &RoomKey,
     ) -> Result<(usize, bool, Vec<String>)> {
+        let existing: Option<(usize, bool, String)> = conn
+            .query_row(
+                "SELECT turns, enabled, reservations FROM room_agent_convening WHERE room_id = ?1",
+                params![key.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((turns, enabled, pending)) = existing {
+            return Ok((turns, enabled, decode(&pending, "reservations")?));
+        }
         conn.execute(
-            "INSERT OR IGNORE INTO room_agent_convening (room_id, turns)
-            SELECT ?1, MIN(6, COUNT(*)) FROM messages
-            WHERE room_id = ?1 AND federated IS NOT NULL AND author_kind = 'agent'",
+            "INSERT INTO room_agent_convening (room_id, turns)
+             SELECT ?1, COUNT(*) FROM (SELECT 1 FROM messages
+             WHERE room_id = ?1 AND federated IS NOT NULL AND author_kind = 'agent' LIMIT 6)",
             params![key.as_str()],
         )?;
-        let (turns, enabled, pending): (usize, bool, String) = conn.query_row(
-            "SELECT turns, enabled, reservations FROM room_agent_convening WHERE room_id = ?1",
-            params![key.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        Ok((turns, enabled, decode(&pending, "reservations")?))
+        Self::agent_guard_on(conn, key)
+    }
+
+    // Called before first credential installation, in that same transaction.
+    pub(super) fn bootstrap_agent_policy_on(
+        conn: &rusqlite::Connection,
+        key: &RoomKey,
+        member: &str,
+    ) -> Result<()> {
+        let decision: Option<String> = conn.query_row(
+            "SELECT p.decision_id FROM room_profiles p JOIN room_agent_convening c USING(room_id)
+             WHERE p.room_id = ?1 AND c.enabled = 1
+             AND NOT EXISTS(SELECT 1 FROM room_federation WHERE room_id = ?1)",
+            params![key.as_str()], |r| r.get(0),
+        ).optional()?;
+        if let Some(decision) = decision {
+            conn.execute(
+                "UPDATE room_agent_convening SET enabled = 0 WHERE room_id = ?1",
+                params![key.as_str()],
+            )?;
+            if !Self::room_policy_owner_on(conn, key, Some(member))? {
+                return Ok(());
+            }
+            Self::allocate_outbox_pending_on(
+                conn,
+                key,
+                member,
+                &format!("agent-policy:{decision}"),
+                "message",
+                serde_json::json!({"body":"ocean:agent-mention-policy:v1:true"}),
+                vec![],
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn ingest_agent_policy_on(
@@ -376,21 +414,6 @@ impl SqliteRoomStore {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
 
-        let current_opt_in: bool = tx.query_row(
-            "SELECT COALESCE((SELECT enabled FROM room_agent_convening WHERE room_id = ?1), 0)",
-            params![key.as_str()],
-            |r| r.get(0),
-        )?;
-        if (input.agent_mention_convening || current_opt_in)
-            && !Self::room_policy_owner_on(&tx, key, None)?
-        {
-            return Err(RoomStoreError::InvalidAgentOwner {
-                agent: key.as_str().to_string(),
-                owner: input.updated_by.clone(),
-                reason: "room_owner_required".into(),
-            });
-        }
-
         // Replay check FIRST, across both ledgers, before any content is
         // compared: a consumed id with a different digest is a refusal even
         // if the current row happens to already carry the new content.
@@ -423,6 +446,21 @@ impl SqliteRoomStore {
                 RoomStoreError::Encode("consumed decision without a profile row".into())
             })?;
             return Ok((current, false, None));
+        }
+
+        let current_opt_in: bool = tx.query_row(
+            "SELECT COALESCE((SELECT enabled FROM room_agent_convening WHERE room_id = ?1), 0)",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?;
+        if (input.agent_mention_convening || current_opt_in)
+            && !Self::room_policy_owner_on(&tx, key, None)?
+        {
+            return Err(RoomStoreError::InvalidAgentOwner {
+                agent: key.as_str().to_string(),
+                owner: input.updated_by.clone(),
+                reason: "room_owner_required".into(),
+            });
         }
 
         // A profile's grant references and decision must be checked in the
@@ -499,12 +537,10 @@ impl SqliteRoomStore {
             ],
         )?;
 
-        if input.agent_mention_convening != current_opt_in {
+        if input.agent_mention_convening != current_opt_in
+            || Self::room_policy_owner_on(&tx, key, None)?
+        {
             Self::agent_guard_on(&tx, key)?;
-            tx.execute(
-                "UPDATE room_agent_convening SET enabled = ?2 WHERE room_id = ?1",
-                params![key.as_str(), input.agent_mention_convening],
-            )?;
             let local: Option<String> = tx
                 .query_row(
                     "SELECT local_human_member_id FROM room_federation WHERE room_id = ?1",
@@ -513,18 +549,19 @@ impl SqliteRoomStore {
                 )
                 .optional()?;
             if let Some(owner) = local {
-                let body = format!(
-                    "ocean:agent-mention-policy:v1:{}",
-                    input.agent_mention_convening
-                );
                 Self::allocate_outbox_pending_on(
                     &tx,
                     key,
                     &owner,
                     &format!("agent-policy:{}", input.decision_id),
                     "message",
-                    serde_json::json!({"body":body}),
+                    serde_json::json!({"body":format!("ocean:agent-mention-policy:v1:{}", input.agent_mention_convening)}),
                     vec![],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE room_agent_convening SET enabled = ?2 WHERE room_id = ?1",
+                    params![key.as_str(), input.agent_mention_convening],
                 )?;
             }
         }
