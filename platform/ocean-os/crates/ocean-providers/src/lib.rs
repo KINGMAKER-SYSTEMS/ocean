@@ -1359,6 +1359,7 @@ pub fn known_models() -> Vec<KnownModel> {
         m("deepseek-v4-pro", "deepseek", "DeepSeek V4 Pro"),
         // Legacy Flash ids resolve forward but are omitted from the picker.
         m(DEEPSEEK_FLASH_MODEL, "deepseek", "DeepSeek V4.1 Flash"),
+        m("gpt-6.3-astra", "openai-codex", "GPT-6.3 Astra (Codex)"),
         m("gpt-6.2-sol", "openai-codex", "GPT-6.2 Sol (Codex)"),
         m("gpt-6.2-astra", "openai-codex", "GPT-6.2 Astra (Codex)"),
         m("gpt-6.1-sol", "openai-codex", "GPT-6.1 Sol (Codex)"),
@@ -1475,6 +1476,7 @@ pub fn known_models() -> Vec<KnownModel> {
 
 /// Ids of the static `openai-codex` menu entries in `known_models`.
 const STATIC_CODEX_IDS: &[&str] = &[
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -1690,7 +1692,8 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
     }
     if matches!(
         id,
-        "gpt-6.2-sol"
+        "gpt-6.3-astra"
+            | "gpt-6.2-sol"
             | "gpt-6.2-astra"
             | "gpt-reserve"
             | "codex-auto-review"
@@ -1852,12 +1855,16 @@ pub fn model_routes() -> Vec<ModelRoute> {
         });
     }
     for model in legacy {
-        // The December additions were verified on Codex subscription auth.
+        // The December additions were verified on Codex subscription auth only.
         let api_provider = if model.provider == "openai-codex"
             && openai_uses_responses(&model.id)
             && !matches!(
                 model.id.as_str(),
-                "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-reserve" | "codex-auto-review"
+                "gpt-6.3-astra"
+                    | "gpt-6.2-sol"
+                    | "gpt-6.2-astra"
+                    | "gpt-reserve"
+                    | "codex-auto-review"
             ) {
             "openai"
         } else if model.provider == "claude-code" {
@@ -2154,8 +2161,8 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             500_000,
             128_000,
         )),
-        "gpt-6.2-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra" | "gpt-reserve"
-        | "codex-auto-review" => Ok(model_selection(
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra"
+        | "gpt-reserve" | "codex-auto-review" => Ok(model_selection(
             ProviderId::OpenAiCodex,
             &model,
             CODEX_BASE_URL,
@@ -2718,7 +2725,8 @@ fn minimax_base_url(env: &ProviderEnv) -> &str {
 pub fn openai_uses_responses(model: &str) -> bool {
     matches!(
         model,
-        "gpt-6.2-sol"
+        "gpt-6.3-astra"
+            | "gpt-6.2-sol"
             | "gpt-6.2-astra"
             | "gpt-6.1-sol"
             | "gpt-6.1-terra"
@@ -3797,13 +3805,15 @@ mod tests {
 
     #[test]
     fn gpt_6_astra_routes_to_codex_with_current_limits() {
-        let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", "gpt-6-astra")]))
-            .expect("GPT-6 Astra should route");
-        assert_eq!(selection.provider, ProviderId::OpenAiCodex);
-        assert_eq!(selection.model, "gpt-6-astra");
-        assert_eq!(selection.base_url, CODEX_BASE_URL);
-        assert_eq!(selection.context_window, 272_000);
-        assert_eq!(selection.max_output_tokens, 128_000);
+        for id in ["gpt-6-astra", "gpt-6.3-astra"] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)]))
+                .expect("GPT-6 Astra should route");
+            assert_eq!(selection.provider, ProviderId::OpenAiCodex, "{id}");
+            assert_eq!(selection.model, id);
+            assert_eq!(selection.base_url, CODEX_BASE_URL);
+            assert_eq!(selection.context_window, 272_000, "{id}");
+            assert_eq!(selection.max_output_tokens, 128_000, "{id}");
+        }
     }
 
     #[test]
@@ -3872,6 +3882,7 @@ mod tests {
     #[test]
     fn current_catalog_efforts_match_model_constraints() {
         for id in [
+            "gpt-6.3-astra",
             "gpt-6.1-sol",
             "gpt-6-astra",
             "claude-fable-5-1",
@@ -4705,6 +4716,7 @@ mod tests {
                 .map(|model| model.id.as_str())
                 .collect::<Vec<_>>(),
             [
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-sol",
@@ -4815,6 +4827,7 @@ mod tests {
             "deepseek-v4-pro",
             "gpt-4o",
             "gpt-4o-mini",
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
             "gpt-reserve",
@@ -5337,6 +5350,7 @@ mod tests {
 
         let routes = model_routes();
         for (id, window) in [
+            ("gpt-6.3-astra", 272_000),
             ("gpt-6.2-sol", 500_000),
             ("gpt-6.2-astra", 272_000),
             ("gpt-reserve", 272_000),
