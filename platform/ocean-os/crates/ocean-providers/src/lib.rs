@@ -1269,7 +1269,7 @@ pub fn known_models() -> Vec<KnownModel> {
         provider: provider.to_string(),
         label: label.to_string(),
     };
-    vec![
+    let mut models = vec![
         // Safe local CLI discovery; no inference/entitlement claim.
         m("grok-4.7", "grok", "Grok 4.7 (CLI)"),
         m("grok-4.7-build-fast", "grok", "Grok 4.7 Build Fast (CLI)"),
@@ -1369,7 +1369,207 @@ pub fn known_models() -> Vec<KnownModel> {
         m("gemini-4-carbon", "google", "Gemini 4 Carbon"),
         m("gemini-4-argon", "google", "Gemini 4 Argon"),
         m("gemini-3.8-flash", "google", "Gemini 3.8 Flash"),
-    ]
+    ];
+    // Models the Codex CLI's own catalog knows about join the Codex menu after
+    // the static entries. Only ids the resolver routes back to the same id
+    // are advertised (see `known_models_id_equals_resolved_model`).
+    let extras: Vec<KnownModel> = discovered_codex_models()
+        .into_iter()
+        .filter(|found| {
+            !STATIC_CODEX_IDS.contains(&found.slug.as_str())
+                && resolve_model_selection(&ProviderEnv {
+                    vars: BTreeMap::from([("OCEAN_MODEL".to_string(), found.slug.clone())]),
+                    ..ProviderEnv::default()
+                })
+                .is_ok_and(|sel| sel.provider == ProviderId::OpenAiCodex && sel.model == found.slug)
+        })
+        .map(|found| KnownModel {
+            label: format!("{} (Codex)", found.display_name),
+            id: found.slug,
+            provider: "openai-codex".to_string(),
+        })
+        .collect();
+    if !extras.is_empty() {
+        let at = models
+            .iter()
+            .rposition(|model| model.provider == "openai-codex")
+            .map_or(models.len(), |i| i + 1);
+        models.splice(at..at, extras);
+    }
+    models
+}
+
+/// Ids of the static `openai-codex` menu entries in `known_models`.
+const STATIC_CODEX_IDS: &[&str] = &[
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-reserve",
+    "codex-auto-review",
+];
+
+/// Legacy Codex ids that keep hard-coded limits and efforts though off the menu.
+const LEGACY_CODEX_IDS: &[&str] = &["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"];
+
+const MAX_DISCOVERED_CODEX_MODELS: usize = 50;
+const MAX_CODEX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A model read from the Codex CLI's `models_cache.json`.
+#[derive(Debug, Clone)]
+struct DiscoveredCodexModel {
+    slug: String,
+    display_name: String,
+    context: Option<u32>,
+    /// `None` when the entry lists no usable efforts (the default list applies).
+    efforts: Option<&'static [&'static str]>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread stand-in for `CODEX_HOME` so tests never mutate process env.
+    static TEST_CODEX_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `$CODEX_HOME/models_cache.json`, else `.codex/models_cache.json` under the
+/// selected home directory.
+fn codex_models_cache_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_CODEX_HOME.with(|cell| cell.borrow().clone()) {
+        return Some(dir.join("models_cache.json"));
+    }
+    if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("models_cache.json"));
+    }
+    home_dir_with(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+    .map(|home| home.join(".codex/models_cache.json"))
+}
+
+/// Intern an effort list so discovered lists can be handed out as `'static`.
+fn intern_efforts(levels: Vec<&'static str>) -> &'static [&'static str] {
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<Vec<&'static [&'static str]>>> = OnceLock::new();
+    let mut pool = POOL
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = pool.iter().find(|known| **known == levels.as_slice()) {
+        return found;
+    }
+    // At most one leak per distinct list, drawn from 7 fixed names.
+    let leaked: &'static [&'static str] = Box::leak(levels.into_boxed_slice());
+    pool.push(leaked);
+    leaked
+}
+
+/// Read-only, best-effort parse of the Codex CLI catalog. Any failure yields an
+/// empty list; nothing is logged above debug level.
+fn discovered_codex_models() -> Vec<DiscoveredCodexModel> {
+    let Some(path) = codex_models_cache_path() else {
+        return Vec::new();
+    };
+    let read = || -> Option<serde_json::Value> {
+        let file = std::fs::File::open(&path).ok()?;
+        if file.metadata().ok()?.len() > MAX_CODEX_CACHE_BYTES {
+            return None;
+        }
+        serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    };
+    // A missing, unreadable or malformed cache is normal; stay silent.
+    let Some(root) = read() else {
+        return Vec::new();
+    };
+    let mut out: Vec<DiscoveredCodexModel> = Vec::new();
+    for entry in root
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if out.len() >= MAX_DISCOVERED_CODEX_MODELS {
+            break;
+        }
+        let Some(slug) = entry.get("slug").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if slug.is_empty()
+            || slug.len() > 64
+            || slug.contains('/')
+            || slug.chars().any(char::is_whitespace)
+            || normalize_model_id(slug) != slug
+            || out.iter().any(|seen| seen.slug == slug)
+        {
+            continue;
+        }
+        let display_name = entry
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && name.len() <= 128)
+            .unwrap_or(slug)
+            .to_string();
+        let context = entry
+            .get("context_window")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0)
+            .and_then(|n| u32::try_from(n).ok());
+        let efforts = entry
+            .get("supported_reasoning_levels")
+            .and_then(|v| v.as_array())
+            .map(|levels| {
+                const NAMES: [&str; 7] =
+                    ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+                let mut kept: Vec<&'static str> = Vec::new();
+                for level in levels {
+                    let name = level
+                        .get("effort")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| level.as_str());
+                    if let Some(known) = name.and_then(|n| NAMES.iter().find(|k| **k == n)) {
+                        if !kept.contains(known) {
+                            kept.push(known);
+                        }
+                    }
+                }
+                kept
+            })
+            .filter(|kept| !kept.is_empty())
+            .map(intern_efforts);
+        out.push(DiscoveredCodexModel {
+            slug: slug.to_string(),
+            display_name,
+            context,
+            efforts,
+        });
+    }
+    out
+}
+
+/// A discovered Codex model that has no hard-coded arm of its own.
+fn discovered_codex_model(id: &str) -> Option<DiscoveredCodexModel> {
+    if STATIC_CODEX_IDS.contains(&id) || LEGACY_CODEX_IDS.contains(&id) || id.starts_with("gpt-5.6")
+    {
+        return None;
+    }
+    discovered_codex_models()
+        .into_iter()
+        .find(|found| found.slug == id)
+}
+
+fn discovered_codex_context(id: &str) -> u32 {
+    discovered_codex_model(id)
+        .and_then(|found| found.context)
+        .unwrap_or(400_000)
 }
 
 /// A known model plus whether its provider credential is actually present in
@@ -1397,6 +1597,9 @@ pub struct ReadyModel {
 /// sends no effort parameter gets an empty list, which clients render as no
 /// effort control. `off` appears only where the encoder can turn thinking off.
 pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
+    if let Some(levels) = discovered_codex_model(id).and_then(|m| m.efforts) {
+        return levels;
+    }
     match id {
         "xai/grok-4.7" | "xai/grok-4.6" => {
             return &["low", "medium", "high", "xhigh"];
@@ -2358,6 +2561,13 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
                 .unwrap_or(128_000),
             16_384,
         )),
+        other if discovered_codex_model(other).is_some() => Ok(model_selection(
+            ProviderId::OpenAiCodex,
+            other,
+            CODEX_BASE_URL,
+            discovered_codex_context(other),
+            128_000,
+        )),
         other => Err(ProviderConfigError::UnknownModel {
             model: other.to_string(),
         }),
@@ -2554,7 +2764,7 @@ fn model_for_explicit_provider(
             if matches!(model, "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra") {
                 500_000
             } else {
-                400_000
+                discovered_codex_context(model)
             },
             128_000,
         )),
@@ -4265,6 +4475,97 @@ mod tests {
                 known.provider,
             );
         }
+    }
+
+    fn with_codex_cache<R>(body: Option<&str>, f: impl FnOnce() -> R) -> R {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(body) = body {
+            std::fs::write(dir.path().join("models_cache.json"), body).unwrap();
+        }
+        TEST_CODEX_HOME.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let out = f();
+        TEST_CODEX_HOME.with(|c| *c.borrow_mut() = None);
+        out
+    }
+
+    fn codex_ids() -> Vec<String> {
+        known_models()
+            .into_iter()
+            .filter(|m| m.provider == "openai-codex")
+            .map(|m| m.id)
+            .collect()
+    }
+
+    #[test]
+    fn codex_cache_adds_unknown_model_with_limits_and_efforts() {
+        let cache = r#"{"models":[{"slug":"gpt-9-test","display_name":"GPT-9 Test",
+            "visibility":"hide","context_window":300000,
+            "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},
+            {"effort":"high"},{"effort":"ultra"}]}]}"#;
+        with_codex_cache(Some(cache), || {
+            let added = known_models()
+                .into_iter()
+                .find(|m| m.id == "gpt-9-test")
+                .expect("discovered model advertised");
+            assert_eq!(added.provider, "openai-codex");
+            assert_eq!(added.label, "GPT-9 Test (Codex)");
+            for spec in ["gpt-9-test", "openai-codex/gpt-9-test", "codex/gpt-9-test"] {
+                let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", spec)])).unwrap();
+                assert_eq!(sel.provider, ProviderId::OpenAiCodex);
+                assert_eq!(sel.model, "gpt-9-test");
+                assert_eq!(sel.context_window, 300_000);
+            }
+            assert_eq!(
+                model_effort_levels("gpt-9-test"),
+                &["low", "medium", "high"]
+            );
+        });
+    }
+
+    #[test]
+    fn codex_cache_known_slug_keeps_hardcoded_limits_without_duplicates() {
+        let cache = r#"{"models":[{"slug":"gpt-6.2-sol","display_name":"X",
+            "context_window":1,"supported_reasoning_levels":[{"effort":"low"}]}]}"#;
+        with_codex_cache(Some(cache), || {
+            assert_eq!(
+                codex_ids().iter().filter(|id| *id == "gpt-6.2-sol").count(),
+                1
+            );
+            let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", "gpt-6.2-sol")])).unwrap();
+            assert_eq!(sel.context_window, 500_000);
+            assert_eq!(
+                model_effort_levels("gpt-6.2-sol"),
+                &["low", "medium", "high", "xhigh", "max"]
+            );
+        });
+    }
+
+    #[test]
+    fn codex_cache_bad_input_leaves_static_catalog() {
+        let baseline = with_codex_cache(None, codex_ids);
+        assert_eq!(baseline.len(), STATIC_CODEX_IDS.len());
+        let long = format!(r#"{{"models":[{{"slug":"{}"}}]}}"#, "a".repeat(65));
+        let bad = [
+            "not json".to_string(),
+            "{}".to_string(),
+            r#"{"models":[]}"#.to_string(),
+            r#"{"models":[{"slug":""},{"slug":"a/b"},{"slug":"a b"},{"slug":"Up"},{"slug":5}]}"#
+                .to_string(),
+            long,
+        ];
+        for body in bad {
+            assert_eq!(with_codex_cache(Some(&body), codex_ids), baseline, "{body}");
+        }
+    }
+
+    #[test]
+    fn codex_cache_is_capped_at_fifty_models() {
+        let models: Vec<String> = (0..80)
+            .map(|i| format!(r#"{{"slug":"gpt-x-{i}"}}"#))
+            .collect();
+        let cache = format!(r#"{{"models":[{}]}}"#, models.join(","));
+        let ids = with_codex_cache(Some(&cache), codex_ids);
+        assert_eq!(ids.len(), STATIC_CODEX_IDS.len() + 50);
     }
 
     #[test]
