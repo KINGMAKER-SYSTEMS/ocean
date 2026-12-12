@@ -124,6 +124,7 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
                             id,
                             name,
                             arguments,
+                            ..
                         } => {
                             // Flush any accumulated text as its own message item
                             // ahead of the call, preserving order.
@@ -1312,6 +1313,7 @@ impl Provider for CodexProvider {
                     id: tc.call_id,
                     name: tc.name,
                     arguments: args,
+                    thought_signature: None,
                 }));
             }
             let salvage_base = pieces.iter().map(|(i, _)| *i + 1).max().unwrap_or(0);
@@ -1324,7 +1326,7 @@ impl Provider for CodexProvider {
                     name: name.clone(),
                     arguments: arguments.clone(),
                 });
-                pieces.push((block_index, Content::ToolCall { id, name, arguments }));
+                pieces.push((block_index, Content::ToolCall { id, name, arguments, thought_signature: None }));
             }
             pieces.sort_by_key(|(i, _)| *i);
             let out_content: Vec<Content> = pieces.into_iter().map(|(_, c)| c).collect();
@@ -1703,6 +1705,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "calc".into(),
                     arguments: serde_json::json!({"x": 1}),
+                    thought_signature: None,
                 },
             ],
             api: "responses".into(),
@@ -2334,6 +2337,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "edit".into(),
                     arguments: json!({"path": "/tmp/x"}),
+                    thought_signature: None,
                 },
             ],
             api: "responses".into(),

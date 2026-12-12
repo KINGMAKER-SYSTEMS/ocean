@@ -405,6 +405,7 @@ impl Provider for TimedProvider {
                     id: "echo-1".into(),
                     name: "echo".into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 }],
                 StopReason::ToolUse,
             ))])));

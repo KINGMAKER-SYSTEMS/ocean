@@ -95,6 +95,7 @@ fn tool_round() -> Round {
             id: "call-1".into(),
             name: "echo".into(),
             arguments: serde_json::json!({"x": 1}),
+            thought_signature: None,
         }],
         StopReason::ToolUse,
     )]

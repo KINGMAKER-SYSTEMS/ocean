@@ -161,6 +161,7 @@ impl Provider for FakeToolProvider {
                         "path": fake_tool_target_path(),
                         "content": FAKE_TOOL_CONTENT,
                     }),
+                    thought_signature: None,
                 },
                 FakeToolMode::Surface => Content::ToolCall {
                     id: FAKE_SURFACE_CALL_ID.into(),
@@ -178,6 +179,7 @@ impl Provider for FakeToolProvider {
                             }
                         ]
                     }),
+                    thought_signature: None,
                 },
             };
             vec![AssistantMessageEvent::Done {

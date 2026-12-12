@@ -412,11 +412,13 @@ async fn permission_gate_precedes_one_execution_and_raw_text_is_everywhere() {
                             id: "call_1".into(),
                             name: "fixed".into(),
                             arguments: json!({}),
+                            thought_signature: None,
                         },
                         Content::ToolCall {
                             id: "call_2".into(),
                             name: "fixed".into(),
                             arguments: json!({}),
+                            thought_signature: None,
                         },
                     ],
                     StopReason::ToolUse,
