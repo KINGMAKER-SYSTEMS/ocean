@@ -4368,38 +4368,31 @@ pub(super) async fn spawn_room_agent_turn(
             Some(history) => control.with_room_history(history),
             None => control,
         };
-        // Threaded local turns can use room voice and any granted outbound
-        // tools. Device actions follow the room binding and can also be
-        // admitted on their own when a turn has no writable local thread.
-        let device_tool = crate::device_actions::admitted_device_tool(state.clone(), &admission);
-        let control = if let (None, Some(thread_root_seq)) = (&federated_member_id, thread_root) {
-            let binding = crate::room_tools::RoomTurnBinding {
+        // Thread voice needs a writable local thread. Outbound grants,
+        // device actions and floor levers follow the binding on this daemon.
+        let mut tools = Vec::new();
+        if federated_member_id.is_some() || thread_root.is_some() {
+            tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
                 state: state.clone(),
                 admission: admission.clone(),
                 session_id,
                 cancel: cancel.clone(),
-                thread_root: thread_root_seq,
+                thread_root: thread_root.filter(|_| federated_member_id.is_none()),
                 tracker: tracker.clone(),
-            };
-            let mut tools = crate::room_tools::room_turn_tools(binding.clone());
-            tools.extend(crate::room_tools::granted_outbound_tools(&binding));
-            tools.extend(device_tool);
+            });
+        }
+        tools.extend(crate::device_actions::admitted_device_tool(
+            state.clone(),
+            &admission,
+        ));
+        tools.extend(crate::room_tools::agentsworld::tools(&state, &admission));
+        let control = if tools.is_empty() {
+            control
+        } else {
             match state.runtime.admit_room_turn_tools(&admission, tools) {
                 Ok(tools) => control.with_room_turn_tools(tools),
                 Err(_) => control,
             }
-        } else if let Some(device_tool) = device_tool {
-            // No thread to post into (a scheduled wake, or a federated room):
-            // the device tool still rides the admitted handle on its own.
-            match state
-                .runtime
-                .admit_room_turn_tools(&admission, vec![device_tool])
-            {
-                Ok(tools) => control.with_room_turn_tools(tools),
-                Err(_) => control,
-            }
-        } else {
-            control
         };
         #[cfg(test)]
         capture_room_turn(&agent.id, &prompt_req.prompt, &control);
@@ -9205,15 +9198,27 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p2c_dispatch_uses_local_name_but_agent_reply_reenters_outbox() {
-        sovereign_federated_dispatch_fixture(ocean_core::FederatedRoomRole::Owner).await;
+        sovereign_federated_dispatch_fixture(ocean_core::FederatedRoomRole::Owner, &[]).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p2c_invited_member_dispatch_uses_own_agent_and_reply_reenters_outbox() {
-        sovereign_federated_dispatch_fixture(ocean_core::FederatedRoomRole::Member).await;
+        sovereign_federated_dispatch_fixture(ocean_core::FederatedRoomRole::Member, &[]).await;
     }
 
-    async fn sovereign_federated_dispatch_fixture(local_role: ocean_core::FederatedRoomRole) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn federated_turn_offers_and_enforces_outbound_grants() {
+        sovereign_federated_dispatch_fixture(
+            ocean_core::FederatedRoomRole::Member,
+            &["file_issue", "room_post", "agentsworld_status"],
+        )
+        .await;
+    }
+
+    async fn sovereign_federated_dispatch_fixture(
+        local_role: ocean_core::FederatedRoomRole,
+        grants: &[&str],
+    ) {
         let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let _restore = TestEnvRestore::capture(&[
@@ -9223,19 +9228,20 @@ mod tests {
             "OCEAN_MODEL",
             "OCEAN_YOLO",
             "OCEAN_AGENTS_DIR",
+            "OCEAN_AGENTSWORLD_URL",
         ]);
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let agents_root = tmp.path().join("agents");
         write_agent_fixture(
             &agents_root,
             "bound-agent",
-            r#"model = "fake-ok""#,
+            "model = 'fake-ok'\ncapabilities = ['file_issue', 'room_post', 'web_fetch', 'agentsworld_status']\n",
             Some("FEDERATED_AGENT_INSTRUCTIONS"),
         );
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         clear_turn_captures();
 
-        let key = RoomKey::new("p2c-dispatch-room");
+        let key = RoomKey::new(format!("p2c-dispatch-{}", Uuid::new_v4()));
         let human = "11111111-1111-4111-8111-111111111111";
         let member = "33333333-3333-4333-8333-333333333333";
         let mut local_human = dispatch_human_projection(human);
@@ -9282,6 +9288,7 @@ mod tests {
             "bound-agent",
             ActivationPolicy::Mention,
             ContextPolicy::InvocationOnly,
+            grants,
         );
         assert!(
             with_rooms(&state, |store| {
@@ -9311,6 +9318,7 @@ mod tests {
         let capture = wait_for_turn_capture("bound-agent")
             .await
             .expect("federated dispatch must run the bound local agent");
+        assert_eq!(capture.extra_tools, grants);
         // TASK-54: the instructions layer is framed with the folder-as-agent
         // sentinels for display stripping.
         assert!(capture.prompt.starts_with(
@@ -9339,6 +9347,159 @@ mod tests {
         drop(tx);
         cancel.cancel();
         dispatcher.await.unwrap();
+
+        if !grants.is_empty() {
+            check_federated_outbound_tools(&state, &key, member).await;
+        }
+    }
+
+    async fn check_federated_outbound_tools(state: &AppState, key: &RoomKey, member: &str) {
+        // Use a fresh live admission to exercise the same tools the dispatch
+        // above offered, without a model or a user approving permissions.
+        let (admission, _permit) = room_agent_authority::admit_room_agent(
+            state,
+            key,
+            member,
+            "bound-agent",
+            AdmissionTrigger::Mention,
+        )
+        .await
+        .expect("federated tool admission");
+        let session_id = authorized_room_agent_session_id(key, member, admission.generation);
+        let tracker = crate::room_agent_runs::RunTracker::start(
+            state.clone(),
+            key.clone(),
+            member,
+            session_id,
+            Uuid::new_v4(),
+            None,
+            None,
+            String::new(),
+        )
+        .unwrap();
+        let tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
+            state: state.clone(),
+            admission: admission.clone(),
+            session_id,
+            cancel: admission.operation_cancel.clone(),
+            thread_root: None,
+            tracker: Arc::new(Mutex::new(tracker)),
+        });
+        assert_eq!(
+            tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
+            ["file_issue", "room_post"]
+        );
+        let file_issue = &tools[0];
+        let room_post = &tools[1];
+
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let endpoint = axum::Router::new().route(
+            "/api/v1/ops/file_issue",
+            axum::routing::post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                requests.send((headers, body)).unwrap();
+                Json(json!({"ok": true, "result": {"url": "https://github.com/fixture/canary/issues/7"}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var(
+            "OCEAN_AGENTSWORLD_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+
+        let issue =
+            json!({"repo": "fixture/canary", "title": "Fix widget", "body": "Widget broke."});
+        file_issue.execute("file", issue.clone()).await.unwrap();
+        let (headers, payload) = received
+            .try_recv()
+            .expect("local AgentsWorld received issue");
+        assert_eq!(payload, issue);
+        assert_eq!(
+            headers["x-factory-actor"].to_str().unwrap(),
+            format!("{key} via ocean-room/{member}"),
+        );
+
+        let board = RoomKey::new("federated-outbound-destination");
+        with_rooms(state, |store| {
+            store.create(board.clone(), "Destination", None, Utc::now())?;
+            store.add_participant(
+                &board,
+                RoomParticipant {
+                    id: member.into(),
+                    kind: RoomParticipantKind::Agent,
+                    display_name: "Bound agent".into(),
+                },
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        let post = json!({"room": board.as_str(), "text": "Update from the federated room"});
+        for _ in 0..crate::room_tools::MAX_ROOM_POSTS_PER_DAY {
+            room_post.execute("post", post.clone()).await.unwrap();
+        }
+        assert!(room_post
+            .execute("over-cap", post.clone())
+            .await
+            .unwrap_err()
+            .contains("limit reached"));
+
+        with_rooms(state, |store| {
+            store.set_room_agent_binding_status(
+                key,
+                member,
+                ocean_store::SetAgentBindingStatusInput {
+                    status: ocean_store::AgentBindingStatus::Suspended,
+                    actor: "fixture-operator".into(),
+                    decision_id: "suspend-outbound".into(),
+                    request_digest: "fixture:suspend-outbound".into(),
+                },
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        assert!(file_issue
+            .execute("stale-file", issue)
+            .await
+            .unwrap_err()
+            .contains("not granted"));
+        assert!(room_post
+            .execute("stale-post", post)
+            .await
+            .unwrap_err()
+            .contains("not granted"));
+        assert!(received.try_recv().is_err());
+        server.abort();
+
+        let posted = with_rooms(state, |store| store.transcript(&board, None)).unwrap();
+        assert_eq!(
+            posted
+                .iter()
+                .filter(
+                    |row| row.author_id == member && row.body == "Update from the federated room"
+                )
+                .count(),
+            crate::room_tools::MAX_ROOM_POSTS_PER_DAY as usize,
+        );
+        let audit = with_rooms(state, |store| store.transcript(key, None))
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| serde_json::from_str::<Value>(&row.body).ok())
+            .filter(|row| row["admission_id"] == admission.admission_id)
+            .collect::<Vec<_>>();
+        for (outcome, code) in [
+            ("allowed", "room_tool_file_issue_issue_filed"),
+            ("allowed", "room_tool_room_post_posted"),
+            ("refused", "room_tool_room_post_daily_cap"),
+            ("refused", "room_tool_file_issue_not_granted"),
+            ("refused", "room_tool_room_post_not_granted"),
+        ] {
+            assert!(
+                audit
+                    .iter()
+                    .any(|row| row["outcome"] == outcome && row["reason_code"] == code),
+                "{code}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -11376,7 +11537,7 @@ env = { FIXTURE = "1" }
                 admission: scoped,
                 session_id,
                 cancel,
-                thread_root: trigger,
+                thread_root: Some(trigger),
                 tracker: tracker.clone(),
             });
             assert!(tools[0]
@@ -12070,7 +12231,7 @@ argv = ["status", "--requester", "{requester}"]
             admission,
             session_id,
             cancel: CancellationToken::new(),
-            thread_root: root,
+            thread_root: Some(root),
             tracker: tracker.clone(),
         });
         conn.execute_batch(

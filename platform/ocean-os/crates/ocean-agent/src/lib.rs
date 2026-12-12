@@ -4288,13 +4288,22 @@ pub struct AdmittedRoomTurnTools {
 
 /// Reserved room-turn tool names, in admission order. A name here is stripped
 /// from every ambient provider so nothing can impersonate an admitted handle.
-pub const ROOM_TURN_TOOL_NAMES: [&str; 6] = [
+pub const ROOM_TURN_TOOL_NAMES: [&str; 15] = [
     "room_post_update",
     "room_ask",
     "file_issue",
     "room_post",
     "web_fetch",
     DEVICE_ACTION_TOOL,
+    "agentsworld_status",
+    "agentsworld_list_jobs",
+    "agentsworld_job",
+    "agentsworld_stop_job",
+    "agentsworld_retry_job",
+    "agentsworld_answer_job",
+    "agentsworld_land_pr",
+    "agentsworld_pause_all",
+    "agentsworld_resume_all",
 ];
 
 impl AdmittedRoomTurnTools {
@@ -6539,7 +6548,7 @@ mod tests {
     /// names are reserved, so an ambient provider offering `web_fetch` or
     /// `file_issue` is stripped and only the daemon-admitted tool survives.
     #[test]
-    fn grant_only_room_tools_share_the_opaque_handle_and_reserve_their_names() {
+    fn grant_only_room_turn_tools_share_the_opaque_handle_and_reserve_their_names() {
         let outbound = AdmittedRoomTurnTools::from_admission(
             &TestRoomHistoryAdmission,
             vec![
@@ -6583,7 +6592,12 @@ mod tests {
         // An ambient provider offering a reserved name never survives the
         // intersection; the admitted handle is the only source of that tool.
         let tools = apply_admitted_room_tools(
-            vec![tool("web_fetch"), tool("file_issue"), tool("read")],
+            vec![
+                tool("web_fetch"),
+                tool("file_issue"),
+                tool("agentsworld_retry_job"),
+                tool("read"),
+            ],
             None,
             &PromptMemory::Operator,
             None,
@@ -6617,7 +6631,16 @@ mod tests {
                 "file_issue",
                 "room_post",
                 "web_fetch",
-                DEVICE_ACTION_TOOL
+                DEVICE_ACTION_TOOL,
+                "agentsworld_status",
+                "agentsworld_list_jobs",
+                "agentsworld_job",
+                "agentsworld_stop_job",
+                "agentsworld_retry_job",
+                "agentsworld_answer_job",
+                "agentsworld_land_pr",
+                "agentsworld_pause_all",
+                "agentsworld_resume_all",
             ]
         );
     }
