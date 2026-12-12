@@ -502,6 +502,7 @@ pub fn builtin_tool_names() -> std::collections::HashSet<&'static str> {
         "grep",
         "glob",
         "web_fetch",
+        "web_extract",
         "todo",
         "component_render",
         "component_unmount",
