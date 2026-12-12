@@ -2250,12 +2250,15 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
     let sse_events_dropped = state
         .sse_events_dropped
         .load(std::sync::atomic::Ordering::Relaxed);
-    let body = state.metrics.render_prometheus(
+    let mut body = state.metrics.render_prometheus(
         persist_failures,
         gc_failures,
         sse_lag_events,
         sse_events_dropped,
     );
+    body.push_str(&metrics::render_mesh_peers(
+        &local_model_discovery::mesh_peer_health(),
+    ));
     (
         StatusCode::OK,
         // The Prometheus text exposition content type. `text/plain; version=0.0.4`

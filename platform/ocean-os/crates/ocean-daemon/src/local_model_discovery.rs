@@ -21,12 +21,16 @@
 //! A running daemon re-lists its mesh peers on a timer
 //! ([`keep_mesh_peers_warm`]), so readiness stays current while nobody opens
 //! the picker: the first read after a quiet minute reports the peer as it is.
+//! Each peer's standing is on `/metrics` ([`mesh_peer_health`]), and the log
+//! says when a peer stops answering and when it answers again.
 
 use ocean_protocol::local_context::{
     configured_ollama_context, llama_cpp_context, llama_cpp_props, metadata, ollama_runner_context,
     ollama_runner_matches, ollama_running_models, token_count,
 };
-use ocean_providers::{DiscoveredLocalModels, LocalModelSource, LocalModelState, ProviderId};
+use ocean_providers::{
+    DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -91,6 +95,9 @@ struct Entry {
     /// When the endpoint last answered its listing.
     last_answered: Option<Instant>,
     last_good: Option<(Instant, Listing)>,
+    /// The log has said this mesh peer stopped answering, and not yet that it
+    /// answers again.
+    reported_silent: bool,
 }
 
 #[derive(Clone, Default)]
@@ -213,6 +220,26 @@ pub(super) async fn keep_mesh_peers_warm(shutdown: CancellationToken) {
         .await;
 }
 
+/// How one configured mesh peer stands, as `/metrics` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MeshPeerHealth {
+    /// The peer's name in `OCEAN_MESH_PEERS`.
+    pub(super) name: String,
+    /// It answered its listing within [`OFFLINE_AFTER`], so its models route.
+    pub(super) up: bool,
+    /// Tool-capable models in its last good listing.
+    pub(super) models: usize,
+    /// Time since it last answered its listing; `None` if it never has.
+    pub(super) since_answer: Option<Duration>,
+}
+
+/// How each configured mesh peer stands, in configuration order. Reads the
+/// discovery cache only: it never asks a peer.
+pub(super) fn mesh_peer_health() -> Vec<MeshPeerHealth> {
+    let configured = std::env::var(ocean_providers::MESH_PEERS_ENV).unwrap_or_default();
+    shared().peer_health(&ocean_providers::parse_mesh_peers(&configured).0)
+}
+
 impl LocalModelDiscovery {
     pub(super) fn new(
         fresh_for: Duration,
@@ -302,7 +329,7 @@ impl LocalModelDiscovery {
         while let Some(joined) = refreshes.join_next().await {
             if let Ok((index, refresh)) = joined {
                 let missed = !matches!(refresh, Refresh::Listed(_));
-                store(&self.entries, &sources[index], refresh);
+                store(&self.entries, &sources[index], refresh, self.offline_after);
                 if missed && sources[index].provider == ProviderId::Mesh {
                     self.refresh_in_background(&sources[index]);
                 }
@@ -344,6 +371,31 @@ impl LocalModelDiscovery {
                 self.discovered(&sources).await;
             }
         }
+    }
+
+    fn peer_health(&self, peers: &[MeshPeer]) -> Vec<MeshPeerHealth> {
+        let entries = self.entries.lock().expect("discovery cache poisoned");
+        peers
+            .iter()
+            .map(|peer| {
+                let entry = entries.get(&key(&LocalModelSource {
+                    provider: ProviderId::Mesh,
+                    base_url: peer.base_url.clone(),
+                    bearer: None,
+                }));
+                let since_answer = entry
+                    .and_then(|entry| entry.last_answered)
+                    .map(|at| at.elapsed());
+                MeshPeerHealth {
+                    name: peer.name.clone(),
+                    up: since_answer.is_some_and(|since| since <= self.offline_after),
+                    models: entry
+                        .and_then(|entry| entry.last_good.as_ref())
+                        .map_or(0, |(_, listing)| listing.models.len()),
+                    since_answer,
+                }
+            })
+            .collect()
     }
 
     fn needs_refresh(&self, source: &LocalModelSource) -> bool {
@@ -391,11 +443,12 @@ impl LocalModelDiscovery {
         let entries = self.entries.clone();
         let capabilities = self.capabilities.clone();
         let budget = self.background;
+        let offline_after = self.offline_after;
         let source = source.clone();
         tokio::spawn(async move {
             let _in_flight = in_flight;
             let refresh = fetch_tool_capable_models(&client, &source, &capabilities, budget).await;
-            store(&entries, &source, refresh);
+            store(&entries, &source, refresh, offline_after);
         });
     }
 
@@ -425,7 +478,14 @@ impl LocalModelDiscovery {
 }
 
 /// Record what one refresh of `source` learned.
-fn store(entries: &Mutex<HashMap<SourceKey, Entry>>, source: &LocalModelSource, refresh: Refresh) {
+/// Record what a refresh of `source` learned. A mesh peer silent past
+/// `offline_after` is logged once, and again when it next answers.
+fn store(
+    entries: &Mutex<HashMap<SourceKey, Entry>>,
+    source: &LocalModelSource,
+    refresh: Refresh,
+    offline_after: Duration,
+) {
     let now = Instant::now();
     let mut entries = entries.lock().expect("discovery cache poisoned");
     let entry = entries.entry(key(source)).or_insert(Entry {
@@ -433,11 +493,30 @@ fn store(entries: &Mutex<HashMap<SourceKey, Entry>>, source: &LocalModelSource, 
         refresh_failed: false,
         last_answered: None,
         last_good: None,
+        reported_silent: false,
     });
     entry.checked_at = now;
     entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    let mesh = source.provider == ProviderId::Mesh;
     if !matches!(refresh, Refresh::Unreachable) {
+        if mesh && entry.reported_silent {
+            tracing::info!(
+                base_url = %source.base_url,
+                "mesh peer answers again; its models route"
+            );
+        }
+        entry.reported_silent = false;
         entry.last_answered = Some(now);
+    } else if mesh && !entry.reported_silent {
+        let silent_for = entry.last_answered.map(|at| now.duration_since(at));
+        if silent_for.is_none_or(|silent| silent > offline_after) {
+            entry.reported_silent = true;
+            tracing::warn!(
+                base_url = %source.base_url,
+                silent_secs = silent_for.map(|silent| silent.as_secs()),
+                "mesh peer does not answer; its models are unavailable"
+            );
+        }
     }
     match refresh {
         Refresh::Listed(models) => entry.last_good = Some((now, models)),
@@ -1277,6 +1356,54 @@ pub(super) mod tests {
         assert_eq!(down.len(), 1, "the peer's models stay listed");
         assert_eq!(down[0].models, up[0].models);
         assert!(!down[0].reachable, "...as unavailable");
+    }
+
+    #[tokio::test]
+    async fn each_configured_peer_reports_how_it_stands() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let peers = [
+            MeshPeer {
+                name: "studio".into(),
+                base_url: format!("{}/", stub.base_url),
+            },
+            MeshPeer {
+                name: "lab".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+            },
+        ];
+        let discovery = cache(Duration::ZERO).with_offline_after(Duration::from_millis(200));
+        let never_asked = discovery.peer_health(&peers);
+        assert!(never_asked
+            .iter()
+            .all(|peer| !peer.up && peer.models == 0 && peer.since_answer.is_none()));
+
+        discovery
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        let health = discovery.peer_health(&peers);
+        assert_eq!(health[0].name, "studio");
+        assert!(health[0].up, "the trailing slash names the same peer");
+        assert_eq!(health[0].models, 2);
+        assert!(health[0].since_answer.is_some());
+        assert_eq!(
+            health[1],
+            MeshPeerHealth {
+                name: "lab".into(),
+                up: false,
+                models: 0,
+                since_answer: None,
+            },
+            "a configured peer never reached is reported down"
+        );
+
+        stub.stop();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let down = &discovery.peer_health(&peers)[0];
+        assert!(!down.up, "silent past the offline window");
+        assert_eq!(down.models, 2, "its last listing is still counted");
+        assert!(down
+            .since_answer
+            .is_some_and(|since| since >= Duration::from_millis(300)));
     }
 
     #[tokio::test]
