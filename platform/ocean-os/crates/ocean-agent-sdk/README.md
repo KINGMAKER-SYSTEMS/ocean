@@ -43,8 +43,11 @@ including slash-looking text. TUI invocation is not exposed yet.
 You can mint a session up front, or skip this and let the first turn create one
 implicitly (submit a turn with `session_id: None`).
 
-- Request: [`AgentSessionCreateRequest`] — `{ workspace_root, project_id?, client_type? }`
-- Response: [`AgentSessionCreateResponse`] — `{ session_id, cwd, client_type? }`
+- Request: [`AgentSessionCreateRequest`] — `{ workspace_root, project_id?, model?, client_type? }`.
+  `model` is any id `GET /v1/models` lists, bare or provider-qualified.
+- Response: [`AgentSessionCreateResponse`] — `{ session_id, cwd, client_type? }`.
+  A rejection (HTTP 4xx) adds `error`, the reason no session was created; its
+  `session_id` and `cwd` are placeholders.
 
 ### 2. Submit a turn — `POST /v1/agent/turns`
 

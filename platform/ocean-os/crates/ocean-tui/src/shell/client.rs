@@ -217,8 +217,8 @@ impl DaemonClient {
                 Ok(resp) => {
                     // A rejection reports the daemon's own reason when the
                     // body carries one, so a refused request says why. The
-                    // reason replaces reqwest's status line: the transcript
-                    // notice keeps only the start of a long message.
+                    // reason replaces reqwest's status line and is marked as
+                    // the daemon's words, so it is shown as written.
                     let Err(status) = resp.error_for_status_ref() else {
                         return resp.json::<T>().await.map_err(|e| e.to_string());
                     };
@@ -227,7 +227,12 @@ impl DaemonClient {
                         .await
                         .ok()
                         .and_then(|text| rejection_reason(&text));
-                    return Err(reason.unwrap_or_else(|| status.to_string()));
+                    return Err(match reason {
+                        Some(reason) => {
+                            format!("{}{reason}", super::errfmt::DAEMON_REASON_PREFIX)
+                        }
+                        None => status.to_string(),
+                    });
                 }
                 // No connection was established: the daemon is down or
                 // mid-restart and the request never landed — safe to retry.
@@ -991,7 +996,7 @@ pub struct SessionConfigResponse {
 }
 
 /// The daemon's stated reason in a rejected request's JSON body (`error`),
-/// bounded so a long "valid ids" listing cannot flood a one-line notice.
+/// bounded so a long "valid ids" listing cannot flood the transcript notice.
 fn rejection_reason(body: &str) -> Option<String> {
     const MAX_CHARS: usize = 240;
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -1028,6 +1033,21 @@ pub fn model_routes_match(a: &str, b: &str) -> bool {
         return false;
     }
     model_route_id(a, None) == model_route_id(b, None)
+        || bare_id_names_local_route(a, b)
+        || bare_id_names_local_route(b, a)
+}
+
+/// Whether `route` is the qualified local route of the bare id `bare`. The
+/// catalog has no route for a bare local model id, and the daemon pins one as
+/// `<provider>/<same id>` on the endpoint that serves it, so the two name the
+/// same selection. Hosted catalog ids keep their strict comparison.
+fn bare_id_names_local_route(bare: &str, route: &str) -> bool {
+    const LOCAL_PROVIDERS: [&str; 4] = ["openai-compatible", "ollama", "llama-cpp", "mesh"];
+    !bare.contains('/')
+        && ocean_providers::catalog_model(bare).is_none()
+        && ocean_providers::catalog_model(route).is_some_and(|known| {
+            known.id == bare && LOCAL_PROVIDERS.contains(&known.provider.as_str())
+        })
 }
 
 impl<'de> serde::Deserialize<'de> for SessionConfigResponse {
@@ -1857,6 +1877,24 @@ mod tests {
             "openai-codex/gpt-6-astra"
         ));
         assert!(!model_routes_match("gpt-6-astra", "openai/gpt-6-astra"));
+        // A bare local id and the qualified local route the daemon pins it as
+        // are one selection; a mesh route keeps its peer in the id.
+        for (bare, route) in [
+            ("qwen3.8:27b-nvfp4", "openai-compatible/qwen3.8:27b-nvfp4"),
+            ("qwen3.8:27b-nvfp4", "ollama/qwen3.8:27b-nvfp4"),
+            ("qwen3.8:27b-nvfp4@studio", "mesh/qwen3.8:27b-nvfp4@studio"),
+        ] {
+            assert!(model_routes_match(bare, route), "{bare} {route}");
+            assert!(model_routes_match(route, bare), "{route} {bare}");
+        }
+        assert!(!model_routes_match(
+            "qwen3.8:27b-nvfp4",
+            "mesh/qwen3.8:27b-nvfp4@studio"
+        ));
+        assert!(!model_routes_match(
+            "qwen3.8:27b-nvfp4",
+            "openai-compatible/mimo-v2.6:9b-nvfp4"
+        ));
     }
 
     #[tokio::test]

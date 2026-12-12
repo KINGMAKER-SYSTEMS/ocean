@@ -15,22 +15,29 @@ session create resolved the request through the static catalog only, which
 knows a local model by its qualified route (`openai-compatible/<name>`,
 `mesh/<name>@<peer>`). The refusal logged nothing and had no body.
 
-Session create and session-config `PATCH` now resolve a catalog miss against
-the models the configured local, OpenAI-compatible and mesh endpoints serve
-(`ocean_providers::discovered_bare_model`). The endpoint the bare id already
-routes to in the daemon's environment wins; otherwise the id must be served by
-exactly one endpoint. A bare id that several endpoints serve is a 400 that
-names the qualified choices. The static catalog still wins, so a hosted id is
-never rerouted.
+Session create and session-config `PATCH` now resolve a catalog miss as a bare
+id (`ocean_providers::discovered_bare_model`). A bare id is pinned only as the
+local route the daemon's resolver already gives it, which is where a turn
+carrying the same bare `model_id` runs. Discovery can veto that route when its
+endpoint answered and does not serve the model. A missing listing cannot. A
+bare id that routes elsewhere or nowhere while a configured endpoint serves it
+is a 400 that names that endpoint's qualified ids. The static catalog still
+wins, so a hosted id is never rerouted. A mesh model's listed bare id
+(`<name>@<peer>`) is accepted too.
 
 Every session-create rejection now logs a warning and returns its reason in an
-additive `error` field on `AgentSessionCreateResponse`. The TUI appends that
-reason to the status line it already showed.
+additive `error` field on `AgentSessionCreateResponse`. The TUI shows that
+reason as written in place of the status line, and treats a bare local id and
+the qualified local route the daemon pins it as as one selection, so a typed
+`/model <name>` reports "model pinned".
 
-Validation: `cargo test -p ocean-providers --lib bare_`,
-`cargo test -p ocean-daemon --bin ocean-daemon -- session_create_and_config_accept explicit_session_create session_config_http explicit_project_workspace`,
-`cargo test -p ocean-tui a_rejected_request`, and
-`cargo check -p ocean-daemon -p ocean-tui -p ocean-acp`.
+An independent review of the first version found that it could pin a bare id
+on an endpoint a turn with that id would not use. This version removes that.
+
+Validation: `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`,
+`cargo test --locked -p ocean-tui`,
+`cargo test --locked -p ocean-providers --lib a_bare_id`, and
+`cargo test --locked -p ocean-daemon --bin ocean-daemon -- session_create_and_config_accept explicit_session_create session_config_http explicit_project_workspace model_catalog`.
 `native_claude::tests::renewal_preserves_metadata_and_rejects_changed_or_removed_login`
 fails in this container on `origin/main` too and is unrelated.
 
