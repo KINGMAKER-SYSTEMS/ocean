@@ -5267,7 +5267,16 @@ fn native_cli_permission_args(model: &Model, cwd: &str) -> serde_json::Value {
     ocean_protocol::providers::native_cli::native_cli_permission_args(&model.provider, cwd)
 }
 
-/// One permission decision for a sandboxed native CLI's first launch. Under a
+fn native_cli_launch_permission_args(
+    model: &Model,
+    cwd: &str,
+    launch_id: uuid::Uuid,
+) -> serde_json::Value {
+    let mut args = native_cli_permission_args(model, cwd);
+    args["launch_id"] = serde_json::Value::String(launch_id.to_string());
+    args
+}
+
 /// skip-all policy it is allowed without asking; otherwise the turn's
 /// submitter (an operator, or AgentsWorld holding the decision token) decides.
 /// Later launches in the same turn (steering rounds) are gated again in the
@@ -5280,7 +5289,7 @@ async fn approve_sandboxed_native_cli(
     if native_cli_sandbox(model).is_none() {
         return Ok(());
     }
-    let args = native_cli_permission_args(model, cwd);
+    let args = native_cli_launch_permission_args(model, cwd, uuid::Uuid::new_v4());
     if !control.permission.should_check("native_cli", &args, true) {
         return Ok(());
     }
@@ -14588,6 +14597,7 @@ mod native_cli_tests {
         ) -> ocean_runtime::PermissionDecision {
             assert_eq!(tool, "native_cli");
             assert_eq!(args["sandbox"], "enabled");
+            assert!(args["launch_id"].as_str().is_some_and(|id| !id.is_empty()));
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             match self.0 {
                 None => ocean_runtime::PermissionDecision::Allow,

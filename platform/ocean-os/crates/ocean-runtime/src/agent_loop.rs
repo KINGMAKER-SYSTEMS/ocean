@@ -1685,6 +1685,8 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
         &config.model.provider,
         cwd,
     );
+    let mut args = args;
+    args["launch_id"] = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
     if !config.permission.should_check("native_cli", &args, true) {
         return Ok(());
     }

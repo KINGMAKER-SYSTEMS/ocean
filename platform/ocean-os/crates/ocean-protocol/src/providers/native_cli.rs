@@ -40,7 +40,7 @@ pub fn native_cli_permission_args(provider: &str, cwd: &str) -> serde_json::Valu
     match native_cli_sandbox(provider) {
         Some(sandbox) => serde_json::json!({
             "provider": provider, "cwd": cwd, "sandbox": sandbox,
-            "scope": "native tools including shell, inside a kernel sandbox that writes only the working directory and temp dirs"
+            "scope": "native tools including shell, inside a kernel sandbox that writes only the working directory, temp dirs and ~/.grok"
         }),
         None => serde_json::json!({
             "provider": provider, "cwd": cwd,
