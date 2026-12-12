@@ -19449,6 +19449,7 @@ esac
             agent_member_id,
             activation_policy,
             context_policy,
+            &[],
         )
     }
 
@@ -19459,6 +19460,7 @@ esac
         package_id: &str,
         activation_policy: ocean_store::ActivationPolicy,
         context_policy: ocean_store::ContextPolicy,
+        grants: &[&str],
     ) -> u64 {
         let package = crate::room_agent_authority::resolve_package(package_id)
             .expect("room-agent package fixture");
@@ -19510,7 +19512,7 @@ esac
                     context_policy,
                     memory_scope: ocean_store::MemoryScope::None,
                     requested_capabilities: package.requested_capabilities,
-                    room_capability_grants: Vec::new(),
+                    room_capability_grants: grants.iter().map(|grant| (*grant).into()).collect(),
                     request_digest: format!("fixture:{decision_id}"),
                     decision_id,
                 },

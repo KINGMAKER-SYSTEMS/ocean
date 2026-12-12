@@ -2,10 +2,8 @@
 //!
 //! Built per room turn by `spawn_room_agent_turn` and handed to the runtime
 //! through the opaque `AgentRuntime::admit_room_turn_tools` handle, so each tool is bound to its own
-//! room, agent, thread root, and run — the model never names a room. Local
-//! rooms only: federated threads are not writable yet.
-//!
-//! Every Local turn gets the two thread-voice tools:
+//! source room, agent, and run. Turns with a writable local thread get two
+//! thread-voice tools:
 //!
 //! - `room_post_update { text }` posts a progress line into the run's thread
 //!   and makes it the card summary. Bounded per run.
@@ -14,7 +12,8 @@
 //!   that thread convenes the same `(room, agent)` session again; no in-memory
 //!   wait is held, so a daemon restart cannot lose the question.
 //!
-//! The outbound tools exist only when the room's binding grants the matching
+//! Local threaded turns and federated turns run outbound tools on the agent's
+//! daemon. The tools exist only when the room's binding grants the matching
 //! capability ([`granted_outbound_tools`]); each re-checks that grant on every
 //! call, writes a durable audit line for both use and refusal, and is logged
 //! with fixed codes only — never the body, URL, or issue text:
@@ -123,7 +122,7 @@ pub(crate) struct RoomTurnBinding {
     pub(crate) admission: RoomAgentAdmission,
     pub(crate) session_id: AgentSessionId,
     pub(crate) cancel: CancellationToken,
-    pub(crate) thread_root: u64,
+    pub(crate) thread_root: Option<u64>,
     pub(crate) tracker: Arc<Mutex<RunTracker>>,
 }
 
@@ -142,7 +141,7 @@ impl RoomTurnBinding {
             &self.state,
             &self.admission,
             body,
-            Some(self.thread_root),
+            Some(self.thread_root.ok_or("room voice needs a local thread")?),
             self.session_id,
             &self.cancel,
         )
@@ -204,15 +203,20 @@ impl RoomTurnBinding {
     }
 }
 
-/// The two room tools for one turn.
+/// Outbound tools for a room turn, plus voice when it has a local thread.
 pub(crate) fn room_turn_tools(binding: RoomTurnBinding) -> Vec<SharedTool> {
-    vec![
-        Arc::new(RoomPostUpdateTool {
+    let mut tools = Vec::new();
+    if binding.thread_root.is_some() {
+        tools.push(Arc::new(RoomPostUpdateTool {
             binding: binding.clone(),
             posted: AtomicU32::new(0),
-        }),
-        Arc::new(RoomAskTool { binding }),
-    ]
+        }) as SharedTool);
+        tools.push(Arc::new(RoomAskTool {
+            binding: binding.clone(),
+        }));
+    }
+    tools.extend(granted_outbound_tools(&binding));
+    tools
 }
 
 /// Validate a model-supplied string argument: required, trimmed, bounded.
@@ -1268,7 +1272,7 @@ mod tests {
             admission: fixture.admission.clone(),
             session_id,
             cancel: CancellationToken::new(),
-            thread_root: 1,
+            thread_root: Some(1),
             tracker: Arc::new(Mutex::new(
                 crate::room_agent_runs::RunTracker::start(
                     fixture.state.clone(),
