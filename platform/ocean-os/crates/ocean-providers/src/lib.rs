@@ -1417,7 +1417,22 @@ pub fn known_models() -> Vec<KnownModel> {
         m("MiniMax-M3.1-Flash", "minimax", "MiniMax M3.1 Flash"),
         m("MiniMax-M2.7", "minimax", "MiniMax M2.7"),
         m("MiniMax-M2", "minimax", "MiniMax M2"),
-        m("k3", "kimi-coding", "Kimi K3 (coding plan)"),
+        m("k3.1-pro", "kimi-coding", "Kimi K3.1 Pro (coding plan)"),
+        m(
+            "k3.1-pro-highspeed",
+            "kimi-coding",
+            "Kimi K3.1 Pro Highspeed (coding plan)",
+        ),
+        m(
+            "kimi-for-coding",
+            "kimi-coding",
+            "Kimi K2.8 Preview (coding plan)",
+        ),
+        m(
+            "kimi-for-coding-highspeed",
+            "kimi-coding",
+            "Kimi K2.7 Code Highspeed (coding plan)",
+        ),
         // K3.1 Pro (+ highspeed): Moonshot's current flagship per its docs
         // (2026-11-13); the local Moonshot key was revoked, so docs-verified.
         m("kimi-k3.1-pro", "kimi", "Kimi K3.1 Pro"),
@@ -2414,19 +2429,35 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             200_000,
             8_192,
         )),
-        // Moonshot AI / Kimi family. Official OpenAI-compatible base; model ids
-        // are lowercase so casing survives normalization as-is. Keep the bare
-        // `kimi` alias on K2.6 for backward compatibility; K3 is opt-in.
-        // Kimi coding SUBSCRIPTION (TASK-19): the "kimi code" plan endpoint,
-        // Anthropic-messages, billed against the subscription. Distinct from the
-        // raw metered `kimi-k3` below. `k3` is the plan's own model id.
-        "kimi-coding" | "kimi-code" | "k3" | "kimi-for-coding" => Ok(model_selection(
-            ProviderId::KimiCoding,
-            "k3",
-            KIMI_CODING_BASE_URL,
-            KIMI_K3_CONTEXT_WINDOW,
-            131_072,
-        )),
+        // Kimi Code uses the subscription's Anthropic-messages endpoint.
+        // IDs and context windows were verified via GET /coding/v1/models on
+        // 2026-12-11. Live turns remain unverified: the lapsed plan returned 403.
+        "kimi-coding"
+        | "kimi-code"
+        | "k3.1-pro"
+        | "k3.1-pro-highspeed"
+        | "kimi-for-coding"
+        | "kimi-for-coding-highspeed"
+        | "k3"
+        | "k3-256k" => {
+            let id = match model.as_str() {
+                "kimi-coding" | "kimi-code" => "k3.1-pro",
+                id => id,
+            };
+            let context_window = match id {
+                "k3-256k" | "kimi-for-coding-highspeed" => 262_144,
+                _ => 1_048_576,
+            };
+            Ok(model_selection(
+                ProviderId::KimiCoding,
+                id,
+                KIMI_CODING_BASE_URL,
+                context_window,
+                131_072,
+            ))
+        }
+        // Metered Moonshot AI uses the OpenAI-compatible API. Keep the bare
+        // `kimi` alias on K2.6 for backward compatibility.
         "kimi-k3.1-pro"
         | "kimi-k3-1-pro"
         | "kimi-k3.1-pro-highspeed"
@@ -3866,17 +3897,52 @@ mod tests {
         // TASK-19: the coding-plan aliases must route to the api.kimi.com/coding
         // Anthropic endpoint, NOT the raw metered Moonshot API (that mis-route is
         // what returns "insufficient balance" for subscription users).
-        for alias in ["kimi-coding", "kimi-code", "k3", "kimi-for-coding"] {
+        for (alias, id, context_window) in [
+            ("kimi-coding", "k3.1-pro", 1_048_576),
+            ("kimi-code", "k3.1-pro", 1_048_576),
+            ("k3.1-pro", "k3.1-pro", 1_048_576),
+            ("k3.1-pro-highspeed", "k3.1-pro-highspeed", 1_048_576),
+            ("kimi-for-coding", "kimi-for-coding", 1_048_576),
+            (
+                "kimi-for-coding-highspeed",
+                "kimi-for-coding-highspeed",
+                262_144,
+            ),
+            ("k3", "k3", 1_048_576),
+            ("k3-256k", "k3-256k", 262_144),
+            ("kimi-coding/k3", "k3", 1_048_576),
+            ("kimi-coding/k3-256k", "k3-256k", 262_144),
+        ] {
             let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)]))
                 .unwrap_or_else(|e| panic!("{alias} not routable: {e}"));
             assert_eq!(sel.provider, ProviderId::KimiCoding, "alias {alias}");
-            assert_eq!(sel.model, "k3", "alias {alias}");
+            assert_eq!(sel.model, id, "alias {alias}");
+            assert_eq!(sel.context_window, context_window, "alias {alias}");
+            assert_eq!(sel.max_output_tokens, 131_072, "alias {alias}");
             assert_eq!(sel.base_url, "https://api.kimi.com/coding", "alias {alias}");
         }
         // The raw metered path stays on Moonshot, unchanged.
         let raw = resolve_model_selection(&env(&[("OCEAN_MODEL", "kimi-k3")])).unwrap();
         assert_eq!(raw.provider, ProviderId::Kimi);
         assert_eq!(raw.base_url, "https://api.moonshot.ai/v1");
+    }
+
+    #[test]
+    fn kimi_coding_catalog_lists_only_current_models() {
+        let models: Vec<_> = known_models()
+            .into_iter()
+            .filter(|model| model.provider == "kimi-coding")
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(
+            models,
+            [
+                "k3.1-pro",
+                "k3.1-pro-highspeed",
+                "kimi-for-coding",
+                "kimi-for-coding-highspeed"
+            ]
+        );
     }
 
     #[test]
@@ -4855,7 +4921,11 @@ mod tests {
             "MiniMax-M3.1-Flash",
             "MiniMax-M2",
             "MiniMax-M2.7",
-            "k3",
+            // K3 and K3-256k are legacy Kimi Code routes for pinned sessions.
+            "k3.1-pro",
+            "k3.1-pro-highspeed",
+            "kimi-for-coding",
+            "kimi-for-coding-highspeed",
             "kimi-k3.1-pro",
             "kimi-k3.1-pro-highspeed",
             "kimi-k3",
