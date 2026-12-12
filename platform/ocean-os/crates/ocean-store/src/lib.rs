@@ -2446,6 +2446,28 @@ impl SqliteRoomStore {
         self.conn
             .execute_batch(room_connection::ROOM_CONNECTION_DDL)?;
         self.conn.execute_batch(room_profile::ROOM_PROFILE_DDL)?;
+        // Serialize inspection and ALTER across concurrent store openers.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let columns = tx
+            .prepare("PRAGMA table_info(room_profiles)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !columns.iter().any(|name| name == "agent_mention_convening") {
+            tx.execute_batch(
+                "ALTER TABLE room_profiles ADD COLUMN agent_mention_convening INTEGER NOT NULL DEFAULT 0 CHECK (agent_mention_convening IN (0, 1));"
+            )?;
+        }
+        if !columns
+            .iter()
+            .any(|name| name == "agent_mention_convening_decision")
+        {
+            tx.execute_batch(
+                "ALTER TABLE room_profiles ADD COLUMN agent_mention_convening_decision TEXT;",
+            )?;
+        }
+        tx.commit()?;
         self.conn
             .execute_batch(room_mail_drafts::ROOM_MAIL_DRAFT_DDL)?;
         self.conn.execute_batch(room_resources::ROOM_RESOURCE_DDL)?;
@@ -9839,6 +9861,7 @@ mod tests {
                             credential_slots: vec![],
                             default_resource_id: None,
                             agent_defaults: Default::default(),
+                            agent_mention_convening: false,
                             updated_by: "operator-1".into(),
                             decision_id,
                             request_digest,

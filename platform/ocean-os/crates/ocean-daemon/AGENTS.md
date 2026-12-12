@@ -608,7 +608,12 @@ target.
   clones cannot schedule later I/O. An already-running memory operation is not
   atomically revoked. Preserve existing session leases and permission gates.
 - `room_profile.rs` owns Stage 2b profile GET/PUT and required-slot status
-  against runtime-captured config authority. PUT retains the operator gate and
+  against runtime-captured config authority. `agent_mention_convening` is a
+  default-off per-room boolean in GET/PUT/inspect, bound to the decision digest;
+  false preserves pre-policy digests. It stores intent only, not dispatch.
+  Fresh opt-in, retained opt-in and disable decisions also require the current
+  eligible room owner: Local daemon human, or credential-bound federated User/Owner.
+  PUT retains the header-only operator gate (never caller-supplied owner ids) and
   pure typed shape validation; the store transaction resolves consumed decisions
   before grant-reference validation and profile writes. Exact retries remain
   no-ops after revocation; mismatched/cross-ledger retries return 409, and new
