@@ -1,4 +1,4 @@
-//! Read-only native Claude login fallback. Never imports or refreshes credentials.
+//! Native Claude login discovery and compare-before-publish file renewal.
 use std::{fs::File, io::Read, path::PathBuf};
 
 use crate::{CredentialKind, CredentialSource, ProviderEnv, ResolvedCredential, SecretString};
@@ -71,6 +71,121 @@ pub(crate) fn resolve(env: &ProviderEnv) -> Option<ResolvedCredential> {
             path: path.display().to_string(),
         },
         kind: CredentialKind::OAuthBearer,
+    })
+}
+
+/// An opaque snapshot of an expiring CLI file login. Never Debug/Serialize it.
+/// Network exchange belongs to the caller; no filesystem custody crosses it.
+pub struct NativeClaudeRefresh {
+    path: PathBuf,
+    expected_oauth: serde_json::Value,
+    refresh: SecretString,
+}
+
+impl NativeClaudeRefresh {
+    /// Resolved file identity for renewal singleflight; never log this path.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Secret used only at the issuer's token endpoint.
+    pub fn refresh_token(&self) -> &str {
+        self.refresh.expose()
+    }
+
+    /// Fresh-read under Ocean writer custody; do not resurrect a removed or
+    /// changed login. External Claude CLI writers do not share this lease.
+    pub fn publish(
+        self,
+        access: &str,
+        refresh: Option<&str>,
+        expires_ms: i64,
+        scope: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !access.trim().is_empty() && expires_ms / 1000 > crate::unix_epoch_secs(),
+            "invalid renewal"
+        );
+        let guard = crate::lock_auth_file(&self.path)?;
+        let mut latest =
+            read_json(&self.path).ok_or_else(|| anyhow::anyhow!("native login unavailable"))?;
+        if latest.get("claudeAiOauth") != Some(&self.expected_oauth) {
+            return Ok(false);
+        }
+        let oauth = &mut latest["claudeAiOauth"];
+        oauth["accessToken"] = access.into();
+        if let Some(refresh) = refresh.filter(|value| !value.trim().is_empty()) {
+            oauth["refreshToken"] = refresh.into();
+        }
+        oauth["expiresAt"] = expires_ms.into();
+        if let Some(scope) = scope {
+            oauth["scopes"] = scope.split_whitespace().collect::<Vec<_>>().into();
+        }
+        anyhow::ensure!(
+            token(&serde_json::to_vec(&latest)?, crate::unix_epoch_secs()).is_some(),
+            "invalid renewal scope"
+        );
+        guard.publish(&serde_json::to_vec(&latest)?)?;
+        Ok(true)
+    }
+}
+
+fn read_json(path: &std::path::Path) -> Option<serde_json::Value> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_BYTES)
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten()
+}
+
+/// Find only the selected CLI file login when no higher-precedence credential
+/// is serving. Keychain-backed logins remain keychain-owned and read-only.
+pub fn native_claude_refresh(env: &ProviderEnv, margin_secs: i64) -> Option<NativeClaudeRefresh> {
+    match crate::resolve_credential(env, &crate::ProviderId::ClaudeCode).ok()? {
+        Some(credential)
+            if !matches!(
+                credential.source,
+                CredentialSource::ClaudeCodeCliAuthFile { .. }
+            ) =>
+        {
+            return None
+        }
+        _ => {}
+    }
+    let directory = match env.get("CLAUDE_CONFIG_DIR") {
+        Some(value) if value.trim().is_empty() => return None,
+        Some(value) => PathBuf::from(value),
+        None => crate::home_dir_with(
+            env.get("HOME").map(std::ffi::OsStr::new),
+            env.get("USERPROFILE").map(std::ffi::OsStr::new),
+        )?
+        .join(".claude"),
+    };
+    // Bind reads and replacement to the same target, preserving profile symlinks.
+    let path = directory.join(".credentials.json").canonicalize().ok()?;
+    let guard = crate::lock_auth_file(&path).ok()?;
+    guard.check_publishable().ok()?;
+    let json = read_json(&path)?;
+    drop(guard);
+    let oauth = json.get("claudeAiOauth")?;
+    if oauth.get("expiresAt")?.as_i64()? / 1000
+        > crate::unix_epoch_secs().saturating_add(margin_secs.max(0))
+        || !oauth
+            .get("scopes")?
+            .as_array()?
+            .iter()
+            .any(|scope| scope.as_str() == Some("user:inference"))
+    {
+        return None;
+    }
+    Some(NativeClaudeRefresh {
+        path,
+        refresh: SecretString::new(oauth.get("refreshToken")?.as_str()?)?,
+        expected_oauth: oauth.clone(),
     })
 }
 
@@ -212,6 +327,93 @@ mod tests {
             dir.path().join("missing").display().to_string(),
         );
         assert!(resolve(&env).is_none());
+    }
+
+    #[test]
+    fn renewal_preserves_metadata_and_rejects_changed_or_removed_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        let mut env = ProviderEnv::default();
+        env.vars
+            .insert("CLAUDE_CONFIG_DIR".into(), dir.path().display().to_string());
+        let initial = serde_json::json!({"other":"preserved", "claudeAiOauth": {
+            "accessToken":"expired", "refreshToken":"refresh", "expiresAt":1,
+            "scopes":["user:inference"], "subscriptionType":"max"
+        }});
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("shared-login.json");
+            std::fs::write(&target, initial.to_string()).unwrap();
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        }
+        for field in ["refreshToken", "scopes"] {
+            let mut invalid = initial.clone();
+            invalid["claudeAiOauth"][field] = serde_json::Value::Null;
+            std::fs::write(&path, invalid.to_string()).unwrap();
+            assert!(native_claude_refresh(&env, 300).is_none());
+        }
+        std::fs::write(&path, initial.to_string()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            let refused = native_claude_refresh(&env, 300).is_none();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                refused,
+                "must refuse renewal before spending a rotating token"
+            );
+        }
+        env.vars
+            .insert("CLAUDE_CODE_ACCESS_TOKEN".into(), "explicit".into());
+        assert!(native_claude_refresh(&env, 300).is_none());
+        env.vars.remove("CLAUDE_CODE_ACCESS_TOKEN");
+        let login = native_claude_refresh(&env, 300).unwrap();
+        assert_eq!(login.refresh_token(), "refresh");
+        let mut edited = initial.clone();
+        edited["other"] = "latest".into();
+        std::fs::write(&path, edited.to_string()).unwrap();
+        assert!(login
+            .publish("fresh", Some("rotated"), i64::MAX, None)
+            .unwrap());
+        let round = read_json(&path).unwrap();
+        assert_eq!(round["other"], "latest");
+        assert_eq!(round["claudeAiOauth"]["refreshToken"], "rotated");
+        assert_eq!(round["claudeAiOauth"]["subscriptionType"], "max");
+        assert!(native_claude_refresh(&env, 300).is_none());
+        assert_eq!(resolve(&env).unwrap().secret.expose(), "fresh");
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap(); // Compare/remove checks below use a regular file.
+        for change in ["changed", "removed"] {
+            std::fs::write(&path, initial.to_string()).unwrap();
+            let login = native_claude_refresh(&env, 300).unwrap();
+            if change == "changed" {
+                std::fs::write(&path, "{}").unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(!login
+                .publish("fresh", None, i64::MAX, None)
+                .unwrap_or(false));
+            if change == "changed" {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+            } else {
+                assert!(!path.exists());
+            }
+        }
     }
 
     #[cfg(unix)]

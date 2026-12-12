@@ -10,7 +10,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Scope: `crates/ocean-providers/`; parent: `../AGENTS.md`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
-- `src/native_claude.rs` owns read-only native Claude login discovery.
+- `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
 
@@ -136,7 +136,11 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   then native login. Default macOS discovery reads `Claude Code-credentials`
   through `/usr/bin/security` with a two-second deadline and 32 KiB cap, then
   checks the native `.claude/.credentials.json`. Native tokens require future
-  expiry and `user:inference`; never refresh, import, write, or log them.
+  expiry and `user:inference`. Turn-time renewal may refresh the selected native
+  credential file through an opaque snapshot, retaining rotated refresh tokens,
+  scopes and CLI metadata. Bind reads/publication to the resolved symlink target;
+  preflight sibling replacement under custody before exchange, then release it.
+  Fresh-read/compare before owner-only publication; never import or log tokens.
   `CLAUDE_CONFIG_DIR` selects only its own credential file and bypasses the
   default keychain. Native subscription auth never supplies Anthropic API keys.
 - OAuth login/API-key storage and Agent refresh acquire `lock_auth_file` before
@@ -166,6 +170,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `cargo test -p ocean-providers auth_file --locked -- --test-threads=1`
 - `cargo test -p ocean-providers --locked`
 - Credential consumer changes also require OAuth store and Agent refresh tests.
+- Native file discovery/renewal: `cargo test -p ocean-providers native_claude --locked`.
 - Native Windows profile fixtures: `cargo test -p ocean-providers profile --locked`.
 
 ## Child devlog Index
