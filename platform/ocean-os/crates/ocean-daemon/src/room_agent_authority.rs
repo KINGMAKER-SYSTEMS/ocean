@@ -23,7 +23,8 @@ use ocean_core::{
 };
 use ocean_store::{
     ActivationPolicy, AgentBindingStatus, AuthorizeAgentInput, ContextPolicy, MemoryScope,
-    RoomAgentAdmissionAuditInput, RoomAgentBinding, RoomStoreError, SetAgentBindingStatusInput,
+    RoomAgentAdmissionAuditInput, RoomAgentBinding, RoomProfile, RoomStoreError,
+    SetAgentBindingStatusInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -38,6 +39,7 @@ use super::{
 };
 use crate::request_control::{cancel_permission_waiter, RequestControl};
 use crate::room_operator::{OperatorAuthError, OperatorPrincipal};
+use crate::room_profile::{github_pin, GithubPin};
 
 const DEFINITION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-definition-v1\0";
 // New local admission capture ceilings; accepted valid maps retain the original digest.
@@ -70,9 +72,17 @@ const PHASE1_SAFE_CAPABILITIES: &[&str] = &[];
 /// - `file_issue`: hand work to AgentsWorld through its control API.
 /// - `room_post`: post to another room this agent is a member of (daily cap).
 /// - `web_fetch`: pull a page's text when a task needs its numbers.
+/// - `github_read`: read-only issue/PR/commit get/list for the profile's one
+///   approved repository + credential slot; the grant binds that pin.
 ///
 /// No payment or payout path exists for any room agent; that is a hard rule.
-pub(super) const GRANTABLE_ROOM_TOOLS: &[&str] = &["file_issue", "room_post", "web_fetch"];
+pub(super) const GRANTABLE_ROOM_TOOLS: &[&str] = &[
+    "file_issue",
+    "room_post",
+    "web_fetch",
+    GITHUB_READ_CAPABILITY,
+];
+pub(super) const GITHUB_READ_CAPABILITY: &str = "github_read";
 
 /// Most skill files one agent may load into its turn context.
 const MAX_SKILL_FILES: usize = 32;
@@ -309,6 +319,91 @@ struct AuthorityDecisionDigestInput<'a> {
     context_policy: &'a str,
     memory_scope: &'a str,
     room_capability_grants: &'a [String],
+    /// Profile pin a `github_read` grant was approved against; absent (and not
+    /// serialized, so older digests are unchanged) for every other grant set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_read_pin: Option<&'a str>,
+}
+
+/// The profile pin a decision granting `grants` must bind (`None` when it does
+/// not grant `github_read`); a grant with no pinned repository is refused.
+fn grant_pin(
+    state: &AppState,
+    room: &RoomKey,
+    grants: &[String],
+) -> Result<Option<GithubPin>, ApiError> {
+    if !grants.iter().any(|g| g == GITHUB_READ_CAPABILITY) {
+        return Ok(None);
+    }
+    let profile = with_rooms(state, |store| store.room_profile(room)).map_err(ApiError::from)?;
+    let pin = profile.as_ref().and_then(github_pin);
+    pin.map(Some)
+        .ok_or_else(|| ApiError::conflict("github_read_profile_pin_required"))
+}
+
+fn pin_digest(binding: &RoomAgentBinding, pin: &GithubPin) -> Option<String> {
+    decision_digest(&AuthorityDecisionDigestInput {
+        room_id: binding.room_id.as_str(),
+        agent_member_id: &binding.agent_member_id,
+        agent_package_id: &binding.agent_package_id,
+        agent_definition_digest: &binding.agent_definition_digest,
+        activation_policy: binding.activation_policy.as_str(),
+        context_policy: binding.context_policy.as_str(),
+        memory_scope: binding.memory_scope.as_str(),
+        room_capability_grants: &binding.room_capability_grants,
+        github_read_pin: Some(&pin.canonical()),
+    })
+    .ok()
+}
+
+/// The profile's pin, only while the binding holds `github_read` AND that
+/// grant's decision digest was approved against exactly this repository ID and
+/// credential slot. Changing either makes this `None` until the owner re-grants.
+pub(super) fn authorized_github_pin(
+    binding: &RoomAgentBinding,
+    profile: Option<&RoomProfile>,
+) -> Option<GithubPin> {
+    let granted = binding.effective_capabilities();
+    let pin =
+        github_pin(profile?).filter(|_| granted.iter().any(|c| c == GITHUB_READ_CAPABILITY))?;
+    (pin_digest(binding, &pin)? == binding.request_digest).then_some(pin)
+}
+
+/// `github_read` requested/granted/effective for owner preview and bindings.
+fn github_read_status(
+    state: &AppState,
+    requested: bool,
+    binding: Option<&RoomAgentBinding>,
+) -> Value {
+    let room = binding.map(|b| b.room_id.clone());
+    let profile = room.and_then(|r| with_rooms(state, |s| s.room_profile(&r)).ok().flatten());
+    let granted = binding.is_some_and(|b| {
+        b.room_capability_grants
+            .iter()
+            .any(|g| g == GITHUB_READ_CAPABILITY)
+    });
+    let effective = binding.is_some_and(|b| authorized_github_pin(b, profile.as_ref()).is_some());
+    json!({"requested": requested, "granted": granted, "effective": effective})
+}
+
+fn binding_projection_for(
+    state: &AppState,
+    registry: &DeviceRegistry,
+    binding: &RoomAgentBinding,
+) -> Value {
+    let mut projection = binding_projection(registry, binding);
+    let requested = binding
+        .requested_capabilities
+        .iter()
+        .any(|c| c == GITHUB_READ_CAPABILITY);
+    projection["github_read"] = github_read_status(state, requested, Some(binding));
+    projection
+}
+
+/// Test fixtures bind a grant the way the routes do.
+#[cfg(test)]
+pub(crate) fn test_grant_digest(binding: &RoomAgentBinding, pin: &GithubPin) -> String {
+    pin_digest(binding, pin).unwrap()
 }
 
 #[derive(Serialize)]
@@ -1385,6 +1480,26 @@ fn package_preview_projection(
     })
 }
 
+/// The package preview plus the owner-facing `github_read` status.
+fn owner_preview(
+    state: &AppState,
+    registry: &DeviceRegistry,
+    package: &ResolvedPackage,
+    proof: Option<&TargetProof>,
+    binding: Option<&RoomAgentBinding>,
+) -> Value {
+    let mut preview = package_preview_projection(registry, package, proof, binding);
+    let requested = package
+        .requested_capabilities
+        .iter()
+        .any(|c| c == GITHUB_READ_CAPABILITY);
+    preview["github_read"] = github_read_status(state, requested, binding);
+    if let Some(binding) = binding {
+        preview["binding"] = binding_projection_for(state, registry, binding);
+    }
+    preview
+}
+
 pub(super) async fn room_agent_preview(
     State(state): State<AppState>,
     Path((key, package_id)): Path<(String, String)>,
@@ -1407,8 +1522,13 @@ pub(super) async fn room_agent_preview(
             Ok((proof, binding))
         })?;
         let registry = live_device_registry(&state);
-        let mut preview =
-            package_preview_projection(&registry, &package, proof.as_ref(), binding.as_ref());
+        let mut preview = owner_preview(
+            &state,
+            &registry,
+            &package,
+            proof.as_ref(),
+            binding.as_ref(),
+        );
         preview["ok"] = json!(true);
         Ok((StatusCode::OK, preview))
     })();
@@ -1470,7 +1590,7 @@ pub(super) async fn room_agent_bootstrap(
         }
         let registry = live_device_registry(&state);
         let package_preview =
-            package_preview_projection(&registry, &package, Some(&proof), binding.as_ref());
+            owner_preview(&state, &registry, &package, Some(&proof), binding.as_ref());
         Ok((
             if bootstrap.created {
                 StatusCode::CREATED
@@ -1521,7 +1641,7 @@ pub(super) async fn room_agent_bindings(
                 "owner_member_id": owner.as_ref().map(|owner| owner.member_id.clone()),
                 "owner_eligible": owner.as_ref().is_some_and(|owner| owner.eligible),
                 "bindings": bindings.iter().map(|(binding, owner_eligible)| {
-                    let mut projection = binding_projection(&registry, binding);
+                    let mut projection = binding_projection_for(&state, &registry, binding);
                     projection["owner_eligible"] = json!(owner_eligible);
                     projection
                 }).collect::<Vec<_>>()
@@ -1555,7 +1675,7 @@ pub(super) async fn room_agent_binding(
                 "ok": true,
                 "owner_member_id": binding.owner_member_id,
                 "owner_eligible": owner_eligible,
-                "binding": binding_projection(&registry, &binding),
+                "binding": binding_projection_for(&state, &registry, &binding),
             })),
         ),
         Ok(None) => ApiError::not_found("agent_binding_not_found").response(),
@@ -1602,6 +1722,7 @@ pub(super) async fn room_agent_authorize(
         let package = resolve_package(&body.agent_package_id)?;
         validate_expected_definition_digest(&package, body.expected_definition_digest.as_deref())?;
         validate_capability_grants(&registry, &package, &body.room_capability_grants)?;
+        let pin = grant_pin(&state, &room, &body.room_capability_grants)?;
         let activation = parse_activation(&body.activation_policy)?;
         let context = parse_context(&body.context_policy)?;
         let memory = parse_memory(&body.memory_scope)?;
@@ -1614,6 +1735,7 @@ pub(super) async fn room_agent_authorize(
             context_policy: context.as_str(),
             memory_scope: memory.as_str(),
             room_capability_grants: &body.room_capability_grants,
+            github_read_pin: pin.as_ref().map(GithubPin::canonical).as_deref(),
         })?;
         let (binding, created, audit) = with_rooms(&state, |store| -> Result<_, ApiError> {
             let existing = store
@@ -1669,7 +1791,7 @@ pub(super) async fn room_agent_authorize(
             } else {
                 StatusCode::OK
             },
-            json!({"ok": true, "created": created, "binding": binding_projection(&registry, &binding)}),
+            json!({"ok": true, "created": created, "binding": binding_projection_for(&state, &registry, &binding)}),
             room,
             binding.agent_member_id,
             binding.generation,
@@ -1708,6 +1830,7 @@ pub(super) async fn room_agent_reauthorize(
         let package = resolve_package(&current.agent_package_id)?;
         validate_expected_definition_digest(&package, body.expected_definition_digest.as_deref())?;
         validate_capability_grants(&registry, &package, &body.room_capability_grants)?;
+        let pin = grant_pin(&state, &room, &body.room_capability_grants)?;
         let activation = parse_activation(&body.activation_policy)?;
         let context = parse_context(&body.context_policy)?;
         let memory = parse_memory(&body.memory_scope)?;
@@ -1721,6 +1844,7 @@ pub(super) async fn room_agent_reauthorize(
             context_policy: context.as_str(),
             memory_scope: memory.as_str(),
             room_capability_grants: &body.room_capability_grants,
+            github_read_pin: pin.as_ref().map(GithubPin::canonical).as_deref(),
         })?;
         let owner_member_id = current.owner_member_id.clone();
         let (binding, applied, audit) = with_rooms(&state, |store| -> Result<_, ApiError> {
@@ -1772,7 +1896,7 @@ pub(super) async fn room_agent_reauthorize(
                 "applied": applied,
                 "previous_definition_digest": previous_definition_digest,
                 "definition_changed": previous_definition_digest != binding.agent_definition_digest,
-                "binding": binding_projection(&registry, &binding),
+                "binding": binding_projection_for(&state, &registry, &binding),
             }),
             room,
             binding.agent_member_id,
@@ -1871,7 +1995,7 @@ async fn status_mutation(
             json!({
                 "ok": true,
                 "applied": applied,
-                "binding": binding_projection(&registry, &binding),
+                "binding": binding_projection_for(&state, &registry, &binding),
             }),
             room,
             binding.agent_member_id,
@@ -2809,6 +2933,9 @@ mod tests {
                 "file_issue".into(),
                 "room_post".into(),
                 "web_fetch".into(),
+                "github_read".into(),
+                "payments".into(),
+                "publishing".into(),
             ],
             instructions_layer: None,
             skills_layer: Vec::new(),
@@ -2837,6 +2964,12 @@ mod tests {
             )
             .unwrap();
         }
+        // Payment and generic publishing stay denied even when requested.
+        for denied in ["payments", "publishing"] {
+            let error =
+                validate_capability_grants(&registry, &package, &[denied.to_string()]).unwrap_err();
+            assert_eq!(error.code(), "capability_not_grantable", "{denied}");
+        }
         let quiet = ResolvedPackage {
             requested_capabilities: vec!["read".into()],
             ..package
@@ -2847,7 +2980,7 @@ mod tests {
         // A grant can only narrow: the reserved names never widen the ambient
         // intersection, so `apply_admission_to_control` drops them from the
         // authorized capability list and only the turn tools carry them.
-        assert!(!PHASE1_SAFE_CAPABILITIES.is_empty() || GRANTABLE_ROOM_TOOLS.len() == 3);
+        assert!(!PHASE1_SAFE_CAPABILITIES.is_empty() || GRANTABLE_ROOM_TOOLS.len() == 4);
     }
 
     /// #504: the skills loader. A `skills/*.md` drop is read from the captured
@@ -2978,7 +3111,13 @@ argv = ["status", "--requester", "{requester}"]
         let preview = package_preview_projection(&registry, &package, None, None);
         assert_eq!(
             preview["grantable_capabilities"],
-            json!([device_grant, "file_issue", "room_post", "web_fetch"])
+            json!([
+                device_grant,
+                "file_issue",
+                "github_read",
+                "room_post",
+                "web_fetch"
+            ])
         );
         assert_eq!(
             preview["unavailable_capabilities"],

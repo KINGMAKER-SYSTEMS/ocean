@@ -4242,12 +4242,13 @@ pub struct AdmittedRoomTurnTools {
 
 /// Reserved room-turn tool names, in admission order. A name here is stripped
 /// from every ambient provider so nothing can impersonate an admitted handle.
-pub const ROOM_TURN_TOOL_NAMES: [&str; 6] = [
+pub const ROOM_TURN_TOOL_NAMES: [&str; 7] = [
     "room_post_update",
     "room_ask",
     "file_issue",
     "room_post",
     "web_fetch",
+    "github_read",
     DEVICE_ACTION_TOOL,
 ];
 
@@ -6571,6 +6572,7 @@ mod tests {
                 "file_issue",
                 "room_post",
                 "web_fetch",
+                "github_read",
                 DEVICE_ACTION_TOOL
             ]
         );

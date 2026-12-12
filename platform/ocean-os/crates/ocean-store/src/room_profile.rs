@@ -39,6 +39,13 @@ pub struct RepoRef {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
+    /// GitHub's numeric repository ID the owner pinned for `github_read`.
+    /// Always paired with `credential_slot`; absent for ordinary repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repository_id: Option<u64>,
+    /// The profile credential slot (name only) `github_read` resolves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_slot: Option<String>,
 }
 
 /// Which kind of tool surface a [`ToolRef`] names.
@@ -485,6 +492,8 @@ mod tests {
                 remote: "https://github.com/example/app.git".into(),
                 default_branch: Some("main".into()),
                 resource_id: None,
+                github_repository_id: None,
+                credential_slot: None,
             }],
             tools: vec![ToolRef {
                 kind: ToolRefKind::Mcp,

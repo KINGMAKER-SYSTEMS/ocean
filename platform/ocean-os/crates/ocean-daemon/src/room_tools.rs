@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use crate::persistent_rooms::{append_authorized_room_agent_reply, publish_room_wake, with_rooms};
 use crate::room_agent_authority::{self, current_binding_on, RoomAgentAdmission};
 use crate::room_agent_runs::RunTracker;
+use crate::room_github_read;
 use crate::AppState;
 use ocean_agent_sdk::AgentSessionId;
 use ocean_store::RoomStore;
@@ -98,6 +99,8 @@ pub(crate) fn granted_outbound_tools(binding: &RoomTurnBinding) -> Vec<SharedToo
             binding: binding.clone(),
         }) as SharedTool);
     }
+    // Offered only while the grant is bound to the profile's current pin.
+    tools.extend(room_github_read::granted_tool(binding));
     tools
 }
 
@@ -153,7 +156,7 @@ impl RoomTurnBinding {
     /// Record one outbound tool call as a durable admission audit on this
     /// turn's own snapshot, so the room transcript carries who did what. The
     /// reason code is fixed; no argument text ever reaches the audit.
-    fn audit(&self, tool: &str, outcome: &str, reason: &str) {
+    pub(crate) fn audit(&self, tool: &str, outcome: &str, reason: &str) {
         let code = format!("room_tool_{tool}_{reason}");
         if room_agent_authority::append_remote_output_outcome(
             &self.state,
@@ -175,7 +178,7 @@ impl RoomTurnBinding {
     /// Refuse and record. Every refusal is audited with a fixed code and
     /// returns a clear message so the model can tell a missing grant from a
     /// bad argument.
-    fn refused<T>(
+    pub(crate) fn refused<T>(
         &self,
         tool: &str,
         reason: &str,
@@ -187,7 +190,7 @@ impl RoomTurnBinding {
 
     /// This turn may use `tool` only while its grant is still on the live
     /// binding and the turn's authority is current.
-    fn require_grant(&self, tool: &str, capability: &str) -> Result<(), String> {
+    pub(crate) fn require_grant(&self, tool: &str, capability: &str) -> Result<(), String> {
         if self.cancel.is_cancelled() {
             return self.refused(tool, "authority_changed", "this turn is no longer current");
         }
@@ -879,7 +882,7 @@ fn strip_html(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -1163,12 +1166,23 @@ mod tests {
     }
 
     async fn outbound_fixture(grants: &[&str], skills: &[(&str, &str)]) -> OutboundFixture {
+        outbound_fixture_pinned(grants, skills, None).await
+    }
+
+    /// As [`outbound_fixture`], with the room profile pinning repository
+    /// `pin.0` to slot `pin.1` (resolved from `OCEAN_TEST_GH_TOKEN`) and the
+    /// grants bound to that pin exactly as the owner routes bind them.
+    async fn outbound_fixture_pinned(
+        grants: &[&str],
+        skills: &[(&str, &str)],
+        pin: Option<(u64, &str)>,
+    ) -> OutboundFixture {
         let tmp = tempfile::tempdir().unwrap();
         let agents = tmp.path().join("agents");
         write_agent_fixture(
             &agents,
             "doer",
-            "model = 'fake-ok'\ncapabilities = ['file_issue', 'room_post', 'web_fetch']\n",
+            "model = 'fake-ok'\ncapabilities = ['file_issue', 'room_post', 'web_fetch', 'github_read']\n",
             Some("do things"),
         );
         for (name, body) in skills {
@@ -1241,6 +1255,10 @@ mod tests {
             Ok::<_, ocean_store::RoomStoreError>(binding.generation)
         })
         .unwrap();
+        if let Some((id, slot)) = pin {
+            put_pin_profile(&state, &key, id, slot);
+            grant_pin(&state, &key, grants, id, slot);
+        }
         let (admission, permit) = crate::room_agent_authority::admit_room_agent(
             &state,
             &key,
@@ -1257,6 +1275,73 @@ mod tests {
             _permit: permit,
             _tmp: tmp,
         }
+    }
+
+    /// Write a profile pinning repository `id` to `slot` (an env resolver).
+    fn put_pin_profile(state: &AppState, key: &RoomKey, id: u64, slot: &str) {
+        let repo = ocean_store::RepoRef {
+            alias: "src".into(),
+            remote: "https://github.com/o/n.git".into(),
+            default_branch: None,
+            resource_id: None,
+            github_repository_id: Some(id),
+            credential_slot: Some(slot.into()),
+        };
+        let slot_decl = ocean_store::CredentialSlot {
+            name: "GH_TOKEN".into(),
+            purpose: String::new(),
+            required: false,
+            resolvers: vec!["env:OCEAN_TEST_GH_TOKEN".into()],
+        };
+        let input = ocean_store::PutRoomProfileInput {
+            repos: vec![repo],
+            tools: vec![],
+            credential_slots: vec![slot_decl],
+            default_resource_id: None,
+            agent_defaults: Default::default(),
+            updated_by: "fixture-operator".into(),
+            decision_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: uuid::Uuid::new_v4().to_string(),
+        };
+        with_rooms(state, |store| {
+            store.put_room_profile(key, input, Utc::now()).unwrap()
+        });
+    }
+
+    /// The owner (re)grants `grants` against pin `(id, slot)`: the digest is
+    /// bound to the pin exactly as the owner routes bind it. Bumps generation.
+    fn grant_pin(state: &AppState, key: &RoomKey, grants: &[&str], id: u64, slot: &str) {
+        let package = crate::room_agent_authority::resolve_package("doer").unwrap();
+        let grants: Vec<String> = grants.iter().map(|g| g.to_string()).collect();
+        let input = |digest: String| ocean_store::AuthorizeAgentInput {
+            agent_member_id: "doer".into(),
+            agent_package_id: package.package_id.clone(),
+            agent_definition_digest: package.definition_digest.clone(),
+            agent_definition_revision: package.definition_revision.clone(),
+            display_name: package.display_name.clone(),
+            owner_member_id: "human".into(),
+            authorized_by: "fixture-operator".into(),
+            activation_policy: ActivationPolicy::TaskAndThread,
+            context_policy: ContextPolicy::InvocationOnly,
+            memory_scope: ocean_store::MemoryScope::None,
+            requested_capabilities: package.requested_capabilities.clone(),
+            room_capability_grants: grants.clone(),
+            request_digest: digest,
+            decision_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let pin = crate::room_profile::GithubPin {
+            repository_id: id,
+            slot: slot.into(),
+        };
+        with_rooms(state, |store| {
+            let (binding, ..) = store
+                .authorize_room_agent(key, input("x".into()), Utc::now())
+                .unwrap();
+            let digest = crate::room_agent_authority::test_grant_digest(&binding, &pin);
+            store
+                .authorize_room_agent(key, input(digest), Utc::now())
+                .unwrap();
+        });
     }
 
     /// The binding the tools are built on for one fixture turn.
@@ -1778,5 +1863,243 @@ mod tests {
             "only the first hop was dialed"
         );
         server.abort();
+    }
+
+    /// A scripted GitHub: records `(path?query, authorization)` per request.
+    async fn fake_github(
+        respond: impl Fn(&str) -> axum::response::Response + Clone + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let handler = move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+            let (log, respond) = (log.clone(), respond.clone());
+            async move {
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+                log.lock()
+                    .unwrap()
+                    .push((uri.to_string(), auth.unwrap_or("").into()));
+                respond(uri.path())
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(handler);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (origin, seen)
+    }
+
+    fn github_env() -> TestEnvRestore {
+        let restore = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_TEST_GH_TOKEN",
+        ]);
+        std::env::set_var("OCEAN_TEST_GH_TOKEN", "ghp_fixture_secret");
+        restore
+    }
+
+    fn audit_codes(fixture: &OutboundFixture) -> Vec<String> {
+        let audits = tool_audits(&fixture.state, &fixture.key);
+        audits
+            .into_iter()
+            .map(|(o, code, _)| format!("{o}:{code}"))
+            .collect()
+    }
+
+    fn rendered(result: Result<AgentToolResult, String>) -> String {
+        format!("{:?}", result.unwrap().content)
+    }
+
+    /// Granted + pinned: the tool is offered and reads a synthetic response
+    /// from a fixed repository-ID endpoint, token only as a header, text
+    /// fields only. Arguments cannot widen scope; bounds and redirects hold.
+    #[tokio::test]
+    async fn github_read_reads_the_pinned_repository_within_bounds() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = github_env();
+        let fixture =
+            outbound_fixture_pinned(&["github_read"], &[], Some((4242, "GH_TOKEN"))).await;
+        let binding = binding_for(&fixture);
+        let offered = granted_outbound_tools(&binding);
+        assert_eq!(
+            offered.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            ["github_read"]
+        );
+        let (origin, seen) = fake_github(|path| {
+            if path.ends_with("/commits/abcdef1") {
+                let commit = json!({"sha": "abcdef1", "files": [{"patch": "DIFF"}],
+                    "commit": {"message": "leak ghp_fixture_secret", "author": {"name": "A"}}});
+                axum::Json(commit).into_response()
+            } else if path.ends_with("/pulls/3") {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://127.0.0.1:9/x")],
+                )
+                    .into_response()
+            } else if path.ends_with("/pulls") {
+                vec![b'x'; room_github_read::MAX_RESPONSE_BYTES + 1].into_response()
+            } else {
+                axum::Json(json!([{"number": 1, "title": "one"}, {"number": 2}])).into_response()
+            }
+        })
+        .await;
+        let tool = room_github_read::tool_for(&binding, &origin);
+
+        let list = rendered(
+            tool.execute("c", json!({"kind": "issue", "per_page": 2}))
+                .await,
+        );
+        assert!(list.contains("one"), "{list}");
+        let commit = rendered(
+            tool.execute("c", json!({"kind": "commit", "sha": "abcdef1"}))
+                .await,
+        );
+        assert!(
+            commit.contains("[redacted]") && !commit.contains("ghp_"),
+            "{commit}"
+        );
+        assert!(!commit.contains("DIFF"), "diffs are never returned");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen[0].0,
+                "/repositories/4242/issues?per_page=2&page=1&state=open"
+            );
+            assert_eq!(seen[1].0, "/repositories/4242/commits/abcdef1");
+            assert!(seen
+                .iter()
+                .all(|(_, auth)| auth == "Bearer ghp_fixture_secret"));
+        }
+        for bad in [
+            json!({"kind": "repo"}),
+            json!({"kind": "issue", "number": 0}),
+            json!({"kind": "commit", "sha": "../../user"}),
+            json!({"kind": "issue", "per_page": 101}),
+            json!({"kind": "issue", "page": 101}),
+            json!({"kind": "issue", "state": "x"}),
+        ] {
+            assert!(tool.execute("c", bad).await.is_err());
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "invalid arguments never dial"
+        );
+        for (args, code) in [
+            (
+                json!({"kind": "pull_request", "number": 3}),
+                "redirect_refused",
+            ),
+            (json!({"kind": "pull_request"}), "response_too_large"),
+        ] {
+            let error = tool.execute("c", args).await.unwrap_err();
+            assert!(error.contains(code) && !error.contains("ghp_"), "{error}");
+        }
+        let codes = audit_codes(&fixture);
+        assert_eq!(codes[..2], ["allowed:room_tool_github_read_read"; 2]);
+        assert_eq!(
+            codes.iter().filter(|c| c.ends_with("invalid_args")).count(),
+            6
+        );
+        assert!(!format!("{:?}", admission_audits(&fixture.state, &fixture.key)).contains("ghp_"));
+    }
+
+    /// No grant: absent and a directly built tool refuses, audited. A grant
+    /// with no profile pin never offers or reads.
+    #[tokio::test]
+    async fn github_read_is_absent_and_refused_without_a_grant() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = github_env();
+        let (origin, seen) = fake_github(|_| axum::Json(json!([])).into_response()).await;
+        let fixture = outbound_fixture_pinned(&[], &[], Some((4242, "GH_TOKEN"))).await;
+        let binding = binding_for(&fixture);
+        assert!(granted_outbound_tools(&binding).is_empty());
+        let tool = room_github_read::tool_for(&binding, &origin);
+        let error = tool
+            .execute("c", json!({"kind": "issue"}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("is not granted"), "{error}");
+        assert_eq!(
+            audit_codes(&fixture),
+            ["refused:room_tool_github_read_not_granted"]
+        );
+
+        let unpinned = outbound_fixture(&["github_read"], &[]).await;
+        let binding = binding_for(&unpinned);
+        assert!(granted_outbound_tools(&binding).is_empty());
+        let tool = room_github_read::tool_for(&binding, &origin);
+        assert!(tool.execute("c", json!({"kind": "issue"})).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A missing slot value fails closed; changing the pinned repository
+    /// revokes the tool until the owner re-grants against the new pin.
+    #[tokio::test]
+    async fn github_read_profile_changes_revoke_until_regranted() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = github_env();
+        let fixture =
+            outbound_fixture_pinned(&["github_read"], &[], Some((4242, "GH_TOKEN"))).await;
+        let binding = binding_for(&fixture);
+        let (origin, seen) = fake_github(|_| axum::Json(json!([])).into_response()).await;
+        let tool = room_github_read::tool_for(&binding, &origin);
+        let args = json!({"kind": "issue"});
+
+        std::env::remove_var("OCEAN_TEST_GH_TOKEN");
+        assert!(tool
+            .execute("c", args.clone())
+            .await
+            .unwrap_err()
+            .contains("credential_slot_missing"));
+        std::env::set_var("OCEAN_TEST_GH_TOKEN", "ghp_fixture_secret");
+        assert!(tool.execute("c", args.clone()).await.is_ok());
+
+        put_pin_profile(&fixture.state, &fixture.key, 999, "GH_TOKEN");
+        assert!(granted_outbound_tools(&binding).is_empty());
+        assert!(tool
+            .execute("c", args.clone())
+            .await
+            .unwrap_err()
+            .contains("must re-grant"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the stale tool never dialed");
+
+        grant_pin(
+            &fixture.state,
+            &fixture.key,
+            &["github_read"],
+            999,
+            "GH_TOKEN",
+        );
+        assert!(
+            tool.execute("c", args.clone()).await.is_err(),
+            "old generation lost authority"
+        );
+        let admitted = crate::room_agent_authority::admit_room_agent(
+            &fixture.state,
+            &fixture.key,
+            "doer",
+            "doer",
+            crate::room_agent_authority::AdmissionTrigger::Explicit,
+        )
+        .await
+        .unwrap();
+        let fresh = RoomTurnBinding {
+            admission: admitted.0,
+            ..binding
+        };
+        let tool = room_github_read::tool_for(&fresh, &origin);
+        assert!(tool.execute("c", args).await.is_ok());
+        assert!(seen
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .0
+            .starts_with("/repositories/999/issues"));
     }
 }

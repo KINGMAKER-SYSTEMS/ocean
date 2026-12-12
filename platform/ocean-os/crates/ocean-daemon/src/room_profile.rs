@@ -102,6 +102,10 @@ struct RepoRefBody {
     default_branch: Option<String>,
     #[serde(default)]
     resource_id: Option<String>,
+    #[serde(default)]
+    github_repository_id: Option<u64>,
+    #[serde(default)]
+    credential_slot: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -238,6 +242,7 @@ fn resolver(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug)]
 struct ValidatedProfile {
     repos: Vec<RepoRef>,
     tools: Vec<ToolRef>,
@@ -294,12 +299,34 @@ fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError
             .as_deref()
             .map(|id| identifier(id, MAX_NAME_CHARS, "invalid_resource_id"))
             .transpose()?;
+        // The `github_read` pin: a repository ID and the slot that reads it,
+        // approved together. A half pin, a pin on a non-GitHub remote, or a
+        // second pinned repository is refused rather than guessed at.
+        let credential_slot = repo.credential_slot.map(|s| s.trim().to_string());
+        let pinned = match (repo.github_repository_id, credential_slot.as_deref()) {
+            (None, None) => false,
+            (Some(id), Some(slot)) if id > 0 && !slot.is_empty() => true,
+            _ => return Err(ApiError::bad_request("invalid_github_pin")),
+        };
+        if pinned && !remote.contains("github.com") {
+            return Err(ApiError::bad_request("invalid_github_pin"));
+        }
         repos.push(RepoRef {
             alias,
             remote,
             default_branch,
             resource_id,
+            github_repository_id: repo.github_repository_id,
+            credential_slot,
         });
+    }
+    if repos
+        .iter()
+        .filter(|r| r.github_repository_id.is_some())
+        .count()
+        > 1
+    {
+        return Err(ApiError::bad_request("duplicate_github_pin"));
     }
 
     let mut tool_keys = BTreeSet::new();
@@ -366,6 +393,14 @@ fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError
             required: slot.required,
             resolvers,
         });
+    }
+
+    if repos
+        .iter()
+        .filter_map(|r| r.credential_slot.as_deref())
+        .any(|slot| !slot_names.contains(slot))
+    {
+        return Err(ApiError::bad_request("unknown_credential_slot"));
     }
 
     Ok((
@@ -549,6 +584,60 @@ async fn resolve_slots(slots: &[CredentialSlot], config_dir: &FsPath) -> Vec<Slo
         });
     }
     statuses
+}
+
+// ── GitHub read pin ───────────────────────────────────────────────────────────
+
+/// The one repository and credential slot an owner approved in the profile for
+/// `github_read`. Ids and slot names only, never a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GithubPin {
+    pub(super) repository_id: u64,
+    pub(super) slot: String,
+}
+
+impl GithubPin {
+    /// Canonical form bound into the owner's grant decision digest.
+    pub(super) fn canonical(&self) -> String {
+        format!("github:{}:{}", self.repository_id, self.slot)
+    }
+}
+
+/// The profile's pin, when exactly one repository carries a complete one.
+pub(super) fn github_pin(profile: &RoomProfile) -> Option<GithubPin> {
+    let mut pins = profile.repos.iter().filter_map(|repo| {
+        Some(GithubPin {
+            repository_id: repo.github_repository_id?,
+            slot: repo.credential_slot.clone()?,
+        })
+    });
+    let pin = pins.next()?;
+    pins.next().is_none().then_some(pin)
+}
+
+/// Resolve a pinned slot's token on THIS node for one upstream call. The
+/// value goes only into the request's authorization header; errors are fixed
+/// codes that carry neither resolver configuration nor a value.
+pub(super) fn resolve_slot_token(
+    profile: &RoomProfile,
+    slot: &str,
+) -> Result<String, &'static str> {
+    let slot = profile
+        .credential_slots
+        .iter()
+        .find(|s| s.name == slot)
+        .ok_or("credential_slot_missing")?;
+    let mut failure = "credential_slot_missing";
+    for resolver in &slot.resolvers {
+        if let Some(name) = resolver.strip_prefix("env:") {
+            if let Some(value) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+                return Ok(value.trim().to_string());
+            }
+        } else if resolver.starts_with("keychain:") {
+            failure = "resolver_not_open";
+        }
+    }
+    Err(failure)
 }
 
 // ── Projection ────────────────────────────────────────────────────────────────

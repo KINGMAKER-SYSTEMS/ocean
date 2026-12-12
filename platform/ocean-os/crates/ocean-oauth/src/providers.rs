@@ -977,9 +977,11 @@ mod tests {
     fn fixture_jwks() -> JwkSet {
         let encoding_key =
             jsonwebtoken::EncodingKey::from_ec_der(&decode_fixture_b64(SIGNING_KEY_DER));
-        let mut jwk =
-            jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, jsonwebtoken::Algorithm::ES256)
-                .expect("fixture JWK derives from the fixture key");
+        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(
+            &encoding_key,
+            jsonwebtoken::Algorithm::ES256,
+        )
+        .expect("fixture JWK derives from the fixture key");
         jwk.common.key_id = Some(KID.to_string());
         JwkSet { keys: vec![jwk] }
     }
@@ -1027,8 +1029,11 @@ mod tests {
 
     #[test]
     fn chatgpt_id_token_valid_string_audience_is_accepted() {
-        let claims = verify(&fixture_jwks(), &sign_fixture(&valid_claims(), SIGNING_KEY_DER, KID))
-            .expect("valid token verifies");
+        let claims = verify(
+            &fixture_jwks(),
+            &sign_fixture(&valid_claims(), SIGNING_KEY_DER, KID),
+        )
+        .expect("valid token verifies");
         assert_eq!(claims.iss, ISSUER);
         assert_eq!(claims.sub, "user|local-fixture");
         assert_eq!(claims.email.as_deref(), Some("fixture@example.test"));
@@ -1043,8 +1048,11 @@ mod tests {
             now_secs() + 600,
             NONCE,
         );
-        verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect("array audience containing the client verifies");
+        verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect("array audience containing the client verifies");
     }
 
     #[test]
@@ -1056,8 +1064,11 @@ mod tests {
             now_secs() + 600,
             NONCE,
         );
-        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("audience must contain the issued client");
+        let err = verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("audience must contain the issued client");
         assert!(
             err.to_string().contains("audience"),
             "expected an audience rejection, got: {err}"
@@ -1068,8 +1079,11 @@ mod tests {
     fn chatgpt_id_token_wrong_nonce_is_rejected() {
         let mut claims = valid_claims();
         claims["nonce"] = json!("a-completely-different-nonce");
-        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("nonce mismatch must fail");
+        let err = verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("nonce mismatch must fail");
         assert!(
             err.to_string().contains("did not match this sign-in"),
             "expected the claims-mismatch rejection, got: {err}"
@@ -1080,8 +1094,11 @@ mod tests {
     fn chatgpt_id_token_wrong_issuer_is_rejected() {
         let mut claims = valid_claims();
         claims["iss"] = json!("https://evil.example.test");
-        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("issuer mismatch must fail");
+        let err = verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("issuer mismatch must fail");
         // jsonwebtoken's Validation rejects the issuer first; the crate-level
         // redundant check would also catch it. Either way it must be an error.
         assert!(
@@ -1095,8 +1112,11 @@ mod tests {
     fn chatgpt_id_token_wrong_audience_is_rejected() {
         let mut claims = valid_claims();
         claims["aud"] = json!("app_someone_else");
-        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("audience mismatch must fail");
+        let err = verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("audience mismatch must fail");
         assert!(
             err.to_string().contains("InvalidAudience")
                 || err.to_string().contains("did not match the issued client"),
@@ -1107,8 +1127,11 @@ mod tests {
     #[test]
     fn chatgpt_id_token_empty_subject_is_rejected() {
         let claims = claims_json(ISSUER, "", json!(CLIENT_ID), now_secs() + 600, NONCE);
-        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("empty subject must fail");
+        let err = verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("empty subject must fail");
         assert!(
             err.to_string().contains("claims did not match"),
             "expected the claims-mismatch rejection, got: {err}"
@@ -1118,8 +1141,11 @@ mod tests {
     #[test]
     fn chatgpt_id_token_whitespace_subject_is_rejected() {
         let claims = claims_json(ISSUER, "   ", json!(CLIENT_ID), now_secs() + 600, NONCE);
-        verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("whitespace-only subject must fail");
+        verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("whitespace-only subject must fail");
     }
 
     #[test]
@@ -1131,8 +1157,11 @@ mod tests {
             now_secs() - 3600,
             NONCE,
         );
-        let err = verify(&fixture_jwks(), &sign_fixture(&claims, SIGNING_KEY_DER, KID))
-            .expect_err("expired token must fail");
+        let err = verify(
+            &fixture_jwks(),
+            &sign_fixture(&claims, SIGNING_KEY_DER, KID),
+        )
+        .expect_err("expired token must fail");
         assert!(
             err.to_string().contains("ExpiredSignature"),
             "expected an expiry rejection, got: {err}"
@@ -1154,8 +1183,8 @@ mod tests {
     fn chatgpt_id_token_invalid_signature_is_rejected() {
         // Signed by a key that is not in the JWKS, but carrying the present kid.
         let token = sign_fixture(&valid_claims(), OTHER_KEY_DER, KID);
-        let err = verify(&fixture_jwks(), &token)
-            .expect_err("signature from a different key must fail");
+        let err =
+            verify(&fixture_jwks(), &token).expect_err("signature from a different key must fail");
         assert!(
             err.to_string().contains("InvalidSignature"),
             "expected a signature rejection, got: {err}"

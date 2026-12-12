@@ -5,6 +5,11 @@
   "definition_revision": null,
   "device_action_grants": [],
   "display_name": "builder",
+  "github_read": {
+    "effective": false,
+    "granted": false,
+    "requested": false
+  },
   "grantable_capabilities": [],
   "ok": true,
   "owner_eligible": false,
