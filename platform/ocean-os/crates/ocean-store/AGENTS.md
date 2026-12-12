@@ -177,16 +177,11 @@ transaction; top-level scheduled output still enforces the daily post cap.
   bootstrap/recovery cursor set ahead of the local index rejects stale
   sequences and the cursor can never regress. Sequence gaps are accepted.
 - **Trigger claims are at-most-once per (room, ledger event, target).**
-  Claims commit inside the ingest transaction, only for locally-bound
-  targets. Agent rows require the default-off `agent_mention_convening` profile
-  policy and explicit non-self mentions. Confirmed turns plus pending wakes
-  reserve a durable six-turn budget in the claim transaction; only a confirmed
-  Human resets it, never legacy fallback rows. Owner decisions project only
-  the policy through the shared stream; Member credentials cannot change it.
-  Reservations without proven wake/reply correlation survive until Human reset.
-  Shared policy applies only in confirmed order; Member redemption clears Local
-  opt-in, and only Owner-proven installation publishes it. Indexed legacy seeding
-  is bounded; existing guards skip it. Verify: `cargo test --locked -p ocean-store agent_mention`.
+  Claims commit inside ingest for local bindings. Default-off Owner policy permits non-self
+  Agent mentions within six turns plus pending wakes; only confirmed Humans reset them.
+  Refreshed Owner evidence applies in order; replies retire wakes; omission preserves policy.
+  Registration Owner proof publishes Local opt-in;
+  Member redemption clears it. Legacy seeding is indexed/bounded. Verify: `cargo test --locked -p ocean-store agent_mention`.
 - **Producer counters never reuse a sequence.** Allocation is transactional
   across connections; exhaustion at `u64::MAX` fails closed.
 - **Credential custody.** `bearer_token`, `registration_key`, and pending

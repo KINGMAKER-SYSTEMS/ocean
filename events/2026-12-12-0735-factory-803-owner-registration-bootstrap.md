@@ -1,0 +1,3 @@
+- worktree: `factory/803-add-owner-controlled-bounded-age-6584e3`; date: 2026-12-12; time: 07:35 UTC; agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol)
+- type: fix; area: ocean-store / room federation; change: carry validated registration Owner proof into atomic credential/policy bootstrap, preserving Local opt-in publication; retain confirmed-order activation and Member redemption refusal.
+- validation: 26 focused store agent_mention/credential/promot/profile and daemon agent_mention/invite-bootstrap/install-race tests passed; package rustfmt passed; store denied-warning Clippy passed; daemon Clippy passed with unrelated existing warnings. Mock federation only; no containers/providers.

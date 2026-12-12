@@ -92,7 +92,7 @@ pub(super) struct PutProfileBody {
     #[serde(default)]
     agent_defaults: BTreeMap<String, String>,
     #[serde(default)]
-    agent_mention_convening: bool,
+    agent_mention_convening: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,9 +136,9 @@ struct ProfileDecisionDigestInput<'a> {
     credential_slots: &'a [CredentialSlot],
     default_resource_id: &'a Option<String>,
     agent_defaults: &'a BTreeMap<String, String>,
-    // Preserve pre-opt-in decision digests when the policy is default-off.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    agent_mention_convening: bool,
+    // Preserve pre-opt-in decision digests when the policy is omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_mention_convening: Option<bool>,
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -249,7 +249,7 @@ struct ValidatedProfile {
     credential_slots: Vec<CredentialSlot>,
     default_resource_id: Option<String>,
     agent_defaults: BTreeMap<String, String>,
-    agent_mention_convening: bool,
+    agent_mention_convening: Option<bool>,
 }
 
 fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError> {
@@ -575,7 +575,6 @@ pub(super) fn profile_projection(profile: &RoomProfile) -> Value {
         "credential_slots": profile.credential_slots,
         "default_resource_id": profile.default_resource_id,
         "agent_defaults": profile.agent_defaults,
-        "agent_mention_convening": profile.agent_mention_convening,
         "updated_by": profile.updated_by,
         "updated_at": profile.updated_at,
         "decision_id": profile.decision_id,

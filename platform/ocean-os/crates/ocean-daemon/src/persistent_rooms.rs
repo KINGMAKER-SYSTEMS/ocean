@@ -15171,7 +15171,7 @@ argv = ["status", "--requester", "{requester}"]
                         }],
                         default_resource_id: None,
                         agent_defaults: Default::default(),
-                        agent_mention_convening: false,
+                        agent_mention_convening: None,
                         updated_by: "fixture-operator".into(),
                         decision_id: "profile-fixture".into(),
                         request_digest: "profile-fixture-digest".into(),

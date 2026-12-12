@@ -9,6 +9,7 @@ mod native_claude;
 mod native_cli;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
+pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
 };
@@ -1152,6 +1153,42 @@ fn fallback_order(env: &ProviderEnv) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Whether a failed primary may use a Claude subscription fallback, even if
+/// its renewable login is currently expired. Shares the normal fallback policy.
+pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
+    claude_fallback_eligible(env, primary, |_| true)
+}
+
+/// Whether Claude is the first usable fallback, allowing renewal of its login.
+pub fn claude_fallback_eligible(
+    env: &ProviderEnv,
+    primary: &ProviderId,
+    eligible: impl Fn(&ProviderId) -> bool,
+) -> bool {
+    if matches!(
+        primary,
+        ProviderId::ClaudeCode | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
+    ) {
+        return false;
+    }
+    for alias in fallback_order(env) {
+        let mut probe = env.clone();
+        probe.vars.remove("OCEAN_PROVIDER");
+        probe.vars.insert("OCEAN_MODEL".into(), alias);
+        let Ok(config) = resolve_provider_config(&probe) else {
+            continue;
+        };
+        let provider = &config.selection.provider;
+        if provider == primary || !eligible(provider) {
+            continue;
+        }
+        if *provider == ProviderId::ClaudeCode || config.readiness().ok {
+            return *provider == ProviderId::ClaudeCode;
+        }
+    }
+    false
 }
 
 /// Resolve the ordered list of **ready alternate** provider configs for failover.
@@ -5159,6 +5196,8 @@ mod tests {
             ("ANTHROPIC_API_KEY", "sk-ant"),
             ("OCEAN_DEEPSEEK_API_KEY", "ds-secret"),
         ]);
+        assert!(!has_claude_fallback(&e, &ProviderId::Google));
+        assert!(claude_fallback_eligible(&e, &ProviderId::Google, |p| *p != ProviderId::DeepSeek));
         let alt = resolve_fallback_config(&e, &ProviderId::Google).unwrap();
         assert_eq!(alt.selection.provider, ProviderId::DeepSeek);
         assert_eq!(alt.selection.model, "deepseek-v4-pro");

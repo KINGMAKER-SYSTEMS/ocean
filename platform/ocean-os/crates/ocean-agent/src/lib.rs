@@ -1300,7 +1300,23 @@ impl AgentRuntime {
         // rewritten auth.json, and the snapshot is what the stream would
         // otherwise send (see `refreshed_global_snapshot`).
         let global_snapshot = self.refreshed_global_snapshot(&env);
-        let turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
+        let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
+        let primary = &turn_snapshot.provider_config.selection.provider;
+        if *primary == ProviderId::ClaudeCode
+            || (!turn_snapshot.provider_config.readiness().ok
+                && ocean_providers::claude_fallback_eligible(&env, primary, |p| {
+                    !self
+                        .provider_quarantine
+                        .is_quarantined(p, self.provider_now())
+                }))
+        {
+            oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
+            // Re-resolve this exact route, including request/agent overrides.
+            if let Ok(fresh) = self.resolve_state_for_model(&turn_snapshot.backend_name) {
+                turn_snapshot = fresh;
+            }
+            self.refreshed_global_snapshot(&env);
+        }
 
         // Selection-time failover (OCEAN-275). If the EFFECTIVE provider for this
         // turn is not ready (degraded / missing credential), route to a ready
@@ -1335,6 +1351,22 @@ impl AgentRuntime {
                 };
             }
         };
+        if let Some(credential) = &effective.provider_config.credential {
+            use ocean_providers::CredentialSource;
+            let source = match &credential.source {
+                CredentialSource::Env { .. } => "env",
+                CredentialSource::OceanAuthFile { .. } => "ocean_auth_file",
+                CredentialSource::ClaudeCodeCliAuthFile { .. } => "claude_code_cli_auth_file",
+                CredentialSource::ClaudeCodeKeychain => "claude_code_keychain",
+                CredentialSource::CodexCliAuthFile { .. } => "codex_cli_auth_file",
+                CredentialSource::NotRequired => "not_required",
+            };
+            tracing::info!(
+                provider = effective.provider_config.selection.provider.as_str(),
+                credential_source = source,
+                "selected turn login"
+            );
+        }
         // Control refusals belong to the resolved route and must precede
         // admission, including a repeated unfinished request identity.
         if let Err(error) = validate_dispatch_control(&effective, &control, &req.cwd) {
@@ -1622,6 +1654,14 @@ impl AgentRuntime {
                     // Mid-stream, user-error, or non-availability — final. Unwrap
                     // any TurnFailure wrapper so the caller sees the bare error.
                     return Err(take_turn_failure(e, failure));
+                }
+                // A ready unrelated primary never waits on Claude's issuer.
+                if ocean_providers::claude_fallback_eligible(env, &attempted_provider, |p| {
+                    !self
+                        .provider_quarantine
+                        .is_quarantined(p, self.provider_now())
+                }) {
+                    oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
                 }
                 // Pre-stream availability failure: try ONE ready alternate.
                 let alternate = self
@@ -8423,7 +8463,9 @@ mod tests {
             ctx: &ocean_protocol::Context,
             options: &ocean_protocol::StreamOptions,
         ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
-            *self.request.lock().unwrap() = Some((model.clone(), ctx.clone(), options.clone()));
+            let mut options = options.clone();
+            options.retry_observer = None; // Do not retain the turn's event sender.
+            *self.request.lock().unwrap() = Some((model.clone(), ctx.clone(), options));
             Ok(Box::pin(futures::stream::iter(vec![Ok(
                 ocean_protocol::AssistantMessageEvent::Done {
                     reason: StopReason::Stop,
@@ -12085,6 +12127,103 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
+    #[tokio::test]
+    async fn borrowed_claude_login_refresh_serves_turn_without_reroute() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let cli_dir = dir.path().join(".claude");
+        std::fs::create_dir(&cli_dir).unwrap();
+        let cli_path = cli_dir.join(".credentials.json");
+        std::fs::write(&cli_path, r#"{"claudeAiOauth":{"accessToken":"expired","refreshToken":"valid-refresh","expiresAt":1,"scopes":["user:inference"]}}"#).unwrap();
+        let auth = dir.path().join("auth.json");
+        let ocean_auth = r#"{"deepseek":{"api_key":"synthetic"}}"#;
+        std::fs::write(&auth, ocean_auth).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+        let (issued, received) = tokio::sync::oneshot::channel();
+        let (release, respond) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).await.unwrap();
+            let grant: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(grant["refresh_token"], "valid-refresh");
+            issued.send(()).unwrap();
+            respond.await.unwrap();
+            let body = r#"{"access_token":"renewed","refresh_token":"rotated","expires_in":3600}"#;
+            reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
+        });
+        let mut env = provider_env(&[
+            ("HOME", dir.path().to_str().unwrap()),
+            ("OCEAN_OAUTH_ANTHROPIC_TOKEN_URL", &endpoint),
+            ("OCEAN_PROVIDER_FALLBACK", "gpt-6-astra,claude-sonnet-5-5"),
+            ("OCEAN_MODEL", "claude-code/claude-sonnet-5-5"),
+        ]);
+        env.auth_file = Some(auth.clone());
+        let codex = dir.path().join("codex-auth.json");
+        std::fs::write(&codex, r#"{"tokens":{"access_token":"fallback-ready"}}"#).unwrap();
+        env.codex_auth_file = Some(codex);
+        let initial = resolve_provider_config(&env).unwrap();
+        assert!(initial.credential.is_none());
+        let mut runtime = runtime_with_env(dir.path().to_path_buf(), initial, Some(env.clone()));
+        let captured = Arc::new(CapturingCompactProvider::default());
+        runtime.test_turn_provider = Some(TestCompactProvider(captured.clone()));
+        let waiter = tokio::spawn(oauth_refresh::ensure_native_claude_fresh(env.clone()));
+        received.await.unwrap(); // Issuer consumed the rotating refresh token.
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        // A ready Codex turn must finish while Claude's issuer is still stalled.
+        let mut control = PromptControl::yolo(false);
+        control.model_id = Some("openai-codex/gpt-6-astra".into());
+        let unrelated = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runtime.prompt(prompt_req("unrelated", None), control),
+        )
+        .await
+        .unwrap();
+        assert!(unrelated.ok, "{}", unrelated.stderr);
+        assert!(!ocean_providers::has_claude_fallback(
+            &env,
+            &ProviderId::Ollama
+        ));
+        let failed = ProviderId::DeepSeek;
+        assert!(!ocean_providers::has_claude_fallback(&env, &failed));
+        release.send(()).unwrap();
+        let (response, ()) = tokio::join!(
+            runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),
+            oauth_refresh::ensure_native_claude_fresh(env.clone()),
+        );
+        assert!(response.ok, "{}", response.stderr);
+        let detail = runtime
+            .session_detail(response.session_id.unwrap())
+            .unwrap();
+        assert_eq!(detail.effective_provider.as_deref(), Some("claude-code"));
+        assert!(detail.reroute_reason.is_none());
+        let capture = captured.request.lock().unwrap().clone().unwrap();
+        assert_eq!(capture.0.provider, "anthropic");
+        assert_eq!(capture.0.id, "claude-sonnet-5-5");
+        assert_eq!(capture.2.api_key.as_deref(), Some("renewed"));
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cli_path).unwrap()).unwrap();
+        assert_eq!(persisted["claudeAiOauth"]["refreshToken"], "rotated");
+        assert_eq!(std::fs::read_to_string(auth).unwrap(), ocean_auth);
+        server.await.unwrap();
+        // A subsequent pass uses the renewed login without another exchange.
+        oauth_refresh::ensure_native_claude_fresh(env).await;
+    }
+
     // (c) SELECTION-TIME reroute with the SAME model id on a DIFFERENT provider
     // (claude-code/claude-opus-5-5 → anthropic/claude-opus-5-5). Model-id-only
     // comparison missed this class entirely: no reroute recorded, no event, and
@@ -12194,7 +12333,10 @@ done
         // Turn 1: credentialed claude-code primary is READY at selection,
         // enters the real loop, persists the accepted-user checkpoint, then
         // 429s pre-stream → reroutes to fake-ok.
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
+        let env = provider_env(&[
+            ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+            ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
+        ]);
         let mut runtime = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::ClaudeCode, "claude-opus-5-5", true),

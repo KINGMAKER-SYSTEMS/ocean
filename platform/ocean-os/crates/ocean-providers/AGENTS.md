@@ -10,7 +10,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Scope: `crates/ocean-providers/`; parent: `../AGENTS.md`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
-- `src/native_claude.rs` owns read-only native Claude login discovery.
+- `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
 
@@ -54,6 +54,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   For signed-in Antigravity model discovery, the catalog may run only the
   bounded `agy models` through the same runner. Cache listings by executable
   and HOME for 10 minutes, or 60 seconds when the listing fails or is empty.
+  Each `agy models` row is an id and a label separated by a single TAB
+  (agy 1.5.29); split on the first tab and trim both parts. Only a row with
+  no tab falls back to the first run of two or more spaces.
 - Configured Ollama and llama.cpp routes keep exact wire IDs beneath their provider-qualified picker IDs. A local inference failure never falls back to a hosted model.
 - Mesh peers (`OCEAN_MESH_PEERS`, comma-separated `name=url` with a lowercase slug name and an http(s) OpenAI-compatible base) are keyless discovery sources for models served on another machine. A peer model's selection id is `<wire id>@<peer>` under the `mesh` provider, so the peer survives persistence, session pins and `catalog_model`; only `mesh_wire_model` (the part before the last `@`) goes on the wire. An unreachable peer's models are listed not-ready, a mesh session never falls back to a hosted model, and malformed entries are rejected by `parse_mesh_peers` (the daemon fails fast on them). No fleet hostname or address belongs in this public crate.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
@@ -133,7 +136,11 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   then native login. Default macOS discovery reads `Claude Code-credentials`
   through `/usr/bin/security` with a two-second deadline and 32 KiB cap, then
   checks the native `.claude/.credentials.json`. Native tokens require future
-  expiry and `user:inference`; never refresh, import, write, or log them.
+  expiry and `user:inference`. Turn-time renewal may refresh the selected native
+  credential file through an opaque snapshot, retaining rotated refresh tokens,
+  scopes and CLI metadata. Bind reads/publication to the resolved symlink target;
+  preflight sibling replacement under custody before exchange, then release it.
+  Fresh-read/compare before owner-only publication; never import or log tokens.
   `CLAUDE_CONFIG_DIR` selects only its own credential file and bypasses the
   default keychain. Native subscription auth never supplies Anthropic API keys.
 - OAuth login/API-key storage and Agent refresh acquire `lock_auth_file` before
@@ -157,12 +164,14 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 ## Work Guidance
 
 - Keep custody separate from catalog/model changes and provider login routes.
+- Claude fallback renewal respects ordered readiness and caller-supplied quarantine eligibility.
 
 ## Verification
 
 - `cargo test -p ocean-providers auth_file --locked -- --test-threads=1`
 - `cargo test -p ocean-providers --locked`
 - Credential consumer changes also require OAuth store and Agent refresh tests.
+- Native file discovery/renewal: `cargo test -p ocean-providers native_claude --locked`.
 - Native Windows profile fixtures: `cargo test -p ocean-providers profile --locked`.
 
 ## Child devlog Index

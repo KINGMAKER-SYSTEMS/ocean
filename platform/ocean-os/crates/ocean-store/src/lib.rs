@@ -2512,6 +2512,11 @@ impl SqliteRoomStore {
                 if msg.contains("duplicate column name") => {}
             Err(e) => return Err(e.into()),
         }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_federated_agent ON messages(room_id)
+             WHERE federated IS NOT NULL AND author_kind = 'agent'",
+            [],
+        )?;
         // position (S2-P1) — already handled first (above).
         Ok(())
     }
@@ -6033,6 +6038,8 @@ pub struct ConfirmedEvent {
     pub author_kind: RoomParticipantKind,
     /// False for unknown roster authors displayed conservatively as Human.
     pub author_kind_confirmed: bool,
+    /// Authenticated refreshed roster proves this author is a human room Owner.
+    pub author_owner_confirmed: bool,
     /// Transcript message kind (usually `Message`).
     pub kind: RoomMessageKind,
     /// Message body.
@@ -7033,6 +7040,27 @@ impl SqliteRoomStore {
         bearer_token: &str,
         local_human_member_id: &str,
     ) -> Result<()> {
+        self.install_room_credential_proven(key, bearer_token, local_human_member_id, false)
+    }
+
+    /// Install the Owner credential from a validated room-registration envelope.
+    /// The caller must authenticate the response and validate its room and User/Owner identity.
+    pub fn install_registered_room_owner_credential(
+        &mut self,
+        key: &RoomKey,
+        bearer_token: &str,
+        owner_member_id: &str,
+    ) -> Result<()> {
+        self.install_room_credential_proven(key, bearer_token, owner_member_id, true)
+    }
+
+    fn install_room_credential_proven(
+        &mut self,
+        key: &RoomKey,
+        bearer_token: &str,
+        local_human_member_id: &str,
+        registration_owner: bool,
+    ) -> Result<()> {
         if bearer_token.is_empty() {
             return Err(RoomStoreError::Encode("empty bearer token".into()));
         }
@@ -7045,7 +7073,7 @@ impl SqliteRoomStore {
         if !Self::room_is_open_on(&tx, key)? {
             return Err(RoomStoreError::UnknownRoom(key.clone()));
         }
-        Self::bootstrap_agent_policy_on(&tx, key, local_human_member_id)?;
+        Self::bootstrap_agent_policy_on(&tx, key, local_human_member_id, registration_owner)?;
         tx.execute(
             "INSERT INTO room_federation (room_id, bearer_token, local_human_member_id)
              VALUES (?1, ?2, ?3)
@@ -9317,8 +9345,12 @@ impl SqliteRoomStore {
                     reservations.clear();
                 }
                 RoomParticipantKind::Agent | RoomParticipantKind::Human => {
+                    if event.author_kind == RoomParticipantKind::Agent {
+                        if let Some(i) = reservations.iter().position(|m| m == &event.author_id) {
+                            reservations.remove(i);
+                        }
+                    }
                     turns = (turns + 1).min(6);
-                    // No trusted wake/reply correlation: retain reservations until Human reset.
                 }
                 _ => {}
             }
@@ -9898,7 +9930,7 @@ mod tests {
                             credential_slots: vec![],
                             default_resource_id: None,
                             agent_defaults: Default::default(),
-                            agent_mention_convening: false,
+                            agent_mention_convening: None,
                             updated_by: "operator-1".into(),
                             decision_id,
                             request_digest,
@@ -17263,6 +17295,7 @@ mod tests {
             author_id: "m-author".into(),
             author_kind: RoomParticipantKind::Human,
             author_kind_confirmed: true,
+            author_owner_confirmed: false,
             kind: RoomMessageKind::Message,
             body: format!("body-{ledger}"),
             mention_member_ids: vec![],
@@ -19485,26 +19518,25 @@ mod tests {
         assert_eq!(count, 2);
     }
 
-    fn agent_mention_input(enabled: bool, decision: &str) -> PutRoomProfileInput {
+    fn policy_input(enabled: bool, decision: &str) -> PutRoomProfileInput {
         PutRoomProfileInput {
             repos: vec![],
             tools: vec![],
             credential_slots: vec![],
             default_resource_id: None,
             agent_defaults: Default::default(),
-            agent_mention_convening: enabled,
+            agent_mention_convening: Some(enabled),
             updated_by: "operator".into(),
             decision_id: decision.into(),
             request_digest: decision.into(),
         }
     }
-    fn agent_mention_policy(s: &mut SqliteRoomStore, key: &RoomKey, enabled: bool, decision: &str) {
-        s.put_room_profile(key, agent_mention_input(enabled, decision), now())
+    fn agent_policy(s: &mut SqliteRoomStore, key: &RoomKey, enabled: bool, decision: &str) {
+        s.put_room_profile(key, policy_input(enabled, decision), now())
             .unwrap();
         let mut e = confirmed_event(decision, 1, "policy", 1, decision);
         e.body = format!("ocean:agent-mention-policy:v1:{enabled}");
         e.author_id = "owner".into();
-        SqliteRoomStore::agent_guard_on(&s.conn, key).unwrap();
         SqliteRoomStore::ingest_agent_policy_on(&s.conn, key, &e).unwrap();
     }
     #[test]
@@ -19517,13 +19549,10 @@ mod tests {
         s.install_room_credential(&key, "bearer", "owner").unwrap();
         let mut owner = fed_member("owner", "Owner");
         owner.role_in_room = FederatedRoomRole::Owner;
-        s.update_room_access_safe(
-            &key,
-            Some(RoomAccessState::Live),
-            Some(&[owner, fed_member("human", "Human")]),
-            None,
-        )
-        .unwrap();
+        let live = Some(RoomAccessState::Live);
+        let members = [owner, fed_member("human", "Human")];
+        s.update_room_access_safe(&key, live, Some(&members), None)
+            .unwrap();
         for member in ["target", "other", "m-author"] {
             s.bind_room_agent(&key, member, member, member).unwrap();
         }
@@ -19542,13 +19571,8 @@ mod tests {
             IngestOutcome::Ingested(c) => c.claimed_trigger_targets,
             _ => panic!("expected commit"),
         };
-        assert!(!s.agent_mention_convening(&key).unwrap());
         assert!(ingest(&mut s, &event(1, "m-author", &["target"])).is_empty());
-        agent_mention_policy(&mut s, &key, true, "enable");
-        assert_eq!(
-            s.pending_outbox(&key).unwrap()[0].payload["body"],
-            "ocean:agent-mention-policy:v1:true"
-        );
+        agent_policy(&mut s, &key, true, "enable");
         for seq in 2..=4 {
             assert!(ingest(&mut s, &event(seq, "m-author", &[])).is_empty());
         }
@@ -19563,10 +19587,6 @@ mod tests {
         let mut other = SqliteRoomStore::open(&path).unwrap();
         assert!(ingest(&mut other, &event(6, "remote", &["other"])).is_empty());
         assert!(ingest(&mut s, &event(7, "target", &["other"])).is_empty());
-        assert_eq!(
-            SqliteRoomStore::agent_guard_on(&s.conn, &key).unwrap().2,
-            ["target"]
-        );
         let mut human = event(8, "human", &[]);
         human.author_kind = RoomParticipantKind::Human;
         human.author_kind_confirmed = false;
@@ -19578,55 +19598,55 @@ mod tests {
         human.author_kind_confirmed = true;
         human.trigger_targets = vec!["target".into()];
         assert_eq!(ingest(&mut s, &human), ["target"]);
-        assert_eq!(
-            ingest(&mut s, &event(11, "remote", &["target"])),
-            ["target"]
-        );
-        agent_mention_policy(&mut s, &key, false, "disable");
-        assert!(ingest(&mut s, &event(12, "remote", &["target"])).is_empty());
-        assert!(!s.agent_mention_convening(&key).unwrap());
-        for (enabled, id) in [(true, "pending-enable"), (false, "pending-disable")] {
-            s.put_room_profile(&key, agent_mention_input(enabled, id), now())
-                .unwrap();
+        for seq in 11..=16 {
+            let author = if seq % 2 == 0 { "target" } else { "other" };
+            let target = if seq % 2 == 0 { "other" } else { "target" };
+            let claims = ingest(&mut s, &event(seq, author, &[target]));
+            assert_eq!(claims, if seq < 16 { vec![target] } else { vec![] });
         }
-        assert!(!s.agent_mention_convening(&key).unwrap());
-        for (seq, enabled) in [(13, true), (14, false)] {
-            let mut e = event(seq, "owner", &[]);
-            e.author_kind = RoomParticipantKind::Human;
-            e.body = format!("ocean:agent-mention-policy:v1:{enabled}");
-            ingest(&mut s, &e);
-            assert_eq!(s.agent_mention_convening(&key).unwrap(), enabled);
-        }
-        s.conn
-            .execute("UPDATE room_agent_convening SET enabled = 1", [])
-            .unwrap();
         s.update_room_access_safe(&key, None, Some(&[fed_member("owner", "Owner")]), None)
             .unwrap();
-        assert!(
-            !s.put_room_profile(&key, agent_mention_input(false, "disable"), now())
-                .unwrap()
-                .1
-        );
-        assert!(s
-            .put_room_profile(&key, agent_mention_input(false, "new"), now())
-            .is_err());
+        let pending = s.pending_outbox(&key).unwrap().len();
+        let mut omitted = policy_input(false, "omitted");
+        omitted.agent_mention_convening = None;
+        s.put_room_profile(&key, omitted, now()).unwrap();
+        assert!(s.agent_mention_convening(&key).unwrap());
+        assert_eq!(s.pending_outbox(&key).unwrap().len(), pending);
+        let refused = s.put_room_profile(&key, policy_input(false, "new"), now());
+        assert!(refused.is_err());
     }
     #[test]
-    fn agent_mention_member_redemption_clears_local_opt_in() {
-        let mut s = store();
-        let key = RoomKey::new("local-policy");
-        s.create(key.clone(), "Local", None, now()).unwrap();
-        s.conn.execute_batch(
+    fn agent_mention_registration_preserves_opt_in_but_member_redemption_clears_it() {
+        for registered_owner in [false, true] {
+            let mut s = SqliteRoomStore::open_in_memory().unwrap();
+            let key = RoomKey::new("local-policy");
+            s.create(key.clone(), "Local", None, now()).unwrap();
+            s.conn.execute_batch(
                 "INSERT INTO participants VALUES ('local-policy', 'owner', 'human', 'Owner', 0);
                  INSERT INTO room_local_roles VALUES ('local-policy', 'owner', 'owner', '', 'operator');",
             ).unwrap();
-        agent_mention_policy(&mut s, &key, true, "local-enable");
-        s.get_or_insert_pending_redemption("invite", "redemption", "bearer", now())
-            .unwrap();
-        s.promote_pending_redemption("redemption", &key, "bearer", "owner")
-            .unwrap();
-        assert!(s.pending_outbox(&key).unwrap().is_empty());
-        assert!(!s.agent_mention_convening(&key).unwrap());
+            agent_policy(&mut s, &key, true, "local-enable");
+            if registered_owner {
+                for _ in 0..2 {
+                    s.install_registered_room_owner_credential(&key, "bearer", "shared-owner")
+                        .unwrap();
+                }
+            } else {
+                s.get_or_insert_pending_redemption("invite", "redemption", "bearer", now())
+                    .unwrap();
+                s.promote_pending_redemption("redemption", &key, "bearer", "owner")
+                    .unwrap();
+            }
+            let pending = s.pending_outbox(&key).unwrap();
+            assert_eq!(pending.len(), usize::from(registered_owner));
+            if registered_owner {
+                assert_eq!(
+                    pending[0].payload["body"],
+                    "ocean:agent-mention-policy:v1:true"
+                );
+            }
+            assert!(!s.agent_mention_convening(&key).unwrap());
+        }
     }
     #[test]
     fn ingest_duplicate_is_idempotent_noop() {
@@ -20418,6 +20438,7 @@ mod tests {
             author_id: "alice".into(),
             author_kind: RoomParticipantKind::Human,
             author_kind_confirmed: true,
+            author_owner_confirmed: false,
             kind: RoomMessageKind::Message,
             body: format!("federated {ledger}"),
         };
