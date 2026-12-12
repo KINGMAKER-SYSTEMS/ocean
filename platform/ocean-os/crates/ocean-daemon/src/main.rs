@@ -2474,6 +2474,7 @@ async fn prompt(
                     stop_reason: "concurrency_limit".into(),
                     wall_ms: 0,
                     stdout: String::new(),
+                    terminal_error: None,
                     stderr: "daemon at concurrent-turn capacity; busy, try again shortly"
                         .to_string(),
                     cwd: req.cwd.clone(),
@@ -2497,6 +2498,7 @@ async fn prompt(
                     stop_reason: "invalid_request".into(),
                     wall_ms: 0,
                     stdout: String::new(),
+                    terminal_error: None,
                     stderr: error.to_string(),
                     cwd: req.cwd.clone(),
                     usage: ocean_core::TokenUsage::default(),
@@ -2524,6 +2526,7 @@ async fn prompt(
                         stop_reason: "session_busy".into(),
                         wall_ms: 0,
                         stdout: String::new(),
+                        terminal_error: None,
                         stderr: "session has an active operation; try again shortly".into(),
                         cwd: req.cwd.clone(),
                         usage: ocean_core::TokenUsage::default(),
@@ -2613,6 +2616,7 @@ async fn prompt(
                         stop_reason: "prompt_timeout".into(),
                         wall_ms: started.elapsed().as_millis() as u64,
                         stdout: String::new(),
+                        terminal_error: None,
                         stderr: format!("prompt exceeded its {deadline:?} deadline"),
                         cwd,
                         usage: ocean_core::TokenUsage::default(),
@@ -6282,7 +6286,7 @@ async fn record_prompt_result_with_lifecycle(
     let message = if res.ok {
         "prompt completed".to_string()
     } else {
-        res.stderr.clone()
+        res.failure_message().to_owned()
     };
 
     // TASK-61: the terminal registry transition AND every terminal frame for this
@@ -6323,7 +6327,7 @@ async fn record_prompt_result_with_lifecycle(
                     output_tokens: (res.usage.output > 0).then_some(res.usage.output),
                     cache_read_tokens: (res.usage.cache_read > 0).then_some(res.usage.cache_read),
                     stamp: lifecycle_stamp(),
-                    error: (!res.ok).then(|| res.stderr.clone()),
+                    error: (!res.ok).then(|| res.failure_message().to_owned()),
                 });
             }
             match final_state {
@@ -6360,7 +6364,7 @@ async fn record_prompt_result_with_lifecycle(
                         None,
                         origin,
                         OceanEvent::Error {
-                            message: res.stderr.clone(),
+                            message: res.failure_message().to_owned(),
                         },
                     );
                 }
@@ -6589,6 +6593,7 @@ fn turn_failure(
         stop_reason: reason.into(),
         wall_ms: 0,
         stdout: String::new(),
+        terminal_error: None,
         stderr: reason.into(),
         cwd: String::new(),
         usage: Default::default(),
@@ -8218,7 +8223,7 @@ async fn agent_turn_admission(
                 session_id,
                 turn_id,
                 status: AgentTurnStatus::Failed,
-                error: Some(res.stderr.clone()),
+                error: Some(res.failure_message().to_owned()),
                 wall_ms: Some(res.wall_ms),
                 output_tokens: Some(output_tokens),
                 input_tokens,
@@ -11065,6 +11070,7 @@ mod tests {
         RequestControl {
             registration: Uuid::new_v4(),
             status: RequestStatus {
+                last_event: None,
                 request_id,
                 session_id: None,
                 state,
@@ -11108,6 +11114,7 @@ mod tests {
         RequestControl {
             registration: Uuid::new_v4(),
             status: RequestStatus {
+                last_event: None,
                 request_id: RequestId::new_v4(),
                 session_id: None,
                 state,
@@ -14455,6 +14462,7 @@ mod tests {
 
     fn request_status_for(session_id: Option<SessionId>, state: RequestState) -> RequestStatus {
         RequestStatus {
+            last_event: None,
             request_id: RequestId::new_v4(),
             session_id,
             state,

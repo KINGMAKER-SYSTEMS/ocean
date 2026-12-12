@@ -3905,6 +3905,7 @@ fn interrupted_room_result(
         stop_reason: "interrupted".into(),
         wall_ms: 0,
         stdout: String::new(),
+        terminal_error: None,
         stderr: "room_turn_interrupted".into(),
         cwd: String::new(),
         usage: Default::default(),

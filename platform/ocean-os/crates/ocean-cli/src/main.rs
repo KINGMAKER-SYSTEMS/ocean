@@ -867,6 +867,7 @@ mod tests {
             stop_reason: "unknown".into(),
             wall_ms: 1234,
             stdout: "out".into(),
+            terminal_error: None,
             stderr: "boom".into(),
             cwd: String::new(),
             tool_activity: String::new(),

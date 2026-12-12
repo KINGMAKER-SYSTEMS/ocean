@@ -804,6 +804,7 @@ pub async fn run_agent_with_history(
             attempt += 1;
             streamed_text.clear();
             let mut attempt_emitted_delta = false;
+            let mut attempt_emitted_nonblank_delta = false;
             let mut native_activity_observed = false;
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
@@ -920,6 +921,7 @@ pub async fn run_agent_with_history(
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
                             attempt_emitted_delta = true;
+                            attempt_emitted_nonblank_delta |= !delta.trim().is_empty();
                             streamed_text.push_str(&delta);
                             emit(
                                 &events,
@@ -931,6 +933,7 @@ pub async fn run_agent_with_history(
                         }
                         AssistantMessageEvent::ThinkingDelta { delta, .. } => {
                             attempt_emitted_delta = true;
+                            attempt_emitted_nonblank_delta |= !delta.trim().is_empty();
                             emit(
                                 &events,
                                 AgentEvent::ThinkingDelta {
@@ -992,7 +995,7 @@ pub async fn run_agent_with_history(
                         && if interruption.is_some() {
                             config.model.api != "native-cli" || !attempt_emitted_delta
                         } else {
-                            !attempt_emitted_delta
+                            !attempt_emitted_nonblank_delta
                                 && (is_transient_stream_error(&e)
                                     || (final_answer_round && !matches!(&e, AgentError::Cancelled)))
                         };
@@ -1661,7 +1664,7 @@ const MAX_ROUND_ATTEMPTS: u32 = 3;
 /// attempt: 500ms, 1s).
 const ROUND_RETRY_BASE_MS: u64 = 500;
 
-/// Upstream availability statuses eligible for retry before a delta.
+/// Upstream availability statuses eligible for retry before a nonblank delta.
 fn is_transient_stream_error(err: &AgentError) -> bool {
     matches!(
         err,

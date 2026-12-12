@@ -1,6 +1,12 @@
 //! Exercise the shipped HTTP routes and provider retry/timeout path in an isolated daemon.
-use axum::{body::Body, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
-use futures::StreamExt;
+use axum::{
+    body::Body,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
@@ -20,54 +26,110 @@ impl Drop for Daemon {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Failure {
+    RateLimit,
+    Ceiling,
+    Idle,
+    BodyDecode,
+    MissingTerminal,
+}
+
+fn sse(body: impl Into<Body>) -> Response {
+    ([("Content-Type", "text/event-stream")], body.into()).into_response()
+}
+
+const TOOL_ROUND: &str = concat!(
+    r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+    "\n\ndata: [DONE]\n\n"
+);
+
+const BLANK_DELTAS: &str =
+    "data: {\"choices\":[{\"delta\":{\"content\":\" \\n\",\"reasoning_content\":\" \\n\"}}]}\n\n";
+
+async fn upstream_response(failure: Failure, call: usize, request: Value) -> Response {
+    match failure {
+        Failure::Ceiling => std::future::pending().await,
+        Failure::Idle => {
+            let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let body = stream::iter([Ok::<_, std::io::Error>(partial)]).chain(stream::pending());
+            sse(Body::from_stream(body))
+        }
+        Failure::RateLimit => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("Retry-After", "0")],
+            Json(json!({"error": {"code": "1302", "message": "fixture rate limit"}})),
+        )
+            .into_response(),
+        Failure::BodyDecode | Failure::MissingTerminal if call == 0 => sse(TOOL_ROUND),
+        Failure::BodyDecode | Failure::MissingTerminal => {
+            // Every retry must resume the failed round with the same single tool result.
+            let tool_results: Vec<_> = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect();
+            assert_eq!(tool_results.len(), 1, "{request}");
+            assert_eq!(tool_results[0]["tool_call_id"], "call_fixture");
+            if matches!(failure, Failure::BodyDecode) {
+                let first_chunk =
+                    stream::iter([Ok(axum::body::Bytes::from_static(BLANK_DELTAS.as_bytes()))]);
+                let interrupted = stream::once(async {
+                    // Let the first chunk reach reqwest before closing mid-body.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Err(std::io::Error::other("fixture interrupted response"))
+                });
+                let broken_body = first_chunk.chain(interrupted);
+                sse(Body::from_stream(broken_body))
+            } else {
+                sse(BLANK_DELTAS)
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn terminal_provider_error_is_visible_in_request_and_session() {
-    for (scenario, expected, persisted) in [
+    for (failure, expected, persisted, expected_calls) in [
         (
-            "rate_limit",
+            Failure::RateLimit,
             "status 429",
             "provider returned an error (status 429)",
+            3,
         ),
         (
-            "ceiling",
+            Failure::Ceiling,
             "provider round exceeded its 1s total ceiling",
             "provider_round_timeout",
+            2,
         ),
         (
-            "idle",
+            Failure::BodyDecode,
+            "error decoding response body",
+            "provider_error",
+            3,
+        ),
+        (
+            Failure::MissingTerminal,
+            "stream ended without its terminal frame",
+            "provider_error",
+            3,
+        ),
+        (
+            Failure::Idle,
             "provider round idle stall after 1s without data",
             "provider_round_idle_timeout",
+            2,
         ),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let upstream = Router::new().route(
             "/v1/chat/completions",
-            post(move || {
-                let counter = counter.clone();
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    if scenario == "ceiling" {
-                        std::future::pending::<()>().await;
-                    }
-                    if scenario == "idle" {
-                        let partial =
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
-                        let body = futures::stream::iter([Ok::<_, std::io::Error>(partial)])
-                            .chain(futures::stream::pending());
-                        return (
-                            [("Content-Type", "text/event-stream")],
-                            Body::from_stream(body),
-                        )
-                            .into_response();
-                    }
-                    (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        [("Retry-After", "0")],
-                        Json(json!({"error": {"code": "1302", "message": "fixture rate limit"}})),
-                    )
-                        .into_response()
-                }
+            post(move |Json(request): Json<Value>| {
+                let call = counter.fetch_add(1, Ordering::SeqCst);
+                upstream_response(failure, call, request)
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -77,13 +139,16 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         std::fs::create_dir(root.join("config")).unwrap();
-        if scenario == "ceiling" {
+        let model = if matches!(failure, Failure::Ceiling) {
             std::fs::write(
                 root.join("config/ocean.toml"),
                 "[provider_round_timeout_secs]\nglm = 20\n'glm/glm-5.3' = 1",
             )
             .unwrap();
-        }
+            "glm/glm-5.3"
+        } else {
+            "glm/glm-5.4"
+        };
         let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         drop(reservation);
@@ -108,16 +173,21 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
                 .env("OCEAN_BIND", address.to_string())
                 .env("OCEAN_UNSUPERVISED", "1")
                 .env("OCEAN_LONGHOUSE_MODE", "disabled")
-                .env("OCEAN_MODEL", "glm/glm-5.3")
+                .env("OCEAN_MODEL", model)
+                .env("OCEAN_YOLO", "1")
                 .env("OCEAN_GLM_API_KEY", "fixture-key")
                 .env("OCEAN_GLM_BASE_URL", &provider)
                 // Never fall back to a real provider.
-                .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.3")
+                .env("OCEAN_PROVIDER_FALLBACK", model)
                 .env("OCEAN_RETRY_MAX_ATTEMPTS", "3")
                 .env("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS", "30")
                 .env(
                     "OCEAN_PROVIDER_STALL_SECS",
-                    if scenario == "idle" { "1" } else { "30" },
+                    if matches!(failure, Failure::Idle) {
+                        "1"
+                    } else {
+                        "30"
+                    },
                 )
                 .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
                 .current_dir(root)
@@ -188,11 +258,11 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
         let error = request["error"].as_str().expect("terminal error field");
         assert!(error.contains(expected), "{request}");
         assert_eq!(request["error"], request["message"]);
-        if scenario != "rate_limit" {
-            // Both timeout kinds get exactly one round retry.
-            assert_eq!(calls.load(Ordering::SeqCst), 2);
-        } else {
-            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(request["last_event"]["error"], error);
+        assert!(!error.contains("→") && !error.contains("←"), "{request}");
+        assert!(!error.contains("thinking:"), "{request}");
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{request}");
+        if matches!(failure, Failure::RateLimit) {
             assert!(
                 error.contains("retried") && error.contains("1302"),
                 "{error}"
