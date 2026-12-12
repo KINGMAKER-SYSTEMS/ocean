@@ -28,7 +28,7 @@ LOG="$STATE_DIR/log"
 # one transaction: a hand-run installer during an update run is refused (and
 # vice versa) instead of interleaving promotion with a stale rollback.
 LOCK="$LIBEXEC/.install-lock"
-# Serialises this updater's own runs only; never held across a build or restart.
+# Serialises checkout, checks and artifact preparation, then releases before idle.
 RUN_LOCK="$STATE_DIR/.lock"
 REPO="${OCEAN_UPDATE_REPO:-$HOME/dev/ocean}"   # private source checkout, never the daemon's cwd
 SOURCE_URL="${OCEAN_UPDATE_ORIGIN:-https://github.com/KINGMAKER-SYSTEMS/ocean.git}"
@@ -81,7 +81,7 @@ log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" | tee -a "$LOG" >
 record() {
   local result="$1" reason="$2" installed="${3:-}" target="${4:-}"
   python3 - "$STATUS" "$result" "$reason" "$installed" "$target" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" <<'PY'
-import json, pathlib, sys
+import json, pathlib, sys, tempfile
 status, result, reason, installed, target, now = sys.argv[1:]
 path = pathlib.Path(status)
 previous = {}
@@ -100,9 +100,15 @@ state = {
     "installed_rev": installed[:12],
     "target_rev": target[:12],
 }
-tmp = path.with_name(path.name + ".tmp")
-tmp.write_text(json.dumps(state, indent=2) + "\n")
-tmp.replace(path)
+with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+    tmp = pathlib.Path(handle.name)
+    try:
+        json.dump(state, handle, indent=2)
+        handle.write("\n")
+        handle.close()
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 PY
 }
 
@@ -136,11 +142,11 @@ sys.exit(0 if valid else 1)
 # Idle is an observation, not an atomic drain of request intake.
 # Both the polling loop and the lock-held recheck share a monotonic deadline.
 idle() {
-  python3 - "$BIND" "$IDLE_DEADLINE" "$1" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
+  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "$REPO" "$TARGET" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
 import json, re, subprocess, sys, time
 from decimal import Decimal, InvalidOperation
 
-bind, deadline, retry = sys.argv[1:]
+bind, deadline, retry, repo, target = sys.argv[1:]
 deadline = float(deadline)
 terminal = {"cancelled", "completed", "errored"}
 active = {"queued", "running", "waiting_for_permission", "cancelling"}
@@ -207,6 +213,16 @@ def observe():
     return executing == 0 and nonterminal == 0 and time.monotonic() < deadline
 
 while time.monotonic() < deadline:
+    if retry == "wait":
+        try:
+            main = subprocess.check_output(
+                ["git", "-C", repo, "rev-parse", "--verify", "refs/remotes/origin/main"],
+                stderr=subprocess.DEVNULL, text=True, timeout=max(0, deadline - time.monotonic()),
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            sys.exit(3)
+        if main != target:
+            sys.exit(2)
     if observe():
         sys.exit(0)
     if retry != "wait":
@@ -232,6 +248,12 @@ wait_healthy() {
 wait_for_idle() {
   IDLE_DEADLINE="$(python3 -c 'import sys,time; print(time.monotonic() + int(sys.argv[1]))' "$IDLE_MAX_WAIT")" || return 1
   idle wait
+}
+
+skip_target() {
+  log "SKIP: $TARGET_REV ($1)"
+  record skip "$1" "$(installed_sha || true)" "$TARGET"
+  exit 0
 }
 
 flip() {
@@ -538,22 +560,26 @@ if ! cmp -s "$BIN" "$DEST_BIN"; then
   exit 65
 fi
 record built "built $TARGET_REV; waiting for idle" "$INSTALLED" "$TARGET"
+rmdir "$RUN_LOCK"
+trap - EXIT
 
 # --- 4. Wait for the daemon to go idle (bounded) ------------------------------
-if ! wait_for_idle; then
-  log "SKIP: daemon not verified idle after ${IDLE_MAX_WAIT}s; will retry next run"
-  record skip "busy-after-wait" "$INSTALLED" "$TARGET"
-  exit 0
-fi
+WAIT_STATUS=0
+wait_for_idle || WAIT_STATUS=$?
+case "$WAIT_STATUS" in
+  0) ;;
+  2) skip_target target-superseded ;;
+  3) skip_target target-unverified ;;
+  *)
+    log "SKIP: daemon not verified idle after ${IDLE_MAX_WAIT}s; will retry next run"
+    record skip "busy-after-wait" "$(installed_sha || true)" "$TARGET"
+    exit 0
+    ;;
+esac
 
 # --- 5. Flip current, restart, health-check, roll back on failure --------------
 PREVIOUS="$INSTALLED"
 PREVIOUS_BIN="$LIBEXEC/ocean-daemon-$PREVIOUS"
-if [[ ! -x "$PREVIOUS_BIN" ]]; then
-  log "FATAL: current selection points at a missing artifact; refusing to flip"
-  record error "previous-artifact-missing" "$INSTALLED" "$TARGET"
-  exit 70
-fi
 
 # From here on `current` and the supervised service change, so hold the same
 # installation lock the installer holds. It is taken only now: a build or an
@@ -565,7 +591,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   record skip "install-lock-busy" "$INSTALLED" "$TARGET"
   exit 75
 fi
-trap 'rmdir "$LOCK" 2>/dev/null || true; rmdir "$RUN_LOCK" 2>/dev/null || true' EXIT
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 INSTALLED="$(installed_sha || true)"
 if [[ -z "$INSTALLED" ]]; then
   log "FATAL: no installed daemon under $LIBEXEC"
@@ -577,6 +603,13 @@ if [[ "$INSTALLED" != "$PREVIOUS" ]]; then
   record skip "selection-changed-during-run" "$INSTALLED" "$TARGET"
   exit 0
 fi
+if [[ ! -x "$PREVIOUS_BIN" ]]; then
+  log "FATAL: current selection points at a missing artifact; refusing to flip"
+  record error "previous-artifact-missing" "$INSTALLED" "$TARGET"
+  exit 70
+fi
+[[ ! -f "$STATE_DIR/rejected/$TARGET" ]] || skip_target sha-rejected
+[[ -x "$DEST_BIN" ]] || skip_target artifact-missing
 
 if ! label_enabled; then
   log "SKIP: daemon label disabled or override unknown; refusing to restart"
@@ -601,6 +634,9 @@ if ! idle recheck; then
   record skip "busy-at-promotion" "$INSTALLED" "$TARGET"
   exit 0
 fi
+MAIN="$(git -C "$REPO" rev-parse --verify refs/remotes/origin/main 2>/dev/null)" ||
+  skip_target target-unverified
+[[ "$MAIN" == "$TARGET" ]] || skip_target target-superseded
 
 FAILURE=""
 if ! restart_selected "$DEST_BIN"; then
