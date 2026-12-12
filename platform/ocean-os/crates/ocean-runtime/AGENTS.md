@@ -78,7 +78,19 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Validate `cargo test --locked -p ocean-runtime --lib tools::grep`,
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
-- Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling. After-wildcard dot spelling remains tracked in [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358); this is not complete legacy glob parity. Regression: `cargo test -p ocean-runtime --lib tools::glob_tool::tests`.
+- Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling.
+  The lexical output contract for [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358)
+  intentionally omits interior `.` components after the first wildcard: with
+  `src/lib.rs`, `*/./*.rs` returns `src/lib.rs` (or `<cwd>/src/lib.rs` when
+  bound), not legacy `src/./lib.rs`. Dots in the literal prefix remain:
+  `src/./*.rs` retains `src/./lib.rs`. For unbound relative wildcard calls,
+  leading `./` is omitted (`./*/./*.rs` returns `src/lib.rs`). Repeated
+  separators remain folded.
+  Exact legacy after-wildcard spelling is not required; this is not complete
+  `glob::glob` compatibility. This spelling decision does not resolve `..`
+  lexically or canonicalize symlinks, expand parent-component matching support,
+  or weaken per-entry cancellation. Regression:
+  `cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests`.
 - Web fetch transport uses an explicit policy selected by the permission-gated
   caller, never by tool arguments. Legacy runtime calls preserve Reqwest's ten
   redirects and local/proxy access. The separate public-document policy checks
