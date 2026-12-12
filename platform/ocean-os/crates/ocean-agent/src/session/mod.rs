@@ -1,4 +1,5 @@
 use super::*;
+use ocean_core::SessionId;
 use std::io::{Read, Write};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,7 +303,10 @@ pub fn migrate_legacy_sessions(config_dir: &Path) {
             made_dir = true;
         }
         if let Some(name) = path.file_name() {
-            let _ = std::fs::rename(&path, legacy.join(name));
+            // Publish without replacing collisions; recovery ranks both copies.
+            if std::fs::hard_link(&path, legacy.join(name)).is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -504,8 +508,15 @@ fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) 
             return;
         }
     };
+    let Ok(keep) = keep.canonicalize() else {
+        return;
+    };
     for candidate in candidates {
-        if candidate.as_path() == keep || !candidate.exists() {
+        // Directory aliases must never unlink the retained underlying transcript.
+        let Ok(resolved) = candidate.canonicalize() else {
+            continue;
+        };
+        if resolved == keep {
             continue;
         }
         if let Err(e) = std::fs::remove_file(&candidate) {
@@ -542,7 +553,12 @@ pub fn load_resumable(config_dir: &Path, id: SessionId) -> anyhow::Result<Option
             .try_exists()
             .with_context(|| format!("stat {}", path.display()))?
         {
-            existing.push(path);
+            let path = path
+                .canonicalize()
+                .with_context(|| format!("resolve {}", path.display()))?;
+            if !existing.contains(&path) {
+                existing.push(path);
+            }
         }
     }
     if existing.is_empty() {
@@ -955,6 +971,111 @@ fn bounded_excerpt(text: &str, match_span: MatchSpan) -> String {
         excerpt.push('…');
     }
     excerpt
+}
+
+/// Resolve authoritative copies in one startup scan. Unlike normal resume,
+/// recovery isolates unreadable buckets; settled winners never enter the write queue.
+pub(crate) fn recovery_candidates(
+    config_dir: &Path,
+) -> anyhow::Result<(Vec<Session>, Vec<anyhow::Error>)> {
+    let dir = sessions_dir(config_dir);
+    struct Candidate {
+        rank: (i64, usize, PathBuf),
+        unfinished: Option<Session>,
+    }
+    let mut winners: HashMap<SessionId, Candidate> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    let buckets = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), errors))
+        }
+        Err(error) => anyhow::bail!("reading session directory {}: {error}", dir.display()),
+    };
+    for bucket in buckets {
+        let bucket = match bucket {
+            Ok(value) => value,
+            Err(error) => {
+                errors.push(error.into());
+                continue;
+            }
+        };
+        let path = bucket.path();
+        // Include loose legacy files alongside buckets, following directory
+        // symlinks and treating only vanished entries/dangling links as absent.
+        let entries = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                std::fs::read_dir(&path).map(|entries| entries.collect::<Vec<_>>())
+            }
+            Ok(_) => Ok(vec![Ok(bucket)]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
+        };
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                errors.push(anyhow::anyhow!(
+                    "reading session bucket {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(value) => value,
+                Err(error) => {
+                    errors.push(error.into());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let name = entry.file_name();
+            let resolved = path.canonicalize().and_then(|path| {
+                if !path.metadata()?.is_file() || seen.contains(&path) {
+                    return Ok(None);
+                }
+                let text = std::fs::read_to_string(&path)?;
+                let session =
+                    serde_json::from_str::<Session>(&text).map_err(std::io::Error::other)?;
+                if name != format!("{}.json", session.id).as_str() {
+                    return Ok(None);
+                }
+                seen.insert(path.clone());
+                Ok(Some((path, session)))
+            });
+            match resolved {
+                Ok(Some((path, session))) => {
+                    // Same newest/messages/path ordering as load_resumable,
+                    // including settled copies that supersede stale running ones.
+                    let rank = (session.updated_ms, session.messages.len(), path);
+                    if winners.get(&session.id).is_none_or(|s| rank > s.rank) {
+                        let id = session.id;
+                        let unfinished = (session.last_turn_status.as_deref() == Some("running")
+                            && session
+                                .durable_turn
+                                .as_ref()
+                                .is_some_and(|t| t.finished_ms.is_none()))
+                        .then_some(session);
+                        winners.insert(id, Candidate { rank, unfinished });
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => errors.push(anyhow::anyhow!(
+                    "reading session {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+    }
+    Ok((
+        winners.into_values().filter_map(|s| s.unfinished).collect(),
+        errors,
+    ))
 }
 
 /// List sessions, optionally scoped to a single workspace root.
