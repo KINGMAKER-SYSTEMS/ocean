@@ -490,6 +490,364 @@ fn strip_html(s: &str) -> String {
     out.trim().to_string()
 }
 
+// ---- web_extract ---------------------------------------------------------
+
+/// Deadline for the whole extraction: every fetch, rewrite and adapter run.
+const EXTRACT_DEADLINE: Duration = Duration::from_secs(45);
+const EXTRACT_DEFAULT_CHARS: usize = 8000;
+const EXTRACT_DEFAULT_LINES: usize = 200;
+const EXTRACT_MAX_LINES: usize = 2000;
+
+/// Network seam: production uses the shared public-document transport.
+#[async_trait]
+trait ExtractTransport: Send + Sync {
+    async fn fetch(&self, url: &str) -> Result<BoundedFetch, String>;
+}
+
+struct PublicTransport;
+
+#[async_trait]
+impl ExtractTransport for PublicTransport {
+    async fn fetch(&self, url: &str) -> Result<BoundedFetch, String> {
+        fetch_public_document(url).await
+    }
+}
+
+/// Which adapter handles a URL, after any rewrite. `fetch_url` is what is
+/// actually requested (through the public-document policy); `anchor` is the
+/// citation target for the extracted content.
+enum Adapter {
+    Arxiv,
+    Github {
+        range: Option<(usize, Option<usize>)>,
+    },
+}
+
+struct ExtractPlan {
+    adapter: Adapter,
+    fetch_url: String,
+    /// Hosts the final (post-redirect) URL may be on.
+    hosts: &'static [&'static str],
+    anchor: String,
+}
+
+fn valid_arxiv_id(id: &str) -> bool {
+    let base = id.split_once('v').map_or(id, |(b, v)| {
+        if !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) {
+            b
+        } else {
+            id
+        }
+    });
+    let digits = |s: &str, n: std::ops::RangeInclusive<usize>| {
+        n.contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit())
+    };
+    if let Some((ym, num)) = base.split_once('.') {
+        return digits(ym, 4..=4) && digits(num, 4..=5);
+    }
+    base.split_once('/').is_some_and(|(arch, num)| {
+        !arch.is_empty()
+            && arch.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+            && digits(num, 7..=7)
+    })
+}
+
+/// Parse `L10` / `L10-L20` into a 1-based inclusive range.
+fn parse_line_fragment(fragment: Option<&str>) -> Option<(usize, Option<usize>)> {
+    let rest = fragment?.strip_prefix('L')?;
+    let (start, end) = match rest.split_once("-L") {
+        Some((s, e)) => (s, Some(e.parse::<usize>().ok()?)),
+        None => (rest, Some(rest.parse::<usize>().ok()?)),
+    };
+    let start = start.parse::<usize>().ok().filter(|s| *s >= 1)?;
+    Some((start, end.filter(|e| *e >= start)))
+}
+
+fn plan_extract(raw: &str) -> Result<ExtractPlan, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid url: {e}"))?;
+    if url.scheme() != "https" {
+        return Err("web_extract requires an HTTPS URL".into());
+    }
+    validate_public_url(&url)?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let segs: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+    match (host.as_str(), segs.as_slice()) {
+        ("arxiv.org" | "www.arxiv.org", ["abs" | "pdf", id @ ..]) if !id.is_empty() => {
+            // A /pdf/ link is rewritten to its abstract page; the PDF adapter
+            // is a separate part of this feature.
+            let id = id.join("/");
+            let id = id.strip_suffix(".pdf").unwrap_or(&id);
+            if !valid_arxiv_id(id) {
+                return Err("unsupported arXiv identifier".into());
+            }
+            let abs = format!("https://arxiv.org/abs/{id}");
+            Ok(ExtractPlan {
+                adapter: Adapter::Arxiv,
+                fetch_url: abs.clone(),
+                hosts: &["arxiv.org", "www.arxiv.org"],
+                anchor: abs,
+            })
+        }
+        ("github.com", [owner, repo, "blob", git_ref, path @ ..])
+        | ("raw.githubusercontent.com", [owner, repo, git_ref, path @ ..])
+            if !path.is_empty() =>
+        {
+            let path = path.join("/");
+            Ok(ExtractPlan {
+                adapter: Adapter::Github {
+                    range: parse_line_fragment(url.fragment()),
+                },
+                fetch_url: format!(
+                    "https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}/{path}"
+                ),
+                hosts: &["raw.githubusercontent.com"],
+                anchor: format!("https://github.com/{owner}/{repo}/blob/{git_ref}/{path}"),
+            })
+        }
+        _ => Err(
+            "unsupported source: expected an arXiv abstract page or an HTTPS GitHub source file"
+                .into(),
+        ),
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// `content` attribute of every `<meta name="{name}" ...>` tag.
+fn meta_values(html: &str, name: &str) -> Vec<String> {
+    let needle = format!("name=\"{name}\"");
+    let mut out = Vec::new();
+    for (at, _) in html.match_indices(&needle) {
+        let Some(open) = html[..at].rfind('<') else {
+            continue;
+        };
+        let Some(close) = html[at..].find('>') else {
+            continue;
+        };
+        let tag = &html[open..at + close];
+        if let Some(c) = tag.find("content=\"") {
+            let rest = &tag[c + 9..];
+            if let Some(end) = rest.find('"') {
+                out.push(decode_entities(rest[..end].trim()));
+            }
+        }
+    }
+    out
+}
+
+fn extract_arxiv(html: &str) -> Result<String, String> {
+    let title = meta_values(html, "citation_title").into_iter().next();
+    let Some(title) = title else {
+        return Err("arXiv page has no citation_title metadata".into());
+    };
+    let abstract_text = meta_values(html, "citation_abstract")
+        .into_iter()
+        .next()
+        .ok_or("arXiv page has no abstract")?;
+    let authors = meta_values(html, "citation_author").join("; ");
+    Ok(format!(
+        "Title: {title}\nAuthors: {authors}\nAbstract: {}",
+        abstract_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    ))
+}
+
+/// Number the selected lines `start..` within a byte budget. Returns the text
+/// and the last line included.
+fn window_lines(lines: &[&str], start: usize, end: usize, max_bytes: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut last = start - 1;
+    for (i, line) in lines[start - 1..end].iter().enumerate() {
+        let row = format!("{}: {line}\n", start + i);
+        if out.len() + row.len() > max_bytes {
+            break;
+        }
+        out.push_str(&row);
+        last = start + i;
+    }
+    (out, last)
+}
+
+/// Extract bounded, anchored text from public documents: arXiv abstract pages
+/// and HTTPS GitHub source files. Requires explicit approval; every request
+/// (including URL rewrites) goes through the public-document fetch policy.
+pub struct WebExtractTool {
+    transport: Arc<dyn ExtractTransport>,
+    deadline: Duration,
+}
+
+impl Default for WebExtractTool {
+    fn default() -> Self {
+        Self {
+            transport: Arc::new(PublicTransport),
+            deadline: EXTRACT_DEADLINE,
+        }
+    }
+}
+
+impl WebExtractTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn run(
+        &self,
+        requested: &str,
+        max_chars: usize,
+        max_lines: usize,
+    ) -> Result<AgentToolResult, String> {
+        let plan = plan_extract(requested)?;
+        let fetched = self.transport.fetch(&plan.fetch_url).await?;
+        // A redirect may have left the rewritten source: re-apply the policy.
+        validate_public_url(&fetched.final_url)?;
+        let final_host = fetched
+            .final_url
+            .host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if fetched.final_url.scheme() != "https" || !plan.hosts.contains(&final_host.as_str()) {
+            return Err(format!(
+                "redirected outside the supported source to {final_host}"
+            ));
+        }
+        if !fetched.status.is_success() {
+            return Err(format!("source returned HTTP {}", fetched.status));
+        }
+        match fetched.capture_status {
+            "complete" => {}
+            "over_cap" => return Err("input exceeds the document size budget".into()),
+            other => return Err(format!("incomplete capture of the source ({other})")),
+        }
+        let text = std::str::from_utf8(&fetched.body).map_err(|_| "source is not UTF-8 text")?;
+        let budget = max_chars.min(PREVIEW_BYTES - 1024);
+        let (anchor, body, complete, unit) = match plan.adapter {
+            Adapter::Arxiv => {
+                let doc = extract_arxiv(text)?;
+                let shown = truncate_to_budget(&doc, budget);
+                let done = shown.len() == doc.len();
+                let marker = if done {
+                    String::new()
+                } else {
+                    format!(
+                        "\n[truncated: {} of {} bytes shown]",
+                        shown.len(),
+                        doc.len()
+                    )
+                };
+                (
+                    plan.anchor.clone(),
+                    format!("{shown}{marker}"),
+                    done,
+                    json!({"unit": "bytes", "shown": shown.len(), "total": doc.len()}),
+                )
+            }
+            Adapter::Github { range } => {
+                let lines: Vec<&str> = text.lines().collect();
+                let total = lines.len();
+                let (start, req_end) = range.unwrap_or((1, None));
+                if total == 0 || start > total {
+                    return Err(format!("line range starts beyond the file ({total} lines)"));
+                }
+                let end = req_end
+                    .unwrap_or(start + max_lines - 1)
+                    .min(start + max_lines - 1)
+                    .min(total);
+                let (shown, last) = window_lines(&lines, start, end, budget);
+                if last < start {
+                    return Err("first requested line exceeds the output budget".into());
+                }
+                let anchor = format!("{}#L{start}-L{last}", plan.anchor);
+                let done = last == req_end.unwrap_or(total).min(total);
+                let marker = if done {
+                    String::new()
+                } else {
+                    format!("[truncated: lines {start}-{last} of {total} shown]\n")
+                };
+                (
+                    anchor,
+                    format!("{shown}{marker}"),
+                    done,
+                    json!({"unit": "lines", "start": start, "end": last, "total": total}),
+                )
+            }
+        };
+        let citation = super::citation::SourceCitation::from_url(&anchor)
+            .ok_or("could not form a source citation")?;
+        let mut result = AgentToolResult::text(format!("SOURCE {}\n{body}", citation.url()));
+        result.details = json!({
+            "requested_url": requested,
+            "final_url": fetched.final_url.as_str(),
+            "citations": [citation],
+            "extent": unit,
+            "truncated": !complete,
+        });
+        Ok(result.with_output_meta(OutputMeta {
+            complete,
+            truncation: None,
+            capture_failure: None,
+        }))
+    }
+}
+
+#[async_trait]
+impl AgentTool for WebExtractTool {
+    fn name(&self) -> &str {
+        "web_extract"
+    }
+    fn concurrency(&self) -> crate::types::Concurrency {
+        crate::types::Concurrency::Shared
+    }
+    fn requires_permission(&self) -> bool {
+        true
+    }
+    fn description(&self) -> &str {
+        "Extract bounded text with a stable source anchor from a public arXiv abstract page \
+(https://arxiv.org/abs/<id>) or an HTTPS GitHub source file (github.com/<owner>/<repo>/blob/<ref>/<path>, \
+optional #L10-L20 line range). Output is truncated with an explicit marker; unsupported or oversized \
+sources return an error."
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Absolute HTTPS URL of a supported document"},
+                "max_chars": {"type": "integer", "default": EXTRACT_DEFAULT_CHARS},
+                "max_lines": {"type": "integer", "default": EXTRACT_DEFAULT_LINES}
+            },
+            "required": ["url"]
+        })
+    }
+    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+        let url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or("missing 'url'")?;
+        let num = |key: &str, default: usize| {
+            args.get(key)
+                .and_then(|v| v.as_u64())
+                .map_or(default, |n| n as usize)
+        };
+        let max_chars = num("max_chars", EXTRACT_DEFAULT_CHARS).max(1);
+        let max_lines = num("max_lines", EXTRACT_DEFAULT_LINES).clamp(1, EXTRACT_MAX_LINES);
+        tokio::time::timeout(self.deadline, self.run(url, max_chars, max_lines))
+            .await
+            .map_err(|_| {
+                format!(
+                    "web_extract exceeded its {}s operation deadline",
+                    self.deadline.as_secs()
+                )
+            })?
+    }
+}
+
 /// Interpret `max_chars` as a byte budget, backing up to a UTF-8 boundary.
 fn truncate_to_budget(s: &str, max_chars: usize) -> &str {
     let mut cut = max_chars.min(s.len());
@@ -1394,5 +1752,235 @@ mod tests {
             assert!(!result.content[0].as_text().unwrap().contains("artifact://"));
             assert!(store.lock().unwrap().is_empty());
         }
+    }
+
+    // ---- web_extract ----
+    struct FakeTransport {
+        responses: std::collections::HashMap<String, (String, Vec<u8>, &'static str)>,
+        seen: std::sync::Mutex<Vec<String>>,
+        delay: Duration,
+    }
+
+    impl FakeTransport {
+        fn with(url: &str, final_url: &str, body: &[u8], capture: &'static str) -> Self {
+            let mut responses = std::collections::HashMap::new();
+            responses.insert(
+                url.to_owned(),
+                (final_url.to_owned(), body.to_vec(), capture),
+            );
+            Self {
+                responses,
+                seen: Default::default(),
+                delay: Duration::ZERO,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ExtractTransport for FakeTransport {
+        async fn fetch(&self, url: &str) -> Result<BoundedFetch, String> {
+            self.seen.lock().unwrap().push(url.to_owned());
+            tokio::time::sleep(self.delay).await;
+            let (final_url, body, capture) = self
+                .responses
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("no fixture for {url}"))?;
+            Ok(BoundedFetch {
+                requested_url: reqwest::Url::parse(url).unwrap(),
+                final_url: reqwest::Url::parse(&final_url).unwrap(),
+                status: reqwest::StatusCode::OK,
+                body,
+                capture_status: capture,
+            })
+        }
+    }
+
+    fn extract_tool(t: &Arc<FakeTransport>) -> WebExtractTool {
+        WebExtractTool {
+            transport: t.clone(),
+            deadline: Duration::from_secs(5),
+        }
+    }
+
+    const ARXIV_HTML: &str = r#"<html><head>
+<meta name="citation_title" content="Attention &amp; Scale" />
+<meta name="citation_author" content="Doe, Jane" />
+<meta name="citation_author" content="Roe, Rich" />
+<meta name="citation_abstract" content="We study   scaling.
+Second line." />
+</head></html>"#;
+
+    #[test]
+    fn web_extract_is_registered_and_requires_approval() {
+        let tools = crate::tools::default_tools();
+        let tool = tools
+            .iter()
+            .find(|t| t.name() == "web_extract")
+            .expect("registered");
+        assert!(tool.requires_permission());
+        assert!(!WebFetchTool::new().requires_permission());
+    }
+
+    #[tokio::test]
+    async fn web_extract_denies_unsupported_and_nonpublic_sources_without_fetching() {
+        let t = Arc::new(FakeTransport::with(
+            "x",
+            "https://arxiv.org/",
+            b"",
+            "complete",
+        ));
+        let tool = extract_tool(&t);
+        for url in [
+            "https://example.com/doc",
+            "http://arxiv.org/abs/2401.00001",
+            "https://127.0.0.1/abs/2401.00001",
+            "https://arxiv.org/abs/not-an-id",
+            "https://github.com/o/r/tree/main/src",
+            "https://user:pw@github.com/o/r/blob/main/a.rs",
+        ] {
+            assert!(
+                tool.execute("t", json!({"url": url})).await.is_err(),
+                "{url}"
+            );
+        }
+        assert!(t.seen.lock().unwrap().is_empty());
+        assert!(tool.execute("t", json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn arxiv_abstract_keeps_abs_anchor_and_rewrites_pdf_links() {
+        let abs = "https://arxiv.org/abs/2401.00001v2";
+        let t = Arc::new(FakeTransport::with(
+            abs,
+            abs,
+            ARXIV_HTML.as_bytes(),
+            "complete",
+        ));
+        let tool = extract_tool(&t);
+        for url in [abs, "https://arxiv.org/pdf/2401.00001v2.pdf?download=1"] {
+            let r = tool.execute("t", json!({"url": url})).await.unwrap();
+            let text = r.content[0].as_text().unwrap();
+            assert!(text.starts_with(&format!("SOURCE {abs}\n")), "{text}");
+            assert!(text.contains("Title: Attention & Scale"));
+            assert!(text.contains("Authors: Doe, Jane; Roe, Rich"));
+            assert!(text.contains("Abstract: We study scaling. Second line."));
+            assert_eq!(r.details["citations"][0]["url"], abs);
+            assert_eq!(r.details["requested_url"], url);
+            assert_eq!(r.details["truncated"], false);
+        }
+        assert_eq!(*t.seen.lock().unwrap(), vec![abs, abs]);
+        let r = tool
+            .execute("t", json!({"url": abs, "max_chars": 20}))
+            .await
+            .unwrap();
+        assert_eq!(r.details["truncated"], true);
+        assert!(r.content[0].as_text().unwrap().contains("[truncated:"));
+    }
+
+    #[tokio::test]
+    async fn github_blob_is_rewritten_to_raw_with_line_anchors() {
+        let raw = "https://raw.githubusercontent.com/o/r/abc123/src/lib.rs";
+        let body: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        let t = Arc::new(FakeTransport::with(raw, raw, body.as_bytes(), "complete"));
+        let tool = extract_tool(&t);
+        let blob = "https://github.com/o/r/blob/abc123/src/lib.rs";
+
+        let r = tool
+            .execute("t", json!({"url": format!("{blob}#L10-L12")}))
+            .await
+            .unwrap();
+        let text = r.content[0].as_text().unwrap();
+        assert!(text.starts_with(&format!(
+            "SOURCE {blob}#L10-L12\n10: line 10\n11: line 11\n12: line 12\n"
+        )));
+        assert_eq!(r.details["truncated"], false);
+        assert_eq!(*t.seen.lock().unwrap(), vec![raw]);
+
+        let r = tool
+            .execute("t", json!({"url": format!("{blob}#L7")}))
+            .await
+            .unwrap();
+        assert_eq!(r.details["citations"][0]["url"], format!("{blob}#L7-L7"));
+
+        // No range: bounded by max_lines with an explicit marker.
+        let r = tool
+            .execute("t", json!({"url": blob, "max_lines": 5}))
+            .await
+            .unwrap();
+        assert_eq!(r.details["citations"][0]["url"], format!("{blob}#L1-L5"));
+        assert_eq!(r.details["truncated"], true);
+        assert!(r.content[0]
+            .as_text()
+            .unwrap()
+            .contains("[truncated: lines 1-5 of 30 shown]"));
+
+        // Raw URLs map to the same blob anchor; whole short files are complete.
+        let r = tool
+            .execute("t", json!({"url": raw, "max_lines": 100}))
+            .await
+            .unwrap();
+        assert_eq!(r.details["citations"][0]["url"], format!("{blob}#L1-L30"));
+        assert_eq!(r.details["truncated"], false);
+
+        let err = tool
+            .execute("t", json!({"url": format!("{blob}#L99")}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("beyond the file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn redirects_after_rewrites_are_denied() {
+        let raw = "https://raw.githubusercontent.com/o/r/main/a.rs";
+        let blob = "https://github.com/o/r/blob/main/a.rs";
+        for landing in [
+            "https://127.0.0.1/a.rs",
+            "http://raw.githubusercontent.com/o/r/main/a.rs",
+            "https://evil.example.com/a.rs",
+        ] {
+            let t = Arc::new(FakeTransport::with(
+                raw,
+                landing,
+                b"fn main() {}\n",
+                "complete",
+            ));
+            let err = extract_tool(&t)
+                .execute("t", json!({"url": blob}))
+                .await
+                .unwrap_err();
+            assert!(!err.is_empty(), "{landing}");
+        }
+        // The real transport refuses to follow a redirect to a nonpublic host.
+        assert!(
+            validate_public_url(&reqwest::Url::parse("https://169.254.169.254/").unwrap()).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn over_budget_corrupt_and_slow_inputs_return_errors() {
+        let abs = "https://arxiv.org/abs/2401.00001";
+        for (body, capture, expect) in [
+            (&b"<html>"[..], "over_cap", "size budget"),
+            (b"<html>", "interrupted", "incomplete"),
+            (b"\xff\xfe\x00", "complete", "UTF-8"),
+            (b"<html></html>", "complete", "no citation_title"),
+        ] {
+            let t = Arc::new(FakeTransport::with(abs, abs, body, capture));
+            let err = extract_tool(&t)
+                .execute("t", json!({"url": abs}))
+                .await
+                .unwrap_err();
+            assert!(err.contains(expect), "{err}");
+        }
+
+        let mut slow = FakeTransport::with(abs, abs, ARXIV_HTML.as_bytes(), "complete");
+        slow.delay = Duration::from_secs(2);
+        let tool = WebExtractTool {
+            transport: Arc::new(slow),
+            deadline: Duration::from_millis(50),
+        };
+        let err = tool.execute("t", json!({"url": abs})).await.unwrap_err();
+        assert!(err.contains("deadline"), "{err}");
     }
 }
