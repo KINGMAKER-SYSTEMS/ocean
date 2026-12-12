@@ -435,6 +435,7 @@ fn content_to_block(c: &Content) -> Option<Value> {
             id,
             name,
             arguments,
+            ..
         } => Some(json!({
             "type": "tool_use",
             "id": id,
@@ -1140,6 +1141,7 @@ impl Provider for AnthropicProvider {
                                 id: st.tool_id.clone(),
                                 name: st.tool_name.clone(),
                                 arguments: args,
+                                thought_signature: None,
                             });
                         }
                         BlockKind::Unknown => {}

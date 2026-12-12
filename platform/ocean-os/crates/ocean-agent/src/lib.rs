@@ -6401,6 +6401,7 @@ mod tests {
                             id: query.into(),
                             name: "search_tools".into(),
                             arguments: serde_json::json!({"query": query}),
+                            thought_signature: None,
                         })
                         .to_vec();
                     message.stop_reason = ocean_protocol::StopReason::ToolUse;
@@ -7446,6 +7447,7 @@ mod tests {
                 id: id.into(),
                 name: "read".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),
@@ -8160,6 +8162,7 @@ mod tests {
             id: "call-1".into(),
             name: "ls".into(),
             arguments: serde_json::json!({ "path": "." }),
+            thought_signature: None,
         }];
         tool_round.stop_reason = ocean_protocol::StopReason::ToolUse;
         tool_round.usage = ocean_protocol::Usage {
@@ -8350,6 +8353,7 @@ mod tests {
                     id: "call-1".into(),
                     name: "ls".into(),
                     arguments: serde_json::json!({ "path": "." }),
+                    thought_signature: None,
                 },
             ],
             api: "test".into(),
@@ -8524,6 +8528,7 @@ mod tests {
                             id: "call-1".into(),
                             name: "ls".into(),
                             arguments: serde_json::json!({ "path": "." }),
+                            thought_signature: None,
                         }],
                         ocean_protocol::StopReason::ToolUse,
                         95_000,
@@ -8721,6 +8726,7 @@ mod tests {
                 id: "c1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({ "pad": "y".repeat(600) }),
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),
@@ -8981,6 +8987,7 @@ mod tests {
             id: "previous-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         }];
         stored.messages = vec![
             Message::user_text("read fixture"),
@@ -9102,6 +9109,7 @@ mod tests {
             id: "oversized-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"pad": "x".repeat(40_000)}),
+            thought_signature: None,
         }];
         let mut original = vec![
             Message::Assistant(call),
@@ -9132,6 +9140,7 @@ mod tests {
             id: "oversized-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"pad": "x".repeat(400)}),
+            thought_signature: None,
         }];
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
             tool_call_id: "oversized-call".into(),
@@ -14057,6 +14066,7 @@ done
                         id: tool_call_id.clone(),
                         name: "read".into(),
                         arguments: serde_json::json!({"path": "README.md"}),
+                        thought_signature: None,
                     },
                 ],
                 api: model.api.clone(),
@@ -14130,6 +14140,7 @@ done
                     id: format!("call-{index}"),
                     name: "read".into(),
                     arguments: serde_json::json!({"path": "README.md"}),
+                    thought_signature: None,
                 }],
                 api: model.api.clone(),
                 provider: model.provider.clone(),

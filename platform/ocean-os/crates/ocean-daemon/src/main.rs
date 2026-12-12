@@ -19839,6 +19839,7 @@ esac
                                 id: "fake-tool-call-1".into(),
                                 name: "write".into(),
                                 arguments: json!({"path": self.path, "content": "ok"}),
+                                thought_signature: None,
                             }],
                             StopReason::ToolUse,
                         ),
