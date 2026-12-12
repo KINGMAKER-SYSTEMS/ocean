@@ -8,6 +8,11 @@
     "device:studio:status"
   ],
   "display_name": "builder",
+  "github_read": {
+    "effective": false,
+    "granted": false,
+    "requested": false
+  },
   "grantable_capabilities": [
     "device:studio:restart",
     "device:studio:status"

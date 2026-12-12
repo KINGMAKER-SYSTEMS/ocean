@@ -23,7 +23,8 @@ use ocean_core::{
 };
 use ocean_store::{
     ActivationPolicy, AgentBindingStatus, AuthorizeAgentInput, ContextPolicy, MemoryScope,
-    RoomAgentAdmissionAuditInput, RoomAgentBinding, RoomStoreError, SetAgentBindingStatusInput,
+    RoomAgentAdmissionAuditInput, RoomAgentBinding, RoomProfile, RoomStoreError,
+    SetAgentBindingStatusInput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -38,6 +39,7 @@ use super::{
 };
 use crate::request_control::{cancel_permission_waiter, RequestControl};
 use crate::room_operator::{OperatorAuthError, OperatorPrincipal};
+use crate::room_profile::{github_pin, GithubPin};
 
 const DEFINITION_DIGEST_DOMAIN: &[u8] = b"ocean-room-agent-definition-v1\0";
 // New local admission capture ceilings; accepted valid maps retain the original digest.
@@ -70,9 +72,16 @@ const PHASE1_SAFE_CAPABILITIES: &[&str] = &[];
 /// - `file_issue`: hand work to AgentsWorld through its control API.
 /// - `room_post`: post to another room this agent is a member of (daily cap).
 /// - `web_fetch`: pull a page's text when a task needs its numbers.
+/// - `github_read`: read issues, PRs and commits for the approved repository.
 ///
 /// No payment or payout path exists for any room agent; that is a hard rule.
-pub(super) const GRANTABLE_ROOM_TOOLS: &[&str] = &["file_issue", "room_post", "web_fetch"];
+pub(super) const GRANTABLE_ROOM_TOOLS: &[&str] = &[
+    "file_issue",
+    "room_post",
+    "web_fetch",
+    GITHUB_READ_CAPABILITY,
+];
+pub(super) const GITHUB_READ_CAPABILITY: &str = "github_read";
 
 /// Most skill files one agent may load into its turn context.
 const MAX_SKILL_FILES: usize = 32;
@@ -309,6 +318,88 @@ struct AuthorityDecisionDigestInput<'a> {
     context_policy: &'a str,
     memory_scope: &'a str,
     room_capability_grants: &'a [String],
+}
+
+fn grant_pin(
+    store: &mut ocean_store::SqliteRoomStore,
+    room: &RoomKey,
+    grants: &[String],
+) -> Result<Option<GithubPin>, ApiError> {
+    if !grants.iter().any(|g| g == GITHUB_READ_CAPABILITY) {
+        return Ok(None);
+    }
+    let access = store.room_access(room).map_err(ApiError::from)?;
+    if access.state != RoomAccessState::Local
+        && !access.members.iter().any(|member| {
+            Some(&member.member_id) == access.local_member_id.as_ref()
+                && member.actor_type == FederatedActorType::User
+                && member.role_in_room == FederatedRoomRole::Owner
+        })
+    {
+        return Err(ApiError::forbidden("room_owner_required"));
+    }
+    store
+        .room_profile(room)
+        .map_err(ApiError::from)?
+        .as_ref()
+        .and_then(github_pin)
+        .map(Some)
+        .ok_or_else(|| ApiError::conflict("github_read_profile_pin_required"))
+}
+
+fn bind_github_pin(digest: String, pin: Option<&GithubPin>) -> Result<String, ApiError> {
+    match pin {
+        Some(pin) => decision_digest(&(digest, pin)),
+        None => Ok(digest),
+    }
+}
+
+pub(super) fn authorized_github_pin(
+    binding: &RoomAgentBinding,
+    profile: Option<&RoomProfile>,
+) -> Option<GithubPin> {
+    if binding.status != AgentBindingStatus::Active {
+        return None;
+    }
+    let granted = binding.effective_capabilities();
+    let pin =
+        github_pin(profile?).filter(|_| granted.iter().any(|c| c == GITHUB_READ_CAPABILITY))?;
+    let digest = decision_digest(&AuthorityDecisionDigestInput {
+        room_id: binding.room_id.as_str(),
+        agent_member_id: &binding.agent_member_id,
+        agent_package_id: &binding.agent_package_id,
+        agent_definition_digest: &binding.agent_definition_digest,
+        activation_policy: binding.activation_policy.as_str(),
+        context_policy: binding.context_policy.as_str(),
+        memory_scope: binding.memory_scope.as_str(),
+        room_capability_grants: &binding.room_capability_grants,
+    })
+    .ok()?;
+    (bind_github_pin(digest, Some(&pin)).ok()? == binding.request_digest).then_some(pin)
+}
+
+fn github_read_status(
+    requested: bool,
+    binding: Option<&RoomAgentBinding>,
+    effective: bool,
+) -> Value {
+    let granted = binding.is_some_and(|b| {
+        b.room_capability_grants
+            .iter()
+            .any(|g| g == GITHUB_READ_CAPABILITY)
+    });
+    json!({"requested": requested, "granted": granted, "effective": effective})
+}
+
+fn binding_projection_for(
+    state: &AppState,
+    registry: &DeviceRegistry,
+    binding: &RoomAgentBinding,
+) -> Value {
+    let profile = with_rooms(state, |store| store.room_profile(&binding.room_id))
+        .ok()
+        .flatten();
+    binding_projection(registry, binding, profile.as_ref())
 }
 
 #[derive(Serialize)]
@@ -1307,11 +1398,19 @@ pub(super) fn attach_operation_authority(
     control
 }
 
-pub(super) fn binding_projection(registry: &DeviceRegistry, binding: &RoomAgentBinding) -> Value {
+pub(super) fn binding_projection(
+    registry: &DeviceRegistry,
+    binding: &RoomAgentBinding,
+    profile: Option<&RoomProfile>,
+) -> Value {
+    let github_effective = authorized_github_pin(binding, profile).is_some();
     let operator_intersection = binding.effective_capabilities();
     let effective_capabilities = operator_intersection
         .iter()
-        .filter(|capability| capability_is_grantable(capability, registry))
+        .filter(|c| {
+            capability_is_grantable(c, registry)
+                && (c.as_str() != GITHUB_READ_CAPABILITY || github_effective)
+        })
         .cloned()
         .collect::<Vec<_>>();
     json!({
@@ -1331,6 +1430,7 @@ pub(super) fn binding_projection(registry: &DeviceRegistry, binding: &RoomAgentB
         "operator_intersection_capabilities": operator_intersection,
         "effective_capabilities": effective_capabilities,
         "device_action_grants": declared_device_grants(registry, &effective_capabilities),
+        "github_read": github_read_status(binding.requested_capabilities.iter().any(|c| c == GITHUB_READ_CAPABILITY), Some(binding), github_effective),
         "status": binding.status.as_str(),
         "generation": binding.generation.to_string(),
         "revoked_at": binding.revoked_at,
@@ -1341,6 +1441,7 @@ pub(super) fn binding_projection(registry: &DeviceRegistry, binding: &RoomAgentB
 /// outbound tools and device actions backed by the registry. A grant exists
 /// only once an operator decides it.
 fn package_preview_projection(
+    state: Option<&AppState>,
     registry: &DeviceRegistry,
     package: &ResolvedPackage,
     proof: Option<&TargetProof>,
@@ -1360,7 +1461,21 @@ fn package_preview_projection(
         .map(String::as_str)
         .filter(|capability| !grantable.contains(capability))
         .collect();
+    let projected = binding.map(|binding| match state {
+        Some(state) => binding_projection_for(state, registry, binding),
+        None => binding_projection(registry, binding, None),
+    });
+    let requested = package
+        .requested_capabilities
+        .iter()
+        .any(|c| c == GITHUB_READ_CAPABILITY);
+    let effective = requested
+        && binding.is_some_and(|b| b.agent_definition_digest == package.definition_digest)
+        && projected
+            .as_ref()
+            .is_some_and(|b| b["github_read"]["effective"] == true);
     json!({
+        "github_read": github_read_status(requested, binding, effective),
         "package_id": package.package_id,
         "display_name": package.display_name,
         "definition_digest": package.definition_digest,
@@ -1382,7 +1497,7 @@ fn package_preview_projection(
         "agent_member_id": proof.map(|value| value.agent_member_id.clone()),
         "owner_member_id": proof.map(|value| value.owner_member_id.clone()),
         "owner_eligible": proof.is_some_and(|value| value.owner_eligible),
-        "binding": binding.map(|binding| binding_projection(registry, binding)),
+        "binding": projected,
     })
 }
 
@@ -1408,8 +1523,13 @@ pub(super) async fn room_agent_preview(
             Ok((proof, binding))
         })?;
         let registry = live_device_registry(&state);
-        let mut preview =
-            package_preview_projection(&registry, &package, proof.as_ref(), binding.as_ref());
+        let mut preview = package_preview_projection(
+            Some(&state),
+            &registry,
+            &package,
+            proof.as_ref(),
+            binding.as_ref(),
+        );
         preview["ok"] = json!(true);
         Ok((StatusCode::OK, preview))
     })();
@@ -1470,8 +1590,13 @@ pub(super) async fn room_agent_bootstrap(
             publish_room_wake(&state, &room, message);
         }
         let registry = live_device_registry(&state);
-        let package_preview =
-            package_preview_projection(&registry, &package, Some(&proof), binding.as_ref());
+        let package_preview = package_preview_projection(
+            Some(&state),
+            &registry,
+            &package,
+            Some(&proof),
+            binding.as_ref(),
+        );
         Ok((
             if bootstrap.created {
                 StatusCode::CREATED
@@ -1522,7 +1647,7 @@ pub(super) async fn room_agent_bindings(
                 "owner_member_id": owner.as_ref().map(|owner| owner.member_id.clone()),
                 "owner_eligible": owner.as_ref().is_some_and(|owner| owner.eligible),
                 "bindings": bindings.iter().map(|(binding, owner_eligible)| {
-                    let mut projection = binding_projection(&registry, binding);
+                    let mut projection = binding_projection_for(&state, &registry, binding);
                     projection["owner_eligible"] = json!(owner_eligible);
                     projection
                 }).collect::<Vec<_>>()
@@ -1556,7 +1681,7 @@ pub(super) async fn room_agent_binding(
                 "ok": true,
                 "owner_member_id": binding.owner_member_id,
                 "owner_eligible": owner_eligible,
-                "binding": binding_projection(&registry, &binding),
+                "binding": binding_projection_for(&state, &registry, &binding),
             })),
         ),
         Ok(None) => ApiError::not_found("agent_binding_not_found").response(),
@@ -1617,6 +1742,8 @@ pub(super) async fn room_agent_authorize(
             room_capability_grants: &body.room_capability_grants,
         })?;
         let (binding, created, audit) = with_rooms(&state, |store| -> Result<_, ApiError> {
+            let pin = grant_pin(store, &room, &body.room_capability_grants)?;
+            let digest = bind_github_pin(digest, pin.as_ref())?;
             let existing = store
                 .room_agent_binding(&room, &agent_member_id)
                 .map_err(ApiError::from)?;
@@ -1670,7 +1797,7 @@ pub(super) async fn room_agent_authorize(
             } else {
                 StatusCode::OK
             },
-            json!({"ok": true, "created": created, "binding": binding_projection(&registry, &binding)}),
+            json!({"ok": true, "created": created, "binding": binding_projection_for(&state, &registry, &binding)}),
             room,
             binding.agent_member_id,
             binding.generation,
@@ -1713,6 +1840,7 @@ pub(super) async fn room_agent_reauthorize(
         let context = parse_context(&body.context_policy)?;
         let memory = parse_memory(&body.memory_scope)?;
         let previous_definition_digest = current.agent_definition_digest.clone();
+        let owner_member_id = current.owner_member_id.clone();
         let digest = decision_digest(&AuthorityDecisionDigestInput {
             room_id: room.as_str(),
             agent_member_id: &agent_member_id,
@@ -1723,8 +1851,9 @@ pub(super) async fn room_agent_reauthorize(
             memory_scope: memory.as_str(),
             room_capability_grants: &body.room_capability_grants,
         })?;
-        let owner_member_id = current.owner_member_id.clone();
         let (binding, applied, audit) = with_rooms(&state, |store| -> Result<_, ApiError> {
+            let pin = grant_pin(store, &room, &body.room_capability_grants)?;
+            let digest = bind_github_pin(digest, pin.as_ref())?;
             let consumed = store
                 .room_agent_decision(&room, &decision_id)
                 .map_err(ApiError::from)?;
@@ -1773,7 +1902,7 @@ pub(super) async fn room_agent_reauthorize(
                 "applied": applied,
                 "previous_definition_digest": previous_definition_digest,
                 "definition_changed": previous_definition_digest != binding.agent_definition_digest,
-                "binding": binding_projection(&registry, &binding),
+                "binding": binding_projection_for(&state, &registry, &binding),
             }),
             room,
             binding.agent_member_id,
@@ -1872,7 +2001,7 @@ async fn status_mutation(
             json!({
                 "ok": true,
                 "applied": applied,
-                "binding": binding_projection(&registry, &binding),
+                "binding": binding_projection_for(&state, &registry, &binding),
             }),
             room,
             binding.agent_member_id,
@@ -2810,6 +2939,9 @@ mod tests {
                 "file_issue".into(),
                 "room_post".into(),
                 "web_fetch".into(),
+                "github_read".into(),
+                "payments".into(),
+                "publishing".into(),
             ],
             instructions_layer: None,
             skills_layer: Vec::new(),
@@ -2819,7 +2951,14 @@ mod tests {
             subprocess_capabilities: Vec::new(),
         };
         let registry = DeviceRegistry::default();
-        for ambient in ["read", "bash", "fs.read", "net.fetch"] {
+        for ambient in [
+            "read",
+            "bash",
+            "fs.read",
+            "net.fetch",
+            "payments",
+            "publishing",
+        ] {
             let error = validate_capability_grants(
                 &registry,
                 &package,
@@ -2845,10 +2984,7 @@ mod tests {
         let error =
             validate_capability_grants(&registry, &quiet, &["file_issue".to_string()]).unwrap_err();
         assert_eq!(error.code(), "capability_not_requested");
-        // A grant can only narrow: the reserved names never widen the ambient
-        // intersection, so `apply_admission_to_control` drops them from the
-        // authorized capability list and only the turn tools carry them.
-        assert!(!PHASE1_SAFE_CAPABILITIES.is_empty() || GRANTABLE_ROOM_TOOLS.len() == 3);
+        assert!(!PHASE1_SAFE_CAPABILITIES.contains(&GITHUB_READ_CAPABILITY));
     }
 
     /// #504: the skills loader. A `skills/*.md` drop is read from the captured
@@ -2976,10 +3112,16 @@ argv = ["status", "--requester", "{requester}"]
             "capability_not_grantable"
         );
         assert_eq!(declared_device_grants(&registry, &grants), [device_grant]);
-        let preview = package_preview_projection(&registry, &package, None, None);
+        let preview = package_preview_projection(None, &registry, &package, None, None);
         assert_eq!(
             preview["grantable_capabilities"],
-            json!([device_grant, "file_issue", "room_post", "web_fetch"])
+            json!([
+                device_grant,
+                "file_issue",
+                "github_read",
+                "room_post",
+                "web_fetch"
+            ])
         );
         assert_eq!(
             preview["unavailable_capabilities"],
@@ -3042,7 +3184,7 @@ argv = ["status", "--requester", "{requester}"]
             revoked_at: None,
             revoked_by: None,
         };
-        let encoded = binding_projection(&DeviceRegistry::default(), &binding).to_string();
+        let encoded = binding_projection(&DeviceRegistry::default(), &binding, None).to_string();
         assert!(!encoded.contains("operator-secret-fingerprint"));
         assert!(!encoded.contains("replay-secret"));
         assert!(!encoded.contains("request-secret"));

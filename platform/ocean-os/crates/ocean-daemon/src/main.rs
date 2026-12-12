@@ -183,6 +183,7 @@ mod room_attachments;
 mod room_connection;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
+mod room_github_read;
 mod room_mail_dispatch;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
