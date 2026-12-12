@@ -396,6 +396,15 @@ struct RuntimeState {
     provider_config: ProviderConfig,
 }
 
+/// Effective route staged without session writes or provider/subprocess dispatch.
+/// Consumed once by the daemon after its existing durable admission boundary.
+pub struct PreparedDispatch {
+    effective: RuntimeState,
+    env: ProviderEnv,
+    requested_model: String,
+    requested_provider: ProviderId,
+}
+
 impl RuntimeState {
     async fn refresh_local_context(&mut self, env: &ProviderEnv) {
         let selection = &mut self.provider_config.selection;
@@ -1189,39 +1198,36 @@ impl AgentRuntime {
         lease: &SessionOperationLease,
     ) -> PromptResponse {
         let mut req = req;
-        let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
-        // Validate lease ownership without touching durable session state.
-        let admission = (|| -> anyhow::Result<()> {
-            anyhow::ensure!(
-                req.session_id.is_none_or(|id| id == lease.id),
-                "session operation lease does not match prompt session"
-            );
-            Ok(())
-        })();
-        if let Err(error) = admission {
-            return PromptResponse {
-                ok: false,
-                request_id: Some(request_id),
-                session_id: req.session_id,
-                code: Some(409),
-                stop_reason: "invalid_request".into(),
-                wall_ms: 0,
-                stdout: String::new(),
-                stderr: error.to_string(),
-                cwd: req.cwd,
-                usage: TokenUsage::default(),
-                tool_activity: String::new(),
-            };
-        }
-        self.prompt_inner(req, control, lease).await
+        req.request_id.get_or_insert_with(RequestId::new_v4);
+        self.refresh_turn_credentials().await;
+        let prepared = match self.prepare_dispatch(&req, &control).await {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
+        };
+        self.prompt_prepared_with_lease(req, control, lease, prepared)
+            .await
     }
 
-    async fn prompt_inner(
+    /// Refresh credentials before pure route staging, never after admission.
+    pub async fn refresh_turn_credentials(&self) {
+        // Keep OAuth subscription tokens fresh BEFORE credential resolution
+        // reads auth.json — an expired claude-code/codex block used to
+        // hard-fail the turn as "missing credential" until the user re-ran the
+        // vendor CLI's login. Cheap no-op when everything is fresh;
+        // single-flight + per-block cooldown inside; never errors the turn.
+        if let Some(auth_file) = self.turn_env().auth_file.clone() {
+            oauth_refresh::ensure_fresh(&auth_file).await;
+        }
+    }
+
+    /// Resolve readiness, selection-time fallback and dispatch controls without
+    /// admitting a turn, writing a session, or attempting provider execution.
+    pub async fn prepare_dispatch(
         &self,
-        req: PromptRequest,
-        mut control: PromptControl,
-        lease: &SessionOperationLease,
-    ) -> PromptResponse {
+        req: &PromptRequest,
+        control: &PromptControl,
+    ) -> Result<PreparedDispatch, PromptResponse> {
+        let req = req.clone();
         let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
         let mut req = req;
         req.request_id = Some(request_id);
@@ -1232,15 +1238,6 @@ impl AgentRuntime {
         // made legacy `/v1/prompt` clients look bound to wherever the daemon was
         // launched even when tool/session execution used a different cwd.
         let cwd = req.cwd.clone();
-
-        // Keep OAuth subscription tokens fresh BEFORE credential resolution
-        // reads auth.json — an expired claude-code/codex block used to
-        // hard-fail the turn as "missing credential" until the user re-ran the
-        // vendor CLI's login. Cheap no-op when everything is fresh;
-        // single-flight + per-block cooldown inside; never errors the turn.
-        if let Some(auth_file) = self.turn_env().auth_file.clone() {
-            oauth_refresh::ensure_fresh(&auth_file).await;
-        }
 
         // Resolve the EFFECTIVE turn state before any readiness/dispatch check
         // (OCEAN-36 + Codex). When the turn pins a per-session `model_id`, the
@@ -1256,7 +1253,7 @@ impl AgentRuntime {
             Some(model_spec) => match self.resolve_state_for_model(model_spec) {
                 Ok(state) => Some(state),
                 Err(e) => {
-                    return PromptResponse {
+                    return Err(PromptResponse {
                         request_id: Some(request_id),
                         ok: false,
                         session_id: req.session_id,
@@ -1268,7 +1265,7 @@ impl AgentRuntime {
                         cwd,
                         usage: TokenUsage::default(),
                         tool_activity: String::new(),
-                    };
+                    });
                 }
             },
             // No explicit model: a folder-as-agent's declared `agent.toml` model
@@ -1320,7 +1317,7 @@ impl AgentRuntime {
         ) {
             Ok(state) => state,
             Err(stderr) => {
-                return PromptResponse {
+                return Err(PromptResponse {
                     request_id: Some(request_id),
                     ok: false,
                     session_id: req.session_id,
@@ -1332,14 +1329,17 @@ impl AgentRuntime {
                     cwd,
                     usage: TokenUsage::default(),
                     tool_activity: String::new(),
-                };
+                });
             }
         };
         // Control refusals belong to the resolved route and must precede
         // admission, including a repeated unfinished request identity.
-        if let Err(error) = validate_dispatch_control(&effective, &control, &req.cwd) {
+        if let Err(error) = self
+            .validate_prepared_control(&effective, control, &req)
+            .await
+        {
             let (code, stop_reason) = prompt_error_status(&error);
-            return PromptResponse {
+            return Err(PromptResponse {
                 ok: false,
                 request_id: Some(request_id),
                 session_id: req.session_id,
@@ -1351,8 +1351,110 @@ impl AgentRuntime {
                 cwd,
                 usage: TokenUsage::default(),
                 tool_activity: String::new(),
+            });
+        }
+        Ok(PreparedDispatch {
+            effective,
+            env,
+            requested_model,
+            requested_provider,
+        })
+    }
+
+    // Catalog lookup only: strict turns cannot launch subprocess capabilities.
+    // Use the same narrowing/intersection helpers as execution before admission.
+    async fn validate_prepared_control(
+        &self,
+        state: &RuntimeState,
+        control: &PromptControl,
+        req: &PromptRequest,
+    ) -> anyhow::Result<()> {
+        validate_dispatch_control(state, control, &req.cwd)?;
+        if control.strict_tool_allowlist.is_none() || control.tools_disabled {
+            return Ok(());
+        }
+        let ctx = SessionContext {
+            cwd: PathBuf::from(&req.cwd),
+            session_id: req.session_id.map(|id| id.to_string()),
+            hashline: control.hashline_edits,
+            artifacts: control.artifact_spill,
+            code_intelligence: control.code_intelligence,
+            structural_edits: control.structural_edits,
+            ..SessionContext::default()
+        };
+        let mut tools = self.capabilities.tools_for_session(&ctx).await;
+        if matches!(control.memory, PromptMemory::Operator) {
+            if let Some(factory) = &self.memory_factory {
+                tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
+                let scope = self.local_memory_scope(&req.cwd);
+                if scope != ocean_memory::SessionMemoryScope::Disabled {
+                    tools.extend(factory.local_tools(scope, req.session_id.unwrap_or_default()));
+                }
+            }
+        }
+        tools = narrow_tools(tools, control.tool_allowlist.as_deref());
+        tools.extend(control.extra_tools.iter().cloned());
+        tools = apply_admitted_room_tools(
+            tools,
+            control.authorized_capabilities.as_deref(),
+            &control.memory,
+            control.room_history.as_ref(),
+            control.room_resources.as_ref(),
+            control.room_mail.as_ref(),
+            control.room_turn_tools.as_ref(),
+            false,
+        );
+        if let PromptMemory::Room(room) = &control.memory {
+            tools.extend(room.tools(req.session_id.unwrap_or_default()));
+        }
+        apply_strict_tool_allowlist(tools, control.strict_tool_allowlist.as_deref(), false)?;
+        Ok(())
+    }
+
+    /// Execute the staged route under the caller's existing session authority.
+    /// Callers must retain the staged route controls; each attempt validates
+    /// controls again, including any connect-time provider fallback.
+    pub async fn prompt_prepared_with_lease(
+        &self,
+        req: PromptRequest,
+        mut control: PromptControl,
+        lease: &SessionOperationLease,
+        prepared: PreparedDispatch,
+    ) -> PromptResponse {
+        let request_id = req.request_id.unwrap_or_else(RequestId::new_v4);
+        let mut req = req;
+        req.request_id = Some(request_id);
+        // Validate lease ownership without touching durable session state.
+        let admission = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                req.session_id.is_none_or(|id| id == lease.id),
+                "session operation lease does not match prompt session"
+            );
+            Ok(())
+        })();
+        if let Err(error) = admission {
+            return PromptResponse {
+                ok: false,
+                request_id: Some(request_id),
+                session_id: req.session_id,
+                code: Some(409),
+                stop_reason: "invalid_request".into(),
+                wall_ms: 0,
+                stdout: String::new(),
+                stderr: error.to_string(),
+                cwd: req.cwd,
+                usage: TokenUsage::default(),
+                tool_activity: String::new(),
             };
         }
+        let start = Instant::now();
+        let cwd = req.cwd.clone();
+        let PreparedDispatch {
+            effective,
+            env,
+            requested_model,
+            requested_provider,
+        } = prepared;
         // Existing sessions are admitted only after pure preflight. Fresh
         // sessions acquire their marker at their first transcript checkpoint.
         let admission = (|| -> anyhow::Result<()> {
@@ -2808,7 +2910,7 @@ impl AgentRuntime {
         // REQUESTED route (what selection would have run without failover),
         // not the substitute that actually ran — otherwise the fallback (≠
         // global model) reads as a pin and the session stays on it forever.
-        // The requested route travels on the control (set by `prompt_inner` /
+        // The requested route travels on the control (set by `prompt_prepared_with_lease` /
         // `run_turn_with_failover`); `control.requested_model` being set is
         // exactly the reroute signal. An ordinary creating turn, and every
         // resumed turn, keeps today's behavior: inherit the effective
@@ -2992,7 +3094,7 @@ impl AgentRuntime {
         // REQUESTED route (what selection would have run without failover),
         // not the substitute that actually ran — otherwise the fallback (≠
         // global model) reads as a pin and the session stays on it forever.
-        // The requested route travels on the control (set by `prompt_inner` /
+        // The requested route travels on the control (set by `prompt_prepared_with_lease` /
         // `run_turn_with_failover`); `control.requested_model` being set is
         // exactly the reroute signal. An ordinary creating turn, and every
         // resumed turn, keeps today's behavior: inherit the effective
@@ -4072,7 +4174,7 @@ pub struct PromptControl {
     pub extra_tools: Vec<SharedTool>,
     /// Model the operator originally requested when failover rerouted this turn
     /// to an alternate, plus the clamped reason. `None` for ordinary turns; set
-    /// by `prompt_inner` (selection-time) or `run_turn_with_failover`
+    /// by `prompt_prepared_with_lease` (selection-time) or `run_turn_with_failover`
     /// (pre-stream) and persisted on the session.
     pub requested_model: Option<String>,
     /// Provider of the REQUESTED route (`requested_model`'s provider), set
@@ -5951,12 +6053,18 @@ mod tests {
                     );
                     assert_eq!(
                         runtime.test_dispatch_attempts.lock().unwrap().len(),
-                        1,
-                        "policy refusal must not retry on a provider fallback"
+                        0,
+                        "policy refusal must precede dispatch"
+                    );
+                    assert!(
+                        !config_dir.exists(),
+                        "refusal must not create a session root"
                     );
                 }
             }
-            std::fs::remove_dir_all(config_dir).unwrap();
+            if config_dir.exists() {
+                std::fs::remove_dir_all(config_dir).unwrap();
+            }
         }
     }
 

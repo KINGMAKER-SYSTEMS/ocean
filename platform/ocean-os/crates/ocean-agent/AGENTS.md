@@ -509,7 +509,10 @@ No child boundaries defined within `ocean-agent/` at this time.
   `cargo test --locked -p ocean-agent --lib project_skill` and
   `cargo test --locked -p ocean-agent --lib project_instruction`.
 
-Issue #655 allows first-turn admission under a reserved session lease before
-provider selection. Dispatch fills the inherited model route when it first
-checkpoints the transcript. That same admission lease lets the daemon compose
-execution context while retaining the original durable prompt.
+`prepare_dispatch` stages the effective route, readiness and native/strict
+controls without Session writes or execution. Strict catalog validation reuses
+execution's narrowing/intersection helpers before returning `PreparedDispatch`.
+Daemon callers refresh credentials first, retain the staged policy, then execute
+with `prompt_prepared_with_lease` under the same session lease. Every provider
+attempt still validates controls. #655 owns subsequent admission/cleanup repair;
+#656 remains blocked.

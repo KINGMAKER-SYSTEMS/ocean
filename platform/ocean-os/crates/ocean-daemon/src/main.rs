@@ -20,7 +20,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use ocean_agent::{AgentRuntime, PromptControl, SessionOperationLease};
+use ocean_agent::{AgentRuntime, PreparedDispatch, PromptControl, SessionOperationLease};
 use ocean_agent_sdk::{
     AgentOwningProject, AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionId,
     AgentSessionResponse, AgentSessionSummary, AgentSessionsResponse, AgentTurn, AgentTurnEvent,
@@ -2507,7 +2507,27 @@ async fn prompt(
     };
     let lease = session_lease.as_ref().expect("pinned session lease");
     let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
-    let durable = match DurableTurnGuard::admit(&state.runtime, lease, &req) {
+    let permission_mode = resolve_request_permission_mode(req.yolo);
+    let route_control = build_prompt_control(
+        &state,
+        request_id,
+        req.session_id,
+        permission_mode,
+        CancellationToken::new(),
+        req.decision_token.clone(),
+    );
+    state.runtime.refresh_turn_credentials().await;
+    let prepared = match state.runtime.prepare_dispatch(&req, &route_control).await {
+        Ok(prepared) => prepared,
+        Err(response) => {
+            return (
+                StatusCode::from_u16(response.code.unwrap_or(400) as u16)
+                    .unwrap_or(StatusCode::BAD_REQUEST),
+                Json(response),
+            );
+        }
+    };
+    let durable = match DurableTurnGuard::admit(&state.runtime, lease, &req, &prepared) {
         Ok(durable) => durable,
         Err(reason) => {
             return (
@@ -2535,7 +2555,6 @@ async fn prompt(
     // OCEAN-160 (P0): do NOT trust the wire `yolo` flag to escalate. Resolve
     // the daemon-owned three-state posture; the legacy request bool remains an
     // inert compatibility field and only reflects whether skip-all is effective.
-    let permission_mode = resolve_request_permission_mode(req.yolo);
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
@@ -2565,7 +2584,12 @@ async fn prompt(
     let started = std::time::Instant::now();
     let run = async {
         match session_lease.as_ref() {
-            Some(lease) => state.runtime.prompt_with_lease(req, control, lease).await,
+            Some(lease) => {
+                state
+                    .runtime
+                    .prompt_prepared_with_lease(req, control, lease, prepared)
+                    .await
+            }
             None => state.runtime.prompt(req, control).await,
         }
     };
@@ -2669,7 +2693,29 @@ async fn create_request(
     };
     let lease = session_lease.as_ref().expect("pinned session lease");
     let request_id = *req.request_id.get_or_insert_with(RequestId::new_v4);
-    let durable = match DurableTurnGuard::admit(&state.runtime, lease, &req) {
+    let permission_mode = resolve_request_permission_mode(req.yolo);
+    let route_control = build_prompt_control(
+        &state,
+        request_id,
+        req.session_id,
+        permission_mode,
+        CancellationToken::new(),
+        req.decision_token.clone(),
+    );
+    state.runtime.refresh_turn_credentials().await;
+    let prepared = match state.runtime.prepare_dispatch(&req, &route_control).await {
+        Ok(prepared) => prepared,
+        Err(response) => {
+            return Json(RequestCreateResponse {
+                ok: false,
+                request_id,
+                session_id: req.session_id,
+                state: RequestState::Errored,
+                message: response.stderr,
+            });
+        }
+    };
+    let durable = match DurableTurnGuard::admit(&state.runtime, lease, &req, &prepared) {
         Ok(durable) => durable,
         Err(reason) => {
             return Json(RequestCreateResponse {
@@ -2699,7 +2745,6 @@ async fn create_request(
     terminal_guard.durable = Some(durable);
     let session_id = req.session_id;
     // OCEAN-160 (P0): same inert wire-yolo contract as `POST /v1/prompt`.
-    let permission_mode = resolve_request_permission_mode(req.yolo);
     req.yolo = permission_mode == PermissionMode::SkipAll;
     emit_user_message(&state.events, &req, request_id);
 
@@ -2731,7 +2776,7 @@ async fn create_request(
             Some(lease) => {
                 task_state
                     .runtime
-                    .prompt_with_lease(req, control, lease)
+                    .prompt_prepared_with_lease(req, control, lease, prepared)
                     .await
             }
             None => task_state.runtime.prompt(req, control).await,
@@ -6578,6 +6623,7 @@ impl DurableTurnGuard {
         runtime: &Arc<AgentRuntime>,
         lease: &SessionOperationLease,
         req: &PromptRequest,
+        _prepared: &PreparedDispatch,
     ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
@@ -7426,28 +7472,82 @@ async fn agent_turn_admission(
         decision_token: decision_token.clone(),
     };
 
-    let mut durable = match DurableTurnGuard::admit(&state.runtime, &session_lease, &prompt_req) {
-        Ok(durable) => durable,
-        Err(reason) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(AgentTurnResponse {
-                    ok: false,
-                    turn_id,
-                    session_id,
-                    status: AgentTurnStatus::Failed,
-                    event_id_prefix: String::new(),
-                    error: Some(reason.into()),
-                    output_tokens: None,
-                    input_tokens: None,
-                    cache_read_tokens: None,
-                    tokens_per_second: None,
-                    context_usage: None,
-                    wall_ms: None,
-                }),
+    // Stage the complete route policy before durable admission; event and
+    // permission delivery are attached after request registration.
+    let structural_edits = harness_profile.structural_edits(
+        client_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.structural_edit_previews),
+        decision_token.is_some(),
+    );
+    let control = build_prompt_control_with_lifecycle(
+        &state,
+        request_id,
+        Some(core_sid(session_id)),
+        permission_mode,
+        CancellationToken::new(),
+        decision_token.clone(),
+        Some(LifecyclePermissionContext {
+            dispatcher: Arc::clone(&state.extension_lifecycle),
+            project_id: lifecycle_project_id,
+            session_id: Some(session_id.inner()),
+            turn_id: Some(turn_id.inner()),
+            request_id,
+        }),
+    )
+    .with_display_title(Some(prompt.clone()))
+    .with_hashline_edits(harness_caps.hashline_edits)
+    .with_artifact_spill(harness_caps.artifact_spill)
+    .with_code_intelligence(harness_caps.code_intelligence)
+    .with_structural_edits(structural_edits)
+    .with_thinking_level(thinking_level)
+    .with_model_id(model_resolution.model_id.clone());
+    let control = match agent_tool_allowlist {
+        Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
+        Some(tools) => control.with_tool_allowlist(tools),
+        None => control,
+    };
+    let control = control.with_agent_model(model_resolution.agent_model.clone());
+    let control = control.with_agent_instructions(agent_instructions);
+    let mut control = match agent_capabilities {
+        Some((root, caps)) => control.with_agent_capabilities(root, caps),
+        None => control,
+    };
+    state.runtime.refresh_turn_credentials().await;
+    let refusal = |status, error| {
+        (
+            status,
+            Json(AgentTurnResponse {
+                ok: false,
+                turn_id,
+                session_id,
+                status: AgentTurnStatus::Failed,
+                event_id_prefix: String::new(),
+                error: Some(error),
+                output_tokens: None,
+                input_tokens: None,
+                cache_read_tokens: None,
+                tokens_per_second: None,
+                context_usage: None,
+                wall_ms: None,
+            }),
+        )
+    };
+    let prepared = match state.runtime.prepare_dispatch(&prompt_req, &control).await {
+        Ok(prepared) => prepared,
+        Err(response) => {
+            return refusal(
+                StatusCode::from_u16(response.code.unwrap_or(400) as u16)
+                    .unwrap_or(StatusCode::BAD_REQUEST),
+                response.stderr,
             )
         }
     };
+    let mut durable =
+        match DurableTurnGuard::admit(&state.runtime, &session_lease, &prompt_req, &prepared) {
+            Ok(durable) => durable,
+            Err(reason) => return refusal(StatusCode::INTERNAL_SERVER_ERROR, reason.into()),
+        };
     // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
     // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
     // prompt against the CACHED local skill libraries (off the hot path via
@@ -7971,18 +8071,13 @@ async fn agent_turn_admission(
         }
     });
 
-    let structural_edits = harness_profile.structural_edits(
-        client_context
-            .as_ref()
-            .is_some_and(|ctx| ctx.structural_edit_previews),
-        decision_token.is_some(),
-    );
-    let control = build_prompt_control_with_lifecycle(
+    // Registration now supplies the live cancellation/permission delivery state.
+    let live_control = build_prompt_control_with_lifecycle(
         &state,
         request_id,
         Some(core_sid(session_id)),
         permission_mode,
-        cancel,
+        cancel.clone(),
         decision_token,
         Some(LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
@@ -7991,51 +8086,10 @@ async fn agent_turn_admission(
             turn_id: Some(turn_id.inner()),
             request_id,
         }),
-    )
-    // TASK-40: label the session from the ORIGINAL `prompt` — captured before
-    // `guided_prompt` layered on the room/operator guidance, folder-as-agent
-    // instructions, the Longhouse advisory, and browser context — so the switcher
-    // never collapses to any injected prefix, whichever layer fired.
-    .with_display_title(Some(prompt.clone()))
-    // W1 harness profile: only surfaces whose profile grants it (tui/acp/cli)
-    // get hashline-tagged reads + the hashline_edit tool; web/voice stay plain.
-    .with_hashline_edits(harness_caps.hashline_edits)
-    // W3 harness profile: surfaces whose effective profile grants it spill
-    // oversized output to session artifacts; voice stays plain.
-    .with_artifact_spill(harness_caps.artifact_spill)
-    // TASK-26: voice turns don't get the `lsp` tool — spoken replies can't
-    // carry definitions/references/diagnostics.
-    .with_code_intelligence(harness_caps.code_intelligence)
-    .with_structural_edits(structural_edits)
-    .with_event_sink(event_tx)
-    // Per-turn reasoning override (OCEAN-28/41): threads the optional
-    // request `thinking_level` into this turn's config only, leaving the
-    // runtime's global thinking_level untouched.
-    .with_thinking_level(thinking_level)
-    // Per-turn model override (OCEAN-36): threads the optional request
-    // `model_id` into this turn's config only, leaving the runtime's
-    // global model selection untouched.
-    .with_model_id(model_resolution.model_id.clone());
-    // Folder-as-agent: a named agent's declared tool allowlist narrows this
-    // turn's toolset (fail-safe to the full set if it matches nothing), and its
-    // declared model drives the turn (fail-soft to the global model if the model
-    // doesn't resolve). Both no-op for every non-agent turn (`agent: None`); the
-    // agent model also defers to an explicit per-request model_id.
-    let control = match agent_tool_allowlist {
-        Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
-        Some(tools) => control.with_tool_allowlist(tools),
-        None => control,
-    };
-    let control = control.with_agent_model(model_resolution.agent_model);
-    // Folder-as-agent rules as system-level context (see `agent_instructions`
-    // above). No-op for every non-agent turn.
-    let control = control.with_agent_instructions(agent_instructions);
-    // A2 — bind the named agent's tier-1 subprocess capabilities for this turn
-    // (no-op for every non-agent turn and every data-only agent).
-    let control = match agent_capabilities {
-        Some((root, caps)) => control.with_agent_capabilities(root, caps),
-        None => control,
-    };
+    );
+    control.permission = live_control.permission;
+    control.cancel = live_control.cancel;
+    control.event_sink = Some(event_tx);
     // Mid-turn steering: this turn's inbox, reachable through
     // `POST /v1/agent/sessions/{id}/steer` for exactly as long as the turn
     // runs. The registration moves into the turn task and is dropped the
@@ -8085,7 +8139,7 @@ async fn agent_turn_admission(
         let mut turn_guard = turn_guard;
         let res = bg_state
             .runtime
-            .prompt_with_lease(prompt_req, control, &session_lease)
+            .prompt_prepared_with_lease(prompt_req, control, &session_lease, prepared)
             .instrument(turn_span)
             .await;
         turn_guard
@@ -14929,7 +14983,9 @@ mod tests {
             .find("append_admission_allow(&state, &admission)")
             .unwrap();
         let footprint = turn.find("if let Some(footprint)").unwrap();
-        let runtime = turn.find("state.runtime.prompt_with_lease(").unwrap();
+        let runtime = turn
+            .find("state.runtime.prompt_prepared_with_lease(")
+            .unwrap();
         assert!(registration < allow_audit && allow_audit < footprint && footprint < runtime);
     }
 
@@ -17425,6 +17481,170 @@ esac
             require_named_agent: false,
             client_context: None,
             advisor: None,
+        }
+    }
+
+    pub(super) fn refusal_session_snapshot(
+        root: &std::path::Path,
+    ) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.map(Result::unwrap) {
+                let path = entry.path();
+                if path.is_dir() {
+                    files.extend(refusal_session_snapshot(&path));
+                } else {
+                    files.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    pub(super) const DISPATCH_REFUSAL_ENV: &[&str] = &[
+        "OCEAN_AUTH_FILE",
+        "OCEAN_CODEX_AUTH_FILE",
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+        "OCEAN_LONGHOUSE_PREPARE",
+        "OCEAN_AGENTS_DIR",
+        "OCEAN_PROVIDER_FALLBACK",
+        "OCEAN_OPENAI_API_KEY",
+        "OPENAI_API_KEY",
+        "CURSOR_API_KEY",
+        "PATH",
+    ];
+
+    #[cfg(unix)]
+    pub(super) fn refusal_native_cli(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = tmp.path().join("cursor-agent");
+        let marker = tmp.path().join("subprocess-attempted");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf attempted >> '{}'\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", tmp.path());
+        // Native readiness checks the executable and this synthetic key without spawning it.
+        std::env::set_var("CURSOR_API_KEY", "fixture-only");
+        marker
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_dispatch_refusal_preserves_daemon_sessions() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(DISPATCH_REFUSAL_ENV);
+        for kind in [
+            "native",
+            "fallback-native",
+            "strict",
+            "strict-zero-match",
+            "readiness",
+        ] {
+            for existing in [false, true] {
+                for route in ["agent", "prompt", "request"] {
+                    if kind.starts_with("strict") && route != "agent" {
+                        continue;
+                    }
+                    let tmp = tempfile::tempdir().unwrap();
+                    let state = isolated_room_fixture_state(&tmp);
+                    let cwd = canonical_test_workspace(tmp.path());
+                    let session =
+                        existing.then(|| state.runtime.create_session(&cwd, None).unwrap().0);
+                    if let Some(session) = session {
+                        let lease = state.runtime.try_session_operation(session).unwrap();
+                        state
+                            .runtime
+                            .record_turn_started_with_lease(
+                                &lease,
+                                Uuid::new_v4(),
+                                "prior unfinished turn",
+                            )
+                            .unwrap();
+                    }
+                    let marker = refusal_native_cli(&tmp);
+                    std::env::remove_var("OCEAN_YOLO");
+                    std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+                    std::env::set_var(
+                        "OCEAN_PROVIDER_FALLBACK",
+                        if kind == "fallback-native" {
+                            "cursor/auto"
+                        } else {
+                            "openai/gpt-4o"
+                        },
+                    );
+                    std::env::remove_var("OPENAI_API_KEY");
+                    std::env::remove_var("OCEAN_OPENAI_API_KEY");
+                    let model = match kind {
+                        "native" => "cursor/auto",
+                        "readiness" | "fallback-native" => "openai/gpt-4o",
+                        "strict-zero-match" => "fake-tool",
+                        _ => "fake-ok",
+                    };
+                    state.runtime.set_model(model).unwrap();
+                    ocean_agent::persist_permission_mode(tmp.path(), PermissionMode::Automatic)
+                        .unwrap();
+                    let before = refusal_session_snapshot(&tmp.path().join("sessions"));
+                    let expected = match kind {
+                        "native" | "fallback-native" => {
+                            "native_cli_requires_explicit_skip_all_permissions"
+                        }
+                        "strict" | "strict-zero-match" => "required_named_agent_tools_unavailable",
+                        _ => "provider",
+                    };
+                    if route == "agent" {
+                        let mut req = sample_agent_turn();
+                        req.cwd = cwd;
+                        req.session_id = session.map(AgentSessionId);
+                        req.model_id = Some(model.into());
+                        if kind.starts_with("strict") {
+                            let agents = tmp.path().join("agents");
+                            write_agent_fixture(&agents, "strict", "tools = ['not-a-tool']", None);
+                            std::env::set_var("OCEAN_AGENTS_DIR", agents);
+                            req.agent = Some("strict".into());
+                            req.require_named_agent = true;
+                        }
+                        let (status, Json(body)) =
+                            agent_turn(State(state.clone()), Json(req)).await;
+                        assert!(!status.is_success(), "{kind} {existing}: {body:?}");
+                        assert!(body.error.unwrap().contains(expected));
+                    } else {
+                        let req = serde_json::from_value(
+                            json!({"prompt": "refuse", "cwd": cwd, "session_id": session}),
+                        )
+                        .unwrap();
+                        let error = if route == "prompt" {
+                            let (_, Json(body)) = prompt(State(state.clone()), Json(req)).await;
+                            assert!(!body.ok);
+                            body.stderr
+                        } else {
+                            let Json(body) = create_request(State(state.clone()), Json(req)).await;
+                            assert!(!body.ok);
+                            body.message
+                        };
+                        assert!(error.contains(expected), "{error}");
+                    }
+                    assert_eq!(
+                        refusal_session_snapshot(&tmp.path().join("sessions")),
+                        before,
+                        "{kind} {existing} {route}"
+                    );
+                    assert!(
+                        state.requests.read().await.is_empty(),
+                        "no dispatch may be registered"
+                    );
+                    assert!(state.extension_lifecycle.attach().retained.is_empty());
+                    assert!(!marker.exists(), "refused turn launched a subprocess");
+                }
+            }
         }
     }
 
@@ -28698,7 +28918,7 @@ esac
         let prompt_apply = prompt.find(apply_call).unwrap();
         let prompt_control = prompt.find("let control = build_prompt_control(").unwrap();
         let prompt_runtime = prompt
-            .find("state.runtime.prompt_with_lease(req, control, lease).await")
+            .find(".prompt_prepared_with_lease(req, control, lease, prepared)")
             .unwrap();
         assert!(
             prompt_cwd < prompt_registration
@@ -28731,7 +28951,7 @@ esac
         let create_prep = create.find(prep_call).unwrap();
         let create_apply = create.find(apply_call).unwrap();
         let create_runtime = create
-            .find(".prompt_with_lease(req, control, lease)")
+            .find(".prompt_prepared_with_lease(req, control, lease, prepared)")
             .unwrap();
         let spawned_end = create
             .find("\n    });\n    attach_request_handle_if_current(")
@@ -28820,9 +29040,9 @@ esac
             .find(".with_display_title(Some(prompt.clone()))")
             .unwrap();
         let agent_runtime = agent
-            .find(".prompt_with_lease(prompt_req, control, &session_lease)")
+            .find(".prompt_prepared_with_lease(prompt_req, control, &session_lease, prepared)")
             .unwrap();
-        assert!(turn_started < agent_title && agent_title < agent_runtime);
+        assert!(agent_title < agent_prep && turn_started < agent_runtime);
     }
 
     // ---- OCEAN-231: handler-level tests for the livekit-token + call_place ----

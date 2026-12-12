@@ -1096,10 +1096,12 @@ cannot reuse a cached import. Query diagnostics expose origin and error class,
 not malformed metadata text; rejected indexed origins return 409. Validate offline with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_skill`.
 
-Issue #655 persists ordinary and legacy turn admissions before advisory
-preparation or task handoff. Room admission records the trigger under the
-generation's session lease before creating the work card or spawning execution.
-Terminal guards settle only their session/request marker, and dropped work
-reacquires the lane before settling. Check with the `durable_daemon_admission`,
-`legacy_prompt_terminal`, `turn_terminal_guard`, and Room capacity, cancellation
-and successor-card binary test filters.
+Ordinary, legacy and persistent-Room turns stage effective-route readiness and
+native/strict/Room controls before `DurableTurnGuard::admit` writes Session bytes.
+Refusals preserve existing bytes and create no first-turn session, request or
+execution attempt. Delivery hooks may be attached after staging; route policy
+must stay intact and fallback attempts retain validation. Admission and terminal
+cleanup otherwise remain unchanged; #655 owns their bounded reconciliation and
+#656 remains blocked. Check `cargo test --locked -p ocean-daemon --bin ocean-daemon
+prepared_dispatch_refusal -- --test-threads=1` and
+`cargo check --locked -p ocean-daemon --tests`.
