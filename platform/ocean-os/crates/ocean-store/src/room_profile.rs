@@ -4,9 +4,11 @@
 //!
 //! A profile DECLARES what a room's work depends on: repository references,
 //! tool references, and named credential slots with an ordered list of places
-//! to look. Nothing in it is authority and nothing in it is a secret. The
+//! to look. References grant no authority and nothing in it is a secret. The
 //! `resolvers` on a slot say *where to look*; what was found is computed by the
-//! daemon at read/admission time and never stored.
+//! daemon at read/admission time and never stored. The separate default-off
+//! `agent_mention_convening` policy records operator-approved room intent;
+//! federation consumers must still apply all execution admission gates.
 //!
 //! Writes are operator decisions and replay-safe under the same rule as the
 //! Phase 1 binding: a `decision_id` presented twice with identical content is
@@ -111,6 +113,8 @@ pub struct RoomProfile {
     pub default_resource_id: Option<String>,
     /// Per-agent folder, consulted before `default_resource_id` (ruling §11.4).
     pub agent_defaults: BTreeMap<String, String>,
+    /// Explicit opt-in to agent-mention convening; absent/legacy profiles are off.
+    pub agent_mention_convening: bool,
     /// Operator principal id that made the most recent write.
     pub updated_by: String,
     pub updated_at: DateTime<Utc>,
@@ -120,7 +124,8 @@ pub struct RoomProfile {
 
 /// One operator-approved profile write. `request_digest` is computed by the
 /// caller over the canonical approved content; the store compares it but never
-/// derives it, exactly as [`super::AuthorizeAgentInput`] does.
+/// derives it, exactly as [`super::AuthorizeAgentInput`] does. The caller must
+/// authenticate the operator before invoking this trusted persistence API.
 #[derive(Debug, Clone)]
 pub struct PutRoomProfileInput {
     pub repos: Vec<RepoRef>,
@@ -128,6 +133,8 @@ pub struct PutRoomProfileInput {
     pub credential_slots: Vec<CredentialSlot>,
     pub default_resource_id: Option<String>,
     pub agent_defaults: BTreeMap<String, String>,
+    /// Explicit opt-in to agent-mention convening; absent/legacy profiles are off.
+    pub agent_mention_convening: bool,
     pub updated_by: String,
     pub decision_id: String,
     pub request_digest: String,
@@ -150,7 +157,9 @@ pub(super) const ROOM_PROFILE_DDL: &str = r#"
         updated_by          TEXT NOT NULL,   -- operator principal id
         updated_at          TEXT NOT NULL,   -- RFC3339
         decision_id         TEXT NOT NULL,
-        request_digest      TEXT NOT NULL
+        request_digest      TEXT NOT NULL,
+        agent_mention_convening INTEGER NOT NULL DEFAULT 0 CHECK (agent_mention_convening IN (0, 1)),
+        agent_mention_convening_decision TEXT
     );
 
     -- Immutable replay ledger for profile writes, mirroring
@@ -193,7 +202,9 @@ impl SqliteRoomStore {
         self.conn
             .query_row(
                 "SELECT revision, repos, tools, credential_slots, default_resource_id,
-                        agent_defaults, updated_by, updated_at, decision_id, request_digest
+                        agent_defaults, updated_by, updated_at, decision_id, request_digest,
+                        (agent_mention_convening = 1 AND
+                         COALESCE(agent_mention_convening_decision = decision_id, 0))
                    FROM room_profiles WHERE room_id = ?1",
                 params![key.as_str()],
                 |row| {
@@ -208,6 +219,7 @@ impl SqliteRoomStore {
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
+                        row.get::<_, bool>(10)?,
                     ))
                 },
             )
@@ -224,6 +236,7 @@ impl SqliteRoomStore {
                     updated_at,
                     decision_id,
                     request_digest,
+                    agent_mention_convening,
                 )| {
                     Ok(RoomProfile {
                         room_id: key.clone(),
@@ -233,6 +246,7 @@ impl SqliteRoomStore {
                         credential_slots: decode(&slots, "credential_slots")?,
                         default_resource_id,
                         agent_defaults: decode(&agent_defaults, "agent_defaults")?,
+                        agent_mention_convening,
                         updated_by,
                         updated_at: parse_ts(&updated_at)?,
                         decision_id,
@@ -241,6 +255,13 @@ impl SqliteRoomStore {
                 },
             )
             .transpose()
+    }
+
+    /// Stored policy for federation consumers. A room with no profile is default-off.
+    pub fn room_agent_mention_convening(&self, key: &RoomKey) -> Result<bool> {
+        Ok(self
+            .room_profile(key)?
+            .is_some_and(|profile| profile.agent_mention_convening))
     }
 
     /// Whether `decision_id` has already been consumed in this room by ANY
@@ -358,8 +379,9 @@ impl SqliteRoomStore {
         tx.execute(
             "INSERT INTO room_profiles (
                 room_id, revision, repos, tools, credential_slots, default_resource_id,
-                agent_defaults, updated_by, updated_at, decision_id, request_digest
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                agent_defaults, updated_by, updated_at, decision_id, request_digest,
+                agent_mention_convening, agent_mention_convening_decision
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?10)
              ON CONFLICT(room_id) DO UPDATE SET
                 revision = excluded.revision,
                 repos = excluded.repos,
@@ -370,7 +392,9 @@ impl SqliteRoomStore {
                 updated_by = excluded.updated_by,
                 updated_at = excluded.updated_at,
                 decision_id = excluded.decision_id,
-                request_digest = excluded.request_digest",
+                request_digest = excluded.request_digest,
+                agent_mention_convening = excluded.agent_mention_convening,
+                agent_mention_convening_decision = excluded.agent_mention_convening_decision",
             params![
                 key.as_str(),
                 revision.to_string(),
@@ -383,6 +407,7 @@ impl SqliteRoomStore {
                 updated_at,
                 input.decision_id,
                 input.request_digest,
+                input.agent_mention_convening,
             ],
         )?;
         tx.execute(
@@ -435,6 +460,7 @@ impl SqliteRoomStore {
             credential_slots: input.credential_slots,
             default_resource_id: input.default_resource_id,
             agent_defaults: input.agent_defaults,
+            agent_mention_convening: input.agent_mention_convening,
             updated_by: input.updated_by,
             updated_at: now,
             decision_id: input.decision_id,
@@ -505,10 +531,198 @@ mod tests {
             }],
             default_resource_id: None,
             agent_defaults: BTreeMap::new(),
+            agent_mention_convening: false,
             updated_by: "operator-1".into(),
             decision_id: decision.into(),
             request_digest: digest.into(),
         }
+    }
+
+    #[test]
+    fn github_pin_and_legacy_unpinned_rows_survive_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let key = RoomKey::new("pin");
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            store.create(key.clone(), "Pin", None, Utc::now()).unwrap();
+            store
+                .put_room_profile(&key, input("legacy", "legacy"), Utc::now())
+                .unwrap();
+            // This is the pre-pin JSON shape, not null-valued pin fields.
+            let raw: String = store
+                .conn
+                .query_row(
+                    "SELECT repos FROM room_profiles WHERE room_id = ?1",
+                    [key.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!raw.contains("github_repository_id"));
+            assert!(!raw.contains("credential_slot"));
+        }
+        let expected;
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            let legacy = store.room_profile(&key).unwrap().unwrap();
+            assert_eq!(legacy.repos[0].github_repository_id, None);
+            assert_eq!(legacy.repos[0].credential_slot, None);
+            let mut pinned = input("pin", "pin-digest");
+            pinned.repos[0].github_repository_id = Some(u64::MAX);
+            pinned.repos[0].credential_slot = Some("GH_TOKEN".into());
+            expected = store.put_room_profile(&key, pinned, Utc::now()).unwrap().0;
+        }
+        let store = SqliteRoomStore::open(&path).unwrap();
+        let reloaded = store.room_profile(&key).unwrap().unwrap();
+        assert_eq!(reloaded, expected);
+        assert_eq!(reloaded.repos[0].github_repository_id, Some(u64::MAX));
+        assert_eq!(
+            reloaded.repos[0].credential_slot.as_deref(),
+            Some("GH_TOKEN")
+        );
+    }
+
+    #[test]
+    fn agent_mention_convening_defaults_off_and_survives_reopen_and_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let key = RoomKey::new("policy");
+        let other = RoomKey::new("other");
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            store
+                .create(key.clone(), "Policy", None, Utc::now())
+                .unwrap();
+            store
+                .create(other.clone(), "Other", None, Utc::now())
+                .unwrap();
+            assert!(!store.room_agent_mention_convening(&key).unwrap());
+            let (profile, _, _) = store
+                .put_room_profile(&key, input("legacy", "legacy"), Utc::now())
+                .unwrap();
+            assert!(!profile.agent_mention_convening);
+            // Emulate the pre-policy schema while retaining an existing profile.
+            store
+                .conn
+                .execute_batch("ALTER TABLE room_profiles DROP COLUMN agent_mention_convening;")
+                .unwrap();
+        }
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            assert!(!store.room_agent_mention_convening(&key).unwrap());
+            assert_eq!(store.room_profile(&key).unwrap().unwrap().revision, 1);
+            let mut enabled = input("enable", "enabled-digest");
+            enabled.agent_mention_convening = true;
+            store
+                .put_room_profile(&key, enabled.clone(), Utc::now())
+                .unwrap();
+            let (_, changed, audit) = store.put_room_profile(&key, enabled, Utc::now()).unwrap();
+            assert!(!changed);
+            assert!(audit.is_none());
+            assert!(!store.room_agent_mention_convening(&other).unwrap());
+        }
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            assert!(store.room_agent_mention_convening(&key).unwrap());
+            store
+                .put_room_profile(&key, input("disable", "disabled-digest"), Utc::now())
+                .unwrap();
+        }
+        let store = SqliteRoomStore::open(&path).unwrap();
+        assert!(!store.room_agent_mention_convening(&key).unwrap());
+        assert!(matches!(
+            store.room_agent_mention_convening(&RoomKey::new("missing")),
+            Err(RoomStoreError::UnknownRoom(_))
+        ));
+    }
+
+    #[test]
+    fn agent_mention_convening_migration_serializes_concurrent_opens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let store = SqliteRoomStore::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE room_profiles DROP COLUMN agent_mention_convening;
+            ALTER TABLE room_profiles DROP COLUMN agent_mention_convening_decision;",
+            )
+            .unwrap();
+        drop(store);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        SqliteRoomStore::open(&path).unwrap();
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn agent_mention_convening_legacy_upsert_invalidates_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let key = RoomKey::new("rollback");
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            store
+                .create(key.clone(), "Rollback", None, Utc::now())
+                .unwrap();
+            let mut enabled = input("enable", "approved");
+            enabled.agent_mention_convening = true;
+            store.put_room_profile(&key, enabled, Utc::now()).unwrap();
+        }
+        {
+            // Actual pre-policy upsert, omitting both policy columns.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO room_profiles (
+                room_id, revision, repos, tools, credential_slots, default_resource_id,
+                agent_defaults, updated_by, updated_at, decision_id, request_digest
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(room_id) DO UPDATE SET
+                revision = excluded.revision,
+                repos = excluded.repos,
+                tools = excluded.tools,
+                credential_slots = excluded.credential_slots,
+                default_resource_id = excluded.default_resource_id,
+                agent_defaults = excluded.agent_defaults,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at,
+                decision_id = excluded.decision_id,
+                request_digest = excluded.request_digest",
+                params![
+                    key.as_str(),
+                    "2",
+                    "[]",
+                    "[]",
+                    "[]",
+                    Option::<String>::None,
+                    "{}",
+                    "legacy-operator",
+                    fmt_ts(Utc::now()),
+                    "legacy-decision",
+                    "legacy-digest"
+                ],
+            )
+            .unwrap();
+        }
+        let store = SqliteRoomStore::open(&path).unwrap();
+        assert!(!store.room_agent_mention_convening(&key).unwrap());
+        assert!(
+            !store
+                .room_profile(&key)
+                .unwrap()
+                .unwrap()
+                .agent_mention_convening
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use ocean_core::RoomKey;
+use ocean_core::{FederatedActorType, FederatedRoomRole, RoomAccessState, RoomKey};
 use ocean_store::{
     CredentialSlot, PutRoomProfileInput, RepoRef, RoomProfile, RoomStoreError, ToolRef, ToolRefKind,
 };
@@ -91,6 +91,8 @@ pub(super) struct PutProfileBody {
     default_resource_id: Option<String>,
     #[serde(default)]
     agent_defaults: BTreeMap<String, String>,
+    #[serde(default)]
+    agent_mention_convening: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +140,9 @@ struct ProfileDecisionDigestInput<'a> {
     credential_slots: &'a [CredentialSlot],
     default_resource_id: &'a Option<String>,
     agent_defaults: &'a BTreeMap<String, String>,
+    // Preserve digests for approvals issued before this default-off policy existed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    agent_mention_convening: bool,
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -248,6 +253,7 @@ struct ValidatedProfile {
     credential_slots: Vec<CredentialSlot>,
     default_resource_id: Option<String>,
     agent_defaults: BTreeMap<String, String>,
+    agent_mention_convening: bool,
 }
 
 fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError> {
@@ -408,6 +414,7 @@ fn validate(body: PutProfileBody) -> Result<(String, ValidatedProfile), ApiError
             credential_slots,
             default_resource_id,
             agent_defaults,
+            agent_mention_convening: body.agent_mention_convening,
         },
     ))
 }
@@ -586,6 +593,23 @@ async fn resolve_slots(slots: &[CredentialSlot], config_dir: &FsPath) -> Vec<Slo
 // ── Projection ────────────────────────────────────────────────────────────────
 
 pub(super) fn profile_projection(profile: &RoomProfile) -> Value {
+    let credential_slots = if profile
+        .repos
+        .iter()
+        .any(|repo| repo.github_repository_id.is_some())
+    {
+        json!(profile
+            .credential_slots
+            .iter()
+            .map(|slot| json!({
+                "name": slot.name,
+                "purpose": slot.purpose,
+                "required": slot.required,
+            }))
+            .collect::<Vec<_>>())
+    } else {
+        json!(profile.credential_slots)
+    };
     json!({
         "room_id": profile.room_id,
         "revision": profile.revision.to_string(),
@@ -610,9 +634,10 @@ pub(super) fn profile_projection(profile: &RoomProfile) -> Value {
             // Reported, not enforced, in 2b (see module docs).
             "installed": "unknown",
         })).collect::<Vec<_>>(),
-        "credential_slots": profile.credential_slots,
+        "credential_slots": credential_slots,
         "default_resource_id": profile.default_resource_id,
         "agent_defaults": profile.agent_defaults,
+        "agent_mention_convening": profile.agent_mention_convening,
         "updated_by": profile.updated_by,
         "updated_at": profile.updated_at,
         "decision_id": profile.decision_id,
@@ -674,33 +699,83 @@ pub(super) async fn room_profile_put(
             credential_slots: &validated.credential_slots,
             default_resource_id: &validated.default_resource_id,
             agent_defaults: &validated.agent_defaults,
+            agent_mention_convening: validated.agent_mention_convening,
         })?;
         let created_before = with_rooms(&state, |store| store.room_profile(&room))
             .map_err(ApiError::from)?
             .is_none();
-        let (profile, changed, audit) = with_rooms(&state, |store| {
-            store.put_room_profile(
-                &room,
-                PutRoomProfileInput {
-                    repos: validated.repos,
-                    tools: validated.tools,
-                    credential_slots: validated.credential_slots,
-                    default_resource_id: validated.default_resource_id,
-                    agent_defaults: validated.agent_defaults,
-                    updated_by: principal.id().to_string(),
-                    decision_id,
-                    request_digest: digest,
-                },
-                Utc::now(),
-            )
-        })
-        .map_err(|error| match error {
-            // Keep the profile route's typed refusal while the store owns
-            // replay, grant validation and the write in one transaction.
-            RoomStoreError::UnknownResourceGrant { .. } => {
-                ApiError::bad_request("resource_not_found")
+        let local_human = crate::persistent_rooms::daemon_owner(&state).map_err(ApiError::from)?;
+        let (profile, changed, audit) = with_rooms(&state, |store| -> Result<_, ApiError> {
+            let current = store.room_profile(&room).map_err(ApiError::from)?;
+            // Fresh pin creation, retention, replacement AND removal require
+            // the room owner, not merely this node's operator credential.
+            let owner_required = validated.agent_mention_convening
+                || validated
+                    .repos
+                    .iter()
+                    .any(|repo| repo.github_repository_id.is_some())
+                || current.as_ref().is_some_and(|profile| {
+                    profile.agent_mention_convening
+                        || profile
+                            .repos
+                            .iter()
+                            .any(|repo| repo.github_repository_id.is_some())
+                });
+            if owner_required
+                && store
+                    .room_profile_decision(&room, &decision_id)
+                    .map_err(ApiError::from)?
+                    .is_none()
+            {
+                let access = store.room_access(&room).map_err(ApiError::from)?;
+                let is_owner = if access.state == RoomAccessState::Local {
+                    store
+                        .local_room_owner(&room)
+                        .map_err(ApiError::from)?
+                        .is_some_and(|owner| {
+                            owner.eligible && owner.member_id == local_human.participant_id
+                        })
+                } else {
+                    let credential = store.room_credential(&room).map_err(ApiError::from)?;
+                    matches!(
+                        access.state,
+                        RoomAccessState::Live | RoomAccessState::Recovering
+                    ) && credential.is_some_and(|credential| {
+                        access.members.iter().any(|member| {
+                            member.member_id == credential.local_human_member_id
+                                && member.actor_type == FederatedActorType::User
+                                && member.role_in_room == FederatedRoomRole::Owner
+                        })
+                    })
+                };
+                if !is_owner {
+                    return Err(ApiError::forbidden("room_owner_required"));
+                }
             }
-            other => ApiError::from(other),
+            store
+                .put_room_profile(
+                    &room,
+                    PutRoomProfileInput {
+                        repos: validated.repos,
+                        tools: validated.tools,
+                        credential_slots: validated.credential_slots,
+                        default_resource_id: validated.default_resource_id,
+                        agent_defaults: validated.agent_defaults,
+                        agent_mention_convening: validated.agent_mention_convening,
+                        updated_by: principal.id().to_string(),
+                        decision_id,
+                        request_digest: digest,
+                    },
+                    Utc::now(),
+                )
+                .map_err(|error| match error {
+                    // Keep the profile route's typed refusal while the store owns
+                    // replay, grant validation and the write in one transaction.
+                    RoomStoreError::UnknownResourceGrant { .. } => {
+                        ApiError::bad_request("resource_not_found")
+                    }
+                    other => ApiError::from(other),
+                })
         })?;
         if let Some(audit) = audit.as_ref() {
             publish_room_wake(&state, &room, audit);
@@ -771,6 +846,462 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn pinned_profile_body() -> Value {
+        json!({
+            "decision_id": uuid::Uuid::new_v4().to_string(),
+            "repos": [{
+                "alias": "source", "remote": "git@github.com:example/app.git",
+                "github_repository_id": 12345, "credential_slot": "GITHUB",
+            }],
+            "credential_slots": [{
+                "name": "GITHUB", "purpose": "Repository access", "required": true,
+                "resolvers": ["env:OCEAN_PROFILE_PIN_FIXTURE_TOKEN", "keychain:pin-service/pin-account"],
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn github_pin_requires_owner_and_round_trips_without_resolver_disclosure() {
+        use crate::tests::{isolated_room_fixture_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+        use http_body_util::BodyExt;
+        use ocean_store::{RoomStore, SqliteRoomStore};
+        use tower::ServiceExt;
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_PROFILE_PIN_FIXTURE_TOKEN",
+        ]);
+        std::env::set_var("OCEAN_PROFILE_PIN_FIXTURE_TOKEN", "pin-fixture-secret");
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let path = tmp.path().join("pin-rooms.db");
+        let room = RoomKey::new("github-pin");
+        let mut access: ocean_core::RoomAccessProjection = serde_json::from_value(json!({
+            "state": "live", "members": [{
+                "member_id": "invited", "actor_type": "user", "role_in_room": "member",
+                "display_name": "Invited", "joined_at": Utc::now().to_rfc3339(),
+            }], "outbox": [],
+        }))
+        .unwrap();
+        with_rooms(&state, |store| {
+            *store = SqliteRoomStore::open(&path).unwrap();
+            store.create(room.clone(), "Pin", None, Utc::now()).unwrap();
+            store
+                .install_room_credential(&room, "fixture-bearer", "invited")
+                .unwrap();
+            store.replace_room_access(&room, &access).unwrap();
+        });
+        let app = crate::room_routes().with_state(state.clone());
+        let body = pinned_profile_body();
+        // A valid node operator who is only a room member cannot create a pin.
+        let (status, rejected) = put_profile_route(app.clone(), &room, body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(rejected["error"], "room_owner_required");
+        with_rooms(&state, |store| {
+            assert!(store.room_profile(&room).unwrap().is_none());
+            assert!(store
+                .room_profile_decision(&room, body["decision_id"].as_str().unwrap())
+                .unwrap()
+                .is_none());
+        });
+        access.members[0].role_in_room = FederatedRoomRole::Owner;
+        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        let (status, created) = put_profile_route(app.clone(), &room, body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            created["profile"]["repos"][0]["github_repository_id"],
+            12345
+        );
+        assert_eq!(created["profile"]["repos"][0]["credential_slot"], "GITHUB");
+        assert_eq!(created["profile"]["agent_mention_convening"], false);
+        assert_eq!(
+            created["profile"]["credential_slots"],
+            json!([{
+                "name": "GITHUB", "purpose": "Repository access", "required": true,
+            }])
+        );
+        assert_eq!(
+            created["credential_slots"],
+            json!([{
+                "name": "GITHUB", "required": true, "status": "resolved",
+            }])
+        );
+        with_rooms(&state, |store| {
+            *store = SqliteRoomStore::open(&path).unwrap();
+            let stored = store.room_profile(&room).unwrap().unwrap();
+            assert_eq!(stored.repos[0].github_repository_id, Some(12345));
+            assert_eq!(stored.repos[0].credential_slot.as_deref(), Some("GITHUB"));
+            assert_eq!(stored.credential_slots[0].resolvers.len(), 2);
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(format!("/v1/rooms/persistent/{room}/profile"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let fetched: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fetched["profile"], created["profile"]);
+        let transcript = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        // Check entire GET/PUT bodies and audit, not only the repo or statuses.
+        for serialized in [
+            created.to_string(),
+            fetched.to_string(),
+            serde_json::to_string(&transcript).unwrap(),
+        ] {
+            for forbidden in [
+                "resolvers",
+                "OCEAN_PROFILE_PIN_FIXTURE_TOKEN",
+                "pin-service",
+                "pin-account",
+                "pin-fixture-secret",
+            ] {
+                assert!(!serialized.contains(forbidden), "disclosed {forbidden}");
+            }
+        }
+
+        // Rejections must not consume a decision, revise the profile or audit.
+        for (field, value, error) in [
+            (
+                "github_repository_id",
+                Value::Null,
+                "invalid_github_repository_pin",
+            ),
+            (
+                "credential_slot",
+                Value::Null,
+                "invalid_github_repository_pin",
+            ),
+            (
+                "github_repository_id",
+                json!(0),
+                "invalid_github_repository_pin",
+            ),
+            ("github_repository_id", json!(-1), "invalid_request"),
+            ("github_repository_id", json!(1.5), "invalid_request"),
+            ("github_repository_id", json!("12345"), "invalid_request"),
+            (
+                "credential_slot",
+                json!("UNKNOWN"),
+                "invalid_github_repository_pin",
+            ),
+            (
+                "remote",
+                json!("https://gitlab.com/example/app"),
+                "invalid_github_repository_pin",
+            ),
+            (
+                "remote",
+                json!("https://github.com.evil.test/example/app"),
+                "invalid_github_repository_pin",
+            ),
+        ] {
+            let mut invalid = pinned_profile_body();
+            invalid["repos"][0][field] = value;
+            let decision = invalid["decision_id"].as_str().unwrap().to_string();
+            let (status, rejected) = put_profile_route(app.clone(), &room, invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {rejected}");
+            assert_eq!(rejected["error"], error);
+            assert!(with_rooms(&state, |store| store
+                .room_profile_decision(&room, &decision))
+            .unwrap()
+            .is_none());
+        }
+        for duplicate in [false, true] {
+            let mut invalid = pinned_profile_body();
+            if duplicate {
+                let mut second = invalid["repos"][0].clone();
+                second["alias"] = json!("second");
+                invalid["repos"].as_array_mut().unwrap().push(second);
+            } else {
+                invalid["credential_slots"] = json!([]);
+            }
+            let decision = invalid["decision_id"].as_str().unwrap().to_string();
+            let (status, rejected) = put_profile_route(app.clone(), &room, invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                rejected["error"],
+                if duplicate {
+                    "duplicate_github_repository_pin"
+                } else {
+                    "invalid_github_repository_pin"
+                }
+            );
+            assert!(with_rooms(&state, |store| store
+                .room_profile_decision(&room, &decision))
+            .unwrap()
+            .is_none());
+        }
+        access.members[0].role_in_room = FederatedRoomRole::Member;
+        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        // Retain, replace and remove by omission all need a fresh owner decision.
+        for id in [Some(12345), Some(54321), None] {
+            let mut fresh = pinned_profile_body();
+            if let Some(id) = id {
+                fresh["repos"][0]["github_repository_id"] = json!(id);
+            } else {
+                fresh["repos"] = json!([]);
+            }
+            let decision = fresh["decision_id"].as_str().unwrap().to_string();
+            let (status, rejected) = put_profile_route(app.clone(), &room, fresh).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(rejected["error"], "room_owner_required");
+            assert!(with_rooms(&state, |store| store
+                .room_profile_decision(&room, &decision))
+            .unwrap()
+            .is_none());
+        }
+        // Consumed decisions still resolve replay before mutable owner checks.
+        let (status, replay) = put_profile_route(app.clone(), &room, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["changed"], false);
+        let mut mismatch = body;
+        mismatch["repos"][0]["github_repository_id"] = json!(54321);
+        let (status, _) = put_profile_route(app.clone(), &room, mismatch).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        with_rooms(&state, |store| {
+            assert_eq!(
+                profile_projection(&store.room_profile(&room).unwrap().unwrap()),
+                created["profile"]
+            );
+            assert_eq!(store.transcript(&room, None).unwrap(), transcript);
+        });
+        access.members[0].role_in_room = FederatedRoomRole::Owner;
+        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        let mut replacement = pinned_profile_body();
+        replacement["repos"][0]["github_repository_id"] = json!(54321);
+        let (status, replaced) = put_profile_route(app.clone(), &room, replacement).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            replaced["profile"]["repos"][0]["github_repository_id"],
+            54321
+        );
+        let (status, removed) = put_profile_route(
+            app,
+            &room,
+            json!({
+                "decision_id": uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(removed["profile"]["repos"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn agent_mention_convening_is_operator_only_and_decision_bound() {
+        use crate::tests::{isolated_room_fixture_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+        use http_body_util::BodyExt;
+        use ocean_store::RoomStore;
+        use tower::ServiceExt;
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let room = RoomKey::new("convening-policy");
+        with_rooms(&state, |store| {
+            store.create(room.clone(), "Policy", None, Utc::now())
+        })
+        .unwrap();
+        let app = crate::room_routes().with_state(state.clone());
+        let decision = uuid::Uuid::new_v4().to_string();
+        // Base serializer's digest: no policy field, including when false.
+        with_rooms(&state, |store| {
+            store.put_room_profile(
+                &room,
+                PutRoomProfileInput {
+                    repos: vec![],
+                    tools: vec![],
+                    credential_slots: vec![],
+                    default_resource_id: None,
+                    agent_defaults: BTreeMap::new(),
+                    agent_mention_convening: false,
+                    updated_by: "legacy-operator".into(),
+                    decision_id: decision.clone(),
+                    request_digest:
+                        "sha256:a28d72835bf6b0d9a2862a3e465c2645a952120778b37b3a7ef517a7dc68510e"
+                            .into(),
+                },
+                Utc::now(),
+            )
+        })
+        .unwrap();
+        let (status, default) =
+            put_profile_route(app.clone(), &room, json!({"decision_id": decision})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(default["changed"], false);
+        assert_eq!(default["profile"]["agent_mention_convening"], false);
+        // Explicit false is the same approval as legacy omission.
+        let (status, replay) = put_profile_route(
+            app.clone(),
+            &room,
+            json!({
+                "decision_id": decision, "agent_mention_convening": false,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["changed"], false);
+        let (status, _) = put_profile_route(
+            app.clone(),
+            &room,
+            json!({
+                "decision_id": decision, "agent_mention_convening": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // Neither claimed owner identity nor a query credential can replace
+        // the operator header. Cookie/foreign-origin requests remain forbidden.
+        for (headers, expected) in [
+            (vec![], StatusCode::SERVICE_UNAVAILABLE),
+            (vec![("x-ocean-operator", "john")], StatusCode::FORBIDDEN),
+            (
+                vec![
+                    ("x-ocean-operator", "test-room-operator"),
+                    ("cookie", "owner=john"),
+                ],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                vec![
+                    ("x-ocean-operator", "test-room-operator"),
+                    ("origin", "https://untrusted.invalid"),
+                ],
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let refused_decision = uuid::Uuid::new_v4().to_string();
+            let mut request = axum::http::Request::put(format!(
+                "/v1/rooms/persistent/{room}/profile?operator=test-room-operator"
+            ))
+            .header("content-type", "application/json");
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .body(axum::body::Body::from(
+                            json!({
+                                "decision_id": refused_decision, "agent_mention_convening": true,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            with_rooms(&state, |store| {
+                assert!(!store.room_agent_mention_convening(&room).unwrap());
+                assert!(store
+                    .room_profile_decision(&room, &refused_decision)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(store.room_profile(&room).unwrap().unwrap().revision, 1);
+            });
+        }
+        // A valid node operator credential is not shared-room administration.
+        let mut access: ocean_core::RoomAccessProjection = serde_json::from_value(json!({
+            "state": "live", "members": [{
+                "member_id": "invited", "actor_type": "user", "role_in_room": "member",
+                "display_name": "Invited", "joined_at": Utc::now().to_rfc3339(),
+            }], "outbox": [],
+        }))
+        .unwrap();
+        with_rooms(&state, |store| {
+            store
+                .install_room_credential(&room, "test-bearer", "invited")
+                .unwrap();
+            store.replace_room_access(&room, &access).unwrap();
+        });
+        let refused = uuid::Uuid::new_v4().to_string();
+        let before = with_rooms(&state, |store| store.room_profile(&room)).unwrap();
+        let transcript = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        let (status, _) = put_profile_route(
+            app.clone(),
+            &room,
+            json!({
+                "decision_id": refused, "agent_mention_convening": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        with_rooms(&state, |store| {
+            assert_eq!(store.room_profile(&room).unwrap(), before);
+            assert_eq!(store.transcript(&room, None).unwrap(), transcript);
+            assert!(store
+                .room_profile_decision(&room, &refused)
+                .unwrap()
+                .is_none());
+        });
+        access.members[0].role_in_room = FederatedRoomRole::Owner;
+        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        let (status, enabled) = put_profile_route(
+            app.clone(),
+            &room,
+            json!({
+                "decision_id": uuid::Uuid::new_v4().to_string(), "agent_mention_convening": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(enabled["profile"]["agent_mention_convening"], true);
+        access.members[0].role_in_room = FederatedRoomRole::Member;
+        with_rooms(&state, |store| store.replace_room_access(&room, &access)).unwrap();
+        for policy in [false, true] {
+            let refused = uuid::Uuid::new_v4().to_string();
+            let (status, _) = put_profile_route(
+                app.clone(),
+                &room,
+                json!({
+                    "decision_id": refused, "agent_mention_convening": policy,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(
+                with_rooms(&state, |store| store.room_profile_decision(&room, &refused))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let response = app
+            .oneshot(
+                axum::http::Request::get(format!("/v1/rooms/persistent/{room}/profile"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let fetched: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(fetched["profile"]["agent_mention_convening"], true);
+        with_rooms(&state, |store| {
+            assert!(store.room_agent_mention_convening(&room).unwrap())
+        });
     }
 
     #[cfg(unix)]

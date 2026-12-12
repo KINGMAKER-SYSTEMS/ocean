@@ -608,7 +608,12 @@ target.
   clones cannot schedule later I/O. An already-running memory operation is not
   atomically revoked. Preserve existing session leases and permission gates.
 - `room_profile.rs` owns Stage 2b profile GET/PUT and required-slot status
-  against runtime-captured config authority. PUT retains the operator gate and
+  against runtime-captured config authority. `agent_mention_convening` is a
+  default-off per-room boolean in GET/PUT/inspect, bound to the decision digest;
+  false preserves pre-policy digests. It stores intent only, not dispatch.
+  Fresh opt-in, retained opt-in and disable decisions also require the current
+  eligible room owner: Local daemon human, or credential-bound federated User/Owner.
+  PUT retains the header-only operator gate (never caller-supplied owner ids) and
   pure typed shape validation; the store transaction resolves consumed decisions
   before grant-reference validation and profile writes. Exact retries remain
   no-ops after revocation; mismatched/cross-ledger retries return 409, and new
@@ -617,6 +622,15 @@ target.
   the room-store lock and discards output. Slot status projections omit resolver
   strings and credential values. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon room_profile::tests`.
+  GitHub pins (#820) require one complete positive repository ID and declared
+  credential slot, using the strict `github.com` remote parser; multiple
+  unpinned repos and legacy unpinned remote validation remain supported.
+  Fresh pin creation, retention, replacement and removal also require the
+  current eligible room owner; consumed decisions retain exact-replay semantics.
+  Pinned profile projections retain the ID/slot and slot metadata but omit all
+  slot resolver configuration; slot status and audit records never expose
+  credential values. Focused fixtures cover member refusals, owner writes,
+  restart readback, whole-response redaction and each pin validation rejection.
   `room_resources.rs` owns
   cwd/catalog selection plus scoped list/read authority and content-free audit
   callbacks. Return the stored canonical grant root unchanged to #24 descriptor
