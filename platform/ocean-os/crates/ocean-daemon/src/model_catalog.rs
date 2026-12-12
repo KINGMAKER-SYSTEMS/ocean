@@ -253,6 +253,23 @@ pub(super) async fn discovered_route_ids() -> Vec<String> {
         .collect()
 }
 
+/// How a bare wire id the static catalog does not know maps onto the models
+/// this daemon's configured local, OpenAI-compatible and mesh endpoints serve.
+/// `GET /v1/models` lists a discovered model's bare `id`, so a session pin
+/// must accept that id back and store it with its provider.
+pub(super) async fn discovered_bare_model(name: &str) -> ocean_providers::BareLocalModel {
+    let (env, discovered) = discovered_local_models().await;
+    if discovered.is_empty() {
+        return ocean_providers::BareLocalModel::NotServed;
+    }
+    let name = name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        ocean_providers::discovered_bare_model(&env, &name, &discovered)
+    })
+    .await
+    .unwrap_or(ocean_providers::BareLocalModel::NotServed)
+}
+
 /// Why `spec` cannot be selected, when it routes to a configured local or
 /// OpenAI-compatible endpoint that answered and does not serve it as a
 /// tool-capable model. `None` for every other selection, including one whose

@@ -213,8 +213,22 @@ impl DaemonClient {
         loop {
             attempt += 1;
             let sent = self.http.post(url).json(body).send().await;
-            match sent.and_then(|r| r.error_for_status()) {
-                Ok(resp) => return resp.json::<T>().await.map_err(|e| e.to_string()),
+            match sent {
+                Ok(resp) => {
+                    // A rejection reports the daemon's own reason when the
+                    // body carries one, so a refused request says why. The
+                    // reason replaces reqwest's status line: the transcript
+                    // notice keeps only the start of a long message.
+                    let Err(status) = resp.error_for_status_ref() else {
+                        return resp.json::<T>().await.map_err(|e| e.to_string());
+                    };
+                    let reason = resp
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|text| rejection_reason(&text));
+                    return Err(reason.unwrap_or_else(|| status.to_string()));
+                }
                 // No connection was established: the daemon is down or
                 // mid-restart and the request never landed — safe to retry.
                 Err(e) if e.is_connect() && attempt < total => {
@@ -976,6 +990,22 @@ pub struct SessionConfigResponse {
     pub config_revision: u64,
 }
 
+/// The daemon's stated reason in a rejected request's JSON body (`error`),
+/// bounded so a long "valid ids" listing cannot flood a one-line notice.
+fn rejection_reason(body: &str) -> Option<String> {
+    const MAX_CHARS: usize = 240;
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let reason = value.get("error")?.as_str()?.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let mut out: String = reason.chars().take(MAX_CHARS).collect();
+    if reason.chars().count() > MAX_CHARS {
+        out.push('…');
+    }
+    Some(out)
+}
+
 /// Preserve explicit daemon provider authority; bare input uses catalog aliases.
 /// Custom ids and legacy responses without a provider remain compatible.
 pub fn model_route_id(model: &str, provider: Option<&str>) -> String {
@@ -1679,6 +1709,28 @@ mod tests {
         ));
         assert_eq!(last_event_id, Some(envelope.id.to_string()));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_request_reports_the_daemons_reason_bounded_to_one_line() {
+        assert_eq!(
+            rejection_reason(r#"{"session_id":"s","cwd":"","error":" unknown model id `x` "}"#)
+                .as_deref(),
+            Some("unknown model id `x`")
+        );
+        // No reason, an empty one, or a body that is not JSON: status line only.
+        for body in [
+            r#"{"session_id":"s","cwd":""}"#,
+            r#"{"error":""}"#,
+            "",
+            "<html>",
+        ] {
+            assert_eq!(rejection_reason(body), None, "{body}");
+        }
+        let long = format!(r#"{{"error":"{}"}}"#, "v".repeat(1000));
+        let bounded = rejection_reason(&long).unwrap();
+        assert_eq!(bounded.chars().count(), 241);
+        assert!(bounded.ends_with('…'));
     }
 
     #[test]

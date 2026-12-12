@@ -426,6 +426,17 @@ target.
   model/provider atomically with the new session at `config_revision: 1` before
   returning or publishing `SessionCreated`; unknown model ids fail 400 without
   creating a session. This is the first-turn pin path, not a create→PATCH pair.
+- Session create and session-config `PATCH` resolve the requested model through
+  `resolve_session_model`: the static catalog first, then, only on a miss, a
+  bare wire id that the configured local, OpenAI-compatible or mesh endpoints
+  serve (`ocean_providers::discovered_bare_model`). `GET /v1/models` lists such
+  a model's bare `id`, so a client that sends it back gets the pair its
+  qualified route pins. The endpoint a bare id already routes to in the
+  daemon's environment wins; otherwise it must be served by exactly one
+  endpoint, and several is a 400 naming the qualified choices. Every create
+  rejection logs a warning and carries its reason in the additive response
+  `error` field (absent on success). Narrow test:
+  `cargo test -p ocean-daemon --bin ocean-daemon -- session_create_and_config_accept`.
 - `GET /v1/agent/sessions/{id}` preserves the runtime's optional-session result:
   absence returns 404; runtime-reported read/parse failures return a fixed 500
   `internal server error`, without storage paths or error text. Keep successful

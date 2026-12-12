@@ -483,8 +483,9 @@ pub struct AgentSessionCreateRequest {
     /// the daemon falls back to the project's own `workspace_root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<Uuid>,
-    /// Optional catalog model to pin atomically with session creation. This
-    /// avoids a create-then-PATCH acknowledgement gap before the first turn.
+    /// Optional model to pin atomically with session creation: any id
+    /// `GET /v1/models` lists, bare or provider-qualified. This avoids a
+    /// create-then-PATCH acknowledgement gap before the first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Identifies the client surface so the agent can tailor responses on the
@@ -502,6 +503,10 @@ pub struct AgentSessionCreateResponse {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_type: Option<String>,
+    /// Why the session was not created. Present only on a rejection (HTTP
+    /// 4xx), where `session_id` and `cwd` are placeholders, not a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
