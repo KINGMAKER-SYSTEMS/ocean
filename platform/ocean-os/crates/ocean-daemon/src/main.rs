@@ -16723,11 +16723,15 @@ mod tests {
         ) {
             return;
         }
-        use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
+        use local_model_discovery::tests::{studio_endpoint, STUDIO_TAGS};
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&MESH_ENDPOINT_ENV);
         let state = permission_test_state();
-        let studio = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let studio = studio_endpoint().await;
+        let workspace = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let offline = format!("http://{}/v1", closed.local_addr().unwrap());
         drop(closed);
@@ -16741,7 +16745,10 @@ mod tests {
 
         // Both peers are asked; the one that is offline adds nothing and the
         // catalog still answers.
-        let Json(body) = models_list(State(state.clone())).await;
+        let (status, raw) =
+            session_config_http_request(app.clone(), Method::GET, "/v1/models".into(), None).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let body: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(body["ok"], true);
         let mesh: Vec<_> = body["routes"]
             .as_array()
@@ -16749,34 +16756,74 @@ mod tests {
             .iter()
             .filter(|route| route["provider"] == "mesh")
             .collect();
-        let ids: Vec<_> = mesh
-            .iter()
-            .map(|route| route["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "mesh/qwen3.8:27b-nvfp4@studio",
-                "mesh/mimo-v2.6:9b-nvfp4@studio"
-            ]
-        );
-        assert!(mesh.iter().all(|route| route["ready"] == true));
+        let expected = [
+            ("ui-tars-1.5:7b-q8", "UI TARS 1.5 7B · Q8_0"),
+            (
+                "glm-4.7-flash-heretic:q4-k-m",
+                "jtl11 GLM 4.7 Flash heretic · Q4_K_M",
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-q4km",
+                "Qwen4 35B A3B Uncensored · Q4_K_M",
+            ),
+            ("qwen38-oblit:27b-q4km", "Qwen3.8 27B OBLITERATED · Q4_K_M"),
+            ("qwen3.8:27b-nvfp4", "qwen3.8 · 27b-nvfp4"),
+            (
+                "inkling-2-mini:26b-a5b-nvfp4",
+                "inkling-2-mini · 26b-a5b-nvfp4",
+            ),
+            ("mimo-v2.6:9b-nvfp4", "mimo-v2.6 · 9b-nvfp4"),
+        ];
+        assert_eq!(mesh.len(), expected.len());
+        for (route, (id, label)) in mesh.iter().zip(expected) {
+            assert_eq!(route["id"], format!("mesh/{id}@studio"));
+            assert_eq!(route["model_id"], format!("{id}@studio"));
+            assert_eq!(route["label"], format!("{label} · Studio"));
+            assert_eq!(route["ready"], true);
+        }
         assert!(!body.to_string().contains("@air"));
 
-        // A mesh route selects as listed and keeps its peer through get and list.
-        let Json(set) = model_set(
-            State(state.clone()),
-            Json(ModelSetRequest {
-                model: "mesh/qwen3.8:27b-nvfp4@studio".into(),
-            }),
-        )
-        .await;
-        let selected = json!({"ok": true, "provider": "mesh", "model": "qwen3.8:27b-nvfp4@studio"});
-        assert_eq!(set, selected);
-        let Json(got) = model_get(State(state.clone())).await;
-        assert_eq!(got, selected);
-        let Json(body) = models_list(State(state.clone())).await;
-        assert_eq!(body["current"]["route"], "mesh/qwen3.8:27b-nvfp4@studio");
+        // Both tags keep their exact wire ids through selection and a turn.
+        for (tag, _) in &STUDIO_TAGS[..2] {
+            let Json(set) = model_set(
+                State(state.clone()),
+                Json(ModelSetRequest {
+                    model: format!("mesh/{tag}@studio"),
+                }),
+            )
+            .await;
+            let selected =
+                json!({"ok": true, "provider": "mesh", "model": format!("{tag}@studio")});
+            assert_eq!(set, selected);
+
+            let mut events = state.agent_events.subscribe_with_replay(None).1;
+            let mut turn = sample_agent_turn();
+            turn.cwd = canonical_test_workspace(workspace.path());
+            let (status, raw) = session_config_http_request(
+                app.clone(),
+                Method::POST,
+                "/v1/agent/turns".into(),
+                Some(serde_json::to_value(turn).unwrap()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{raw}");
+            let ack: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+            let (finished, error) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                next_turn_finished(&mut events),
+            )
+            .await
+            .unwrap();
+            assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+            let detail = state
+                .runtime
+                .session_detail(ack.session_id.inner())
+                .unwrap();
+            assert!(detail
+                .messages
+                .iter()
+                .any(|message| message.to_string().contains(tag)));
+        }
 
         // A model the peer serves without tools is refused, naming the peer.
         let before = state.runtime.current_model();

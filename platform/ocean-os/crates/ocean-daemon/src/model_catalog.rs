@@ -53,11 +53,22 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     // Models the configured local / OpenAI-compatible endpoints actually
     // serve. Additive and best-effort: an endpoint that is down or slow adds
     // nothing, and the static catalog above is returned as it always was.
-    let (local_models, local_routes) = discovered_local_entries().await;
+    let (env, discovered) = discovered_local_models().await;
+    // A configured Ollama tag covered by discovery uses that digest's picker
+    // entry. Configured routes outside the native listing remain available.
+    routes.retain(|route| {
+        !discovered.iter().any(|source| {
+            route.provider == "ollama"
+                && source.provider == route.provider
+                && source.ollama_tags.contains_key(&route.model_id)
+        })
+    });
+    let (local_models, local_routes) = discovered_local_entries(env, discovered).await;
     models.extend(local_models);
     for route in local_routes {
-        // An operator-named local route is already listed under the same id.
-        if !routes.iter().any(|listed| listed.id == route.id) {
+        if let Some(listed) = routes.iter_mut().find(|listed| listed.id == route.id) {
+            listed.label = route.label;
+        } else {
             routes.push(route);
         }
     }
@@ -130,11 +141,13 @@ async fn discovered_local_models() -> (
 }
 
 /// Picker entries (legacy bare ids, qualified routes) for discovered models.
-async fn discovered_local_entries() -> (
+async fn discovered_local_entries(
+    env: ocean_providers::ProviderEnv,
+    discovered: Vec<ocean_providers::DiscoveredLocalModels>,
+) -> (
     Vec<ocean_providers::ReadyModel>,
     Vec<ocean_providers::ModelRoute>,
 ) {
-    let (env, discovered) = discovered_local_models().await;
     if discovered.is_empty() {
         return Default::default();
     }
@@ -150,7 +163,8 @@ async fn discovered_local_entries() -> (
 
 /// Qualified ids of the discovered models, for "valid ids" error listings.
 pub(super) async fn discovered_local_route_ids() -> Vec<String> {
-    discovered_local_entries()
+    let (env, discovered) = discovered_local_models().await;
+    discovered_local_entries(env, discovered)
         .await
         .1
         .into_iter()

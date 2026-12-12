@@ -19,7 +19,7 @@
 //! `created` stamp, so a refresh asks only about models it has not seen.
 
 use ocean_providers::{DiscoveredLocalModels, LocalModelSource, ProviderId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -76,14 +76,43 @@ struct Entry {
     refresh_failed: bool,
     /// When the endpoint last answered its listing.
     last_answered: Option<Instant>,
-    last_good: Option<(Instant, Vec<String>)>,
+    last_good: Option<(Instant, Listing)>,
+}
+
+#[derive(Clone, Default)]
+struct Listing {
+    models: Vec<String>,
+    ollama_tags: BTreeMap<String, String>,
+}
+
+impl Listing {
+    fn with_tags(mut self, tags: Vec<OllamaTag>) -> Self {
+        let served: HashSet<_> = self.models.iter().cloned().collect();
+        let digests: HashSet<_> = tags
+            .iter()
+            .filter(|tag| served.contains(tag.name.as_str()))
+            .map(|tag| tag.digest.as_str())
+            .collect();
+        // A native alias may be absent from the compatible listing.
+        for tag in tags
+            .iter()
+            .filter(|tag| digests.contains(tag.digest.as_str()))
+        {
+            self.ollama_tags
+                .insert(tag.name.clone(), tag.digest.clone());
+            if !served.contains(tag.name.as_str()) {
+                self.models.push(tag.name.clone());
+            }
+        }
+        self
+    }
 }
 
 /// What one refresh learned about an endpoint.
 enum Refresh {
     /// The endpoint answered and every listed model was checked: the
     /// tool-capable models it serves.
-    Listed(Vec<String>),
+    Listed(Listing),
     /// The endpoint answered its listing, but not every capability lookup
     /// completed. Nothing is proven absent; the last good listing stands.
     Unverified,
@@ -218,11 +247,12 @@ impl LocalModelDiscovery {
         sources
             .iter()
             .filter_map(|source| {
-                let (models, reachable) = self.usable(source)?;
+                let (listing, reachable) = self.usable(source)?;
                 Some(DiscoveredLocalModels {
                     provider: source.provider.as_str().into(),
                     base_url: source.base_url.clone(),
-                    models,
+                    models: listing.models,
+                    ollama_tags: listing.ollama_tags,
                     reachable,
                 })
             })
@@ -284,7 +314,7 @@ impl LocalModelDiscovery {
 
     /// The listing to serve for `source` and whether it answered within
     /// [`OFFLINE_AFTER`]. A mesh peer's last good listing never expires.
-    fn usable(&self, source: &LocalModelSource) -> Option<(Vec<String>, bool)> {
+    fn usable(&self, source: &LocalModelSource) -> Option<(Listing, bool)> {
         let entries = self.entries.lock().expect("discovery cache poisoned");
         let entry = entries.get(&key(source))?;
         let (listed_at, models) = entry.last_good.as_ref()?;
@@ -394,19 +424,22 @@ async fn fetch_tool_capable_models(
             models.push((model.id, model.created));
         }
     }
-    let ids = || models.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    let unfiltered = || Listing {
+        models: models.iter().map(|(id, _)| id.clone()).collect(),
+        ..Listing::default()
+    };
 
     // Ollama serves its native API beside `/v1`; `/api/show` reports each
     // model's capabilities. llama.cpp has no such endpoint, and neither does
     // an arbitrary compatible gateway, so everything they list is offered.
     if source.provider == ProviderId::LlamaCpp {
-        return Refresh::Listed(ids());
+        return Refresh::Listed(unfiltered());
     }
     let Some(root) = base.strip_suffix("/v1") else {
-        return Refresh::Listed(ids());
+        return Refresh::Listed(unfiltered());
     };
     if models.is_empty() {
-        return Refresh::Listed(Vec::new());
+        return Refresh::Listed(Listing::default());
     }
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
@@ -435,7 +468,7 @@ async fn fetch_tool_capable_models(
         // models is asked exactly once.
         if capabilities.iter().all(Option::is_none) {
             match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
-                Capabilities::NoEndpoint => return Some(Refresh::Listed(ids())),
+                Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
                 Capabilities::Failed => return Some(Refresh::Unverified),
                 Capabilities::Known(known) => {
                     remember(0, &known);
@@ -475,7 +508,11 @@ async fn fetch_tool_capable_models(
         }
         None
     };
-    match tokio::time::timeout(remaining, lookups).await {
+    let tags = tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer));
+    let (lookups, tags) = tokio::join!(tokio::time::timeout(remaining, lookups), tags);
+    let tags = tags.ok().flatten().unwrap_or_default();
+    match lookups {
+        Ok(Some(Refresh::Listed(listing))) => return Refresh::Listed(listing.with_tags(tags)),
         Ok(Some(early)) => return early,
         Ok(None) => {}
         Err(_) => return Refresh::Unverified,
@@ -490,8 +527,8 @@ async fn fetch_tool_capable_models(
     if capabilities.iter().any(Option::is_none) {
         return Refresh::Unverified;
     }
-    Refresh::Listed(
-        models
+    let listing = Listing {
+        models: models
             .into_iter()
             .zip(capabilities)
             .filter(|(_, capabilities)| {
@@ -501,7 +538,49 @@ async fn fetch_tool_capable_models(
             })
             .map(|((id, _), _)| id)
             .collect(),
-    )
+        ..Listing::default()
+    };
+    Refresh::Listed(listing.with_tags(tags))
+}
+
+#[derive(serde::Deserialize)]
+struct OllamaTags {
+    models: Vec<OllamaTag>,
+}
+
+#[derive(serde::Deserialize)]
+struct OllamaTag {
+    name: String,
+    digest: String,
+}
+
+async fn ollama_tags(
+    client: &reqwest::Client,
+    timeout: Duration,
+    root: &str,
+    bearer: Option<&str>,
+) -> Option<Vec<OllamaTag>> {
+    let mut request = client.get(format!("{root}/api/tags")).timeout(timeout);
+    if let Some(bearer) = bearer {
+        request = request.bearer_auth(bearer);
+    }
+    let mut tags = request
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<OllamaTags>()
+        .await
+        .ok()?
+        .models;
+    let mut seen = HashSet::new();
+    tags.retain(|tag| {
+        !tag.digest.is_empty()
+            && ocean_providers::is_local_model_name(&tag.name)
+            && seen.insert(tag.name.clone())
+    });
+    Some(tags)
 }
 
 async fn show_capabilities(
@@ -570,7 +649,7 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
     ) -> StubEndpoint {
-        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[]).await
+        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], None).await
     }
 
     /// A stub on `address`; `/api/show` never answers for `unreachable` models.
@@ -579,6 +658,7 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
         unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
     ) -> StubEndpoint {
         let list_requests = Arc::new(AtomicUsize::new(0));
         let show_requests = Arc::new(AtomicUsize::new(0));
@@ -634,6 +714,27 @@ pub(super) mod tests {
                 }),
             );
         }
+        if let Some(tags) = tags {
+            let tags = json!({
+                "models": tags.iter().map(|(name, digest)| json!({
+                    "name": name, "model": name, "digest": digest
+                })).collect::<Vec<_>>()
+            });
+            app = app.route("/api/tags", get(move || async move { Json(tags) }));
+            app = app.route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<serde_json::Value>| async move {
+                    let model = request["model"].as_str().unwrap();
+                    let chunk = json!({
+                        "choices": [{"index": 0, "delta": {"content": model}, "finish_reason": "stop"}]
+                    });
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                }),
+            );
+        }
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .expect("bind stub endpoint");
@@ -674,6 +775,59 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", &["completion", "tools", "thinking"]),
     ];
 
+    pub(crate) const STUDIO_TAGS: [(&str, &str); 11] = [
+        ("hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q8_0", "ui-tars"),
+        ("ui-tars-1.5:7b-q8", "ui-tars"),
+        ("glm-4.7-flash-heretic:q4-k-m", "glm"),
+        (
+            "hf.co/bartowski/jtl11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M",
+            "glm",
+        ),
+        ("qwen4-uncensored:35b-a3b-q4km", "qwen4"),
+        (
+            "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+            "qwen4",
+        ),
+        ("qwen38-oblit:27b-q4km", "qwen38"),
+        ("hf.co/OBLITERATUS/Qwen3.8-27B-OBLITERATED:Q4_K_M", "qwen38"),
+        ("qwen3.8:27b-nvfp4", "qwen3.8-nvfp4"),
+        ("inkling-2-mini:26b-a5b-nvfp4", "inkling"),
+        ("mimo-v2.6:9b-nvfp4", "mimo"),
+    ];
+
+    pub(crate) async fn studio_endpoint() -> StubEndpoint {
+        let mut models = STUDIO_TAGS.map(|(tag, _)| tag).to_vec();
+        let mut capabilities: Vec<_> = models
+            .iter()
+            .map(|&tag| (tag, &["completion", "tools"][..]))
+            .collect();
+        models.push("embeddinggemma-2:740m");
+        capabilities.push(("embeddinggemma-2:740m", &["embedding"]));
+        stub_endpoint_on(
+            "127.0.0.1:0",
+            &models,
+            Some(&capabilities),
+            &[],
+            Some(&STUDIO_TAGS),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ollama_digests_group_picker_entries_and_preserve_selections() {
+        let stub = studio_endpoint().await;
+        let sources = [source(ProviderId::Ollama, &stub.base_url)];
+        let found = cache(Duration::from_secs(60)).discovered(&sources).await;
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars
+            .insert("OCEAN_OLLAMA_BASE_URL".into(), stub.base_url.clone());
+        let routes = ocean_providers::discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 7);
+        assert_eq!(routes[0].id, "ollama/ui-tars-1.5:7b-q8");
+        assert_eq!(routes[0].label, "UI TARS 1.5 7B · Q8_0 · Local");
+        assert_eq!(found[0].models.len(), STUDIO_TAGS.len());
+    }
+
     fn source(provider: ProviderId, base_url: &str) -> LocalModelSource {
         LocalModelSource {
             provider,
@@ -699,6 +853,7 @@ pub(super) mod tests {
                 provider: "openai-compatible".into(),
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
+                ollama_tags: BTreeMap::new(),
                 reachable: true,
             }],
             "the embedding model and the model without tools are skipped"
@@ -713,6 +868,7 @@ pub(super) mod tests {
         let compatible = [source(ProviderId::OpenAiCompatible, &stub.base_url)];
         let found = cache(Duration::from_secs(60)).discovered(&compatible).await;
         assert_eq!(found[0].models, ["seatC", "other"]);
+        assert!(found[0].ollama_tags.is_empty());
 
         // The llama-cpp provider is never asked for capabilities.
         let stub = stub_endpoint(&["seatC"], Some(&[("seatC", &["embedding"])])).await;
@@ -757,6 +913,7 @@ pub(super) mod tests {
                 provider: "mesh".into(),
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
+                ollama_tags: BTreeMap::new(),
                 reachable: true,
             }]
         );
@@ -819,8 +976,14 @@ pub(super) mod tests {
         for _ in 0..40 {
             if tokio::net::TcpListener::bind(&address).await.is_ok() {
                 busy = Some(
-                    stub_endpoint_on(&address, &models, Some(&capabilities), &["qwen3.9:32b"])
-                        .await,
+                    stub_endpoint_on(
+                        &address,
+                        &models,
+                        Some(&capabilities),
+                        &["qwen3.9:32b"],
+                        None,
+                    )
+                    .await,
                 );
                 break;
             }
@@ -836,7 +999,7 @@ pub(super) mod tests {
         );
         discovery.settle().await;
         let (models, reachable) = discovery.usable(&sources[0]).expect("still listed");
-        assert_eq!(models, up[0].models, "the last good listing stands");
+        assert_eq!(models.models, up[0].models, "the last good listing stands");
         assert!(reachable, "and the peer stays ready");
         assert_eq!(
             busy.show_requests.load(Ordering::SeqCst),
