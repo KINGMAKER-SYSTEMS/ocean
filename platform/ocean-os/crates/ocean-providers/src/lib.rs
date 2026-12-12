@@ -1113,7 +1113,7 @@ pub const DEFAULT_FALLBACK_ORDER: &[&str] = &[
     "claude-sonnet-5-5", // claude-code oauth
     "gpt-6-astra",       // openai-codex
     "deepseek-v4-pro",   // deepseek
-    "gemini-4-argon",    // google
+    "gemini-4-hydrogen", // google
     "kimi-k2.6",         // kimi
     "MiniMax-M2.7",      // minimax
 ];
@@ -1452,12 +1452,10 @@ pub fn known_models() -> Vec<KnownModel> {
         m("glm-4.5", "glm", "GLM 4.5"),
         m("glm-4.5-air", "glm", "GLM 4.5 Air"),
         m("glm-4.5-flash", "glm", "GLM 4.5 Flash"),
-        // Gemini 4 family + 3.8 Flash (Google AI docs / launch notes,
-        // 2026-11-13). No Gemini key exists on the refresh machine, so these
-        // are docs-verified. `gemini-2.0-flash` left the menu; still routable.
+        // Gemini text models verified against Google's model list on 2026-12-11.
+        m("gemini-4-neon", "google", "Gemini 4 Neon"),
         m("gemini-4-hydrogen", "google", "Gemini 4 Hydrogen"),
         m("gemini-4-carbon", "google", "Gemini 4 Carbon"),
-        m("gemini-4-argon", "google", "Gemini 4 Argon"),
         m("gemini-3.8-flash", "google", "Gemini 3.8 Flash"),
     ];
     // Models the Codex CLI's own catalog knows about join the Codex menu after
@@ -2576,22 +2574,21 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
         // Google Gemini family. Routed through ocean-protocol's
         // `google-generative-ai` provider (not OpenAI-compatible). Model ids
         // are lowercase, so casing survives normalization as-is.
-        "gemini" | "gemini-4-argon" => Ok(model_selection(
+        "gemini" => Ok(model_selection(
             ProviderId::Google,
-            "gemini-4-argon",
+            "gemini-4-hydrogen",
             GOOGLE_BASE_URL,
             1_000_000,
             8_192,
         )),
-        "gemini-4-hydrogen" | "gemini-4-carbon" | "gemini-3.8-flash" | "gemini-3-8-flash" => {
-            Ok(model_selection(
-                ProviderId::Google,
-                &model.replace("gemini-3-8-", "gemini-3.8-"),
-                GOOGLE_BASE_URL,
-                1_000_000,
-                8_192,
-            ))
-        }
+        "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-carbon" | "gemini-4-argon"
+        | "gemini-3.8-flash" | "gemini-3-8-flash" => Ok(model_selection(
+            ProviderId::Google,
+            model.replace("gemini-3-8-", "gemini-3.8-"),
+            GOOGLE_BASE_URL,
+            1_000_000,
+            8_192,
+        )),
         "gemini-2.0-flash" | "gemini-2-0-flash" => Ok(model_selection(
             ProviderId::Google,
             "gemini-2.0-flash",
@@ -2947,7 +2944,11 @@ fn model_for_explicit_provider(
         }
         "google" | "gemini" => Ok(model_selection(
             ProviderId::Google,
-            model,
+            if model == "gemini" {
+                "gemini-4-hydrogen"
+            } else {
+                model
+            },
             GOOGLE_BASE_URL,
             1_000_000,
             8_192,
@@ -3380,10 +3381,50 @@ mod tests {
     fn gemini_alias_routes_to_google_provider() {
         let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", "gemini")])).unwrap();
         assert_eq!(selection.provider, ProviderId::Google);
-        assert_eq!(selection.model, "gemini-4-argon");
-        // The retired 2.0 id stays routable for pinned sessions.
-        let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", "gemini-2.0-flash")])).unwrap();
-        assert_eq!(legacy.model, "gemini-2.0-flash");
+        assert_eq!(selection.model, "gemini-4-hydrogen");
+
+        let pinned = resolve_model_selection(&env(&[
+            ("OCEAN_MODEL", "gemini"),
+            ("OCEAN_PROVIDER", "google"),
+        ]))
+        .unwrap();
+        assert_eq!(pinned.provider, ProviderId::Google);
+        assert_eq!(pinned.model, "gemini-4-hydrogen");
+
+        for id in ["gemini-4-argon", "gemini-2.0-flash"] {
+            let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
+            assert_eq!(legacy.provider, ProviderId::Google);
+            assert_eq!(legacy.model, id);
+        }
+    }
+
+    #[test]
+    fn gemini_neon_routes_with_hydrogen_limits() {
+        for id in ["gemini-4-neon", "google/gemini-4-neon"] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
+            assert_eq!(selection.provider, ProviderId::Google);
+            assert_eq!(selection.model, "gemini-4-neon");
+            assert_eq!(selection.context_window, 1_000_000);
+            assert_eq!(selection.max_output_tokens, 8_192);
+        }
+    }
+
+    #[test]
+    fn google_catalog_lists_current_models_in_order() {
+        let models: Vec<_> = known_models()
+            .into_iter()
+            .filter(|model| model.provider == "google")
+            .map(|model| model.id)
+            .collect();
+        assert_eq!(
+            models,
+            [
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+                "gemini-3.8-flash"
+            ]
+        );
     }
 
     #[test]
@@ -4943,9 +4984,9 @@ mod tests {
             "glm-4.5",
             "glm-4.5-air",
             "glm-4.5-flash",
+            "gemini-4-neon",
             "gemini-4-hydrogen",
             "gemini-4-carbon",
-            "gemini-4-argon",
             "gemini-3.8-flash",
         ];
         let listed: std::collections::BTreeSet<String> =
@@ -4989,6 +5030,14 @@ mod tests {
         assert_eq!(alt.selection.provider, ProviderId::ClaudeCode);
         assert!(alt.readiness().ok);
         assert!(alt.credential.is_some());
+    }
+
+    #[test]
+    fn google_fallback_uses_hydrogen() {
+        let e = env(&[("GEMINI_API_KEY", "gemini-secret")]);
+        let fallback = resolve_fallback_config(&e, &ProviderId::DeepSeek).unwrap();
+        assert_eq!(fallback.selection.provider, ProviderId::Google);
+        assert_eq!(fallback.selection.model, "gemini-4-hydrogen");
     }
 
     #[test]
