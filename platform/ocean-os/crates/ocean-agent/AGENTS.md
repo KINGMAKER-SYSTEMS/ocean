@@ -448,6 +448,20 @@ transcripts by session id.
   and `without_tools()` suppresses the handle. Verify reservation with
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
 
+- `src/account_pool.rs` wraps a turn's HTTP provider route when
+  `ocean_providers::provider_accounts` returns more than one login. A request
+  refused with HTTP 429 moves to the next login with the same model and
+  context; nothing streamed, so this is safe at any round. Refused logins rest
+  in daemon-wide memory until the stated reset (bounded), and each request
+  tries logins in priority order, so the main login takes work back after it
+  resets. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
+  log line. When every login is refused the last refusal reaches the turn and
+  cross-provider failover applies as before. Native CLI routes and single
+  logins are untouched. Verify with
+  `cargo test --locked -p ocean-agent --lib account_pool`.
+- Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
+  expiry, single-flight, cooldown and compare-before-publish rules.
+
 ## Work Guidance
 
 - Issue #29's bounded restore owns only `src/lib.rs` and this contract: private

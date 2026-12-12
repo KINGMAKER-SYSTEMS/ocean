@@ -122,14 +122,22 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
     };
 
     let mut refreshed = Vec::new();
-    for def in refreshable_blocks(provider_block) {
-        let Some((refresh, needs)) = block_needs_refresh(&json, def.block) else {
+    let targets: Vec<(&'static RefreshableBlock, String)> = refreshable_blocks(provider_block)
+        .into_iter()
+        .flat_map(|def| {
+            block_and_backups(&json, def.block)
+                .into_iter()
+                .map(move |key| (def, key))
+        })
+        .collect();
+    for (def, key) in targets {
+        let Some((refresh, needs)) = block_needs_refresh(&json, &key) else {
             continue;
         };
         if !needs {
             continue;
         }
-        if let Some(until) = guard.cooldowns.get(def.block) {
+        if let Some(until) = guard.cooldowns.get(&key) {
             if until.elapsed() < FAILURE_COOLDOWN {
                 continue;
             }
@@ -137,7 +145,7 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
         let endpoint =
             std::env::var(def.endpoint_env).unwrap_or_else(|_| def.default_endpoint.to_string());
         let issued_client_id = json
-            .get(def.block)
+            .get(&key)
             .and_then(|block| block.get("client_id"))
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty());
@@ -170,8 +178,8 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
         match result {
             Ok(fresh) => {
                 refreshed.push(Refreshed {
-                    block: def.block,
-                    expected_block: json.get(def.block).expect("block existed above").clone(),
+                    expected_block: json.get(&key).expect("block existed above").clone(),
+                    block: key,
                     used_refresh: refresh,
                     access: fresh.access_token,
                     refresh: fresh.refresh_token,
@@ -183,12 +191,10 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
                 });
             }
             Err(e) => {
-                guard
-                    .cooldowns
-                    .insert(def.block.to_string(), Instant::now());
+                guard.cooldowns.insert(key.clone(), Instant::now());
                 let (class, status) = refresh_error_class(&e);
                 tracing::warn!(
-                    block = %def.block,
+                    block = %key,
                     class,
                     status,
                     "OAuth refresh failed; leaving block as-is (60s cooldown)"
@@ -200,22 +206,22 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
     if refreshed.is_empty() {
         return;
     }
-    let attempted: Vec<_> = refreshed.iter().map(|item| item.block).collect();
+    let attempted: Vec<String> = refreshed.iter().map(|item| item.block.clone()).collect();
     let path = auth_file.to_path_buf();
     // File-lock contention must not park a Tokio worker. The refresh singleflight
     // remains held, but filesystem custody never crosses a network call/await.
     match tokio::task::spawn_blocking(move || merge_refreshed(&path, &refreshed)).await {
         Ok(Ok(applied)) => {
-            for block in attempted {
+            for block in &attempted {
                 guard.cooldowns.remove(block);
             }
             for block in applied {
-                tracing::info!(block, "persisted refreshed OAuth token");
+                tracing::info!(block = %block, "persisted refreshed OAuth token");
             }
         }
         result => {
             for block in attempted {
-                guard.cooldowns.insert(block.to_string(), Instant::now());
+                guard.cooldowns.insert(block, Instant::now());
             }
             match result {
                 Ok(Err(error)) => tracing::warn!(
@@ -351,6 +357,24 @@ async fn renew_native_claude(env: ocean_providers::ProviderEnv, key: std::path::
     }
 }
 
+/// `block` itself plus its backup logins (`<block>#<label>`), present or not
+/// for the primary so existing behavior is unchanged.
+fn block_and_backups(json: &Value, block: &str) -> Vec<String> {
+    let prefix = format!("{block}#");
+    let mut keys = vec![block.to_string()];
+    if let Some(map) = json.as_object() {
+        keys.extend(
+            map.keys()
+                .filter(|key| {
+                    key.strip_prefix(&prefix)
+                        .is_some_and(|l| !l.trim().is_empty())
+                })
+                .cloned(),
+        );
+    }
+    keys
+}
+
 fn refreshable_blocks(provider_block: Option<&str>) -> Vec<&'static RefreshableBlock> {
     BLOCKS
         .iter()
@@ -377,7 +401,7 @@ fn refresh_error_class(error: &ocean_protocol::Error) -> (&'static str, Option<u
 
 // Deliberately not Debug: these fields contain credential material.
 struct Refreshed {
-    block: &'static str,
+    block: String,
     expected_block: Value,
     used_refresh: String,
     access: String,
@@ -417,10 +441,7 @@ impl MergeFailure {
 
 /// Merge only responses whose entire original block is still present. Token
 /// comparison alone cannot protect a newer login that reuses a refresh token.
-fn merge_refreshed(
-    auth_file: &Path,
-    refreshed: &[Refreshed],
-) -> Result<Vec<&'static str>, MergeFailure> {
+fn merge_refreshed(auth_file: &Path, refreshed: &[Refreshed]) -> Result<Vec<String>, MergeFailure> {
     let guard = ocean_providers::lock_auth_file(auth_file)
         .map_err(|error| MergeFailure::Custody(error.kind()))?;
     let raw = match guard.read() {
@@ -432,7 +453,7 @@ fn merge_refreshed(
     let map = root.as_object_mut().ok_or(MergeFailure::InvalidJson)?;
     let mut applied = Vec::new();
     for item in refreshed {
-        let Some(current) = map.get_mut(item.block) else {
+        let Some(current) = map.get_mut(&item.block) else {
             continue;
         };
         if current != &item.expected_block
@@ -455,7 +476,7 @@ fn merge_refreshed(
         if let Some(id_token) = &item.id_token {
             entry.insert("id_token".into(), Value::String(id_token.clone()));
         }
-        if item.block == "openai-chatgpt" {
+        if item.block == "openai-chatgpt" || item.block.starts_with("openai-chatgpt#") {
             if let Some(scope) = &item.scope {
                 entry.insert(
                     "scopes".into(),
@@ -471,7 +492,7 @@ fn merge_refreshed(
         if let Some(expires) = item.expires_ms {
             entry.insert("expires".into(), Value::from(expires));
         }
-        applied.push(item.block);
+        applied.push(item.block.clone());
     }
     if !applied.is_empty() {
         let bytes = serde_json::to_vec_pretty(&root).map_err(|_| MergeFailure::Serialization)?;
@@ -568,7 +589,7 @@ mod tests {
 
     fn response(root: &Value, block: &'static str) -> Refreshed {
         Refreshed {
-            block,
+            block: block.to_string(),
             expected_block: root[block].clone(),
             used_refresh: root[block]["refresh"].as_str().unwrap().trim().to_string(),
             access: "synthetic-refreshed-access".into(),
@@ -813,6 +834,7 @@ mod tests {
             &path,
             json!({
                 "claude-code": { "type": "oauth", "access": "stale", "refresh": "old-rt", "expires": 1 },
+                "claude-code#2": { "type": "oauth", "access": "stale-2", "refresh": "old-rt-2", "expires": 1 },
                 "deepseek": { "api_key": "keep-me" }
             })
             .to_string(),
@@ -835,13 +857,26 @@ mod tests {
             "OCEAN_OAUTH_ANTHROPIC_TOKEN_URL",
             format!("http://{addr}/oauth/token"),
         );
-        ensure_fresh(&path).await;
+        // Retry while a parallel refresh test holds the single-flight lock.
+        for _ in 0..500 {
+            ensure_fresh(&path).await;
+            let now: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            if now["claude-code"]["access"] == "minty" && now["claude-code#2"]["access"] == "minty"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let round: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(round["claude-code"]["access"] == "minty");
         assert!(round["claude-code"]["refresh"] == "rotated");
         let exp = round["claude-code"]["expires"].as_i64().unwrap();
         assert!(exp > unix_secs() * 1_000, "expiry moved into the future");
+        // A backup login is kept fresh the same way, so it is usable when the
+        // main one runs out.
+        assert!(round["claude-code#2"]["access"] == "minty");
         assert!(round["deepseek"]["api_key"] == "keep-me");
     }
 
@@ -891,7 +926,15 @@ mod tests {
             "OCEAN_OAUTH_CHATGPT_TOKEN_URL",
             format!("http://{addr}/oauth/token"),
         );
-        ensure_provider_fresh(&path, "openai-chatgpt").await;
+        // A parallel refresh test can hold the single-flight lock, which makes
+        // this pass skip; retry until the stand-in endpoint has answered.
+        for _ in 0..500 {
+            ensure_provider_fresh(&path, "openai-chatgpt").await;
+            if server.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         server.await.unwrap();
 
         let refreshed = read(&path);

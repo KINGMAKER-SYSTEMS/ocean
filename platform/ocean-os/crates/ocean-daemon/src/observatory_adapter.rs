@@ -227,6 +227,9 @@ impl ObservatoryAdapter {
             // outcome already tells that story. Deliberately dropped, not
             // forgotten.
             AgentTurnEvent::ProviderRetrying { .. }
+            // Account switches have no Observatory schema yet; the turn event
+            // stream and daemon log carry them.
+            | AgentTurnEvent::AccountSwitched { .. }
             // Forbidden content variants: text/thinking deltas, tool output
             // chunks, and arbitrary extension/component/canvas payloads never
             // cross this boundary.

@@ -1,0 +1,623 @@
+//! Failover between one operator's own logins for the same provider.
+//!
+//! Someone with two Codex plans wants the second to carry on when the first
+//! runs out. [`ocean_providers::provider_accounts`] lists the logins in
+//! priority order; this module wraps one turn's provider calls so a request
+//! refused with HTTP 429 moves to the next login before it produced anything,
+//! with the same model and context. Because a 429 arrives before any output,
+//! the switch is safe at every round of a turn, not only the first.
+//!
+//! A refused login cools down until the reset the provider gave (or a short
+//! default), and every later request tries the logins in priority order again,
+//! so work goes back to the main login on its own once its limit resets.
+//! Every switch is announced on the turn's event stream as
+//! [`AgentEvent::AccountSwitched`] and logged, so a spent plan never hides.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use ocean_protocol::error::AccountLimit;
+use ocean_protocol::types::AuthMethod;
+use ocean_protocol::{AssistantMessageEventStream, Context, Model, StreamOptions};
+use ocean_providers::{CredentialKind, ProviderAccount};
+use ocean_runtime::types::AgentEvent;
+use tokio::sync::mpsc::WeakUnboundedSender;
+
+/// Cooldown for a burst rate limit (429 without a spent-plan marker).
+const BURST_COOLDOWN: Duration = Duration::from_secs(60);
+/// Cooldown for a spent plan whose reset the provider did not state. Short
+/// enough that a wrong guess costs one refused request, not a lost day.
+const SPENT_DEFAULT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// Upper bound on any stated reset, so a bad value cannot bench a login.
+const MAX_COOLDOWN: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+/// Request header carrying the ChatGPT account id for Codex logins.
+const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
+
+/// Daemon-wide memory of which logins are cooling down. Keys are a provider id
+/// and an account label; no credential material is stored.
+#[derive(Debug, Default)]
+pub(crate) struct AccountCooldowns {
+    until: Mutex<HashMap<(String, String), Instant>>,
+}
+
+/// The daemon-wide cooldown memory shared by every turn.
+pub(crate) fn shared_cooldowns() -> std::sync::Arc<AccountCooldowns> {
+    static SHARED: std::sync::OnceLock<std::sync::Arc<AccountCooldowns>> =
+        std::sync::OnceLock::new();
+    SHARED.get_or_init(Default::default).clone()
+}
+
+/// Logins resting after a limit right now, daemon-wide, soonest back first.
+pub fn cooling_accounts() -> Vec<CoolingAccount> {
+    shared_cooldowns().cooling(Instant::now())
+}
+
+/// Non-secret view of one cooling login, for status surfaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoolingAccount {
+    pub provider: String,
+    pub account: String,
+    pub resets_in_secs: u64,
+}
+
+impl AccountCooldowns {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Instant>> {
+        self.until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn cooling_for(&self, provider: &str, account: &str, now: Instant) -> Option<Duration> {
+        self.lock()
+            .get(&(provider.to_string(), account.to_string()))
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Record a refusal and return how long the login now rests.
+    fn note_limited(
+        &self,
+        provider: &str,
+        account: &str,
+        limit: AccountLimit,
+        now: Instant,
+    ) -> Duration {
+        let wait = match (limit.resets_in_secs, limit.quota_exhausted) {
+            (Some(secs), _) => Duration::from_secs(secs).min(MAX_COOLDOWN),
+            (None, true) => SPENT_DEFAULT_COOLDOWN,
+            (None, false) => BURST_COOLDOWN,
+        };
+        self.lock()
+            .insert((provider.to_string(), account.to_string()), now + wait);
+        wait
+    }
+
+    fn clear(&self, provider: &str, account: &str) {
+        self.lock()
+            .remove(&(provider.to_string(), account.to_string()));
+    }
+
+    /// Logins still cooling at `now`, soonest back first.
+    pub(crate) fn cooling(&self, now: Instant) -> Vec<CoolingAccount> {
+        let mut out: Vec<CoolingAccount> = self
+            .lock()
+            .iter()
+            .filter_map(|((provider, account), until)| {
+                let left = until.checked_duration_since(now)?;
+                (!left.is_zero()).then(|| CoolingAccount {
+                    provider: provider.clone(),
+                    account: account.clone(),
+                    resets_in_secs: left.as_secs().max(1),
+                })
+            })
+            .collect();
+        out.sort_by_key(|row| row.resets_in_secs);
+        out
+    }
+}
+
+/// One login as the pool needs it. Deliberately not `Debug`: holds a secret.
+struct PoolAccount {
+    label: String,
+    secret: String,
+    auth: AuthMethod,
+    account_id: Option<String>,
+}
+
+/// Provider wrapper for one turn: every request walks the logins in priority
+/// order, skipping cooling ones, and moves on only on HTTP 429.
+pub(crate) struct AccountPoolProvider {
+    provider: String,
+    accounts: Vec<PoolAccount>,
+    cooldowns: std::sync::Arc<AccountCooldowns>,
+    events: Option<WeakUnboundedSender<AgentEvent>>,
+    session_id: Option<String>,
+    /// The "main is still resting" notice is said once per turn, not per round.
+    announced_skip: AtomicBool,
+    now: fn() -> Instant,
+}
+
+impl AccountPoolProvider {
+    /// `None` unless there is more than one login: a single login keeps the
+    /// unwrapped route byte for byte.
+    pub(crate) fn for_turn(
+        provider: &str,
+        accounts: Vec<ProviderAccount>,
+        cooldowns: std::sync::Arc<AccountCooldowns>,
+        events: Option<WeakUnboundedSender<AgentEvent>>,
+        session_id: Option<String>,
+    ) -> Option<Self> {
+        if accounts.len() < 2 {
+            return None;
+        }
+        Some(Self {
+            provider: provider.to_string(),
+            accounts: accounts
+                .into_iter()
+                .map(|account| PoolAccount {
+                    label: account.label,
+                    secret: account.credential.secret.expose().to_owned(),
+                    auth: match account.credential.kind {
+                        CredentialKind::OAuthBearer => AuthMethod::Bearer,
+                        CredentialKind::ApiKey => AuthMethod::ApiKey,
+                    },
+                    account_id: account.account_id,
+                })
+                .collect(),
+            cooldowns,
+            events,
+            session_id,
+            announced_skip: AtomicBool::new(false),
+            now: Instant::now,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, now: fn() -> Instant) -> Self {
+        self.now = now;
+        self
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        if let Some(sender) = self.events.as_ref().and_then(WeakUnboundedSender::upgrade) {
+            let _ = sender.send(event);
+        }
+    }
+
+    fn switched(&self, from: &str, to: &str, reason: &str, resets_in: Option<Duration>) {
+        let resets_in_secs = resets_in.map(|d| d.as_secs().max(1));
+        tracing::warn!(
+            provider = %self.provider,
+            from_account = from,
+            to_account = to,
+            reason,
+            resets_in_secs,
+            "provider account hit its limit; continuing on the next account"
+        );
+        self.emit(AgentEvent::AccountSwitched {
+            session_id: self.session_id.clone(),
+            provider: self.provider.clone(),
+            from: from.to_string(),
+            to: to.to_string(),
+            reason: reason.to_string(),
+            resets_in_secs,
+        });
+    }
+
+    fn options_for(&self, base: &StreamOptions, account: &PoolAccount) -> StreamOptions {
+        let mut options = base.clone();
+        options.api_key = Some(account.secret.clone());
+        options.auth = account.auth;
+        options.headers.remove(CHATGPT_ACCOUNT_HEADER);
+        if let Some(id) = &account.account_id {
+            options
+                .headers
+                .insert(CHATGPT_ACCOUNT_HEADER.into(), id.clone());
+        }
+        options
+    }
+
+    async fn open(
+        &self,
+        model: &Model,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        #[cfg(test)]
+        if let Some(stub) = test_stub::current() {
+            return stub(model, options);
+        }
+        ocean_protocol::stream_simple(model, context, options).await
+    }
+}
+
+fn limit_reason(limit: &AccountLimit) -> &'static str {
+    if limit.quota_exhausted {
+        "usage limit reached"
+    } else {
+        "rate limited"
+    }
+}
+
+#[async_trait]
+impl ocean_protocol::Provider for AccountPoolProvider {
+    async fn stream(
+        &self,
+        model: &Model,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        let now = (self.now)();
+        let ready: Vec<&PoolAccount> = self
+            .accounts
+            .iter()
+            .filter(|account| {
+                self.cooldowns
+                    .cooling_for(&self.provider, &account.label, now)
+                    .is_none()
+            })
+            .collect();
+        // Everyone resting: still try the main login, so the refusal reaches
+        // the turn and Ocean's cross-provider failover can take it from there.
+        let order = if ready.is_empty() {
+            vec![&self.accounts[0]]
+        } else {
+            ready
+        };
+
+        let main = &self.accounts[0];
+        if !std::ptr::eq(order[0], main) && !self.announced_skip.swap(true, Ordering::Relaxed) {
+            let left = self.cooldowns.cooling_for(&self.provider, &main.label, now);
+            self.switched(
+                &main.label,
+                &order[0].label,
+                "still resting after its limit",
+                left,
+            );
+        }
+
+        let mut last_error = None;
+        for (index, account) in order.iter().enumerate() {
+            let attempt = self
+                .open(model, context, &self.options_for(options, account))
+                .await;
+            match attempt {
+                Ok(stream) => {
+                    self.cooldowns.clear(&self.provider, &account.label);
+                    return Ok(stream);
+                }
+                Err(error) => {
+                    let Some(limit) = error.account_limit() else {
+                        return Err(error);
+                    };
+                    let wait = self.cooldowns.note_limited(
+                        &self.provider,
+                        &account.label,
+                        limit,
+                        (self.now)(),
+                    );
+                    if let Some(next) = order.get(index + 1) {
+                        let stated = limit
+                            .resets_in_secs
+                            .map(|_| wait)
+                            .or(limit.quota_exhausted.then_some(wait));
+                        self.switched(&account.label, &next.label, limit_reason(&limit), stated);
+                    } else {
+                        tracing::warn!(
+                            provider = %self.provider,
+                            account = %account.label,
+                            reason = limit_reason(&limit),
+                            "every account for this provider has hit its limit"
+                        );
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.expect("the order holds at least one account"))
+    }
+
+    fn uses_http_transport(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_stub {
+    //! Replaces the network call in tests with a function of the request.
+    use super::*;
+
+    pub(crate) type Stub =
+        fn(&Model, &StreamOptions) -> ocean_protocol::Result<AssistantMessageEventStream>;
+
+    thread_local! {
+        static STUB: std::cell::Cell<Option<Stub>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn set(stub: Option<Stub>) {
+        STUB.with(|cell| cell.set(stub));
+    }
+
+    pub(super) fn current() -> Option<Stub> {
+        STUB.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocean_protocol::Provider as _;
+    use ocean_providers::{CredentialSource, ResolvedCredential, SecretString};
+    use std::sync::Arc;
+
+    fn account(label: &str, token: &str) -> ProviderAccount {
+        ProviderAccount {
+            label: label.into(),
+            credential: ResolvedCredential {
+                secret: SecretString::new(token).unwrap(),
+                source: CredentialSource::NotRequired,
+                kind: CredentialKind::OAuthBearer,
+            },
+            account_id: Some(format!("acct-{label}")),
+        }
+    }
+
+    fn model() -> Model {
+        Model {
+            id: "gpt-test".into(),
+            name: "gpt-test".into(),
+            api: "openai-codex-responses".into(),
+            provider: "openai-codex".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            reasoning: false,
+            supports_images: false,
+            context_window: 1000,
+            max_tokens: 100,
+        }
+    }
+
+    fn ok_stream() -> ocean_protocol::Result<AssistantMessageEventStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    fn spent() -> ocean_protocol::Error {
+        ocean_protocol::Error::ProviderError {
+            status: 429,
+            body: r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}"#.into(),
+        }
+    }
+
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<(String, Option<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(options: &StreamOptions) {
+        SEEN.with(|seen| {
+            seen.borrow_mut().push((
+                options.api_key.clone().unwrap(),
+                options.headers.get(CHATGPT_ACCOUNT_HEADER).cloned(),
+            ))
+        });
+    }
+
+    fn take_seen() -> Vec<(String, Option<String>)> {
+        SEEN.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+    }
+
+    fn main_spent(
+        _: &Model,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        record(options);
+        if options.api_key.as_deref() == Some("main-token") {
+            Err(spent())
+        } else {
+            ok_stream()
+        }
+    }
+
+    fn all_spent(
+        _: &Model,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        record(options);
+        Err(spent())
+    }
+
+    fn server_error(
+        _: &Model,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        record(options);
+        Err(ocean_protocol::Error::ProviderError {
+            status: 503,
+            body: String::new(),
+        })
+    }
+
+    fn always_ok(
+        _: &Model,
+        options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        record(options);
+        ok_stream()
+    }
+
+    fn pool(
+        cooldowns: Arc<AccountCooldowns>,
+    ) -> (
+        AccountPoolProvider,
+        tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+        tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pool = AccountPoolProvider::for_turn(
+            "openai-codex",
+            vec![account("main", "main-token"), account("2", "two-token")],
+            cooldowns,
+            Some(tx.downgrade()),
+            Some("s1".into()),
+        )
+        .unwrap();
+        (pool, rx, tx)
+    }
+
+    fn switches(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    ) -> Vec<(String, String, String, Option<u64>)> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::AccountSwitched {
+                from,
+                to,
+                reason,
+                resets_in_secs,
+                ..
+            } = event
+            {
+                out.push((from, to, reason, resets_in_secs));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn spent_main_hands_the_same_request_to_the_backup() {
+        take_seen();
+        test_stub::set(Some(main_spent));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        let (pool, mut rx, _tx) = pool(cooldowns.clone());
+        let options = StreamOptions {
+            api_key: Some("main-token".into()),
+            headers: [(CHATGPT_ACCOUNT_HEADER.into(), "acct-main".into())].into(),
+            ..Default::default()
+        };
+        assert!(pool
+            .stream(&model(), &Context::default(), &options)
+            .await
+            .is_ok());
+        assert_eq!(
+            take_seen(),
+            [
+                ("main-token".into(), Some("acct-main".into())),
+                ("two-token".into(), Some("acct-2".into())),
+            ]
+        );
+        assert_eq!(
+            switches(&mut rx),
+            [(
+                "main".into(),
+                "2".into(),
+                "usage limit reached".into(),
+                Some(7200)
+            )]
+        );
+
+        // The next round goes straight to the backup and says why, once.
+        assert!(pool
+            .stream(&model(), &Context::default(), &options)
+            .await
+            .is_ok());
+        assert!(pool
+            .stream(&model(), &Context::default(), &options)
+            .await
+            .is_ok());
+        assert_eq!(
+            take_seen().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+            ["two-token", "two-token"]
+        );
+        let rest = switches(&mut rx);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].2, "still resting after its limit");
+
+        let cooling = cooldowns.cooling(Instant::now());
+        assert_eq!(cooling.len(), 1);
+        assert_eq!(cooling[0].account, "main");
+        test_stub::set(None);
+    }
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(7201)
+    }
+
+    #[tokio::test]
+    async fn main_takes_work_back_after_its_reset() {
+        take_seen();
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        test_stub::set(Some(main_spent));
+        let (pool, _rx, _tx) = pool(cooldowns.clone());
+        assert!(pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .is_ok());
+        take_seen();
+
+        test_stub::set(Some(always_ok));
+        let (pool, mut rx, _tx) = self::pool(cooldowns.clone());
+        let pool = pool.with_clock(later);
+        assert!(pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .is_ok());
+        assert_eq!(take_seen()[0].0, "main-token");
+        assert!(switches(&mut rx).is_empty());
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn every_login_spent_returns_the_refusal_for_cross_provider_failover() {
+        take_seen();
+        test_stub::set(Some(all_spent));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        let (pool, _rx, _tx) = pool(cooldowns.clone());
+        let error = match pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("every login was refused"),
+        };
+        assert!(error.account_limit().is_some());
+        assert!(error.is_retryable_availability());
+        assert_eq!(take_seen().len(), 2);
+
+        // While both rest, a request still tries main once instead of nothing.
+        let _ = pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await;
+        assert_eq!(
+            take_seen().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+            ["main-token"]
+        );
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn a_non_limit_error_never_switches_accounts() {
+        take_seen();
+        test_stub::set(Some(server_error));
+        let (pool, mut rx, _tx) = pool(Arc::new(AccountCooldowns::default()));
+        assert!(pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .is_err());
+        assert_eq!(take_seen().len(), 1);
+        assert!(switches(&mut rx).is_empty());
+        test_stub::set(None);
+    }
+
+    #[test]
+    fn one_login_keeps_the_plain_route() {
+        assert!(AccountPoolProvider::for_turn(
+            "openai-codex",
+            vec![account("main", "main-token")],
+            Arc::new(AccountCooldowns::default()),
+            None,
+            None,
+        )
+        .is_none());
+    }
+}

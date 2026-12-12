@@ -1324,6 +1324,192 @@ pub fn resolve_fallback_config(
         .next()
 }
 
+// ---------------------------------------------------------------------------
+// Backup accounts for one provider
+// ---------------------------------------------------------------------------
+//
+// Someone with two Codex (or GLM, or Claude) plans wants the second to take
+// over when the first runs out. Each extra login is a block in the Ocean auth
+// file named `<block>#<label>` next to the primary block, for example
+// `openai-codex#2` beside `openai-codex`, in the same shape as the primary.
+// Codex also accepts extra Codex CLI homes through
+// `OCEAN_CODEX_BACKUP_AUTH_FILES` (a path list of `auth.json` files). The agent
+// layer decides when to switch; this only lists what exists, in order.
+
+/// Label of the account selected by the normal credential precedence.
+pub const PRIMARY_ACCOUNT: &str = "main";
+
+/// Path list of extra Codex CLI `auth.json` files used as backup accounts.
+pub const ENV_CODEX_BACKUP_AUTH_FILES: &str = "OCEAN_CODEX_BACKUP_AUTH_FILES";
+
+/// One usable login for a provider. `label` is non-secret and safe to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccount {
+    pub label: String,
+    pub credential: ResolvedCredential,
+    /// ChatGPT account id for Codex logins; `None` elsewhere.
+    pub account_id: Option<String>,
+}
+
+/// The auth-file block a provider's primary login lives in; backups use
+/// `<block>#<label>`.
+pub fn account_block(provider: &ProviderId) -> &'static str {
+    match provider {
+        ProviderId::OpenAiCodex => "openai-codex",
+        ProviderId::ClaudeCode => "claude-code",
+        ProviderId::OpenAiChatGpt => "openai-chatgpt",
+        other => other.as_str(),
+    }
+}
+
+fn provider_uses_oauth_blocks(provider: &ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::OpenAiCodex | ProviderId::ClaudeCode | ProviderId::OpenAiChatGpt
+    )
+}
+
+/// Order labels so `2` comes before `10`, and numbers before names.
+fn account_label_order(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// Every usable login for `provider`, primary first, then backups in label
+/// order. Logins whose token is missing or expired are left out, and a login
+/// that repeats an earlier one's token is listed once. Empty when the provider
+/// needs no credential or none is usable.
+pub fn provider_accounts(env: &ProviderEnv, provider: &ProviderId) -> Vec<ProviderAccount> {
+    if !provider.requires_credential() {
+        return Vec::new();
+    }
+    let mut out: Vec<ProviderAccount> = Vec::new();
+    let push = |out: &mut Vec<ProviderAccount>, account: ProviderAccount| {
+        if out
+            .iter()
+            .all(|seen| seen.credential.secret.expose() != account.credential.secret.expose())
+        {
+            out.push(account);
+        }
+    };
+    if let Ok(Some(credential)) = resolve_credential(env, provider) {
+        let account_id = matches!(provider, ProviderId::OpenAiCodex)
+            .then(|| resolve_codex_account_id(env))
+            .flatten();
+        push(
+            &mut out,
+            ProviderAccount {
+                label: PRIMARY_ACCOUNT.into(),
+                credential,
+                account_id,
+            },
+        );
+    }
+
+    let block = account_block(provider);
+    if let Some(path) = env.auth_file.as_ref().filter(|path| path.exists()) {
+        if let Ok(json) = read_auth_json(path) {
+            let prefix = format!("{block}#");
+            let mut labels: Vec<&str> = json
+                .as_object()
+                .map(|map| {
+                    map.keys()
+                        .filter_map(|key| key.strip_prefix(&prefix))
+                        .filter(|label| !label.trim().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            labels.sort_by(|a, b| account_label_order(a, b));
+            for label in labels {
+                let key = format!("{block}#{label}");
+                let (token, kind) = if provider_uses_oauth_blocks(provider) {
+                    (oauth_access_token(&json, &key), CredentialKind::OAuthBearer)
+                } else {
+                    (auth_file_key(&json, &key), CredentialKind::ApiKey)
+                };
+                let Some(secret) = token.and_then(SecretString::new) else {
+                    continue;
+                };
+                let account_id = matches!(provider, ProviderId::OpenAiCodex)
+                    .then(|| {
+                        json.get(&key)?
+                            .get("accountId")?
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
+                    })
+                    .flatten();
+                push(
+                    &mut out,
+                    ProviderAccount {
+                        label: label.to_string(),
+                        credential: ResolvedCredential {
+                            secret,
+                            source: CredentialSource::OceanAuthFile {
+                                path: path.display().to_string(),
+                            },
+                            kind,
+                        },
+                        account_id,
+                    },
+                );
+            }
+        }
+    }
+
+    if matches!(provider, ProviderId::OpenAiCodex) {
+        if let Some(raw) = env.get(ENV_CODEX_BACKUP_AUTH_FILES) {
+            for (index, path) in std::env::split_paths(raw).enumerate() {
+                if path.as_os_str().is_empty() || !path.exists() {
+                    continue;
+                }
+                let Ok(json) = read_auth_json(&path) else {
+                    continue;
+                };
+                let Some(secret) = json
+                    .pointer("/tokens/access_token")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(SecretString::new)
+                else {
+                    continue;
+                };
+                let account_id = json
+                    .pointer("/tokens/account_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                let label = path
+                    .parent()
+                    .and_then(|dir| dir.file_name())
+                    .map(|name| name.to_string_lossy().trim_start_matches('.').to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("cli-{}", index + 2));
+                push(
+                    &mut out,
+                    ProviderAccount {
+                        label,
+                        credential: ResolvedCredential {
+                            secret,
+                            source: CredentialSource::CodexCliAuthFile {
+                                path: path.display().to_string(),
+                            },
+                            kind: CredentialKind::OAuthBearer,
+                        },
+                        account_id,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Read the ChatGPT account id from the same source that supplied the Codex
 /// credential (valid Ocean `openai-codex` OAuth block, else Codex CLI auth
 /// JSON), so the account id and the access token always come from the same
@@ -2141,6 +2327,25 @@ pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
 
 /// Resolve model selection without reading credential values.
 pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, ProviderConfigError> {
+    let mut selection = resolve_model_selection_inner(env)?;
+    // Point the Codex subscription route at another server, for a local
+    // stand-in when testing account failover or a proxy. Unset in production.
+    if selection.provider == ProviderId::OpenAiCodex {
+        if let Some(base) = env
+            .get(ENV_CODEX_BASE_URL)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            selection.base_url = base.to_string();
+        }
+    }
+    Ok(selection)
+}
+
+/// Overrides the Codex subscription endpoint (`chatgpt.com/backend-api/codex`).
+pub const ENV_CODEX_BASE_URL: &str = "OCEAN_CODEX_BASE_URL";
+
+fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, ProviderConfigError> {
     // No hardcoded model. The operator's choice flows in as OCEAN_MODEL (set
     // explicitly, or injected from the persisted last-used selection). A cold
     // machine with no choice anywhere may set OCEAN_DEFAULT_MODEL in its env —
@@ -6090,5 +6295,94 @@ mod native_readiness_tests {
             assert!(!status.ok);
             assert!(status.error.unwrap().to_string().contains("not signed in"));
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_account_tests {
+    use super::*;
+
+    fn env_for(dir: &Path, root: serde_json::Value) -> ProviderEnv {
+        let auth = dir.join("auth.json");
+        std::fs::write(&auth, serde_json::to_vec(&root).unwrap()).unwrap();
+        ProviderEnv {
+            vars: BTreeMap::new(),
+            auth_file: Some(auth),
+            codex_auth_file: None,
+        }
+    }
+
+    #[test]
+    fn codex_backups_follow_the_primary_in_label_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(
+            dir.path(),
+            serde_json::json!({
+                "openai-codex": {"type":"oauth","access":"main-token","accountId":"acct-main"},
+                "openai-codex#10": {"type":"oauth","access":"ten-token"},
+                "openai-codex#2": {"type":"oauth","access":"two-token","accountId":"acct-two"},
+                "openai-codex#spare": {"type":"oauth","access":"spare-token"},
+                "openai-codex#expired": {"type":"oauth","access":"old","expires":1},
+                "openai-codex#same": {"type":"oauth","access":"main-token"},
+            }),
+        );
+        let accounts = provider_accounts(&env, &ProviderId::OpenAiCodex);
+        let labels: Vec<_> = accounts.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["main", "2", "10", "spare"]);
+        assert_eq!(accounts[0].account_id.as_deref(), Some("acct-main"));
+        assert_eq!(accounts[1].account_id.as_deref(), Some("acct-two"));
+        assert_eq!(accounts[1].credential.secret.expose(), "two-token");
+        assert_eq!(accounts[1].credential.kind, CredentialKind::OAuthBearer);
+    }
+
+    #[test]
+    fn api_key_providers_take_backup_keys_and_unrelated_blocks_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(
+            dir.path(),
+            serde_json::json!({
+                "glm": {"api_key":"glm-main"},
+                "glm#2": {"api_key":"glm-two"},
+                "glm-other#2": {"api_key":"nope"},
+            }),
+        );
+        let accounts = provider_accounts(&env, &ProviderId::Glm);
+        let labels: Vec<_> = accounts.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["main", "2"]);
+        assert_eq!(accounts[1].credential.kind, CredentialKind::ApiKey);
+    }
+
+    #[test]
+    fn extra_codex_cli_homes_are_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".codex-work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"access_token":"cli-token","account_id":"acct-cli"}}"#,
+        )
+        .unwrap();
+        let mut env = env_for(
+            dir.path(),
+            serde_json::json!({"openai-codex": {"type":"oauth","access":"main-token"}}),
+        );
+        env.vars.insert(
+            ENV_CODEX_BACKUP_AUTH_FILES.into(),
+            home.join("auth.json").display().to_string(),
+        );
+        let accounts = provider_accounts(&env, &ProviderId::OpenAiCodex);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[1].label, "codex-work");
+        assert_eq!(accounts[1].account_id.as_deref(), Some("acct-cli"));
+    }
+
+    #[test]
+    fn a_single_login_is_a_pool_of_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(
+            dir.path(),
+            serde_json::json!({"openai-codex": {"type":"oauth","access":"main-token"}}),
+        );
+        assert_eq!(provider_accounts(&env, &ProviderId::OpenAiCodex).len(), 1);
     }
 }

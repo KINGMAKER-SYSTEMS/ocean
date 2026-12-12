@@ -7764,6 +7764,26 @@ async fn agent_turn_admission(
                         reason,
                     });
                 }
+                // A spent plan that quietly hands work to a backup login must
+                // be visible too, or a burned-out account hides behind it.
+                AgentEvent::AccountSwitched {
+                    provider,
+                    from,
+                    to,
+                    reason,
+                    resets_in_secs,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::AccountSwitched {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        provider,
+                        from,
+                        to,
+                        reason,
+                        resets_in_secs,
+                    });
+                }
                 // Same honesty rule as the reroute above: a turn that is quietly
                 // reconnecting must say so, or every surface shows a bare
                 // "working" that is indistinguishable from a hang.
@@ -11008,6 +11028,7 @@ mod tests {
             // Relayed onto the SSE wire (see the bridge match arms).
             AgentEvent::TextDelta { .. }
             | AgentEvent::ModelRerouted { .. }
+            | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }

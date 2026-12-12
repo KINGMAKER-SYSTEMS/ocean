@@ -84,6 +84,13 @@ pub fn event_to_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
             "⚠ {requested} unavailable — turn running on {effective} (fallback)\n"
         )))),
 
+        // A spent plan handing work to a backup login is said out loud too.
+        AgentTurnEvent::AccountSwitched {
+            provider, from, to, ..
+        } => Some(SessionUpdate::AgentMessageChunk(text_chunk(format!(
+            "{provider} account {from} hit its limit; continuing on account {to}\n"
+        )))),
+
         // Network honesty: a silent reconnect is indistinguishable from a hung
         // agent in an editor, so say it out loud the same way a reroute does.
         AgentTurnEvent::ProviderRetrying {
