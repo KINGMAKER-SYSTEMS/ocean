@@ -267,7 +267,7 @@ target.
   a peer reached through a relay; a peer that misses the inline budget on
   its first ask is retried the same way. A running daemon re-lists its mesh
   peers on a 10 s timer (`keep_mesh_peers_warm`), so a picker read after a
-  quiet minute reports a peer as it is rather than unavailable. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
+  quiet minute reports a peer as it is rather than unavailable. `/metrics` reports each configured peer from the discovery cache, without asking it (`ocean_mesh_peer_up`, `ocean_mesh_peer_models`, `ocean_mesh_peer_last_answer_age_seconds`, labelled by peer name only), and the log warns once when a peer is silent past the 60 s offline window (counted from the first ask for a peer that never answered) and says when it answers again. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
   stamp, so a refresh asks `/api/show` only about models it has not seen.
   Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
