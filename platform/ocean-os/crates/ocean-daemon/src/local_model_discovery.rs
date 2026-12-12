@@ -90,6 +90,9 @@ type SourceKey = (String, String);
 type Entries = Arc<Mutex<HashMap<SourceKey, Entry>>>;
 
 struct Entry {
+    /// When the endpoint was first asked: a peer that never answered counts
+    /// its silence from here.
+    first_asked: Instant,
     checked_at: Instant,
     refresh_failed: bool,
     /// When the endpoint last answered its listing.
@@ -479,7 +482,8 @@ impl LocalModelDiscovery {
 
 /// Record what one refresh of `source` learned.
 /// Record what a refresh of `source` learned. A mesh peer silent past
-/// `offline_after` is logged once, and again when it next answers.
+/// `offline_after` (since its last answer, or since it was first asked) is
+/// logged once, and again when it next answers.
 fn store(
     entries: &Mutex<HashMap<SourceKey, Entry>>,
     source: &LocalModelSource,
@@ -489,6 +493,7 @@ fn store(
     let now = Instant::now();
     let mut entries = entries.lock().expect("discovery cache poisoned");
     let entry = entries.entry(key(source)).or_insert(Entry {
+        first_asked: now,
         checked_at: now,
         refresh_failed: false,
         last_answered: None,
@@ -508,12 +513,15 @@ fn store(
         entry.reported_silent = false;
         entry.last_answered = Some(now);
     } else if mesh && !entry.reported_silent {
-        let silent_for = entry.last_answered.map(|at| now.duration_since(at));
-        if silent_for.is_none_or(|silent| silent > offline_after) {
+        // A peer slow to answer its first, inline-budget ask gets a patient
+        // retry; only silence past the offline window is worth reporting.
+        let silent_for = now.duration_since(entry.last_answered.unwrap_or(entry.first_asked));
+        if silent_for > offline_after {
             entry.reported_silent = true;
             tracing::warn!(
                 base_url = %source.base_url,
-                silent_secs = silent_for.map(|silent| silent.as_secs()),
+                silent_secs = silent_for.as_secs(),
+                never_answered = entry.last_answered.is_none(),
                 "mesh peer does not answer; its models are unavailable"
             );
         }
@@ -1404,6 +1412,41 @@ pub(super) mod tests {
         assert!(down
             .since_answer
             .is_some_and(|since| since >= Duration::from_millis(300)));
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_reported_silent_only_past_the_offline_window() {
+        let entries = Mutex::new(HashMap::new());
+        let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
+        let offline_after = Duration::from_millis(200);
+        let reported = |entries: &Mutex<HashMap<SourceKey, Entry>>| {
+            entries.lock().unwrap()[&key(&peer)].reported_silent
+        };
+
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(
+            !reported(&entries),
+            "a first ask that misses its budget is not yet silence"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(reported(&entries), "never answered within the window");
+
+        store(
+            &entries,
+            &peer,
+            Refresh::Listed(Listing::default()),
+            offline_after,
+        );
+        assert!(!reported(&entries), "it answers again");
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(
+            !reported(&entries),
+            "one miss after an answer is not silence"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(reported(&entries));
     }
 
     #[tokio::test]

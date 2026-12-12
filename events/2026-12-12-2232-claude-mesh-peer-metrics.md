@@ -13,7 +13,9 @@ an afternoon-long loss of a peer on three daemons went unnoticed. `/metrics`
 now carries per peer `ocean_mesh_peer_up`, `ocean_mesh_peer_models` and
 `ocean_mesh_peer_last_answer_age_seconds`, read from the discovery cache
 without asking the peer. The log warns once when a peer is silent past the
-offline window (or never answered) and says when it answers again.
+offline window, counted from its last answer or, for a peer that never
+answered, from the first ask (so a peer slow to answer its first, inline ask
+at startup is not reported), and says when it answers again.
 
 Validation from `platform/ocean-os`:
 
