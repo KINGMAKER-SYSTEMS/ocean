@@ -954,6 +954,27 @@ line outside the transcript so Surface can locate steps without treating schedul
 anchors as mentions or confusing ticks that share an anchor. Verify with
 `cargo test --locked -p ocean-daemon --bin ocean-daemon room_prompt_distinguishes_scheduled_wakes_from_mentions -- --test-threads=1`.
 
+## AgentsWorld floor levers
+
+On the Foreman's home daemon, set `OCEAN_AGENTSWORLD_URL` to its floor's
+loopback control API. Declare the desired capabilities in the agent package
+and approve the same names in the seated agent's Room binding. The local
+operator who owns the seat can grant `agentsworld_status`, `agentsworld_list_jobs`,
+`agentsworld_job`, `agentsworld_stop_job`, `agentsworld_retry_job`,
+`agentsworld_answer_job`, `agentsworld_land_pr`, `agentsworld_pause_all` and
+`agentsworld_resume_all`, including for a seat in a federated Room. Floor levers share the admitted turn
+tool handle with granted outbound tools and are available without a writable
+local thread.
+
+`room_tools/agentsworld.rs` rechecks seat and owner authority against the live
+generation. It caps dispatch at 20 per package per rolling hour on the home
+daemon, shared across rooms and reset by a daemon restart. It sends the roster
+display name to AgentsWorld, which records applied mutations, and records
+dispatch and refusal audits in Ocean's Room store. Stop, answer, land and
+floor-wide pause use explicit operator approval. PRs go through the floor's
+land operation and its CI gates. An accepted queued command reports pending.
+Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworld_floor -- --test-threads=1`.
+
 ## Verification
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve

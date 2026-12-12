@@ -813,6 +813,7 @@ fn validate_capability_grants(
 fn capability_is_grantable(grant: &str, registry: &DeviceRegistry) -> bool {
     PHASE1_SAFE_CAPABILITIES.contains(&grant)
         || GRANTABLE_ROOM_TOOLS.contains(&grant)
+        || crate::room_tools::agentsworld::grantable(grant)
         || registry.action_for_grant(grant).is_some()
 }
 

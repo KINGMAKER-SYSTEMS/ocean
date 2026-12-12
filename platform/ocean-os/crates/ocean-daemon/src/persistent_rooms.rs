@@ -4358,8 +4358,8 @@ pub(super) async fn spawn_room_agent_turn(
             Some(history) => control.with_room_history(history),
             None => control,
         };
-        // Thread voice needs a writable local thread. Outbound grants and
-        // device actions follow the binding on this daemon.
+        // Thread voice needs a writable local thread. Outbound grants,
+        // device actions and floor levers follow the binding on this daemon.
         let mut tools = Vec::new();
         if federated_member_id.is_some() || thread_root.is_some() {
             tools = crate::room_tools::room_turn_tools(crate::room_tools::RoomTurnBinding {
@@ -4375,6 +4375,7 @@ pub(super) async fn spawn_room_agent_turn(
             state.clone(),
             &admission,
         ));
+        tools.extend(crate::room_tools::agentsworld::tools(&state, &admission));
         let control = if tools.is_empty() {
             control
         } else {
@@ -9128,7 +9129,7 @@ mod tests {
     async fn federated_turn_offers_and_enforces_outbound_grants() {
         sovereign_federated_dispatch_fixture(
             ocean_core::FederatedRoomRole::Member,
-            &["file_issue", "room_post"],
+            &["file_issue", "room_post", "agentsworld_status"],
         )
         .await;
     }
@@ -9153,7 +9154,7 @@ mod tests {
         write_agent_fixture(
             &agents_root,
             "bound-agent",
-            "model = 'fake-ok'\ncapabilities = ['file_issue', 'room_post', 'web_fetch']\n",
+            "model = 'fake-ok'\ncapabilities = ['file_issue', 'room_post', 'web_fetch', 'agentsworld_status']\n",
             Some("FEDERATED_AGENT_INSTRUCTIONS"),
         );
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);

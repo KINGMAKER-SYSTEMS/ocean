@@ -33289,6 +33289,208 @@ prunable gitdir file points to non-existent location
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn agentsworld_floor_shared_room_owner_grants_and_attributed_calls() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AGENTSWORLD_URL",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, app, room) = sovereign_room_fixture(&tmp, SOVEREIGN_MEMBER, "member-key");
+        write_agent_fixture(
+            &tmp.path().join("agents"),
+            "invited-agent",
+            "model = 'fake-ok'\ncapabilities = ['agentsworld_retry_job', 'agentsworld_land_pr', 'agentsworld_status', 'agentsworld_stop_job']\n",
+            None,
+        );
+        with_rooms(&state, |store| {
+            let mut members = store.room_access(&room)?.members;
+            members
+                .iter_mut()
+                .find(|member| member.member_id == SOVEREIGN_MEMBER_AGENT)
+                .unwrap()
+                .display_name = "Foreman-Johnny".into();
+            store.update_room_access_safe(&room, None, Some(&members), None)
+        })
+        .unwrap();
+        let preview = sovereign_preview(app.clone(), "invited-agent").await;
+        let mut consent = sovereign_consent_body(
+            SOVEREIGN_MEMBER_AGENT,
+            "invited-agent",
+            SOVEREIGN_MEMBER,
+            &Uuid::new_v4().to_string(),
+            preview["definition_digest"].as_str().unwrap(),
+        );
+        consent["room_capability_grants"] = json!([
+            "agentsworld_land_pr",
+            "agentsworld_retry_job",
+            "agentsworld_status"
+        ]);
+        let path = "/v1/rooms/persistent/sovereign-consent/agents";
+        let (status, _) = operator_room_http_request(
+            app.clone(),
+            axum::http::Method::POST,
+            path,
+            Some(consent.clone()),
+            &[("x-ocean-operator", "owner-key")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = operator_room_http_request(
+            app,
+            axum::http::Method::POST,
+            path,
+            Some(consent),
+            &[("x-ocean-operator", "member-key")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (mut admission, _permit) = room_agent_authority::admit_room_agent(
+            &state,
+            &room,
+            SOVEREIGN_MEMBER_AGENT,
+            "invited-agent",
+            room_agent_authority::AdmissionTrigger::Explicit,
+        )
+        .await
+        .unwrap();
+        let tools = room_tools::agentsworld::tools(&state, &admission);
+        assert_eq!(
+            tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
+            [
+                "agentsworld_status",
+                "agentsworld_retry_job",
+                "agentsworld_land_pr"
+            ],
+        );
+
+        assert!(state
+            .runtime
+            .admit_room_turn_tools(&admission, tools.clone())
+            .is_ok());
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let floor = Router::new().route(
+            "/api/v1/ops/{op}",
+            post(
+                move |Path(op): Path<String>, headers: HeaderMap, Json(args): Json<Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        assert_eq!(headers["x-factory-client"], "ocean-room-agent");
+                        let actor = headers["x-factory-actor"].to_str().unwrap().to_owned();
+                        captured.lock().unwrap().push((op.clone(), actor));
+                        match op.as_str() {
+                            "retry_job" => {
+                                assert_eq!(args, json!({"ref": "owner/repo#7"}));
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({"ok": true, "said": "Started over"})),
+                                )
+                            }
+                            "land_pr" => {
+                                assert_eq!(args, json!({"repo": "owner/repo", "number": 9}));
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({"ok": true, "said": "Waiting for green CI"})),
+                                )
+                            }
+                            "status" => (StatusCode::OK, Json(json!({"ok": true, "line": "Idle"}))),
+                            _ => panic!("unexpected floor operation {op}"),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var(
+            "OCEAN_AGENTSWORLD_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, floor).await.unwrap() });
+
+        let retry = tools[1]
+            .execute("retry", json!({"ref": "owner/repo#7"}))
+            .await
+            .unwrap();
+        assert!(retry.content[0].as_text().unwrap().contains("Started over"));
+        let land_args = json!({"repo": "owner/repo", "number": 9});
+        assert_eq!(
+            tools[2].explicit_permission_preview(&land_args).unwrap(),
+            Some(land_args.clone()),
+        );
+        let land = tools[2].execute("land", land_args).await.unwrap();
+        assert!(land.content[0]
+            .as_text()
+            .unwrap()
+            .contains("Waiting for green CI"));
+        assert!(tools[2]
+            .execute(
+                "raw",
+                json!({
+                    "repo": "owner/repo", "number": 9, "op": "merge", "ignore_checks": true
+                })
+            )
+            .await
+            .is_err());
+
+        // An offered handle is not authority. Simulate an old catalog that
+        // still lists stop while the live owner grant lacks it.
+        admission
+            .effective_capabilities
+            .push("agentsworld_stop_job".into());
+        let stop = room_tools::agentsworld::tools(&state, &admission)
+            .into_iter()
+            .find(|tool| tool.name() == "agentsworld_stop_job")
+            .unwrap();
+        assert!(stop
+            .execute("stop", json!({"ref": "owner/repo#7"}))
+            .await
+            .unwrap_err()
+            .contains("current grant"));
+
+        for _ in 0..18 {
+            tools[0].execute("status", json!({})).await.unwrap();
+        }
+        assert!(tools[1]
+            .execute("over-cap", json!({"ref": "owner/repo#7"}))
+            .await
+            .unwrap_err()
+            .contains("hourly"));
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 20);
+            assert_eq!(events[0].0, "retry_job");
+            assert_eq!(events[1].0, "land_pr");
+            assert!(events.iter().all(|(_, actor)| actor == "Foreman-Johnny"));
+        }
+        let rows = with_rooms(&state, |store| store.transcript(&room, None)).unwrap();
+        for code in [
+            "room_tool_agentsworld_retry_job_succeeded",
+            "room_tool_agentsworld_land_pr_invalid_args",
+            "room_tool_agentsworld_stop_job_not_granted",
+            "room_tool_agentsworld_retry_job_hourly_cap",
+        ] {
+            assert!(
+                rows.iter().any(|row| {
+                    serde_json::from_str::<Value>(&row.body).is_ok_and(|entry| {
+                        entry["reason_code"] == code
+                            && entry["agent_member_id"] == SOVEREIGN_MEMBER_AGENT
+                    })
+                }),
+                "missing audit {code}"
+            );
+        }
+        server.abort();
+    }
+
+    #[cfg(unix)]
     async fn sovereign_running_request(
         state: &AppState,
         room: &RoomKey,
