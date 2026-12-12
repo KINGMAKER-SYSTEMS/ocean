@@ -30,6 +30,9 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 - Transcript reads use supported forward `after_seq`/`next_seq` pagination.
   Reject the older bridge's unsupported `before_seq`; do not label a prefix as
   the newest messages. Preserve thread/session links and room/session cursors.
+- Project stdio uses a clean child environment and an explicit project cwd.
+  The turn lease cancels I/O and waits for the direct child to be reaped.
+  Verify with `cargo test --locked -p ocean-mcp --lib project_stdio`.
 - Bound stdio frames, HTTP replies and tool output; an oversized page is an error,
   never silently truncated JSON. Only allowed metadata crosses projections.
 - External HTTP transport replies share the 16 MiB stdio message ceiling:

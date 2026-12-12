@@ -33,6 +33,7 @@
 //! outer `Mutex<McpClient>`, just an `Arc<McpClient>`.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -158,26 +159,37 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn new(transport: Box<dyn Transport + Send>) -> Self {
+        Self::start(transport, std::future::pending()).0
+    }
+
+    pub(crate) fn start(
+        transport: Box<dyn Transport + Send>,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> (Self, tokio::task::JoinHandle<Result<()>>) {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let tools_changed = Arc::new(Notify::new());
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<Outgoing>();
 
         // The I/O task owns the transport outright and is the *only* thing that
         // touches it — so reads and writes never interleave across callers.
-        spawn_io_task(
+        let io = spawn_io_task(
             transport,
             outbound_rx,
             pending.clone(),
             tools_changed.clone(),
+            stop,
         );
 
-        Self {
-            outbound: outbound_tx,
-            next_id: AtomicU64::new(1),
-            pending,
-            request_timeout: Duration::from_secs(30),
-            tools_changed,
-        }
+        (
+            Self {
+                outbound: outbound_tx,
+                next_id: AtomicU64::new(1),
+                pending,
+                request_timeout: Duration::from_secs(30),
+                tools_changed,
+            },
+            io,
+        )
     }
 
     /// A handle that fires each time the server announces `tools/list_changed`.
@@ -392,9 +404,32 @@ fn spawn_io_task(
     mut outbound: mpsc::UnboundedReceiver<Outgoing>,
     pending: Pending,
     tools_changed: Arc<Notify>,
-) {
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let reason = loop {
+        let reason = tokio::select! {
+            biased;
+            _ = stop => "MCP connection scope ended".to_owned(),
+            reason = McpClient::drive_transport(&mut *transport, &mut outbound, &pending, &tools_changed) => reason,
+        };
+        // Stop admission and release waiters before bounded transport cleanup.
+        outbound.close();
+        drop(outbound);
+        fail_all_pending(&pending, &reason);
+        timeout(Duration::from_secs(1), transport.close())
+            .await
+            .context("MCP transport cleanup timed out")?
+    })
+}
+
+impl McpClient {
+    async fn drive_transport(
+        transport: &mut dyn Transport,
+        outbound: &mut mpsc::UnboundedReceiver<Outgoing>,
+        pending: &Pending,
+        tools_changed: &Notify,
+    ) -> String {
+        loop {
             tokio::select! {
                 // Outbound: a caller queued a line to write.
                 maybe_out = outbound.recv() => {
@@ -427,7 +462,7 @@ fn spawn_io_task(
                 read = transport.recv() => {
                     match read {
                         Ok(Some(raw)) => {
-                            route_inbound(&raw, &pending, &tools_changed);
+                            route_inbound(&raw, pending, tools_changed);
                         }
                         Ok(None) => break "MCP server closed the connection".to_string(),
                         Err(error) => {
@@ -438,17 +473,8 @@ fn spawn_io_task(
                     }
                 }
             }
-        };
-
-        // Stop admission before draining waiters: a concurrent caller either
-        // joins this drain or sees a closed send channel and removes its slot.
-        // Dropping queued lines also releases notification acknowledgments before
-        // best-effort shutdown, which may itself stall on a failed peer.
-        outbound.close();
-        drop(outbound);
-        fail_all_pending(&pending, &reason);
-        let _ = timeout(Duration::from_secs(1), transport.close()).await;
-    });
+        }
+    }
 }
 
 /// A terminal transport error may contain a large diagnostic. Bound the
@@ -471,7 +497,7 @@ fn transport_error_message(operation: &str, error: &anyhow::Error) -> String {
 
 /// Parse one inbound line and route it: a response goes to its waiter by id; a
 /// `tools/list_changed` notification fires the signal; anything else is logged.
-fn route_inbound(raw: &str, pending: &Pending, tools_changed: &Arc<Notify>) {
+fn route_inbound(raw: &str, pending: &Pending, tools_changed: &Notify) {
     let msg: Incoming = match serde_json::from_str(raw) {
         Ok(m) => m,
         Err(e) => {

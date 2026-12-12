@@ -65,6 +65,14 @@ impl<'a> ProjectInstructions<'a> {
             Some(ProjectSource::Claude) => "Claude CLAUDE.md",
             Some(ProjectSource::Opencode) => "OpenCode project file",
         };
+        self.open_confined(path, source)
+    }
+
+    pub(crate) fn open_confined(
+        &self,
+        path: &Path,
+        source: &'static str,
+    ) -> Result<Option<InstructionFile>> {
         let relative = path.strip_prefix(&self.root).ok();
         anyhow::ensure!(
             relative.is_some_and(|child| !child.as_os_str().is_empty()

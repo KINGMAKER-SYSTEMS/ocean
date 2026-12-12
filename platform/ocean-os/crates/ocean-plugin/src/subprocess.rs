@@ -21,13 +21,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::process::Child;
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::{timeout, Duration};
 
 use crate::jsonrpc::{Incoming, Request};
@@ -87,6 +90,73 @@ impl LaunchOptions {
     }
 }
 
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// Evidence from waiting on the original child handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitReceipt {
+    pub pid: u32,
+    pub status: ExitStatus,
+    pub observed_at: SystemTime,
+}
+
+/// Retains a process through plugin drop and daemon shutdown.
+#[derive(Clone, Debug)]
+pub struct PluginProcess {
+    stop: watch::Sender<bool>,
+    io_closed: watch::Receiver<()>,
+    state: Arc<ProcessState>,
+}
+
+#[derive(Debug)]
+struct ProcessState {
+    pid: u32,
+    child: Mutex<Child>,
+    receipt: OnceLock<ExitReceipt>,
+}
+
+impl PluginProcess {
+    pub fn pid(&self) -> u32 {
+        self.state.pid
+    }
+
+    pub fn exit_receipt(&self) -> Option<ExitReceipt> {
+        self.state.receipt.get().copied()
+    }
+
+    /// Stop accepting I/O, close stdin, then observe the child exit.
+    /// Concurrent or repeated calls share the same receipt.
+    pub async fn release(&self) -> std::io::Result<ExitReceipt> {
+        self.stop.send_replace(true);
+        // The I/O task drops this channel's only sender after dropping the pipes.
+        let _ = self.io_closed.clone().changed().await;
+
+        let mut child = self.state.child.lock().await;
+        if let Some(receipt) = self.exit_receipt() {
+            return Ok(receipt);
+        }
+        let status = match timeout(EXIT_GRACE, child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => match child.start_kill() {
+                Ok(()) => child.wait().await?,
+                // A child can exit between the grace deadline and the kill.
+                Err(error) => child.try_wait()?.ok_or(error)?,
+            },
+        };
+        let receipt = ExitReceipt {
+            pid: self.pid(),
+            status,
+            observed_at: SystemTime::now(),
+        };
+        self.state
+            .receipt
+            .set(receipt)
+            .expect("receipt set once under child lock");
+        tracing::info!(pid = receipt.pid, status = %receipt.status, observed_at = ?receipt.observed_at, "subprocess plugin exit observed");
+        Ok(receipt)
+    }
+}
+
 /// A plugin running as a child process.
 pub struct SubprocessPlugin {
     name: String,
@@ -98,6 +168,7 @@ pub struct SubprocessPlugin {
     next_id: AtomicU64,
     pending: Pending,
     request_timeout: Duration,
+    process: Option<PluginProcess>,
 }
 
 impl SubprocessPlugin {
@@ -167,20 +238,47 @@ impl SubprocessPlugin {
         args: &[String],
         options: &LaunchOptions,
     ) -> Result<Self, PluginError> {
-        let transport =
+        let mut transport =
             StdioTransport::spawn(command, args, options).map_err(|e| PluginError::Spawn {
                 entry: command.to_string(),
                 reason: e.to_string(),
             })?;
-        Ok(Self::with_transport(name, version, Box::new(transport)))
+        let child = transport.take_child();
+        Ok(Self::start(name, version, Box::new(transport), Some(child)))
     }
 
-    /// Build a plugin over an arbitrary transport. Used by [`launch_command`] and
-    /// directly by tests with an in-process transport.
+    /// Build a plugin over an arbitrary transport, such as an in-process fixture.
     pub fn with_transport(name: &str, version: &str, transport: Box<dyn Transport + Send>) -> Self {
+        Self::start(name, version, transport, None)
+    }
+
+    fn start(
+        name: &str,
+        version: &str,
+        transport: Box<dyn Transport + Send>,
+        child: Option<Child>,
+    ) -> Self {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<String>();
-        spawn_io_task(transport, outbound_rx, pending.clone());
+        let (stop, stop_rx) = watch::channel(false);
+        let (io_open, io_closed) = watch::channel(());
+        let process = child.map(|child| PluginProcess {
+            stop,
+            io_closed,
+            state: Arc::new(ProcessState {
+                pid: child.id().expect("newly spawned child has a PID"),
+                child: Mutex::new(child),
+                receipt: OnceLock::new(),
+            }),
+        });
+        spawn_io_task(
+            transport,
+            outbound_rx,
+            pending.clone(),
+            process.clone(),
+            stop_rx,
+            io_open,
+        );
 
         Self {
             name: name.to_string(),
@@ -189,7 +287,13 @@ impl SubprocessPlugin {
             next_id: AtomicU64::new(1),
             pending,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            process,
         }
+    }
+
+    /// Process ownership handle for subprocess launches.
+    pub fn process(&self) -> Option<&PluginProcess> {
+        self.process.as_ref()
     }
 
     /// Override the per-request timeout.
@@ -237,6 +341,14 @@ impl SubprocessPlugin {
     }
 }
 
+impl Drop for SubprocessPlugin {
+    fn drop(&mut self) {
+        if let Some(process) = &self.process {
+            process.stop.send_replace(true);
+        }
+    }
+}
+
 #[async_trait]
 impl Plugin for SubprocessPlugin {
     fn name(&self) -> &str {
@@ -273,6 +385,9 @@ fn spawn_io_task(
     transport: Box<dyn Transport + Send>,
     outbound: mpsc::UnboundedReceiver<String>,
     pending: Pending,
+    process: Option<PluginProcess>,
+    mut stop: watch::Receiver<bool>,
+    io_open: watch::Sender<()>,
 ) {
     tokio::spawn(async move {
         // Run the loop in an inner task so a panic in the body (e.g. a bug in
@@ -284,14 +399,32 @@ fn spawn_io_task(
         // outbound-closed) already fail pending waiters; this net catches the
         // *ungraceful* exit so callers never wedge on a panicked task either.
         let cleanup_pending = pending.clone();
-        let inner = tokio::spawn(io_loop(transport, outbound, pending));
-        if let Err(join_err) = inner.await {
-            if join_err.is_panic() {
-                tracing::error!("plugin io task panicked; failing pending waiters");
-                fail_all_pending(&cleanup_pending, "plugin io task panicked").await;
+        let mut inner = tokio::spawn(io_loop(transport, outbound, pending));
+        let result = if process.is_some() {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {
+                    // Interrupt even an in-progress pipe write. Join before
+                    // waiting for exit so the stdin handle has been closed.
+                    inner.abort();
+                    inner.await
+                }
+                result = &mut inner => result,
             }
-            // A cancelled inner task (not expected — we always await it to
-            // completion) leaves nothing to clean up.
+        } else {
+            inner.await
+        };
+        drop(io_open);
+        if result.is_err_and(|error| error.is_panic()) {
+            tracing::error!("plugin io task panicked; failing pending waiters");
+            fail_all_pending(&cleanup_pending, "plugin io task panicked").await;
+        } else {
+            fail_all_pending(&cleanup_pending, "plugin connection closed").await;
+        }
+        if let Some(process) = process {
+            if let Err(error) = process.release().await {
+                tracing::error!(pid = process.pid(), %error, "could not observe subprocess plugin exit");
+            }
         }
     });
 }
@@ -322,9 +455,9 @@ async fn io_loop(
                 match read {
                     Ok(Some(raw)) => route_inbound(&raw, &pending).await,
                     Ok(None) => {
-                        // EOF: plugin exited. Fail every pending waiter so
+                        // Stdout closed. Fail every pending waiter so
                         // in-flight requests return promptly.
-                        fail_all_pending(&pending, "plugin exited").await;
+                        fail_all_pending(&pending, "plugin transport reached EOF").await;
                         break;
                     }
                     Err(e) => {
@@ -515,7 +648,7 @@ mod tests {
         match outcome {
             Err(PluginError::Transport(msg)) => {
                 assert!(
-                    msg.contains("exited"),
+                    msg.contains("EOF"),
                     "expected EOF transport error, got: {msg}"
                 );
             }

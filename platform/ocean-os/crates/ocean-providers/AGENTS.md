@@ -57,13 +57,17 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Discovery stays split: this crate names the endpoints that may be asked (`local_model_sources`, configured ones only) and decides how a discovered id routes; the daemon owns the HTTP and cache. A qualified `openai-compatible/<id>` route, and a bare id under an ambient `openai-compatible` pin, is sent verbatim like the local providers' ids. An env OpenAI key beside an `OCEAN_OPENAI_BASE_URL` on another host is that endpoint's key and does not make `openai` routes ready.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
 - Preserve forward model/catalog routes and feature credential isolation.
-- Explicit `openai-codex` and `codex` provider pins for `gpt-6.1-sol` and
-  `gpt-6.1-terra` retain the catalog's 500K context / 128K output limits.
-  Other explicit Codex model ids retain their existing 400K / 128K fallback.
-- Public Codex routes include GPT-6.1 Sol, GPT-6.1 Terra (both 500K on Codex),
-  GPT-6 Sol, GPT-6 Luna and GPT-6 Astra; GPT-5.5 left the menu 2026-11-13
-  (Codex 400s it) and stays routable. Claude Opus aliases track 5.5, Fable
-  aliases track 5.2 and Haiku aliases track 5.5 (all 1M/128K); explicit older
+- Explicit `openai-codex` and `codex` routes for GPT-6.2 Sol, GPT-6.1 Sol
+  and GPT-6.1 Terra use 500K context / 128K output. Other explicit Codex ids
+  use the 400K / 128K fallback with a provider pin. GPT-6.2 Astra, GPT-Reserve
+  and Codex Auto Review use 272K / 128K under their bare and picker ids.
+- The Codex menu includes GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6
+  Sol/Luna/Astra, GPT-5.6 Sol/Terra/Luna, GPT-Reserve and Codex Auto Review.
+  The four December additions were verified on Codex CLI 0.169.0 with a
+  ChatGPT account and offer Low through Max in Ocean. GPT-5.5 left the menu
+  2026-11-13 after live Codex requests started returning 400. It stays routable.
+- Claude Opus aliases track 5.5, Fable aliases track 5.2 and Haiku aliases
+  track 5.5 (all 1M/128K); explicit older
   ids remain routable for pinned sessions. Explicit Anthropic/Claude Code
   Fable 5.2/5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5 routes retain the same
   1M/128K limits as the catalog. Sonnet aliases track 5.5.

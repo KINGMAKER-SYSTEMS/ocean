@@ -288,17 +288,33 @@ impl StdioTransport {
     /// PATH etc.; the explicit `env` entries are the secrets resolved by name
     /// from the daemon's process env — they are NOT logged here.
     pub fn spawn(command: &str, args: &[String], env: &[(String, String)]) -> Result<Self> {
+        Self::spawn_with_scope(command, args, env, None)
+    }
+
+    pub(crate) fn spawn_with_scope(
+        command: &str,
+        args: &[String],
+        env: &[(String, String)],
+        project: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args)
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
 
+        if let Some(root) = project {
+            cmd.current_dir(root).env_clear().stderr(Stdio::null());
+        }
+
         let mut child = cmd
+            .envs(env.iter().cloned())
             .spawn()
-            .with_context(|| format!("spawn MCP server `{command}`"))?;
+            .with_context(|| match project {
+                Some(_) => "spawn project MCP server".into(),
+                None => format!("spawn MCP server `{command}`"),
+            })?;
 
         let stdin = child.stdin.take().context("MCP child stdin not captured")?;
         let stdout = child
@@ -377,8 +393,10 @@ impl Transport for StdioTransport {
         // Closing stdin signals the server to shut down (per the MCP stdio
         // lifecycle). kill_on_drop handles the hard stop if it lingers.
         let _ = self.stdin.shutdown().await;
-        let _ = self.child.start_kill();
-        Ok(())
+        self.child
+            .kill()
+            .await
+            .context("terminate and reap MCP child")
     }
 }
 
@@ -717,6 +735,41 @@ impl Transport for HttpTransport {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_stdio_clears_environment_and_reaps_child() {
+        let root = std::env::current_dir().unwrap();
+        let args = [
+            "-c".to_owned(),
+            r#"printf '%s|%s|%s\n' "$PWD" "$SCOPED" "${CARGO_HOME-unset}"; while read -r line; do :; done"#.to_owned(),
+        ];
+        let mut transport = StdioTransport::spawn_with_scope(
+            "/bin/sh",
+            &args,
+            &[("SCOPED".into(), "fixture".into())],
+            Some(&root),
+        )
+        .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), transport.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, format!("{}|fixture|unset", root.display()));
+        let pid = transport.child.id().unwrap().to_string();
+        let (cancel, stopped) = tokio::sync::oneshot::channel();
+        let (_client, io) = crate::client::McpClient::start(Box::new(transport), async {
+            let _ = stopped.await;
+        });
+        cancel.send(()).unwrap();
+        io.await.unwrap().unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", &pid])
+            .status()
+            .unwrap();
+        assert!(!status.success());
+    }
 
     #[test]
     fn http_failure_status_uses_transport_metadata() {

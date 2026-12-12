@@ -26,6 +26,58 @@ fn echo_plugin_bin() -> String {
     env!("CARGO_BIN_EXE_echo_plugin").to_string()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_release_records_normal_exit() {
+    assert_subprocess_release(&[], None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subprocess_release_kills_child_that_ignores_eof() {
+    assert_subprocess_release(&["--ignore-eof".into()], Some(9)).await;
+}
+
+#[cfg(unix)]
+async fn assert_subprocess_release(args: &[String], signal: Option<i32>) {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, SystemTime};
+
+    let plugin = SubprocessPlugin::launch_command("echo", "0.0.0", &echo_plugin_bin(), args, &[])
+        .expect("launch stub plugin binary");
+    plugin.list_tools().await.expect("stub is running");
+
+    let process = plugin.process().unwrap();
+    let pid_is_present = || {
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -0 \"$1\"",
+                "pid-probe",
+                &process.pid().to_string(),
+            ])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(pid_is_present());
+    assert!(process.exit_receipt().is_none());
+    let release_start = SystemTime::now();
+    let receipt = tokio::time::timeout(Duration::from_secs(5), process.release())
+        .await
+        .expect("release must finish")
+        .expect("observe exit");
+    assert_eq!(receipt.pid, process.pid());
+    assert_eq!(receipt.status.signal(), signal);
+    assert_eq!(receipt.status.success(), signal.is_none());
+    assert!(receipt.observed_at >= release_start);
+    assert!(!pid_is_present(), "the receipt must follow reaping");
+    assert_eq!(process.exit_receipt(), Some(receipt));
+    assert_eq!(process.release().await.unwrap(), receipt);
+}
+
 const PROCESS_PROBE_ENV: &str = "OCEAN_PLUGIN_PROCESS_PROBE";
 const PROCESS_PROBE_TEST: &str = "process_probe_child";
 const FIRST_REQUEST_PATH_ENV: &str = "OCEAN_PLUGIN_FIRST_REQUEST_PATH";

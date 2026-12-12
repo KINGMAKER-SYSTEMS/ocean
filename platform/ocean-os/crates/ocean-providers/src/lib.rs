@@ -1285,6 +1285,8 @@ pub fn known_models() -> Vec<KnownModel> {
         m("deepseek-v4-pro", "deepseek", "DeepSeek V4 Pro"),
         // Legacy Flash ids resolve forward but are omitted from the picker.
         m(DEEPSEEK_FLASH_MODEL, "deepseek", "DeepSeek V4.1 Flash"),
+        m("gpt-6.2-sol", "openai-codex", "GPT-6.2 Sol (Codex)"),
+        m("gpt-6.2-astra", "openai-codex", "GPT-6.2 Astra (Codex)"),
         m("gpt-6.1-sol", "openai-codex", "GPT-6.1 Sol (Codex)"),
         m("gpt-6.1-terra", "openai-codex", "GPT-6.1 Terra (Codex)"),
         m("gpt-6-sol", "openai-codex", "GPT-6 Sol (Codex)"),
@@ -1293,6 +1295,12 @@ pub fn known_models() -> Vec<KnownModel> {
         m("gpt-5.6-sol", "openai-codex", "GPT-5.6 Sol (Codex)"),
         m("gpt-5.6-terra", "openai-codex", "GPT-5.6 Terra (Codex)"),
         m("gpt-5.6-luna", "openai-codex", "GPT-5.6 Luna (Codex)"),
+        m("gpt-reserve", "openai-codex", "GPT-Reserve (Codex)"),
+        m(
+            "codex-auto-review",
+            "openai-codex",
+            "Codex Auto Review (Codex)",
+        ),
         // `gpt-5.5` left the menu 2026-11-13: the Codex catalog no longer lists
         // it and the backend answers 400 "not supported when using Codex with a
         // ChatGPT account" (verified live). It stays routable as a legacy arm.
@@ -1405,7 +1413,15 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
     }
     if matches!(
         id,
-        "gpt-6-astra" | "gpt-6.1-sol" | "claude-fable-5-2" | "claude-fable-5-1" | "claude-opus-5-5"
+        "gpt-6.2-sol"
+            | "gpt-6.2-astra"
+            | "gpt-reserve"
+            | "codex-auto-review"
+            | "gpt-6-astra"
+            | "gpt-6.1-sol"
+            | "claude-fable-5-2"
+            | "claude-fable-5-1"
+            | "claude-opus-5-5"
     ) {
         &["low", "medium", "high", "xhigh", "max"]
     } else if matches!(
@@ -1559,7 +1575,13 @@ pub fn model_routes() -> Vec<ModelRoute> {
         });
     }
     for model in legacy {
-        let api_provider = if model.provider == "openai-codex" && openai_uses_responses(&model.id) {
+        // The December additions were verified on Codex subscription auth.
+        let api_provider = if model.provider == "openai-codex"
+            && openai_uses_responses(&model.id)
+            && !matches!(
+                model.id.as_str(),
+                "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-reserve" | "codex-auto-review"
+            ) {
             "openai"
         } else if model.provider == "claude-code" {
             "anthropic"
@@ -1840,6 +1862,13 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             128_000,
             16_384,
         )),
+        "gpt-6.2-sol" => Ok(model_selection(
+            ProviderId::OpenAiCodex,
+            &model,
+            CODEX_BASE_URL,
+            500_000,
+            128_000,
+        )),
         // Codex catalog (live 2026-11-13) serves the 6.1 generation at 500k.
         "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-1-sol" | "gpt-6-1-terra" => Ok(model_selection(
             ProviderId::OpenAiCodex,
@@ -1848,16 +1877,10 @@ pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, Prov
             500_000,
             128_000,
         )),
-        "gpt-6-sol" | "gpt-6-luna" => Ok(model_selection(
+        "gpt-6.2-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6-astra" | "gpt-reserve"
+        | "codex-auto-review" => Ok(model_selection(
             ProviderId::OpenAiCodex,
             &model,
-            CODEX_BASE_URL,
-            272_000,
-            128_000,
-        )),
-        "gpt-6-astra" => Ok(model_selection(
-            ProviderId::OpenAiCodex,
-            "gpt-6-astra",
             CODEX_BASE_URL,
             272_000,
             128_000,
@@ -2411,7 +2434,9 @@ fn minimax_base_url(env: &ProviderEnv) -> &str {
 pub fn openai_uses_responses(model: &str) -> bool {
     matches!(
         model,
-        "gpt-6.1-sol"
+        "gpt-6.2-sol"
+            | "gpt-6.2-astra"
+            | "gpt-6.1-sol"
             | "gpt-6.1-terra"
             | "gpt-6-sol"
             | "gpt-6-luna"
@@ -2420,6 +2445,8 @@ pub fn openai_uses_responses(model: &str) -> bool {
             | "gpt-5.6-sol"
             | "gpt-5.6-terra"
             | "gpt-5.6-luna"
+            | "gpt-reserve"
+            | "codex-auto-review"
     )
 }
 
@@ -2524,7 +2551,7 @@ fn model_for_explicit_provider(
             ProviderId::OpenAiCodex,
             model,
             CODEX_BASE_URL,
-            if matches!(model, "gpt-6.1-sol" | "gpt-6.1-terra") {
+            if matches!(model, "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra") {
                 500_000
             } else {
                 400_000
@@ -4249,7 +4276,29 @@ mod tests {
         // every advertised id must satisfy resolve_model_selection(id).model == id.
         // This is exactly what would have caught the lowercase `minimax-m2` id vs
         // the API-cased `MiniMax-M2` the resolver returns.
-        for known in known_models() {
+        let models = known_models();
+        assert_eq!(
+            models
+                .iter()
+                .filter(|model| model.provider == "openai-codex")
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6-sol",
+                "gpt-6-luna",
+                "gpt-6-astra",
+                "gpt-5.6-sol",
+                "gpt-5.6-terra",
+                "gpt-5.6-luna",
+                "gpt-reserve",
+                "codex-auto-review",
+            ]
+        );
+        for known in models {
             let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &known.id)]))
                 .unwrap_or_else(|e| panic!("known model {:?} is not routable: {e}", known.id));
             assert_eq!(
@@ -4345,6 +4394,10 @@ mod tests {
             "deepseek-v4-pro",
             "gpt-4o",
             "gpt-4o-mini",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-reserve",
+            "codex-auto-review",
             "gpt-6-astra",
             "gpt-6.1-sol",
             "gpt-6.1-terra",
@@ -4860,6 +4913,46 @@ mod tests {
             &["low", "medium", "high", "xhigh", "max"]
         );
         assert!(model_effort_levels("gemini-4-argon").is_empty());
+
+        let routes = model_routes();
+        for (id, window) in [
+            ("gpt-6.2-sol", 500_000),
+            ("gpt-6.2-astra", 272_000),
+            ("gpt-reserve", 272_000),
+            ("codex-auto-review", 272_000),
+        ] {
+            let qualified = format!("openai-codex/{id}");
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", &qualified)])).unwrap();
+            assert_eq!(selection.provider, ProviderId::OpenAiCodex);
+            assert_eq!(selection.model, id);
+            assert_eq!(selection.base_url, CODEX_BASE_URL);
+            assert_eq!(
+                (selection.context_window, selection.max_output_tokens),
+                (window, 128_000)
+            );
+            let pinned = resolve_model_selection(&env(&[
+                ("OCEAN_PROVIDER", "openai-codex"),
+                ("OCEAN_MODEL", id),
+            ]))
+            .unwrap();
+            assert_eq!(
+                pinned.context_window,
+                if window == 500_000 { 500_000 } else { 400_000 }
+            );
+            assert!(openai_uses_responses(id), "{id}");
+            assert_eq!(
+                model_effort_levels(id),
+                &["low", "medium", "high", "xhigh", "max"]
+            );
+            let mut matching = routes.iter().filter(|route| route.model_id == id);
+            let route = matching.next().unwrap();
+            assert_eq!(route.id, qualified);
+            assert_eq!(
+                route.effort_levels,
+                ["low", "medium", "high", "xhigh", "max"]
+            );
+            assert!(matching.next().is_none());
+        }
     }
 
     #[test]

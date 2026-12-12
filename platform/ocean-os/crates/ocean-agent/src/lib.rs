@@ -505,6 +505,58 @@ impl std::fmt::Display for SessionOperationBusy {
 
 impl std::error::Error for SessionOperationBusy {}
 
+/// Enroll each launch before handing it to code that can await or be cancelled.
+#[derive(Debug, Default)]
+struct OwnedPlugins {
+    inner: std::sync::Mutex<OwnedPluginsState>,
+}
+
+#[derive(Debug, Default)]
+struct OwnedPluginsState {
+    closed: bool,
+    processes: Vec<ocean_plugin::PluginProcess>,
+}
+
+impl OwnedPlugins {
+    fn launch(
+        &self,
+        spawn: impl FnOnce() -> Result<ocean_plugin::SubprocessPlugin, ocean_plugin::PluginError>,
+    ) -> Result<Arc<ocean_plugin::SubprocessPlugin>, ocean_plugin::PluginError> {
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if state.closed {
+            return Err(ocean_plugin::PluginError::Transport(
+                "subprocess plugin launches are closed".into(),
+            ));
+        }
+        state
+            .processes
+            .retain(|process| process.exit_receipt().is_none());
+        let plugin = spawn()?;
+        state
+            .processes
+            .push(plugin.process().expect("spawned subprocess").clone());
+        Ok(Arc::new(plugin))
+    }
+
+    async fn shutdown(&self) -> std::io::Result<()> {
+        let processes = {
+            let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            state.closed = true;
+            state.processes.clone()
+        };
+        // Start all releases together so the EOF grace is shared across children.
+        let results =
+            futures::future::join_all(processes.iter().map(|process| process.release())).await;
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        state
+            .processes
+            .retain(|process| process.exit_receipt().is_none());
+        results
+            .into_iter()
+            .try_for_each(|receipt| receipt.map(|_| ()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
     config_dir: PathBuf,
@@ -514,10 +566,12 @@ pub struct AgentRuntime {
     /// builds tools directly — this is the one seam that replaced the old
     /// hardcoded `default_tools()` call. Assembled once at startup.
     capabilities: Arc<CapabilityRegistry>,
+    owned_plugins: Arc<OwnedPlugins>,
     /// The same memory-store authority backing the registry's ordinary
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
+    startup_native_mcp: std::collections::HashSet<String>,
     /// Per-session turn serialization. A turn against a session must hold this
     /// session's lock across load → run → save, so two concurrent turns on the
     /// same session can't both load the same history and clobber each other's
@@ -620,7 +674,9 @@ impl AgentRuntime {
             capabilities: Arc::new(CapabilityRegistry::new(vec![Arc::new(
                 BuiltinProvider::with_artifact_state(&config_dir),
             )])),
+            owned_plugins: Arc::new(OwnedPlugins::default()),
             memory_factory: None,
+            startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             hooks,
@@ -735,10 +791,17 @@ impl AgentRuntime {
         mut self,
         longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
     ) -> Self {
-        let built = build_capability_registry(&self.config_dir, longhouse).await;
+        let built =
+            build_capability_registry(&self.config_dir, longhouse, &self.owned_plugins).await;
         self.capabilities = Arc::new(built.registry);
         self.memory_factory = built.memory_factory;
+        self.startup_native_mcp = built.startup_native_mcp;
         self
+    }
+
+    /// Fence subprocess launches and wait for each owned child to exit.
+    pub async fn shutdown_plugins(&self) -> std::io::Result<()> {
+        self.owned_plugins.shutdown().await
     }
 
     /// Get (or create) the per-session turn lock for `id`.
@@ -3114,6 +3177,22 @@ impl AgentRuntime {
             .into());
         }
 
+        // Validate the complete approved set before connecting any server.
+        // Refused imports leave native and built-in tools available.
+        let project_cancel = control.cancel.clone().unwrap_or_default();
+        let (project_tools, project_mcp_leases) = project_mcp::connect(
+            &self.config_dir,
+            Path::new(&req.cwd),
+            &self.startup_native_mcp,
+            &project_cancel,
+            &control,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "project MCP import refused");
+            (Vec::new(), Vec::new())
+        });
+
         let PromptControl {
             permission,
             cancel,
@@ -3166,6 +3245,11 @@ impl AgentRuntime {
             mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        for tool in project_tools {
+            if !tools.iter().any(|existing| existing.name() == tool.name()) {
+                tools.push(tool);
+            }
+        }
         let local_memory = if matches!(memory, PromptMemory::Operator) && !tools_disabled {
             self.memory_factory.as_ref().and_then(|factory| {
                 let scope = self.local_memory_scope(&req.cwd);
@@ -3201,7 +3285,14 @@ impl AgentRuntime {
         // for every other turn). First-wins dedup keeps built-ins unshadowable.
         if !tools_disabled {
             if let Some((agent_root, caps)) = agent_capabilities {
-                let extra = build_agent_capability_providers(&caps, &agent_root).await;
+                let occupied_tools = tools.iter().map(|tool| tool.name().to_owned()).collect();
+                let extra = build_agent_capability_providers(
+                    &caps,
+                    &agent_root,
+                    occupied_tools,
+                    &self.owned_plugins,
+                )
+                .await;
                 if !extra.is_empty() {
                     let mut seen: std::collections::HashSet<String> =
                         tools.iter().map(|t| t.name().to_string()).collect();
@@ -3257,8 +3348,17 @@ impl AgentRuntime {
 
         // Final exact-name ceiling: includes extra tools and admitted Room tools,
         // so nothing appended above can escape a strict caller's captured policy.
-        tools =
-            apply_strict_tool_allowlist(tools, strict_tool_allowlist.as_deref(), tools_disabled)?;
+        let tools = match apply_strict_tool_allowlist(
+            tools,
+            strict_tool_allowlist.as_deref(),
+            tools_disabled,
+        ) {
+            Ok(tools) => tools,
+            Err(error) => {
+                project_mcp::close(project_mcp_leases).await;
+                return Err(error);
+            }
+        };
 
         use system_prompt::PromptMemoryContext;
         let prompt_memory = match &memory {
@@ -3465,13 +3565,18 @@ impl AgentRuntime {
                         tracing::info_span!("checkpoint", messages = session.messages.len());
                     let _checkpoint = checkpoint_span.enter();
                     session.updated_ms = ocean_protocol::now_ms();
-                    session::save(&self.config_dir, &session)?;
+                    if let Err(error) = session::save(&self.config_dir, &session) {
+                        project_mcp::close(project_mcp_leases).await;
+                        return Err(error);
+                    }
                 }
                 _ => {}
             }
         }
 
-        let run = match handle.join().await.context("agent task join failed")? {
+        let joined = handle.join().await;
+        project_mcp::close(project_mcp_leases).await;
+        let run = match joined.context("agent task join failed")? {
             Ok(run) => run,
             // The agent loop failed. Carry the `streamed_output` flag out so the
             // caller can decide whether failover is safe (only when nothing
@@ -4450,11 +4555,13 @@ impl PermissionPolicy for StaticPermissionPolicy {
 struct BuiltCapabilities {
     registry: CapabilityRegistry,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
+    startup_native_mcp: std::collections::HashSet<String>,
 }
 
 async fn build_capability_registry(
     config_dir: &Path,
     longhouse: Option<ocean_longhouse::LonghouseRegistryHandle>,
+    owned_plugins: &OwnedPlugins,
 ) -> BuiltCapabilities {
     let mut providers: Vec<Arc<dyn CapabilityProvider>> =
         vec![Arc::new(BuiltinProvider::with_artifact_state(config_dir))];
@@ -4512,6 +4619,7 @@ async fn build_capability_registry(
             return BuiltCapabilities {
                 registry: CapabilityRegistry::new(providers),
                 memory_factory,
+                startup_native_mcp: Default::default(),
             };
         }
     };
@@ -4588,7 +4696,7 @@ async fn build_capability_registry(
     // require permission (PluginProvider tools report requires_permission ==
     // true), so they're gated by the daemon's PermissionPolicy exactly like
     // bash/write/edit and MCP tools — plugins never bypass the gate.
-    for provider in discover_plugin_providers(config_dir).await {
+    for provider in discover_plugin_providers(config_dir, owned_plugins).await {
         providers.push(provider);
     }
 
@@ -4607,6 +4715,12 @@ async fn build_capability_registry(
     BuiltCapabilities {
         registry: CapabilityRegistry::new(providers),
         memory_factory,
+        startup_native_mcp: cfg
+            .mcp
+            .server
+            .into_iter()
+            .map(|server| server.name)
+            .collect(),
     }
 }
 
@@ -4629,7 +4743,10 @@ fn plugins_dir(config_dir: &Path) -> PathBuf {
 /// own `list_tools` failure is already absorbed into an empty,
 /// `Unavailable`-health provider by `PluginProvider::connect`; we only skip when
 /// the manifest can't be read or the subprocess can't be spawned at all.
-async fn discover_plugin_providers(config_dir: &Path) -> Vec<Arc<dyn CapabilityProvider>> {
+async fn discover_plugin_providers(
+    config_dir: &Path,
+    owned_plugins: &OwnedPlugins,
+) -> Vec<Arc<dyn CapabilityProvider>> {
     let dir = plugins_dir(config_dir);
 
     let entries = match std::fs::read_dir(&dir) {
@@ -4661,7 +4778,9 @@ async fn discover_plugin_providers(config_dir: &Path) -> Vec<Arc<dyn CapabilityP
             }
         };
 
-        let plugin = match ocean_plugin::SubprocessPlugin::launch(&manifest, &plugin_dir) {
+        let plugin = match owned_plugins
+            .launch(|| ocean_plugin::SubprocessPlugin::launch(&manifest, &plugin_dir))
+        {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(plugin = %manifest.name, error = %e, "skipping plugin: failed to launch");
@@ -4672,10 +4791,7 @@ async fn discover_plugin_providers(config_dir: &Path) -> Vec<Arc<dyn CapabilityP
         // connect() never errors on plugin-side failure: a plugin that can't
         // list tools becomes an empty, Unavailable provider rather than aborting
         // discovery.
-        let provider = ocean_plugin::PluginProvider::connect(
-            Arc::new(plugin) as Arc<dyn ocean_plugin::Plugin>
-        )
-        .await;
+        let provider = ocean_plugin::PluginProvider::connect(plugin).await;
         providers.push(Arc::new(provider));
     }
 
@@ -4702,6 +4818,8 @@ async fn discover_plugin_providers(config_dir: &Path) -> Vec<Arc<dyn CapabilityP
 async fn build_agent_capability_providers(
     caps: &[agentdir::SubprocessCapability],
     agent_root: &Path,
+    mut occupied_tools: std::collections::HashSet<String>,
+    owned_plugins: &OwnedPlugins,
 ) -> Vec<Arc<dyn CapabilityProvider>> {
     let canonical_agent_root = match std::fs::canonicalize(agent_root) {
         Ok(root) if root.is_dir() => root,
@@ -4716,8 +4834,16 @@ async fn build_agent_capability_providers(
     };
 
     let mut providers: Vec<Arc<dyn CapabilityProvider>> = Vec::new();
+    let mut launched = std::collections::HashSet::new();
     for cap in caps {
         let name = cap.effective_name();
+        let prefix = format!("plugin__{name}__");
+        // Exact tool names arrive over RPC only after spawn. Reserve the whole
+        // namespace so a duplicate declaration cannot start a second process.
+        if launched.contains(&name) || occupied_tools.iter().any(|tool| tool.starts_with(&prefix)) {
+            tracing::warn!(capability = %name, "skipping duplicate agent subprocess capability namespace");
+            continue;
+        }
         if cap.command.trim().is_empty() {
             tracing::warn!(
                 capability = %name,
@@ -4771,9 +4897,11 @@ async fn build_agent_capability_providers(
             .collect();
         let options = ocean_plugin::LaunchOptions::new(current_dir).with_env(&env);
 
-        let plugin = match ocean_plugin::SubprocessPlugin::launch_command_with_options(
-            &name, "0.0.0", &command, &cap.args, &options,
-        ) {
+        let plugin = match owned_plugins.launch(|| {
+            ocean_plugin::SubprocessPlugin::launch_command_with_options(
+                &name, "0.0.0", &command, &cap.args, &options,
+            )
+        }) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
@@ -4787,10 +4915,9 @@ async fn build_agent_capability_providers(
         };
         // connect() never errors on a plugin-side failure: a plugin that can't
         // list tools becomes an empty, Unavailable provider rather than aborting.
-        let provider = ocean_plugin::PluginProvider::connect(
-            Arc::new(plugin) as Arc<dyn ocean_plugin::Plugin>
-        )
-        .await;
+        let provider = ocean_plugin::PluginProvider::connect(plugin).await;
+        launched.insert(name);
+        occupied_tools.extend(provider.tool_names().map(str::to_owned));
         providers.push(Arc::new(provider));
     }
     providers
@@ -8830,7 +8957,13 @@ mod tests {
         let observation = agent_root.join("observation.json");
         let cap = process_probe_capability(&observation, cwd);
 
-        let providers = build_agent_capability_providers(&[cap], agent_root).await;
+        let providers = build_agent_capability_providers(
+            &[cap],
+            agent_root,
+            Default::default(),
+            &OwnedPlugins::default(),
+        )
+        .await;
         assert_eq!(providers.len(), 1, "probe capability must bind");
         let observed: Value =
             serde_json::from_slice(&std::fs::read(&observation).unwrap()).unwrap();
@@ -8872,7 +9005,13 @@ mod tests {
         let observation = agent_root.join("observation.json");
         let cap = process_probe_capability(&observation, Some("missing"));
 
-        let providers = build_agent_capability_providers(&[cap], &agent_root).await;
+        let providers = build_agent_capability_providers(
+            &[cap],
+            &agent_root,
+            Default::default(),
+            &OwnedPlugins::default(),
+        )
+        .await;
         assert!(providers.is_empty());
         assert!(
             !observation.exists(),
@@ -8934,7 +9073,8 @@ done
         );
         std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
 
-        let providers = discover_plugin_providers(&config_dir).await;
+        let owned = OwnedPlugins::default();
+        let providers = discover_plugin_providers(&config_dir, &owned).await;
         assert_eq!(providers.len(), 1, "exactly one plugin discovered");
 
         // Compose with built-ins and assert the namespaced tool is present and
@@ -8956,6 +9096,10 @@ done
             "built-ins still present"
         );
 
+        let processes = owned.inner.lock().unwrap().processes.clone();
+        assert_eq!(processes.len(), 1);
+        owned.shutdown().await.unwrap();
+        assert!(processes[0].exit_receipt().unwrap().status.success());
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
@@ -8984,8 +9128,13 @@ done
         let def = agentdir::resolve(&agents_root, "scraper").expect("agent resolves");
         assert_eq!(def.config.subprocess_capabilities.len(), 1);
 
-        let providers =
-            build_agent_capability_providers(&def.config.subprocess_capabilities, &def.root).await;
+        let providers = build_agent_capability_providers(
+            &def.config.subprocess_capabilities,
+            &def.root,
+            Default::default(),
+            &OwnedPlugins::default(),
+        )
+        .await;
         assert_eq!(providers.len(), 1, "exactly one capability bound");
 
         // Layer the agent's providers on top of the built-ins, as run_prompt does.
@@ -9010,6 +9159,64 @@ done
         let _ = std::fs::remove_dir_all(agents_root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_subprocess_capability_duplicate_tool_does_not_spawn() {
+        let root = temp_config_dir("agent-cap-duplicate");
+        std::fs::create_dir_all(&root).unwrap();
+        let script = write_echo_plugin_script(&root);
+        let marker = root.join("duplicate-started");
+        let duplicate = agentdir::SubprocessCapability {
+            name: Some("scrape".into()),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "touch \"$1\"; exec \"$2\"".into(),
+                "duplicate".into(),
+                marker.to_string_lossy().into_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let owned = OwnedPlugins::default();
+
+        // A tool from the global registry already occupies this namespace.
+        let providers = build_agent_capability_providers(
+            std::slice::from_ref(&duplicate),
+            &root,
+            ["plugin__scrape__echo".to_owned()].into(),
+            &owned,
+        )
+        .await;
+        assert!(providers.is_empty());
+        assert!(owned.inner.lock().unwrap().processes.is_empty());
+
+        // The first declaration in a turn also reserves the namespace.
+        let first = agentdir::SubprocessCapability {
+            command: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            ..duplicate.clone()
+        };
+        let providers = build_agent_capability_providers(
+            &[first, duplicate],
+            &root,
+            Default::default(),
+            &owned,
+        )
+        .await;
+        assert_eq!(providers.len(), 1);
+        let processes = owned.inner.lock().unwrap().processes.clone();
+        assert_eq!(processes.len(), 1);
+        assert!(processes[0].exit_receipt().is_none());
+        owned.shutdown().await.unwrap();
+        assert!(processes[0].exit_receipt().unwrap().status.success());
+        assert!(owned
+            .launch(|| panic!("shutdown must fence launches"))
+            .is_err());
+        assert!(!marker.exists(), "duplicate executed its startup command");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // A2 fail-soft — a capability whose command can't spawn is logged and skipped;
     // the turn still resolves with the FULL built-in toolset intact. This is the
     // guarantee that a broken agent.toml capability never kills a turn. Mirrors the
@@ -9028,8 +9235,13 @@ done
         .unwrap();
 
         let def = agentdir::resolve(&agents_root, "broken").expect("agent resolves");
-        let providers =
-            build_agent_capability_providers(&def.config.subprocess_capabilities, &def.root).await;
+        let providers = build_agent_capability_providers(
+            &def.config.subprocess_capabilities,
+            &def.root,
+            Default::default(),
+            &OwnedPlugins::default(),
+        )
+        .await;
         assert!(
             providers.is_empty(),
             "a capability that can't spawn is skipped, not bound"
@@ -9053,7 +9265,7 @@ done
     async fn missing_plugins_dir_yields_no_providers() {
         let config_dir = temp_config_dir("plugin-missing-dir");
         // config_dir intentionally not created.
-        let providers = discover_plugin_providers(&config_dir).await;
+        let providers = discover_plugin_providers(&config_dir, &OwnedPlugins::default()).await;
         assert!(providers.is_empty(), "no plugins dir → no providers");
     }
 
@@ -9076,7 +9288,11 @@ done
         let mut saved = Vec::new();
         for assembled in [false, true] {
             let registry = if assembled {
-                Arc::new(build_capability_registry(state.path(), None).await.registry)
+                Arc::new(
+                    build_capability_registry(state.path(), None, &OwnedPlugins::default())
+                        .await
+                        .registry,
+                )
             } else {
                 AgentRuntime::with_config_dir(state.path().to_path_buf())
                     .unwrap()
@@ -9116,7 +9332,9 @@ done
             saved.push((format!("artifact://{id}"), expected));
         } // All registries and tools destroyed before reopening.
 
-        let registry = build_capability_registry(state.path(), None).await.registry;
+        let registry = build_capability_registry(state.path(), None, &OwnedPlugins::default())
+            .await
+            .registry;
         let read = registry
             .tools_for_session(&ctx)
             .await
@@ -9181,7 +9399,9 @@ done
         )
         .unwrap();
 
-        let registry = build_capability_registry(&config_dir, None).await.registry;
+        let registry = build_capability_registry(&config_dir, None, &OwnedPlugins::default())
+            .await
+            .registry;
         assert!(
             registry.providers().iter().any(|p| p.id() == "offshore"),
             "offshore provider registered"
@@ -9210,7 +9430,9 @@ done
     async fn offshore_provider_absent_without_config_or_when_disabled() {
         let no_table = temp_config_dir("offshore-absent");
         std::fs::create_dir_all(&no_table).unwrap();
-        let registry = build_capability_registry(&no_table, None).await.registry;
+        let registry = build_capability_registry(&no_table, None, &OwnedPlugins::default())
+            .await
+            .registry;
         assert!(
             !registry.providers().iter().any(|p| p.id() == "offshore"),
             "no table → no offshore provider"
@@ -9229,7 +9451,9 @@ done
             "#,
         )
         .unwrap();
-        let registry = build_capability_registry(&disabled, None).await.registry;
+        let registry = build_capability_registry(&disabled, None, &OwnedPlugins::default())
+            .await
+            .registry;
         assert!(
             !registry.providers().iter().any(|p| p.id() == "offshore"),
             "enabled = false → no offshore provider"
@@ -9259,7 +9483,7 @@ done
         );
         std::fs::write(good.join("plugin.toml"), manifest).unwrap();
 
-        let providers = discover_plugin_providers(&config_dir).await;
+        let providers = discover_plugin_providers(&config_dir, &OwnedPlugins::default()).await;
         assert_eq!(providers.len(), 1, "broken plugin skipped, good one loaded");
 
         let _ = std::fs::remove_dir_all(config_dir);
@@ -9602,7 +9826,9 @@ done
             config_dir,
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
+            owned_plugins: Arc::new(OwnedPlugins::default()),
             memory_factory: None,
+            startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             hooks: ocean_hooks::HooksConfig::default(),
@@ -13905,6 +14131,7 @@ done
 
 pub mod project_command;
 pub mod project_instruction;
+mod project_mcp;
 pub use config::{ProjectCompatibility, ProjectSource};
 pub use project_instruction::project_skill_markdown;
 mod system_prompt;
