@@ -210,8 +210,10 @@ The workspace currently contains 32 Rust packages.
   strictly parses complete frontmatter with bounded string name/description,
   uses exact case-sensitive names, prefers Ocean/repo definitions, and excludes
   ambiguous project/home identities for supplied names with fixed source/path diagnostics.
-  Fresh snapshots compose over the native/home TTL cache; generic terms are recomputed
-  across the accepted library. Verify: `cargo test --locked -p ocean-longhouse --lib prepare::tests`.
+  The v1 query projects those diagnostics as strings, and skill briefs serialize
+  OpenCode project origins as `project_open_code`. Fresh snapshots compose over
+  the native/home TTL cache, and the index recomputes generic terms across the
+  accepted library. Verify: `cargo test --locked -p ocean-longhouse --lib prepare::tests`.
 
 - Confined grant-only skill snapshot API: `ocean-agent::project_instruction::project_skill_files`
   owns bounded discovery without daemon activation; see `ocean-agent/AGENTS.md`

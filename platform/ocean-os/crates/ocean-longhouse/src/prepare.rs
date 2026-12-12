@@ -130,7 +130,8 @@ pub enum SkillSource {
     /// Repo-local `./skills/**`
     Repo,
     ProjectCodex,
-    ProjectOpencode,
+    #[serde(alias = "project_opencode")]
+    ProjectOpenCode,
     ProjectClaude,
 }
 
@@ -1887,7 +1888,7 @@ mod tests {
                 .map(|(i, name)| snapshot(name, "project description", i))
                 .collect();
         files[3].source = SkillSource::ProjectClaude;
-        files[6].source = SkillSource::ProjectOpencode;
+        files[6].source = SkillSource::ProjectOpenCode;
         let mut roots = snapshot_roots(files.clone());
         roots.ocean = Some(tmp.path().join("missing-native"));
         for index in composed_indexes(native.clone(), &roots) {
