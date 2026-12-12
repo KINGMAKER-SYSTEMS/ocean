@@ -3460,12 +3460,11 @@ impl AgentRuntime {
         }
         let selection = &snapshot.provider_config.selection;
         let provider = selection.provider.as_str();
-        let round_timeout_secs = self
-            .provider_round_timeout_secs
-            .get(&format!("{provider}/{}", selection.model))
-            .or_else(|| self.provider_round_timeout_secs.get(provider))
-            .map(|secs| secs.get())
-            .or_else(turn_timeout_secs_from_env);
+        let round_timeout_secs = provider_round_timeout_secs(
+            &self.provider_round_timeout_secs,
+            provider,
+            &selection.model,
+        );
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
             .with_tool_discovery(snapshot.provider_config.selection.provider != ProviderId::Fake)
@@ -3565,12 +3564,15 @@ impl AgentRuntime {
         // control events, so this stays `false` and failover is allowed.
         let mut streamed_output = false;
         let mut round_output_start = (0, 0);
+        let mut native_usage = None;
         while let Some(ev) = rx.recv().await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
             }
             match ev {
+                AgentEvent::NativeUsage { usage, .. } => native_usage = Some(usage),
                 AgentEvent::TurnStart { .. } => {
+                    native_usage = None;
                     round_output_start = (stdout.len(), stderr.len());
                 }
                 AgentEvent::ProviderRetrying {
@@ -3625,6 +3627,8 @@ impl AgentRuntime {
                     context_change,
                     ..
                 } => {
+                    // Completed-round usage is now in the checkpoint, not pending.
+                    native_usage = None;
                     // A checkpoint is emitted only after the runtime has paired
                     // assistant tool calls with all results in provider-valid
                     // order. Persist that valid prefix immediately, matching
@@ -3676,6 +3680,20 @@ impl AgentRuntime {
             // no transcript, so a fallback retry starts from the same clean
             // history with no partial/duplicated state.
             Err(e) => {
+                let mut usage_messages =
+                    capped_messages.as_deref().unwrap_or(&session.messages)[turn_start..].to_vec();
+                if let Some(usage) = native_usage {
+                    usage_messages.push(Message::Assistant(ocean_protocol::AssistantMessage {
+                        usage,
+                        content: vec![],
+                        api: "native-cli".into(),
+                        provider: snapshot.model.provider.clone(),
+                        model: snapshot.model.id.clone(),
+                        stop_reason: ocean_protocol::StopReason::Error,
+                        error_message: None,
+                        timestamp: ocean_protocol::now_ms(),
+                    }));
+                }
                 return Err(TurnFailure {
                     stdout,
                     stderr,
@@ -3684,7 +3702,7 @@ impl AgentRuntime {
                     // to the concrete `AgentError`/protocol cause.
                     error: anyhow::Error::new(e),
                     usage: usage_of_completed_rounds(
-                        &capped_messages.as_deref().unwrap_or(&session.messages)[turn_start..],
+                        &usage_messages,
                         snapshot.model.context_window,
                     ),
                 }
@@ -3900,7 +3918,11 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
     // failure isn't a provider-availability problem (e.g. a join error).
     match turn.error.downcast_ref::<AgentError>() {
         Some(AgentError::Provider(perr)) => perr.is_retryable_availability(),
-        Some(AgentError::Timeout { .. } | AgentError::IdleTimeout { .. }) => true,
+        Some(
+            AgentError::Timeout { .. }
+            | AgentError::NativeTimeout { .. }
+            | AgentError::IdleTimeout { .. },
+        ) => true,
         _ => false,
     }
 }
@@ -3939,7 +3961,11 @@ fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     };
     match turn.error.downcast_ref::<AgentError>() {
         Some(AgentError::Provider(pe)) => classify(pe),
-        Some(AgentError::Timeout { .. } | AgentError::IdleTimeout { .. }) => "timed out",
+        Some(
+            AgentError::Timeout { .. }
+            | AgentError::NativeTimeout { .. }
+            | AgentError::IdleTimeout { .. },
+        ) => "timed out",
         _ => "provider unavailable",
     }
 }
@@ -4002,7 +4028,9 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
     match error.downcast_ref::<AgentError>() {
         Some(AgentError::Cancelled) => (1, "cancelled"),
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
-        Some(AgentError::Timeout { .. }) => (408, "provider_round_timeout"),
+        Some(AgentError::Timeout { .. } | AgentError::NativeTimeout { .. }) => {
+            (408, "provider_round_timeout")
+        }
         Some(AgentError::IdleTimeout { .. }) => (408, "provider_round_idle_timeout"),
         Some(AgentError::Tool { .. }) => (1, "tool_error"),
         Some(AgentError::Provider(error)) => {
@@ -4024,6 +4052,18 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
 }
 
 /// Per-provider-round timeout with the historical environment alias as fallback.
+fn provider_round_timeout_secs(
+    configured: &HashMap<String, std::num::NonZeroU32>,
+    provider: &str,
+    model: &str,
+) -> Option<u32> {
+    configured
+        .get(&format!("{provider}/{model}"))
+        .or_else(|| configured.get(provider))
+        .map(|secs| secs.get())
+        .or_else(turn_timeout_secs_from_env)
+}
+
 fn turn_timeout_secs_from_env() -> Option<u32> {
     positive_env_u32("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS")
         .or_else(|| positive_env_u32("OCEAN_TURN_TIMEOUT_SECS"))
@@ -4335,12 +4375,13 @@ pub struct AdmittedRoomTurnTools {
 
 /// Reserved room-turn tool names, in admission order. A name here is stripped
 /// from every ambient provider so nothing can impersonate an admitted handle.
-pub const ROOM_TURN_TOOL_NAMES: [&str; 15] = [
+pub const ROOM_TURN_TOOL_NAMES: [&str; 16] = [
     "room_post_update",
     "room_ask",
     "file_issue",
     "room_post",
     "web_fetch",
+    "github_read",
     DEVICE_ACTION_TOOL,
     "agentsworld_status",
     "agentsworld_list_jobs",
@@ -6658,6 +6699,7 @@ mod tests {
                 tool("web_fetch"),
                 tool("file_issue"),
                 tool("agentsworld_retry_job"),
+                tool("github_read"),
                 tool("read"),
             ],
             None,
@@ -6693,6 +6735,7 @@ mod tests {
                 "file_issue",
                 "room_post",
                 "web_fetch",
+                "github_read",
                 DEVICE_ACTION_TOOL,
                 "agentsworld_status",
                 "agentsworld_list_jobs",
@@ -8087,6 +8130,99 @@ mod tests {
             assert_eq!(last.role, "assistant");
             assert!(last.text.contains(expected_text), "{}", last.text);
         }
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn native_provider_round_timeout_overrides_default() {
+        let mut configured = HashMap::new();
+        configured.insert(
+            "antigravity".into(),
+            std::num::NonZeroU32::new(2400).unwrap(),
+        );
+        let model =
+            model_from_provider_config(&provider_config(ProviderId::Antigravity, "auto", false))
+                .unwrap();
+        let resolved = provider_round_timeout_secs(&configured, "antigravity", "auto");
+        assert_eq!(
+            AgentConfig::new(model, "test")
+                .with_turn_timeout_secs(resolved)
+                .turn_timeout_secs(),
+            2400
+        );
+        configured.insert(
+            "antigravity/auto".into(),
+            std::num::NonZeroU32::new(3600).unwrap(),
+        );
+        assert_eq!(
+            provider_round_timeout_secs(&configured, "antigravity", "auto"),
+            Some(3600)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_usage_snapshots_survive_failed_turn_without_transcript_rows() {
+        let config_dir = temp_config_dir("native-usage");
+        let mut runtime = runtime(
+            config_dir.clone(),
+            provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
+        );
+        let mut failure = scripted_assistant("");
+        failure.stop_reason = ocean_protocol::StopReason::Error;
+        let progress = |input| ocean_protocol::AssistantMessageEvent::NativeProgress {
+            usage: ocean_protocol::Usage {
+                input,
+                output: 3,
+                total_tokens: input + 3,
+                ..Default::default()
+            },
+        };
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            rounds: vec![vec![
+                ocean_protocol::AssistantMessageEvent::NativeToolStart {
+                    id: "native-cli".into(),
+                    name: "delegation".into(),
+                    arguments: serde_json::json!({}),
+                },
+                progress(6),
+                progress(12),
+                ocean_protocol::AssistantMessageEvent::Error {
+                    reason: ocean_protocol::StopReason::Error,
+                    error: failure,
+                },
+            ]],
+        })));
+        let session_id = SessionId::new_v4();
+        let res = runtime
+            .prompt(
+                PromptRequest {
+                    prompt: "work".into(),
+                    images: None,
+                    request_id: None,
+                    session_id: Some(session_id),
+                    create_if_missing: true,
+                    max_turns: None,
+                    yolo: true,
+                    cwd: config_dir.display().to_string(),
+                    project_id: None,
+                    client_type: None,
+                    decision_token: None,
+                },
+                PromptControl::yolo(true),
+            )
+            .await;
+        assert!(!res.ok);
+        assert_eq!(
+            (res.usage.input, res.usage.output, res.usage.total_tokens),
+            (12, 3, 15)
+        );
+        assert!(res.usage.context_is_floor);
+        let detail = runtime.session_detail(session_id).unwrap();
+        assert!(detail
+            .transcript
+            .iter()
+            .all(|entry| entry.role != "assistant"));
         let _ = std::fs::remove_dir_all(config_dir);
     }
 

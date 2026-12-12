@@ -95,8 +95,12 @@ transcripts by session id.
   for a provider or exact route, for example `glm = 1800` and
   `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then
   `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS`, then its `OCEAN_TURN_TIMEOUT_SECS` alias.
-  The runtime's default ceiling is 1,800 seconds. The byte-level idle timeout
-  remains controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default).
+  Defaults are 1,800 seconds for HTTP rounds and 7,200 seconds for a delegated
+  `native-cli` turn; the same overrides apply to both. The idle timeout remains
+  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default). Native
+  heartbeat lines reset it and open native commands suspend it (not the ceiling).
+  Native failures retain the latest CLI-reported usage snapshot without saving
+  a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
@@ -530,12 +534,14 @@ No child boundaries defined within `ocean-agent/` at this time.
   settings are loaded. See the operator guide's project instructions section.
 
 - `project_instruction::project_skill_files(cwd, grants)` is the independently
-  testable snapshot API: exact checkout grants, 256 entries per source (no
-  partial overflow), and 64 KiB nontruncated UTF-8 Markdown without forbidden
-  controls. Results carry source/path and text or fixed safe errors. It reuses
+  testable snapshot API: exact checkout grants, 256 entries per source (an
+  incomplete granted source withholds all combined project candidates), and
+  64 KiB nontruncated UTF-8 Markdown without forbidden controls. Results carry source/path and text or fixed safe errors. It reuses
   the instruction resolver and no-follow regular/single-link reads; it loads
   no config or home settings and grants no execution authority. This API is
-  not wired into daemon composition. Validate with
+  wired into daemon preparation and read-only skill adapters through fresh
+  runtime-directory grants. Native definitions survive incomplete project
+  listings; only fixed content-free source diagnostics remain. Validate with
   `cargo test --locked -p ocean-agent --lib project_skill` and
   `cargo test --locked -p ocean-agent --lib project_instruction`.
 

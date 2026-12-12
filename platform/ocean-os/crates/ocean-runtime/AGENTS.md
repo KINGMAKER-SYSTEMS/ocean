@@ -20,7 +20,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `AgentEvent::ProviderRetrying` with their respective scopes.
 - Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
   for injected and native providers) and a 1,800-second total ceiling per
-  attempt by default. An idle stall, total ceiling, or interrupted stream gets
+  attempt by default. Native CLI rounds instead default to 7,200 seconds;
+  stdout progress resets idle and open native commands suspend idle, excluding
+  the synthetic delegation launch marker. `NativeUsage` carries cumulative
+  snapshots internally, independent of completed transcript checkpoints.
+  An idle stall, total ceiling, or interrupted stream gets
   one round replay from the same provider context. Keep completed Ocean tool
   rounds and block replay after native tool activity. Native CLI interruptions
   also block replay after any delta. For other retryable failures, whitespace

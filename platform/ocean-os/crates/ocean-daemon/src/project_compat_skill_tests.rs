@@ -57,7 +57,7 @@ fn project_compat_skill_trusted_ranking_and_fetch_all_sources() {
         (
             ".opencode",
             "opencode-fixture",
-            SkillSource::ProjectOpencode,
+            SkillSource::ProjectOpenCode,
         ),
         (".claude", "claude-fixture", SkillSource::ProjectClaude),
     ] {
@@ -324,4 +324,76 @@ fn assert_combined_index_consult_name_evidence(cached: bool) {
             "[folder-agent instructions]\nRelease Notes\n[end folder-agent instructions]\n\nhello"
         ))
         .is_empty());
+}
+
+#[test]
+fn project_compat_skill_incomplete_source_withholds_combined_candidates() {
+    for broken in [".agents", ".opencode", ".claude"] {
+        for overflow in [true, false] {
+            let f = Fixture::new();
+            let paths: Vec<_> = [".agents", ".opencode", ".claude"]
+                .iter()
+                .map(|source| f.skill(source, &format!("visible-{}", &source[1..])))
+                .collect();
+            // The broken source could conceal a duplicate of any other import.
+            let dir = f.root.join(format!("{broken}/skills"));
+            if overflow {
+                for n in 0..256 {
+                    std::fs::create_dir(dir.join(format!("extra-{n}"))).unwrap();
+                }
+            } else {
+                // Deterministic unreadable-directory shape, even when run as root.
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::fs::write(&dir, "NOT_DIRECTORY_SECRET").unwrap();
+            }
+            let native = f.skill("native", "native-survivor");
+            let mut roots = f.trusted();
+            roots.ocean = Some(f.root.join("native/skills"));
+            let index = SkillIndex::load_from(&roots);
+            assert_eq!(index.len(), 1, "{broken}, overflow={overflow}: native only");
+            assert_eq!(index.skills()[0].source_path, native);
+            assert_eq!(index.diagnostics().len(), 1);
+            assert_eq!(index.diagnostics()[0].source_path, dir);
+            assert_eq!(
+                index.diagnostics()[0].diagnostic,
+                "invalid SKILL.md metadata: expected bounded name and description strings"
+            );
+            for path in paths {
+                assert!(matches!(
+                    resolve_skill_fetch(path.to_str().unwrap(), &roots),
+                    SkillFetchOutcome::Unknown
+                ));
+            }
+            assert!(matches!(
+                resolve_skill_fetch(native.to_str().unwrap(), &roots),
+                SkillFetchOutcome::Found { .. }
+            ));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn project_compat_skill_unreadable_source_withholds_combined_candidates() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.skill(".agents", "visible");
+    f.skill(".claude", "hidden");
+    let dir = f.root.join(".claude/skills");
+    let original = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&dir).is_err();
+    let roots = f.trusted();
+    std::fs::set_permissions(&dir, original).unwrap();
+    if !unreadable {
+        return; // Privileged runners cannot simulate EACCES with mode bits.
+    }
+    let index = SkillIndex::load_from(&roots);
+    assert!(index.is_empty());
+    assert_eq!(index.diagnostics().len(), 1);
+    assert_eq!(index.diagnostics()[0].source_path, dir);
+    assert_eq!(
+        index.diagnostics()[0].diagnostic,
+        "invalid SKILL.md metadata: expected bounded name and description strings"
+    );
 }

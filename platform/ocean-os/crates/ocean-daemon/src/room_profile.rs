@@ -590,6 +590,52 @@ async fn resolve_slots(slots: &[CredentialSlot], config_dir: &FsPath) -> Vec<Slo
     statuses
 }
 
+#[derive(Serialize)]
+pub(super) struct GithubPin {
+    pub repository_id: u64,
+    pub slot: String,
+    pub revision: u64,
+}
+
+pub(super) fn github_pin(profile: &RoomProfile) -> Option<GithubPin> {
+    profile.repos.iter().find_map(|repo| {
+        Some(GithubPin {
+            repository_id: repo.github_repository_id.filter(|id| *id > 0)?,
+            slot: repo.credential_slot.clone()?,
+            revision: profile.revision,
+        })
+    })
+}
+
+/// The owner provisions a repository-scoped, read-only fine-grained PAT in
+/// the declared environment slot. Never borrow an interactive login.
+pub(super) fn resolve_slot_token(
+    profile: &RoomProfile,
+    name: &str,
+) -> Result<String, &'static str> {
+    let slot = profile
+        .credential_slots
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or("credential_slot_missing")?;
+    let token = slot
+        .resolvers
+        .iter()
+        .filter_map(|resolver| std::env::var(resolver.strip_prefix("env:")?).ok())
+        .find(|token| {
+            token.starts_with("github_pat_")
+                && token.len() <= 512
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+    token.ok_or(if slot.resolvers.iter().any(|r| !r.starts_with("env:")) {
+        "resolver_not_open"
+    } else {
+        "credential_slot_missing"
+    })
+}
+
 // ── Projection ────────────────────────────────────────────────────────────────
 
 pub(super) fn profile_projection(profile: &RoomProfile) -> Value {

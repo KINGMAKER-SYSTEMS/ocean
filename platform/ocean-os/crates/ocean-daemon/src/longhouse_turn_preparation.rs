@@ -264,6 +264,7 @@ pub(super) const LONGHOUSE_PREP_DEADLINE: std::time::Duration =
 /// This performs no side effects and touches no permission gate: it reads the
 /// cached index and ranks it, nothing more.
 pub(super) async fn longhouse_prep_for_turn(
+    config_dir: &std::path::Path,
     prompt: String,
     cwd: String,
 ) -> Option<ocean_longhouse::TurnPrep> {
@@ -286,12 +287,13 @@ pub(super) async fn longhouse_prep_for_turn(
         }
     };
 
+    let config_dir = config_dir.to_path_buf();
     let scan = tokio::task::spawn_blocking(move || {
         // Held by the TASK, not the awaiter: a consult abandoned at the deadline
         // keeps the permit until it actually finishes, so later turns skip
         // instead of stacking behind it.
         let _permit = permit;
-        let roots = skill_roots(Some(&cwd));
+        let roots = skill_roots(&config_dir, Some(&cwd));
         // Cached: at most one disk walk per TTL window per root-set, NOT per turn.
         let index = ocean_longhouse::cached_index_for(&roots);
         let brief = ocean_longhouse::TurnBrief {
@@ -335,13 +337,15 @@ pub(super) async fn longhouse_prep_for_turn(
 
 /// One resolver for advisory preparation and the query/fetch pair. Refresh
 /// operator grants and confined snapshots before consulting the index cache.
-pub(crate) fn skill_roots(cwd: Option<&str>) -> ocean_longhouse::SkillRoots {
+pub(crate) fn skill_roots(
+    config_dir: &std::path::Path,
+    cwd: Option<&str>,
+) -> ocean_longhouse::SkillRoots {
     let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) else {
         return ocean_longhouse::SkillRoots::default();
     };
     let mut roots = ocean_longhouse::SkillRoots::for_cwd(cwd);
-    let config =
-        ocean_agent::DaemonConfig::load(&ocean_agent::config_dir_from_env()).unwrap_or_default();
+    let config = ocean_agent::DaemonConfig::load(config_dir).unwrap_or_default();
     add_project_skills(
         &mut roots,
         std::path::Path::new(cwd),
@@ -362,7 +366,7 @@ pub(crate) fn add_project_skills(
             source: match file.source {
                 ocean_agent::ProjectSource::Codex => ocean_longhouse::SkillSource::ProjectCodex,
                 ocean_agent::ProjectSource::Opencode => {
-                    ocean_longhouse::SkillSource::ProjectOpencode
+                    ocean_longhouse::SkillSource::ProjectOpenCode
                 }
                 ocean_agent::ProjectSource::Claude => ocean_longhouse::SkillSource::ProjectClaude,
             },
@@ -416,7 +420,8 @@ mod task21_tests {
     /// and would race the sibling test above under the parallel test harness.)
     #[tokio::test]
     async fn unrankable_turn_never_contends_for_the_permit() {
-        let prep = longhouse_prep_for_turn("   ".into(), String::new()).await;
+        let prep =
+            longhouse_prep_for_turn(std::path::Path::new(""), "   ".into(), String::new()).await;
         assert!(prep.is_none(), "an empty prompt must inject nothing");
     }
 }

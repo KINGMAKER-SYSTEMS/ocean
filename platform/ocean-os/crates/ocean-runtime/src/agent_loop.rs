@@ -827,7 +827,8 @@ pub async fn run_agent_with_history(
                     let next = tokio::select! {
                         biased;
                         () = cancelled(config) => return Err(AgentError::Cancelled),
-                        () = tokio::time::sleep(idle), if event_idle => {
+                        // The synthetic delegation marker is not an open native command.
+                        () = tokio::time::sleep(idle), if event_idle && native_activity.keys().all(|id| id == "native-cli") => {
                             return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                         }
                         ev = stream.next() => ev,
@@ -854,6 +855,15 @@ pub async fn run_agent_with_history(
                         Err(e) => return Err(AgentError::from(e)),
                     };
                     match ev {
+                        AssistantMessageEvent::NativeProgress { usage } => {
+                            emit(
+                                &events,
+                                AgentEvent::NativeUsage {
+                                    session_id: sid.clone(),
+                                    usage,
+                                },
+                            );
+                        }
                         AssistantMessageEvent::NativeToolStart {
                             id,
                             name,
@@ -958,6 +968,9 @@ pub async fn run_agent_with_history(
             .await
             {
                 Ok(result) => result,
+                Err(_elapsed) if config.model.api == "native-cli" => {
+                    Err(AgentError::NativeTimeout { secs: timeout_secs })
+                }
                 Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
             };
 
@@ -980,7 +993,9 @@ pub async fn run_agent_with_history(
                 Err(e) => {
                     let interruption = match &e {
                         AgentError::IdleTimeout { .. } => Some("provider idle stall"),
-                        AgentError::Timeout { .. } => Some("provider total ceiling"),
+                        AgentError::Timeout { .. } | AgentError::NativeTimeout { .. } => {
+                            Some("provider total ceiling")
+                        }
                         AgentError::Provider(
                             ocean_protocol::Error::Http(_)
                             | ocean_protocol::Error::StreamDropped(_),
@@ -2884,6 +2899,200 @@ mod tests {
             1,
             "final text round is one assistant checkpoint"
         );
+    }
+
+    struct TimedNativeProvider(Vec<(u64, AssistantMessageEvent)>);
+
+    #[async_trait]
+    impl Provider for TimedNativeProvider {
+        async fn stream(
+            &self,
+            _: &Model,
+            _: &Context,
+            _: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            Ok(Box::pin(
+                stream::iter(self.0.clone())
+                    .then(|(secs, event)| async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                        Ok(event)
+                    })
+                    .chain(stream::pending()),
+            ))
+        }
+    }
+
+    fn native_start(id: &str) -> AssistantMessageEvent {
+        AssistantMessageEvent::NativeToolStart {
+            id: id.into(),
+            name: "command".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn native_end(id: &str) -> AssistantMessageEvent {
+        AssistantMessageEvent::NativeToolEnd {
+            id: id.into(),
+            name: "command".into(),
+            is_error: false,
+        }
+    }
+
+    fn native_done() -> AssistantMessageEvent {
+        AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: AssistantMessage {
+                content: vec![Content::text("done")],
+                api: "native-cli".into(),
+                provider: "test".into(),
+                model: "test".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: 0,
+            },
+        }
+    }
+
+    async fn timed_native(
+        steps: Vec<(u64, AssistantMessageEvent)>,
+        timeout: Option<u32>,
+        native: bool,
+    ) -> (Result<AgentRun>, Vec<AgentEvent>) {
+        let mut model = Model::anthropic_claude_sonnet_4_6();
+        if native {
+            model.api = "native-cli".into();
+        }
+        let config = AgentConfig::new(model, "test")
+            .with_provider(Arc::new(TimedNativeProvider(steps)))
+            .with_turn_timeout_secs(timeout);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = run_agent(&config, user("hi"), Some(tx)).await;
+        let mut events = vec![];
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (result, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_single_silent_command_survives_idle_stall() {
+        let (result, _) = timed_native(
+            vec![
+                (0, native_start("native-cli")),
+                (0, native_start("tool")),
+                (300, native_end("tool")),
+                (0, native_done()),
+            ],
+            None,
+            true,
+        )
+        .await;
+        result.expect("five-minute silent command must finish");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_forty_minute_turn_outlasts_http_default() {
+        let mut steps = vec![(0, native_start("native-cli"))];
+        for n in 0..40 {
+            let id = format!("tool-{n}");
+            steps.extend([(0, native_start(&id)), (60, native_end(&id))]);
+        }
+        steps.push((0, native_done()));
+        timed_native(steps, None, true)
+            .await
+            .0
+            .expect("40-minute delegation must finish without config");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_heartbeats_prevent_idle_stall() {
+        let mut steps = vec![(0, native_start("native-cli"))];
+        for _ in 0..5 {
+            steps.push((
+                60,
+                AssistantMessageEvent::NativeProgress {
+                    usage: Usage::default(),
+                },
+            ));
+        }
+        steps.push((0, native_done()));
+        timed_native(steps, None, true)
+            .await
+            .0
+            .expect("heartbeats must keep delegation alive");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_silence_without_open_command_still_stalls() {
+        for steps in [
+            vec![(0, native_start("native-cli"))],
+            vec![
+                (0, native_start("native-cli")),
+                (0, native_start("tool")),
+                (300, native_end("tool")),
+            ],
+        ] {
+            let started = tokio::time::Instant::now();
+            let duration = if steps.len() == 1 { 120 } else { 420 };
+            assert!(matches!(
+                timed_native(steps, None, true).await.0,
+                Err(AgentError::IdleTimeout { secs: 120 })
+            ));
+            assert_eq!(started.elapsed().as_secs(), duration);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_override_names_delegated_ceiling_and_retains_usage() {
+        let (result, events) = timed_native(
+            vec![
+                (0, native_start("native-cli")),
+                (
+                    0,
+                    AssistantMessageEvent::NativeProgress {
+                        usage: Usage {
+                            input: 12,
+                            output: 3,
+                            ..Default::default()
+                        },
+                    },
+                ),
+                (0, native_start("tool")),
+            ],
+            Some(5),
+            true,
+        )
+        .await;
+        let error = result
+            .err()
+            .expect("explicit ceiling must apply even during a command");
+        assert!(matches!(error, AgentError::NativeTimeout { secs: 5 }));
+        assert!(error.to_string().contains("delegated native CLI turn"));
+        assert!(error.to_string().contains("provider_round_timeout_secs"));
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::NativeUsage { usage, .. } if usage.input == 12 && usage.output == 3)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_round_keeps_thirty_minute_ceiling() {
+        assert!(matches!(
+            timed_native(vec![], None, false).await.0,
+            Err(AgentError::IdleTimeout { secs: 120 })
+        ));
+        let mut steps = vec![(
+            0,
+            AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "working".into(),
+            },
+        )];
+        for _ in 0..40 {
+            steps.push((60, AssistantMessageEvent::Start));
+        }
+        assert!(matches!(
+            timed_native(steps, None, false).await.0,
+            Err(AgentError::Timeout { secs: 1800 })
+        ));
     }
 
     /// Scripted provider that stalls silently or after a delta, or answers.
