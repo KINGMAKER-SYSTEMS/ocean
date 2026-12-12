@@ -793,26 +793,64 @@ pub async fn run_agent_with_history(
         let mut stop = StopReason::Stop;
         let mut streamed_text = String::new();
 
-        // Bound the entire round — provider request + full stream consumption,
-        // across transient retries. A clean hang can refresh this total
-        // per-round deadline once, even if the attempt streamed thinking.
+        // Bound each provider round two ways (#833). The idle limit ends an
+        // attempt once the provider has shown no life (no stream event, no
+        // request-retry notice) for `round_idle_timeout_secs`; the much higher
+        // total ceiling (`turn_timeout_secs`) bounds a round that keeps
+        // streaming. A slow model that is still sending data is not cut off by
+        // the idle limit. An idle limit at or above the ceiling never fires.
         let timeout_secs = config.turn_timeout_secs();
+        let idle_secs = config.round_idle_timeout_secs();
+        let idle_limit =
+            (idle_secs < timeout_secs).then(|| std::time::Duration::from_secs(idle_secs as u64));
         let mut round_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs as u64);
         let mut hang_retried = false;
+        let mut partial_replayed = false;
+        // Last sign of provider life, in milliseconds since `activity_base`.
+        let activity_base = tokio::time::Instant::now();
+        let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mark_activity = move |activity: &std::sync::atomic::AtomicU64| {
+            activity.store(
+                activity_base.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        };
+        // A request retry inside the provider layer (backoff on 429/5xx) is
+        // progress, not a stall: let its notices refresh the idle clock while
+        // still reaching whatever observer was installed.
+        {
+            let inner = options.retry_observer.take();
+            let activity = activity.clone();
+            options.retry_observer = Some(ocean_protocol::retry::RetryObserver::new(
+                move |notice: ocean_protocol::retry::RetryNotice| {
+                    mark_activity(&activity);
+                    if let Some(inner) = &inner {
+                        inner.notify(notice);
+                    }
+                },
+            ));
+        }
 
-        // In-loop retry for transient stream failures (OMP-port). The provider
-        // layer already retries the *initial request* (ocean-protocol::retry),
-        // but a stream that drops mid-flight — connection reset while the model
-        // was typing — surfaced here as a hard turn failure. We re-attempt the
-        // round ONLY when it is clean: nothing was emitted to the event sink this
-        // attempt (no text/thinking reached a client, no tool ran, so a retry is
-        // invisible rather than a duplicated partial). A round that already
-        // streamed output fails as before — replaying it would re-show text and
-        // re-bill the tokens. `RetryExhausted` is deliberately NOT retried here:
-        // the provider layer already spent its budget on that request, and the
-        // daemon's model-failover (OCEAN-275) is the right next step, not more
-        // waiting.
+        // In-loop retry for failed rounds (OMP-port, extended by #833). The
+        // provider layer already retries the *initial request*
+        // (ocean-protocol::retry); this loop replays the round itself from the
+        // transcript so far. Finished tool rounds stay in `messages`; the failed
+        // attempt's partial assistant output is discarded (`final_message` is
+        // only ever set by a terminal `Done`, and `streamed_text` is reset), and
+        // the `ProviderRetrying` event with `RetryScope::Round` tells consumers
+        // to drop the partial text they already showed.
+        //
+        // - A clean attempt (nothing emitted) that failed transiently is retried
+        //   up to `MAX_ROUND_ATTEMPTS`; the reserved final round retries any
+        //   non-cancellation failure.
+        // - A stalled or over-ceiling round is retried once with a fresh
+        //   deadline, even after partial text or thinking.
+        // - A stream that dropped mid-reply (transport error, end of stream
+        //   without a terminal event) is retried once after partial output.
+        // - Native provider tool activity blocks every replay: it may have had
+        //   effects. Cancellation is never retried. `RetryExhausted` is not
+        //   transient here: the daemon's model failover is the next step.
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
@@ -821,8 +859,10 @@ pub async fn run_agent_with_history(
             // never have set it — and `total_usage` is only touched on `Done`,
             // so failed attempts never double-count.
             streamed_text.clear();
-            let mut attempt_emitted_text_or_tool = false;
+            let mut attempt_emitted_text = false;
+            let mut attempt_emitted_native = false;
             let mut attempt_emitted_thinking = false;
+            mark_activity(&activity);
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
@@ -848,7 +888,14 @@ pub async fn run_agent_with_history(
                         () = cancelled(config) => return Err(AgentError::Cancelled),
                         ev = stream.next() => ev,
                     };
-                    let Some(ev) = next else { break };
+                    // The stream ending without `Done` or `Error` is a dropped
+                    // connection, not a finished reply.
+                    let Some(ev) = next else {
+                        return Err(AgentError::StreamDropped {
+                            detail: "provider stream produced no terminal event".into(),
+                        });
+                    };
+                    mark_activity(&activity);
                     let ev = match ev {
                         Ok(ev) => ev,
                         // The provider maps a cancel-token trip to `Error::Cancelled`;
@@ -863,7 +910,7 @@ pub async fn run_agent_with_history(
                             name,
                             arguments,
                         } => {
-                            attempt_emitted_text_or_tool = true;
+                            attempt_emitted_native = true;
                             if native_activity.contains_key(&id) {
                                 continue;
                             }
@@ -882,7 +929,7 @@ pub async fn run_agent_with_history(
                             if native_activity.remove(&id).is_none() {
                                 continue;
                             }
-                            attempt_emitted_text_or_tool = true;
+                            attempt_emitted_native = true;
                             emit(
                                 &events,
                                 AgentEvent::ToolExecutionEnd {
@@ -924,7 +971,7 @@ pub async fn run_agent_with_history(
                             return Err(ocean_protocol::Error::InvalidResponse(detail).into());
                         }
                         AssistantMessageEvent::TextDelta { delta, .. } => {
-                            attempt_emitted_text_or_tool = true;
+                            attempt_emitted_text = true;
                             streamed_text.push_str(&delta);
                             emit(
                                 &events,
@@ -951,13 +998,32 @@ pub async fn run_agent_with_history(
             };
 
             // Drive the provider stream inside the round span so `provider_stream`
-            // (emitted by `stream_simple`) nests under `round` → `agent_loop`.
-            let result = match tokio::time::timeout_at(round_deadline, stream_work)
-                .instrument(round_span.clone())
-                .await
-            {
-                Ok(result) => result,
-                Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
+            // (emitted by `stream_simple`) nests under `round` → `agent_loop`,
+            // racing it against the total ceiling and the idle limit.
+            let idle_watch = async {
+                let Some(limit) = idle_limit else {
+                    return std::future::pending::<()>().await;
+                };
+                loop {
+                    let last = activity_base
+                        + std::time::Duration::from_millis(
+                            activity.load(std::sync::atomic::Ordering::Relaxed),
+                        );
+                    let wake = last + limit;
+                    if tokio::time::Instant::now() >= wake {
+                        return;
+                    }
+                    tokio::time::sleep_until(wake).await;
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                result = tokio::time::timeout_at(round_deadline, stream_work)
+                    .instrument(round_span.clone()) => match result {
+                    Ok(result) => result,
+                    Err(_elapsed) => Err(AgentError::Timeout { secs: timeout_secs }),
+                },
+                () = idle_watch => Err(AgentError::Stalled { secs: idle_secs }),
             };
 
             // Close native activity even on cancellation, parse failure or timeout.
@@ -977,23 +1043,30 @@ pub async fn run_agent_with_history(
             match result {
                 Ok(()) => break,
                 Err(e) => {
-                    // The reserved final synthesis round is read-only: tools are
-                    // hidden and nothing from a clean failed attempt reached the
-                    // operator. Retry any non-cancellation failure here so a
-                    // one-off provider terminal/error-frame glitch cannot discard
-                    // several already-completed tool rounds and leave no answer.
-                    // Ordinary rounds keep the narrower transient-only policy.
-                    let timed_out = matches!(&e, AgentError::Timeout { .. });
+                    let timed_out =
+                        matches!(&e, AgentError::Timeout { .. } | AgentError::Stalled { .. });
+                    let dropped = matches!(&e, AgentError::StreamDropped { .. })
+                        || is_transient_stream_error(&e);
+                    let partial = attempt_emitted_text || attempt_emitted_thinking;
                     let retryable = attempt < MAX_ROUND_ATTEMPTS
-                        && !attempt_emitted_text_or_tool
+                        && !attempt_emitted_native
                         && if timed_out {
                             !hang_retried
+                        } else if partial {
+                            dropped && !partial_replayed
                         } else {
-                            !attempt_emitted_thinking
-                                && (is_transient_stream_error(&e)
-                                    || (final_answer_round && !matches!(&e, AgentError::Cancelled)))
+                            dropped || (final_answer_round && !matches!(&e, AgentError::Cancelled))
                         };
                     if !retryable {
+                        // Name a mid-reply transport failure as a dropped stream
+                        // so callers can tell it from a refused request.
+                        let e = if partial && is_transient_stream_error(&e) {
+                            AgentError::StreamDropped {
+                                detail: e.to_string(),
+                            }
+                        } else {
+                            e
+                        };
                         tracing::error!(
                             error = %e,
                             attempt,
@@ -1002,8 +1075,18 @@ pub async fn run_agent_with_history(
                         );
                         return Err(e);
                     }
+                    let reason = match &e {
+                        AgentError::Stalled { .. } if !partial => "no response",
+                        AgentError::Stalled { .. } => "stream stalled",
+                        AgentError::Timeout { .. } => "round ceiling",
+                        _ => "stream dropped",
+                    };
                     if timed_out {
                         hang_retried = true;
+                    } else if partial {
+                        partial_replayed = true;
+                    }
+                    if timed_out || partial {
                         round_deadline = tokio::time::Instant::now()
                             + std::time::Duration::from_secs(timeout_secs as u64);
                     }
@@ -1015,12 +1098,13 @@ pub async fn run_agent_with_history(
                         error = %e,
                         attempt,
                         final_answer_round,
+                        partial,
                         delay_ms = delay.as_millis() as u64,
-                        "clean provider round failed; retrying"
+                        "provider round failed; replaying it from the transcript"
                     );
-                    // Announce the replay so the operator knows why the
-                    // answer is delayed. Use a fixed reason to keep provider
-                    // error bodies out of client events.
+                    // Announce the replay so the operator knows why the answer
+                    // is delayed and that any partial reply is void. Use a fixed
+                    // reason to keep provider error bodies out of client events.
                     emit(
                         &events,
                         AgentEvent::ProviderRetrying {
@@ -1028,12 +1112,7 @@ pub async fn run_agent_with_history(
                             attempt,
                             max_attempts: MAX_ROUND_ATTEMPTS,
                             delay_ms: delay.as_millis() as u64,
-                            reason: if timed_out {
-                                "no response"
-                            } else {
-                                "stream dropped"
-                            }
-                            .to_string(),
+                            reason: reason.to_string(),
                             scope: RetryScope::Round,
                         },
                     );
@@ -1047,9 +1126,9 @@ pub async fn run_agent_with_history(
         }
 
         let Some(mut msg) = final_message else {
-            return Err(AgentError::Other(
-                "provider stream produced no terminal event".into(),
-            ));
+            return Err(AgentError::StreamDropped {
+                detail: "provider stream produced no terminal event".into(),
+            });
         };
         let tool_calls: Vec<(String, String, Value)> = msg
             .content
@@ -2987,7 +3066,8 @@ mod tests {
         assert_eq!(calls, 2);
         assert!(events.iter().any(|e| matches!(
             e,
-            AgentEvent::ProviderRetrying { reason, .. } if reason == "no response"
+            AgentEvent::ProviderRetrying { reason, scope: RetryScope::Round, .. }
+                if reason == "round ceiling"
         )));
     }
 
@@ -2999,14 +3079,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_hang_is_not_retried() {
+    async fn text_hang_is_retried_once_and_partial_text_is_discarded() {
         let (out, calls, events) = run_hang(vec![HangStep::TextThenHang, HangStep::Answer]).await;
-        assert!(matches!(out, Err(AgentError::Timeout { .. })));
-        assert_eq!(calls, 1);
-        assert!(events.iter().any(|event| matches!(
-            event,
-            AgentEvent::TextDelta { delta, .. } if delta == "partial"
-        )));
+        let run = out.expect("the replayed round should complete the turn");
+        assert_eq!(calls, 2);
+        assert!(matches!(run.messages.last(), Some(Message::Assistant(a))
+            if a.content.len() == 1 && a.content[0].as_text() == Some("answer")));
+        let partial_at = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::TextDelta { delta, .. } if delta == "partial"))
+            .expect("the partial text was streamed");
+        let retry_at = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    AgentEvent::ProviderRetrying {
+                        scope: RetryScope::Round,
+                        ..
+                    }
+                )
+            })
+            .expect("the replay is announced");
+        assert!(
+            partial_at < retry_at,
+            "the announcement voids the earlier partial text"
+        );
     }
 
     #[tokio::test]
@@ -3023,7 +3121,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            AgentEvent::ProviderRetrying { reason, .. } if reason == "no response"
+            AgentEvent::ProviderRetrying { reason, .. } if reason == "round ceiling"
         )));
     }
 
@@ -3032,6 +3130,270 @@ mod tests {
         let (out, calls, _) = run_hang(vec![HangStep::ThinkingThenHang]).await;
         assert!(matches!(out, Err(AgentError::Timeout { secs: 1 })));
         assert_eq!(calls, 2, "exactly one retry");
+    }
+
+    // ---- #833: idle limit, total ceiling, mid-reply replay -----------------
+
+    /// One scripted provider round for the #833 tests.
+    #[derive(Clone)]
+    enum SlowStep {
+        /// A tool call that finishes the round.
+        ToolCall,
+        /// `deltas` text deltas, one every `every_secs`, then `Done`.
+        Trickle { deltas: u32, every_secs: u64 },
+        /// Some text, then silence forever.
+        TextThenSilence,
+        /// Some text, then the stream ends without a terminal event.
+        TextThenEof,
+        /// Some text, then a transport-level 503 mid-stream.
+        TextThenTransportError,
+        /// A complete answer.
+        Answer,
+    }
+
+    struct SlowProvider {
+        calls: AtomicUsize,
+        steps: Vec<SlowStep>,
+    }
+
+    fn slow_message(content: Vec<Content>, stop: StopReason) -> AssistantMessage {
+        AssistantMessage {
+            content,
+            api: "test".into(),
+            provider: "test".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+            stop_reason: stop,
+            error_message: None,
+            timestamp: ocean_protocol::now_ms(),
+        }
+    }
+
+    fn partial_delta() -> ocean_protocol::Result<AssistantMessageEvent> {
+        Ok(AssistantMessageEvent::TextDelta {
+            content_index: 0,
+            delta: "partial".into(),
+        })
+    }
+
+    #[async_trait]
+    impl Provider for SlowProvider {
+        async fn stream(
+            &self,
+            _model: &Model,
+            _context: &Context,
+            _options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = self.steps[n.min(self.steps.len() - 1)].clone();
+            Ok(match step {
+                SlowStep::ToolCall => {
+                    Box::pin(stream::iter(vec![Ok(AssistantMessageEvent::Done {
+                        reason: StopReason::ToolUse,
+                        message: slow_message(
+                            vec![Content::ToolCall {
+                                id: "call-before-stall".into(),
+                                name: "missing_tool".into(),
+                                arguments: serde_json::json!({}),
+                            }],
+                            StopReason::ToolUse,
+                        ),
+                    })]))
+                }
+                SlowStep::Trickle { deltas, every_secs } => {
+                    let trickle = stream::unfold(0u32, move |i| async move {
+                        if i > deltas {
+                            return None;
+                        }
+                        if i == deltas {
+                            let done = AssistantMessageEvent::Done {
+                                reason: StopReason::Stop,
+                                message: slow_message(
+                                    vec![Content::text("slow answer")],
+                                    StopReason::Stop,
+                                ),
+                            };
+                            return Some((Ok(done), i + 1));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(every_secs)).await;
+                        Some((
+                            Ok(AssistantMessageEvent::TextDelta {
+                                content_index: 0,
+                                delta: ".".into(),
+                            }),
+                            i + 1,
+                        ))
+                    });
+                    Box::pin(trickle)
+                }
+                SlowStep::TextThenSilence => {
+                    Box::pin(stream::iter(vec![partial_delta()]).chain(stream::pending()))
+                }
+                SlowStep::TextThenEof => Box::pin(stream::iter(vec![partial_delta()])),
+                SlowStep::TextThenTransportError => Box::pin(stream::iter(vec![
+                    partial_delta(),
+                    Err(ocean_protocol::Error::ProviderError {
+                        status: 503,
+                        body: "upstream reset".into(),
+                    }),
+                ])),
+                SlowStep::Answer => Box::pin(stream::iter(vec![Ok(AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: slow_message(vec![Content::text("answer")], StopReason::Stop),
+                })])),
+            })
+        }
+    }
+
+    /// Run with the default idle limit and ceiling (only time is paused).
+    async fn run_slow(steps: Vec<SlowStep>) -> (Result<AgentRun>, usize, Vec<AgentEvent>) {
+        let provider = Arc::new(SlowProvider {
+            calls: AtomicUsize::default(),
+            steps,
+        });
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_session_id("sess-slow")
+            .with_provider(provider.clone())
+            .with_max_turns(4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = run_agent(&cfg, user("hi"), Some(tx)).await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (out, provider.calls.load(Ordering::SeqCst), events)
+    }
+
+    fn assert_tool_round_then_answer(run: &AgentRun) {
+        let assistants: Vec<&AssistantMessage> = run
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assistants.len(), 2, "tool round + one final answer");
+        assert!(matches!(
+            assistants[0].content.as_slice(),
+            [Content::ToolCall { id, .. }] if id == "call-before-stall"
+        ));
+        assert!(run.messages.iter().any(|m| matches!(
+            m,
+            Message::ToolResult(r) if r.tool_call_id == "call-before-stall"
+        )));
+        assert_eq!(
+            assistants[1].content.as_slice(),
+            [Content::text("answer")],
+            "the replayed round keeps none of the discarded partial text"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_stream_of_400s_finishes_without_timeout() {
+        let (out, calls, events) = run_slow(vec![SlowStep::Trickle {
+            deltas: 40,
+            every_secs: 10,
+        }])
+        .await;
+        let run = out.expect("a slow stream that keeps sending must not time out");
+        assert_eq!(calls, 1, "no replay");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ProviderRetrying { .. })));
+        assert!(matches!(run.messages.last(), Some(Message::Assistant(a))
+            if a.content == vec![Content::text("slow answer")]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_mid_reply_replays_the_round_and_keeps_tool_rounds() {
+        let (out, calls, events) = run_slow(vec![
+            SlowStep::ToolCall,
+            SlowStep::TextThenSilence,
+            SlowStep::Answer,
+        ])
+        .await;
+        let run = out.expect("the stalled round is replayed once");
+        assert_eq!(calls, 3);
+        assert_tool_round_then_answer(&run);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ProviderRetrying { reason, scope: RetryScope::Round, .. }
+                if reason == "stream stalled"
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_twice_fails_as_an_idle_stall() {
+        let (out, calls, _) = run_slow(vec![SlowStep::ToolCall, SlowStep::TextThenSilence]).await;
+        let Err(err) = out else {
+            panic!("a second stall ends the turn")
+        };
+        assert!(matches!(err, AgentError::Stalled { secs: 180 }), "{err}");
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert_eq!(calls, 3, "tool round + stalled round + one replay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eof_mid_reply_replays_the_round_and_keeps_tool_rounds() {
+        let (out, calls, events) = run_slow(vec![
+            SlowStep::ToolCall,
+            SlowStep::TextThenEof,
+            SlowStep::Answer,
+        ])
+        .await;
+        let run = out.expect("the dropped round is replayed once");
+        assert_eq!(calls, 3);
+        assert_tool_round_then_answer(&run);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ProviderRetrying { reason, .. } if reason == "stream dropped"
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_error_mid_reply_replays_the_round_and_keeps_tool_rounds() {
+        let (out, calls, _) = run_slow(vec![
+            SlowStep::ToolCall,
+            SlowStep::TextThenTransportError,
+            SlowStep::Answer,
+        ])
+        .await;
+        let run = out.expect("the dropped round is replayed once");
+        assert_eq!(calls, 3);
+        assert_tool_round_then_answer(&run);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drop_mid_reply_twice_fails_as_a_dropped_stream() {
+        let (out, calls, _) =
+            run_slow(vec![SlowStep::ToolCall, SlowStep::TextThenTransportError]).await;
+        let Err(err) = out else {
+            panic!("a second drop ends the turn")
+        };
+        assert!(matches!(err, AgentError::StreamDropped { .. }), "{err}");
+        assert!(err.to_string().contains("dropped mid-reply"), "{err}");
+        assert_eq!(calls, 3, "tool round + dropped round + one replay");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ceiling_still_bounds_a_round_that_keeps_streaming() {
+        let provider = Arc::new(SlowProvider {
+            calls: AtomicUsize::default(),
+            steps: vec![SlowStep::Trickle {
+                deltas: 1000,
+                every_secs: 10,
+            }],
+        });
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_provider(provider.clone())
+            .with_turn_timeout_secs(Some(120))
+            .with_round_idle_timeout_secs(Some(30));
+        let Err(err) = run_agent(&cfg, user("hi"), None).await else {
+            panic!("the ceiling ends a never-ending stream")
+        };
+        assert!(matches!(err, AgentError::Timeout { secs: 120 }), "{err}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "one replay");
     }
 
     #[tokio::test]

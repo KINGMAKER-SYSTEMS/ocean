@@ -505,16 +505,18 @@ async fn provider_error_frame_surfaces_as_err_not_silent_success() {
     );
 }
 
-// A provider stream that ends abruptly (no `Done`, no `Error` — abrupt EOF) must
-// surface as an error, not a silent empty success.
+// A provider stream that ends abruptly (no `Done`, no `Error` — abrupt EOF) is a
+// dropped stream: the round is replayed once (#833), and a second drop surfaces
+// as an error, not a silent empty success.
 #[tokio::test]
 async fn abrupt_eof_without_terminal_event_is_an_error() {
-    let provider = Arc::new(MockProvider::new(vec![vec![
+    let provider = Arc::new(MockProvider::new(vec![
         // Some text, then the stream just ends — no Done/Error terminal frame.
-        text_delta("typing"),
-    ]]));
+        vec![text_delta("typing")],
+        vec![text_delta("typing")],
+    ]));
 
-    let cfg = base_config(provider);
+    let cfg = base_config(provider.clone());
 
     let err = ocean_runtime::run_agent(&cfg, user("hi"), None)
         .await
@@ -523,6 +525,11 @@ async fn abrupt_eof_without_terminal_event_is_an_error() {
     assert!(
         format!("{err}").contains("no terminal event"),
         "abrupt EOF must surface as a 'no terminal event' error, got: {err}"
+    );
+    assert_eq!(
+        provider.call_count(),
+        2,
+        "the dropped round is replayed once"
     );
 }
 

@@ -1,13 +1,15 @@
 //! In-loop round retry tests.
 //!
 //! The provider layer retries the *initial request*; the agent loop adds a
-//! bounded retry for streams that fail transiently mid-flight — but ONLY on a
-//! clean round (nothing emitted to the event sink yet), so a retry is invisible
-//! rather than a duplicated partial. These tests script a provider that fails
-//! with a transport-shaped error on the first call(s) and assert:
+//! bounded retry for streams that fail transiently mid-flight. A clean round
+//! (nothing emitted yet) is retried up to the budget; a round that already
+//! streamed text is replayed once from the transcript (#833), its partial
+//! output voided by the `ProviderRetrying` announcement. These tests script a
+//! provider that fails with a transport-shaped error on the first call(s) and
+//! assert:
 //!
 //! 1. a clean-round transient failure is retried and the turn succeeds,
-//! 2. a round that already streamed text is NOT retried (fails as before),
+//! 2. a round that already streamed text is replayed exactly once,
 //! 3. a non-transient error (provider `Error` frame) is NOT retried,
 //! 4. the retry budget is bounded — persistent failure still fails the turn.
 
@@ -178,11 +180,12 @@ async fn clean_round_transient_failure_is_retried_to_success() {
 }
 
 // ===========================================================================
-// 2 — A round that already streamed text is NOT retried: the partial reached
-// the user; replaying would duplicate it. The turn fails with the error.
+// 2 — A round that already streamed text is replayed once (#833): the partial
+// is discarded and the announcement tells clients to drop it. A second drop
+// fails the turn, naming the dropped stream.
 // ===========================================================================
 #[tokio::test]
-async fn partially_streamed_round_is_not_retried() {
+async fn partially_streamed_round_is_replayed_once() {
     let provider = Arc::new(FlakyProvider {
         calls: AtomicUsize::new(0),
         fail_first: 1,
@@ -191,19 +194,34 @@ async fn partially_streamed_round_is_not_retried() {
     });
     let cfg = config(provider.clone());
 
+    let run = ocean_runtime::run_agent(&cfg, user("hi"), None)
+        .await
+        .expect("the replayed round completes the turn");
+    assert_eq!(provider.call_count(), 2, "exactly one replay");
+    assert!(matches!(run.messages.last(), Some(Message::Assistant(a))
+        if a.content == vec![Content::text("recovered")]));
+}
+
+#[tokio::test]
+async fn partially_streamed_round_dropping_twice_fails_as_dropped() {
+    let provider = Arc::new(FlakyProvider {
+        calls: AtomicUsize::new(0),
+        fail_first: 2,
+        pre_error_events: vec![text_delta("partial ")],
+        error_is_transient: true,
+    });
+    let cfg = config(provider.clone());
+
     let err = ocean_runtime::run_agent(&cfg, user("hi"), None)
         .await
         .err()
-        .expect("a partially-streamed round must fail, not silently retry");
+        .expect("a second mid-reply drop must fail the turn");
+    let msg = format!("{err}");
     assert!(
-        format!("{err}").contains("overloaded"),
-        "the transient error must surface, got: {err}"
+        msg.contains("dropped mid-reply") && msg.contains("overloaded"),
+        "the error must name the dropped stream and its cause, got: {msg}"
     );
-    assert_eq!(
-        provider.call_count(),
-        1,
-        "a dirty round must not be re-attempted"
-    );
+    assert_eq!(provider.call_count(), 2, "only one mid-reply replay");
 }
 
 // ===========================================================================
@@ -257,7 +275,7 @@ async fn persistent_transient_failure_exhausts_budget_and_fails() {
 }
 
 /// Exercise the actual HTTP/SSE collector rather than substituting a 5xx for
-/// reqwest's body error. Once text is visible, the same drop must not replay.
+/// reqwest's body error. A drop after visible text is replayed once (#833).
 async fn socket_drop_round(partial: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -266,7 +284,7 @@ async fn socket_drop_round(partial: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let server_calls = calls.clone();
     let server = async move {
-        for attempt in 0..if partial { 1 } else { 2 } {
+        for attempt in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
             server_calls.fetch_add(1, Ordering::SeqCst);
             let mut request = Vec::new();
@@ -312,19 +330,18 @@ async fn socket_drop_round(partial: bool) {
     cfg.stream_options.api_key = Some("synthetic-key".into());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let probe = async {
-        let result = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)).await;
-        if partial {
-            assert!(result.is_err(), "visible text forbids replay");
-        } else {
-            result.expect("a clean transport drop must be retried");
-        }
+        let run = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx))
+            .await
+            .expect("a transport drop must be retried");
+        assert!(matches!(run.messages.last(), Some(Message::Assistant(a))
+            if a.content.iter().find_map(|c| c.as_text()) == Some("recovered")));
     };
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(server, probe);
     })
     .await
     .expect("local round retry fixture timed out");
-    assert_eq!(calls.load(Ordering::SeqCst), if partial { 1 } else { 2 });
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     let mut text = String::new();
     let mut retries = 0;
     while let Ok(event) = rx.try_recv() {
@@ -334,8 +351,15 @@ async fn socket_drop_round(partial: bool) {
             _ => {}
         }
     }
-    assert_eq!(text, if partial { "partial" } else { "recovered" });
-    assert_eq!(retries, if partial { 0 } else { 1 });
+    assert_eq!(
+        text,
+        if partial {
+            "partialrecovered"
+        } else {
+            "recovered"
+        }
+    );
+    assert_eq!(retries, 1);
 }
 
 #[tokio::test]
@@ -344,6 +368,6 @@ async fn clean_round_socket_drop_is_retried() {
 }
 
 #[tokio::test]
-async fn partially_streamed_socket_drop_is_not_retried() {
+async fn partially_streamed_socket_drop_is_replayed_once() {
     socket_drop_round(true).await;
 }

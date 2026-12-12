@@ -3456,7 +3456,8 @@ impl AgentRuntime {
                     .or_else(|| positive_env_u32("OCEAN_AGENT_MAX_TURNS"))
                     .unwrap_or(AgentConfig::DEFAULT_MAX_TURNS),
             )
-            .with_turn_timeout_secs(turn_timeout_secs_from_env())
+            .with_turn_timeout_secs(turn_timeout_secs_from_env(&snapshot.model.provider))
+            .with_round_idle_timeout_secs(round_idle_secs_from_env(&snapshot.model.provider))
             .with_permission(permission)
             // Stamp the session onto every runtime AgentEvent so the daemon SSE
             // bridge can route by session natively (OCEAN-54).
@@ -3546,6 +3547,10 @@ impl AgentRuntime {
         // and replay tool side effects). On a connect-failure the loop sees only
         // control events, so this stays `false` and failover is allowed.
         let mut streamed_output = false;
+        // Where the current provider round's text began. A round replay
+        // (`ProviderRetrying` with `RetryScope::Round`, #833) voids the partial
+        // text of the failed attempt, so the turn output keeps only the replay.
+        let mut round_text_start = 0usize;
         while let Some(ev) = rx.recv().await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
@@ -3554,6 +3559,12 @@ impl AgentRuntime {
                 AgentEvent::TextDelta { delta, .. } => {
                     streamed_output = true;
                     stdout.push_str(&delta)
+                }
+                AgentEvent::ProviderRetrying {
+                    scope: ocean_runtime::types::RetryScope::Round,
+                    ..
+                } => {
+                    stdout.truncate(round_text_start);
                 }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     streamed_output = true;
@@ -3564,9 +3575,11 @@ impl AgentRuntime {
                 AgentEvent::AssistantMessage { .. } if !stdout.ends_with('\n') => {
                     streamed_output = true;
                     stdout.push('\n');
+                    round_text_start = stdout.len();
                 }
                 AgentEvent::AssistantMessage { .. } => {
                     streamed_output = true;
+                    round_text_start = stdout.len();
                 }
                 AgentEvent::ToolExecutionStart {
                     tool_name, args, ..
@@ -3873,7 +3886,7 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
         Some(AgentError::Provider(perr)) => perr.is_retryable_availability(),
         // AgentError::Timeout is a per-turn deadline; a provider that hangs past
         // the deadline is an availability problem worth trying an alternate for.
-        Some(AgentError::Timeout { .. }) => true,
+        Some(AgentError::Timeout { .. } | AgentError::Stalled { .. }) => true,
         _ => false,
     }
 }
@@ -3910,7 +3923,8 @@ fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     };
     match turn.error.downcast_ref::<AgentError>() {
         Some(AgentError::Provider(pe)) => classify(pe),
-        Some(AgentError::Timeout { .. }) => "timed out",
+        Some(AgentError::Timeout { .. } | AgentError::Stalled { .. }) => "timed out",
+        Some(AgentError::StreamDropped { .. }) => "connection failed",
         _ => "provider unavailable",
     }
 }
@@ -3974,6 +3988,8 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
         Some(AgentError::Cancelled) => (1, "cancelled"),
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
         Some(AgentError::Timeout { .. }) => (408, "provider_round_timeout"),
+        Some(AgentError::Stalled { .. }) => (408, "provider_stream_stalled"),
+        Some(AgentError::StreamDropped { .. }) => (1, "provider_stream_dropped"),
         Some(AgentError::Tool { .. }) => (1, "tool_error"),
         Some(AgentError::Provider(error)) => {
             // The retry wrapper retains the last upstream error. Keep its
@@ -3993,10 +4009,38 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
     }
 }
 
-/// Per-provider-round timeout with the historical environment alias as fallback.
-fn turn_timeout_secs_from_env() -> Option<u32> {
-    positive_env_u32("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS")
+/// Total ceiling for one provider round (#833). A provider-specific
+/// `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS_<PROVIDER>` (e.g. `_GLM`) wins over the
+/// global value, which keeps its historical `OCEAN_TURN_TIMEOUT_SECS` alias.
+fn turn_timeout_secs_from_env(provider: &str) -> Option<u32> {
+    provider_env_u32("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS", provider)
         .or_else(|| positive_env_u32("OCEAN_TURN_TIMEOUT_SECS"))
+}
+
+/// Idle limit for one provider round (#833): no stream data for this long ends
+/// the attempt. `OCEAN_PROVIDER_ROUND_IDLE_SECS_<PROVIDER>` wins over
+/// `OCEAN_PROVIDER_ROUND_IDLE_SECS`.
+fn round_idle_secs_from_env(provider: &str) -> Option<u32> {
+    provider_env_u32("OCEAN_PROVIDER_ROUND_IDLE_SECS", provider)
+}
+
+/// `<base>_<PROVIDER>` (provider id upper-cased, non-alphanumerics as `_`),
+/// then `<base>`.
+fn provider_env_u32(base: &str, provider: &str) -> Option<u32> {
+    let suffix: String = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    (!suffix.is_empty())
+        .then(|| positive_env_u32(&format!("{base}_{suffix}")))
+        .flatten()
+        .or_else(|| positive_env_u32(base))
 }
 
 fn positive_env_u32(name: &str) -> Option<u32> {
@@ -12841,6 +12885,46 @@ done
         assert_eq!(
             auth_rejection_status(&anyhow::anyhow!("synthetic session failure")),
             None
+        );
+    }
+
+    #[test]
+    fn round_limits_prefer_the_provider_specific_env_value() {
+        // Unique names: no other test reads these variables.
+        std::env::set_var("OCEAN_TEST_833_ROUND_LIMIT", "90");
+        std::env::set_var("OCEAN_TEST_833_ROUND_LIMIT_GLM", "40");
+        std::env::set_var("OCEAN_TEST_833_ROUND_LIMIT_OPENAI_CODEX", "0");
+        assert_eq!(
+            provider_env_u32("OCEAN_TEST_833_ROUND_LIMIT", "glm"),
+            Some(40)
+        );
+        assert_eq!(
+            provider_env_u32("OCEAN_TEST_833_ROUND_LIMIT", "anthropic"),
+            Some(90)
+        );
+        // Zero is "unset", so the global value applies.
+        assert_eq!(
+            provider_env_u32("OCEAN_TEST_833_ROUND_LIMIT", "openai-codex"),
+            Some(90)
+        );
+        assert_eq!(provider_env_u32("OCEAN_TEST_833_UNSET", "glm"), None);
+    }
+
+    #[test]
+    fn stalled_and_dropped_rounds_have_their_own_terminal_status() {
+        assert_eq!(
+            prompt_error_status(&anyhow::Error::new(AgentError::Stalled { secs: 180 })),
+            (408, "provider_stream_stalled")
+        );
+        assert_eq!(
+            prompt_error_status(&anyhow::Error::new(AgentError::StreamDropped {
+                detail: "reset".into()
+            })),
+            (1, "provider_stream_dropped")
+        );
+        assert_eq!(
+            prompt_error_status(&anyhow::Error::new(AgentError::Timeout { secs: 1800 })),
+            (408, "provider_round_timeout")
         );
     }
 

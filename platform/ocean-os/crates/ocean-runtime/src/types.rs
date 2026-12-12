@@ -523,11 +523,17 @@ pub struct AgentConfig {
     pub thinking_level: Option<ThinkingLevel>,
     pub stream_options: StreamOptions,
     pub max_turns: u32,
-    /// Total wall-clock deadline for a single turn's LLM stream
-    /// (provider request + full stream consumption). `None` falls back to
-    /// [`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`]. A hung or slow provider that
-    /// exceeds this window aborts the turn with [`crate::error::AgentError::Timeout`].
+    /// Total wall-clock ceiling for one provider round (request + full stream
+    /// consumption), even while the provider is still streaming. `None` falls
+    /// back to [`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`]. Exceeding it ends the
+    /// attempt with [`crate::error::AgentError::Timeout`].
     pub turn_timeout_secs: Option<u32>,
+    /// Idle limit for one provider round: the attempt ends with
+    /// [`crate::error::AgentError::Stalled`] once the provider has produced no
+    /// stream event (and no request retry notice) for this many seconds. `None`
+    /// falls back to [`AgentConfig::DEFAULT_ROUND_IDLE_TIMEOUT_SECS`]. A value at
+    /// or above the total ceiling leaves only the ceiling in force.
+    pub round_idle_timeout_secs: Option<u32>,
     pub tools: Vec<Arc<dyn AgentTool>>,
     /// Use bounded discovery for large catalogs on standard tool-call routes.
     /// The input tools must already reflect every session capability ceiling.
@@ -566,8 +572,11 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Default total per-turn deadline when `turn_timeout_secs` is `None`.
-    pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 300;
+    /// Default total per-round ceiling when `turn_timeout_secs` is `None`.
+    /// Slow models are bounded by the idle limit, not by this ceiling.
+    pub const DEFAULT_TURN_TIMEOUT_SECS: u32 = 1800;
+    /// Default per-round idle limit when `round_idle_timeout_secs` is `None`.
+    pub const DEFAULT_ROUND_IDLE_TIMEOUT_SECS: u32 = 180;
     pub const DEFAULT_MAX_TURNS: u32 = 200;
 
     pub fn new(model: Model, system_prompt: impl Into<String>) -> Self {
@@ -577,6 +586,7 @@ impl AgentConfig {
             stream_options: StreamOptions::default(),
             max_turns: Self::DEFAULT_MAX_TURNS,
             turn_timeout_secs: None,
+            round_idle_timeout_secs: None,
             tools: Vec::new(),
             tool_discovery: false,
             checkpoint_tools: false,
@@ -611,7 +621,7 @@ impl AgentConfig {
         self
     }
 
-    /// Resolved per-turn deadline in seconds (configured value or the default).
+    /// Resolved per-round total ceiling in seconds (configured value or the default).
     pub fn turn_timeout_secs(&self) -> u32 {
         self.turn_timeout_secs
             .unwrap_or(Self::DEFAULT_TURN_TIMEOUT_SECS)
@@ -619,6 +629,17 @@ impl AgentConfig {
 
     pub fn with_turn_timeout_secs(mut self, secs: Option<u32>) -> Self {
         self.turn_timeout_secs = secs;
+        self
+    }
+
+    /// Resolved per-round idle limit in seconds (configured value or the default).
+    pub fn round_idle_timeout_secs(&self) -> u32 {
+        self.round_idle_timeout_secs
+            .unwrap_or(Self::DEFAULT_ROUND_IDLE_TIMEOUT_SECS)
+    }
+
+    pub fn with_round_idle_timeout_secs(mut self, secs: Option<u32>) -> Self {
+        self.round_idle_timeout_secs = secs;
         self
     }
 
@@ -967,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_timeout_defaults_to_300s_when_unset() {
+    fn round_ceiling_defaults_to_30_minutes_and_idle_to_3_minutes() {
         let c = cfg();
         assert_eq!(c.turn_timeout_secs, None, "field starts unset");
         assert_eq!(
@@ -975,7 +996,15 @@ mod tests {
             AgentConfig::DEFAULT_TURN_TIMEOUT_SECS,
             "unset resolves to the default"
         );
-        assert_eq!(AgentConfig::DEFAULT_TURN_TIMEOUT_SECS, 300);
+        assert_eq!(AgentConfig::DEFAULT_TURN_TIMEOUT_SECS, 1800);
+        assert_eq!(c.round_idle_timeout_secs, None);
+        assert_eq!(c.round_idle_timeout_secs(), 180);
+        assert_eq!(
+            cfg()
+                .with_round_idle_timeout_secs(Some(30))
+                .round_idle_timeout_secs(),
+            30
+        );
     }
 
     #[test]

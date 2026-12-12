@@ -21,9 +21,17 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   and the loop's own clean-round replay — emit `AgentEvent::ProviderRetrying`
   with a `RetryScope`. Silent retrying is what makes a degraded network
   indistinguishable from a hung agent; do not add a third quiet wait.
-- A round deadline permits one retry with a fresh deadline if the attempt was
-  silent or streamed only thinking. Text or native tool activity blocks
-  replay. For other failures, thinking still counts as emitted output.
+- A provider round has an idle limit (`round_idle_timeout_secs`, default 180s:
+  no stream event or request-retry notice) and a total ceiling
+  (`turn_timeout_secs`, default 1800s); a slow stream that keeps sending is not
+  cut off. A stalled or over-ceiling round is replayed once from the transcript
+  with a fresh deadline; a stream that drops mid-reply (transport error, end of
+  stream without a terminal event) is replayed once too. Replays discard the
+  attempt's partial output and announce it with `ProviderRetrying`
+  (`RetryScope::Round`), which voids already-streamed partial text. Native
+  provider tool activity blocks every replay. Terminal errors name the cause:
+  `Stalled`, `Timeout` (ceiling) or `StreamDropped`. Clean (nothing emitted)
+  transient failures keep the multi-attempt budget.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each

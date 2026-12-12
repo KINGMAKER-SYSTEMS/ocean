@@ -90,7 +90,7 @@ transcripts by session id.
   supplied. The daemon projects this text in the errored request and live
   session detail; durable session storage keeps a body-free classification.
   See the daemon's `terminal_provider_error` integration test.
-- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
+- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS (provider round total ceiling) takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias; OCEAN_PROVIDER_ROUND_IDLE_SECS sets the round idle limit. A `_<PROVIDER>` suffix (e.g. `OCEAN_PROVIDER_ROUND_IDLE_SECS_GLM`) overrides either for one provider. A round replay (`ProviderRetrying` with `RetryScope::Round`) truncates the turn stdout back to the start of that round.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
   only for a resolved Claude primary or eligible fallback after primary failure.
   Bounded exchange/publication tasks survive cancelled waiters; singleflight and
