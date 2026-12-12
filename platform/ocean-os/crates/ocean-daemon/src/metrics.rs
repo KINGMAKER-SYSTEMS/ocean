@@ -383,6 +383,52 @@ pub(super) fn metric_value(body: &str, name: &str) -> Option<u64> {
     })
 }
 
+/// Each configured mesh peer's gauges: whether its models route, how many its
+/// last listing offered, and how long since it last answered. Empty when no
+/// peer is configured. Peer names are lowercase slugs, so labels need no
+/// escaping.
+pub(super) fn render_mesh_peers(peers: &[super::local_model_discovery::MeshPeerHealth]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if peers.is_empty() {
+        return out;
+    }
+    out.push_str("# HELP ocean_mesh_peer_up Mesh peer answered its model listing within the offline window (1) or not (0).\n");
+    out.push_str("# TYPE ocean_mesh_peer_up gauge\n");
+    for peer in peers {
+        let _ = writeln!(
+            out,
+            "ocean_mesh_peer_up{{peer=\"{}\"}} {}",
+            peer.name,
+            u8::from(peer.up)
+        );
+    }
+    out.push_str(
+        "# HELP ocean_mesh_peer_models Tool-capable models in the mesh peer's last good listing.\n",
+    );
+    out.push_str("# TYPE ocean_mesh_peer_models gauge\n");
+    for peer in peers {
+        let _ = writeln!(
+            out,
+            "ocean_mesh_peer_models{{peer=\"{}\"}} {}",
+            peer.name, peer.models
+        );
+    }
+    out.push_str("# HELP ocean_mesh_peer_last_answer_age_seconds Seconds since the mesh peer last answered its model listing; absent if it never has.\n");
+    out.push_str("# TYPE ocean_mesh_peer_last_answer_age_seconds gauge\n");
+    for peer in peers {
+        if let Some(since) = peer.since_answer {
+            let _ = writeln!(
+                out,
+                "ocean_mesh_peer_last_answer_age_seconds{{peer=\"{}\"}} {:.3}",
+                peer.name,
+                since.as_secs_f64()
+            );
+        }
+    }
+    out
+}
+
 /// Pull a labelled counter sample, e.g.
 /// `ocean_turns_total{outcome="ok"} 5` → `5`. Matches the exact
 /// `name{labels}` prefix. Test helper only.
@@ -398,6 +444,58 @@ pub(super) fn labelled_value(body: &str, name_with_labels: &str) -> Option<u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_peers_render_as_labelled_gauges() {
+        use super::super::local_model_discovery::MeshPeerHealth;
+        assert_eq!(render_mesh_peers(&[]), "", "no peer, no mesh metrics");
+        let body = render_mesh_peers(&[
+            MeshPeerHealth {
+                name: "studio".into(),
+                up: true,
+                models: 8,
+                since_answer: Some(std::time::Duration::from_millis(12_500)),
+            },
+            MeshPeerHealth {
+                name: "lab-2".into(),
+                up: false,
+                models: 0,
+                since_answer: None,
+            },
+        ]);
+        for stem in [
+            "ocean_mesh_peer_up",
+            "ocean_mesh_peer_models",
+            "ocean_mesh_peer_last_answer_age_seconds",
+        ] {
+            assert!(body.contains(&format!("# HELP {stem} ")), "{stem} help");
+            assert!(
+                body.contains(&format!("# TYPE {stem} gauge\n")),
+                "{stem} type"
+            );
+        }
+        assert_eq!(
+            labelled_value(&body, r#"ocean_mesh_peer_up{peer="studio"}"#),
+            Some(1)
+        );
+        assert_eq!(
+            labelled_value(&body, r#"ocean_mesh_peer_up{peer="lab-2"}"#),
+            Some(0)
+        );
+        assert_eq!(
+            labelled_value(&body, r#"ocean_mesh_peer_models{peer="studio"}"#),
+            Some(8)
+        );
+        assert_eq!(
+            labelled_value(&body, r#"ocean_mesh_peer_models{peer="lab-2"}"#),
+            Some(0)
+        );
+        assert!(body.contains("ocean_mesh_peer_last_answer_age_seconds{peer=\"studio\"} 12.500\n"));
+        assert!(
+            !body.contains(r#"ocean_mesh_peer_last_answer_age_seconds{peer="lab-2"}"#),
+            "a peer that never answered has no age"
+        );
+    }
 
     /// A freshly-defaulted `TurnMetrics` renders a complete, valid Prometheus
     /// exposition: every metric carries its `# HELP`/`# TYPE` header, the
