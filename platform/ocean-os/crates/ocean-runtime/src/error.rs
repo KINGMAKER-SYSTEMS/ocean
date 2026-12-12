@@ -17,6 +17,9 @@ pub enum AgentError {
     #[error("provider round exceeded its {secs}s total ceiling")]
     Timeout { secs: u32 },
 
+    #[error("delegated native CLI turn exceeded its {secs}s ceiling; raise [provider_round_timeout_secs] or OCEAN_PROVIDER_ROUND_TIMEOUT_SECS (OCEAN_TURN_TIMEOUT_SECS alias)")]
+    NativeTimeout { secs: u32 },
+
     #[error("provider round idle stall after {secs}s without data")]
     IdleTimeout { secs: u64 },
 

@@ -158,6 +158,9 @@ impl Parser {
         Ok(())
     }
     fn read_usage(&mut self, usage: &Value) {
+        if !usage.is_object() {
+            return;
+        }
         let n = |k: &str, alt: &str| usage[k].as_u64().or(usage[alt].as_u64()).unwrap_or(0);
         self.usage.input = n("input_tokens", "inputTokens");
         self.usage.output = n("output_tokens", "outputTokens");
@@ -279,6 +282,14 @@ impl Parser {
             Some("result") if event["result"].is_object() => {
                 let result = &event["result"];
                 self.done = true;
+                if result["usage"].is_object() {
+                    let n = |key: &str| result["usage"][key].as_u64().unwrap_or_default();
+                    self.usage.input = n("input_tokens");
+                    self.usage.output = n("output_tokens");
+                    self.usage.cache_read = n("cache_read_tokens");
+                    self.usage.reasoning = n("thinking_tokens");
+                    self.usage.total_tokens = n("total_tokens");
+                }
                 if !matches!(result["status"].as_str(), Some("SUCCESS" | "OK")) {
                     return Err(Error::Other(TURN_FAILED.into()));
                 }
@@ -289,12 +300,6 @@ impl Parser {
                     return Err(Error::Other(notice));
                 }
                 self.finish_text(response, out)?;
-                let n = |key: &str| result["usage"][key].as_u64().unwrap_or_default();
-                self.usage.input = n("input_tokens");
-                self.usage.output = n("output_tokens");
-                self.usage.cache_read = n("cache_read_tokens");
-                self.usage.reasoning = n("thinking_tokens");
-                self.usage.total_tokens = n("total_tokens");
             }
             _ => {}
         }
@@ -359,7 +364,18 @@ impl Parser {
                 let data = v["data"].as_str().unwrap_or("");
                 self.text_after_tool(data, &mut out)?;
             }
-            "thought" | "usage" | "available_commands" => {}
+            "usage" => {
+                // Grok's intermediate usage is per model round; end is cumulative.
+                let previous = self.usage.clone();
+                self.read_usage(v.get("usage").unwrap_or(&v));
+                self.usage.input += previous.input;
+                self.usage.output += previous.output;
+                self.usage.cache_read += previous.cache_read;
+                self.usage.cache_write += previous.cache_write;
+                self.usage.reasoning += previous.reasoning;
+                self.usage.total_tokens += previous.total_tokens;
+            }
+            "thought" | "available_commands" => {}
             "tool_call" if v["toolCallId"].is_string() => {
                 self.after_tool = true;
                 let id = v["toolCallId"].as_str().unwrap_or("native").to_owned();
@@ -390,11 +406,11 @@ impl Parser {
                 }
             }
             "end" => {
+                self.read_usage(&v["usage"]);
                 let stop = v["stopReason"].as_str().unwrap_or("end_turn");
                 if matches!(stop, "error" | "refusal") {
                     return Err(Error::Other(TURN_FAILED.into()));
                 }
-                self.read_usage(&v["usage"]);
                 self.done = true;
             }
             "tool_call" => {
@@ -435,6 +451,7 @@ impl Parser {
                 }
             }
             "result" => {
+                self.read_usage(&v["usage"]);
                 if v["is_error"] == true
                     || matches!(
                         v["subtype"].as_str(),
@@ -445,7 +462,6 @@ impl Parser {
                 }
                 let result = v["result"].as_str().unwrap_or("");
                 self.finish_text(result, &mut out)?;
-                self.read_usage(&v["usage"]);
                 self.done = true;
             }
             "error" => {
@@ -656,7 +672,9 @@ fn stream_with_executable(
             if line.is_empty() { break; }
             let line = std::str::from_utf8(&line).map_err(|_| Error::InvalidResponse("invalid native CLI UTF-8".into()))?.trim();
             if line.is_empty() { continue; }
-            let events = match parser.line(line) {
+            let parsed = parser.line(line);
+            yield AssistantMessageEvent::NativeProgress { usage: parser.usage.clone() };
+            let events = match parsed {
                 Err(error) if antigravity && parser.done => {
                     terminal_error = Some(error);
                     break;
@@ -702,6 +720,78 @@ fn stream_with_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_results_retain_reported_usage() {
+        for (mut parser, line) in [
+            (
+                Parser::default(),
+                r#"{"type":"end","stopReason":"error","usage":{"input_tokens":12,"output_tokens":3}}"#,
+            ),
+            (
+                Parser {
+                    cursor: true,
+                    ..Default::default()
+                },
+                r#"{"type":"result","is_error":true,"usage":{"input_tokens":12,"output_tokens":3}}"#,
+            ),
+            (
+                antigravity_parser(),
+                r#"{"event":"result","result":{"status":"FAILED","usage":{"input_tokens":12,"output_tokens":3}}}"#,
+            ),
+        ] {
+            assert!(parser.line(line).is_err());
+            assert_eq!((parser.usage.input, parser.usage.output), (12, 3));
+        }
+        let mut parser = Parser::default();
+        for _ in 0..2 {
+            parser
+                .line(r#"{"type":"usage","usage":{"input_tokens":12,"output_tokens":3}}"#)
+                .unwrap();
+        }
+        assert_eq!((parser.usage.input, parser.usage.output), (24, 6));
+        assert!(parser.line(r#"{"type":"error"}"#).is_err());
+        assert_eq!(parser.usage.total_tokens, 30);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn heartbeat_and_usage_are_streamed_before_failure() {
+        use futures::StreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let cli = cwd.join("cli");
+        fs::write(&cli, "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"heartbeat\"}' '{\"type\":\"result\",\"is_error\":true,\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}'\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Model::openai_compat("cursor", "auto", "", 100, 100);
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd),
+            ..Default::default()
+        };
+        let mut stream =
+            stream_with_executable(&model, &Context::default(), &options, |_| Ok(cli)).unwrap();
+        let mut snapshots = vec![];
+        let mut failed = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(AssistantMessageEvent::NativeProgress { usage }) => snapshots.push(usage),
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(failed);
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "heartbeat must reach runtime even without text"
+        );
+        assert_eq!((snapshots[1].input, snapshots[1].output), (12, 3));
+    }
+
     #[test]
     fn commands_are_headless_and_prompt_is_not_an_option() {
         for provider in ["grok", "cursor", "antigravity"] {
