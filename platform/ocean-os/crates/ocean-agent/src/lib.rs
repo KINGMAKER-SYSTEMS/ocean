@@ -1207,6 +1207,7 @@ impl AgentRuntime {
                 stop_reason: "invalid_request".into(),
                 wall_ms: 0,
                 stdout: String::new(),
+                terminal_error: None,
                 stderr: error.to_string(),
                 cwd: req.cwd,
                 usage: TokenUsage::default(),
@@ -1264,6 +1265,7 @@ impl AgentRuntime {
                         stop_reason: "invalid_request".into(),
                         wall_ms: start.elapsed().as_millis() as u64,
                         stdout: String::new(),
+                        terminal_error: None,
                         stderr: e.to_string(),
                         cwd,
                         usage: TokenUsage::default(),
@@ -1343,6 +1345,7 @@ impl AgentRuntime {
                     stop_reason: "provider_unavailable".into(),
                     wall_ms: start.elapsed().as_millis() as u64,
                     stdout: String::new(),
+                    terminal_error: None,
                     stderr,
                     cwd,
                     usage: TokenUsage::default(),
@@ -1378,6 +1381,7 @@ impl AgentRuntime {
                 stop_reason: stop_reason.into(),
                 wall_ms: start.elapsed().as_millis() as u64,
                 stdout: String::new(),
+                terminal_error: None,
                 stderr: error.to_string(),
                 cwd,
                 usage: TokenUsage::default(),
@@ -1410,6 +1414,7 @@ impl AgentRuntime {
                 stop_reason: "invalid_request".into(),
                 wall_ms: start.elapsed().as_millis() as u64,
                 stdout: String::new(),
+                terminal_error: None,
                 stderr: error.to_string(),
                 cwd,
                 usage: TokenUsage::default(),
@@ -1474,6 +1479,7 @@ impl AgentRuntime {
                     stop_reason: stop_reason.into(),
                     wall_ms: start.elapsed().as_millis() as u64,
                     stdout,
+                    terminal_error: None,
                     stderr,
                     cwd,
                     usage,
@@ -1482,14 +1488,17 @@ impl AgentRuntime {
             }
             Err(e) => {
                 let (code, stop_reason) = prompt_error_status(&e);
+                let error = e.to_string();
+                let error = if error.is_empty() {
+                    "agent turn failed without an error message".to_string()
+                } else {
+                    error
+                };
                 let mut stderr = failure.stderr;
                 if !stderr.is_empty() && !stderr.ends_with('\n') {
                     stderr.push('\n');
                 }
-                stderr.push_str(&e.to_string());
-                if stderr.is_empty() {
-                    stderr = "agent turn failed without an error message".to_string();
-                }
+                stderr.push_str(&error);
                 PromptResponse {
                     request_id: Some(request_id),
                     ok: false,
@@ -1498,6 +1507,7 @@ impl AgentRuntime {
                     stop_reason: stop_reason.into(),
                     wall_ms: start.elapsed().as_millis() as u64,
                     stdout: failure.stdout,
+                    terminal_error: Some(error),
                     stderr,
                     cwd,
                     usage: failure.usage,

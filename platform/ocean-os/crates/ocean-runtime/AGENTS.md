@@ -22,8 +22,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   for injected and native providers) and a 1,800-second total ceiling per
   attempt by default. An idle stall, total ceiling, or interrupted stream gets
   one round replay from the same provider context. Keep completed Ocean tool
-  rounds and block replay after native tool activity. Other transient failures
-  may be retried only before a delta. Agent discards abandoned deltas from
+  rounds and block replay after native tool activity. Native CLI interruptions
+  also block replay after any delta. For other retryable failures, whitespace
+  deltas alone do not block replay. Agent discards abandoned deltas from
   aggregated output on a round retry, while the live retry event marks the
   boundary for streaming consumers.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default

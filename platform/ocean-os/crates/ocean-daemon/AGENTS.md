@@ -445,12 +445,14 @@ target.
 - `component_interaction.rs` is a leaf HTTP fulfillment adapter over the runtime-owned `COMPONENT_WAIT_REGISTRY`: preserve exact key scoping, remove-before-send semantics, poison/error responses, and runtime ownership of wait registration, timeout, and ordinary cleanup.
 - `model_roles.rs` owns once-at-startup fail-open `[roles]` loading and pure turn/advisor alias precedence only. Keep `AppState`, warning call sites, provider routing/readiness, persisted model selection, and advisor execution in their existing owners; do not trim or validate role strings during extraction.
 - Post-turn advisor execution is best-effort and isolated from the completed main turn: preserve activation/alias precedence, use only the dedicated fixed two-permit `AppState` limiter with immediate fail-open saturation, hold its owned permit across the provider call, and keep the call under a fixed 30-second timeout. Advisor Extension payloads retain `note`/`severity`/`model` and carry the authoritative originating `turn_id`; logs and Prometheus labels must never contain prompt, response, or note content, and metrics labels remain fixed-cardinality outcomes only.
-- Terminal request settlement publishes the failure text under both `error` and
-  the legacy `message` in `GET /v1/requests`; successful/cancelled requests have
-  no error field. Session detail projects the latest retained terminal error
+- Terminal request settlement publishes the failure cause under `error`,
+  `last_event.error`, and the legacy `message` in `GET /v1/requests`. The prompt
+  stderr transcript stays separate. Successful and cancelled requests omit
+  the error field. Session detail projects the latest retained terminal error
   only when no turn is active, while durable session storage retains the
-  body-free classification. Verify retry-exhausted GLM 429, the configured
-  total ceiling, and the byte-idle stall against a loopback fixture using
+  body-free classification. The loopback GLM fixture covers exhausted 429s,
+  the configured total ceiling, byte-idle stalls, and body-decode and
+  missing-terminal failures after a tool round. Run
   `cargo test --locked -p ocean-daemon --test terminal_provider_error`.
 - Durable terminal session reads (#830) merge the latest settled marker into
   bounded, deduplicated `finished_requests` only when its registry entry is absent,

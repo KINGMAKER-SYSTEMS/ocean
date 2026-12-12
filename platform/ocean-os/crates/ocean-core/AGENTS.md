@@ -13,8 +13,9 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 ## Local Contracts
 
 - Last-turn status and failure classification are additive, optional session detail fields; live detail can include the retained terminal request error.
-- `RequestStatus.error` is additive and optional (absent on legacy responses and
-  non-errored requests); terminal failures retain the existing `message` field.
+- `RequestStatus.error` and `last_event.error` carry the terminal cause. Both
+  projections are optional and default absent on legacy responses. Terminal
+  failures retain the existing `message` field.
   Verify `cargo test --locked -p ocean-core request_status_error_is_additive_and_optional`.
 - Prompt responses include a stable terminal reason and integer result code; decode older daemons without either field.
 - Treat public type changes as cross-crate contract changes.

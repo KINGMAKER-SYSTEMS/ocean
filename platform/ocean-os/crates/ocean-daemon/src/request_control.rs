@@ -256,6 +256,7 @@ pub(super) async fn register_room_agent_request_checked<E>(
         RequestControl {
             registration: uuid::Uuid::new_v4(),
             status: RequestStatus {
+                last_event: None,
                 request_id,
                 session_id: req.session_id,
                 state: RequestState::Queued,
@@ -302,6 +303,7 @@ async fn register_request(
         RequestControl {
             registration,
             status: RequestStatus {
+                last_event: None,
                 request_id,
                 session_id: req.session_id,
                 state: state_value,
@@ -491,6 +493,10 @@ pub(super) async fn update_request_finished_if_current(
     status.session_id = session_id.or(status.session_id);
     status.state = desired_state;
     status.error = (desired_state == RequestState::Errored).then(|| message.clone());
+    status.last_event = status
+        .error
+        .clone()
+        .map(|error| ocean_core::RequestErrorEvent { error });
     status.message = Some(message);
     status.updated_at = Some(Utc::now());
     status.finished_at = Some(Utc::now());

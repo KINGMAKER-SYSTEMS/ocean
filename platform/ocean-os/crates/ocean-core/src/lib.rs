@@ -221,6 +221,9 @@ pub struct PromptResponse {
     pub wall_ms: u64,
     pub stdout: String,
     pub stderr: String,
+    /// Terminal failure, captured before formatting the legacy stderr transcript.
+    #[serde(skip)]
+    pub terminal_error: Option<String>,
     #[serde(default)]
     pub cwd: String,
     /// Real provider token usage for the turn (input/output/cache/total),
@@ -233,6 +236,12 @@ pub struct PromptResponse {
     /// wire and older clients simply never see it.
     #[serde(default, skip_serializing)]
     pub tool_activity: String,
+}
+
+impl PromptResponse {
+    pub fn failure_message(&self) -> &str {
+        self.terminal_error.as_deref().unwrap_or(&self.stderr)
+    }
 }
 
 /// Response payload for `POST /v1/sessions/{id}/compact`.
@@ -1458,12 +1467,21 @@ pub struct RequestStatus {
     /// Terminal failure text, present only for errored requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Terminal error event for errored requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<RequestErrorEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Terminal error event retained in a request status snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestErrorEvent {
+    pub error: String,
 }
 
 /// Response payload for `GET /v1/requests`.
