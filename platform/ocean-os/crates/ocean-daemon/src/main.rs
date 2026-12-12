@@ -1082,6 +1082,11 @@ async fn main() -> anyhow::Result<()> {
             .await,
     );
 
+    // Persist terminal agent lifecycle state while this process exclusively owns intake.
+    if let Err(error) = runtime.interrupt_unfinished_turns() {
+        tracing::warn!(%error, "unfinished agent turn recovery failed");
+    }
+
     // Persistent rooms (OCEAN-107): open the durable SQLite store at startup so
     // rooms + transcripts survive a daemon restart. The DB lives under the same
     // config dir the agent uses for sessions/projects (`OCEAN_CONFIG_DIR`,
@@ -5881,6 +5886,15 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
         .map(|status| status.request_id)
         .take(FINISHED_REQUESTS_RETAIN)
         .collect();
+    if session.last_turn_status.as_deref() == Some("interrupted") {
+        if let Some(turn) = &session.durable_turn {
+            session
+                .finished_requests
+                .retain(|id| *id != turn.request_id);
+            session.finished_requests.insert(0, turn.request_id);
+            session.finished_requests.truncate(FINISHED_REQUESTS_RETAIN);
+        }
+    }
 
     if let Some(active) = matching.iter().find(|status| !status.state.is_terminal()) {
         session.state = session_run_state(active.state);
@@ -9976,6 +9990,62 @@ fn turns_from_detail(session: &SessionDetail) -> Vec<AgentTurn> {
         .filter(|e| e.role == "user")
         .collect();
     let last_idx = user_entries.len().saturating_sub(1);
+    if let Some(turn) = session.durable_turn.as_ref() {
+        let interrupted = session.last_turn_status.as_deref() == Some("interrupted");
+        let entry = turn
+            .accepted_user_boundary
+            .and_then(|boundary| boundary.checked_sub(1))
+            .and_then(|index| user_entries.get(index).copied());
+        let started_at = ms_to_datetime(turn.started_ms);
+        let projected = AgentTurn {
+            id: AgentTurnId(turn.request_id),
+            session_id: sid,
+            prompt: entry
+                .map(|entry| entry.text.clone())
+                .unwrap_or_else(|| turn.prompt.clone()),
+            status: if interrupted {
+                AgentTurnStatus::Failed
+            } else if session_running {
+                AgentTurnStatus::Running
+            } else {
+                AgentTurnStatus::Completed
+            },
+            started_at,
+            finished_at: turn
+                .finished_ms
+                .map(ms_to_datetime)
+                .or_else(|| (!session_running).then_some(started_at)),
+            error: interrupted.then(|| "daemon_restarted".to_string()),
+        };
+        let mut turns: Vec<AgentTurn> = user_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if turn.accepted_user_boundary == Some(index + 1) {
+                    None
+                } else {
+                    Some(AgentTurn {
+                        id: AgentTurnId(Uuid::new_v4()),
+                        session_id: sid,
+                        prompt: entry.text.clone(),
+                        status: AgentTurnStatus::Completed,
+                        started_at: entry
+                            .timestamp_ms
+                            .map(ms_to_datetime)
+                            .unwrap_or_else(|| ms_to_datetime(session.created_ms)),
+                        finished_at: entry
+                            .timestamp_ms
+                            .map(ms_to_datetime)
+                            .or_else(|| Some(ms_to_datetime(session.created_ms))),
+                        error: None,
+                    })
+                }
+            })
+            .collect();
+        turns.push(projected);
+        turns.reverse();
+        return turns;
+    }
     let mut turns: Vec<AgentTurn> = user_entries
         .iter()
         .enumerate()
