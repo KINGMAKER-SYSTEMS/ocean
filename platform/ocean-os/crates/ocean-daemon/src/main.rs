@@ -17428,6 +17428,10 @@ esac
         let _env = TestEnvRestore::capture(&MESH_ENDPOINT_ENV);
         let state = permission_test_state();
         let studio = studio_endpoint().await;
+        *studio.running.lock().unwrap() = Some(json!({"models": [{
+            "name": "mimo-v2.6:9b-nvfp4",
+            "context_length": 32768
+        }]}));
         let workspace = tempfile::tempdir().unwrap();
         std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
         let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
@@ -17467,21 +17471,40 @@ esac
                 "Qwen4 35B A3B Uncensored · Q4_K_M",
             ),
             ("qwen38-oblit:27b-q4km", "Qwen3.8 27B OBLITERATED · Q4_K_M"),
-            ("qwen3.8:27b-nvfp4", "qwen3.8 · 27b-nvfp4"),
+            ("qwen3.8:27b-nvfp4", "Qwen3.8 27B · NVFP4"),
             (
                 "inkling-2-mini:26b-a5b-nvfp4",
-                "inkling-2-mini · 26b-a5b-nvfp4",
+                "Inkling 2 Mini 26B A5B · NVFP4",
             ),
-            ("mimo-v2.6:9b-nvfp4", "mimo-v2.6 · 9b-nvfp4"),
+            ("mimo-v2.6:9b-nvfp4", "Mimo V2.6 9B · NVFP4"),
         ];
         assert_eq!(mesh.len(), expected.len());
         for (route, (id, label)) in mesh.iter().zip(expected) {
             assert_eq!(route["id"], format!("mesh/{id}@studio"));
             assert_eq!(route["model_id"], format!("{id}@studio"));
-            assert_eq!(route["label"], format!("{label} · Studio"));
+            let running = id == "mimo-v2.6:9b-nvfp4";
+            let context = if running { " · 32K ctx" } else { "" };
+            assert_eq!(route["label"], format!("{label} · Studio{context}"));
+            assert_eq!(route["local"]["loaded"], running);
+            assert_eq!(route["local"]["size_bytes"], 36_000_000_000_u64);
+            assert_eq!(
+                route["local"]["context_window"],
+                if running { json!(32768) } else { Value::Null }
+            );
             assert_eq!(route["ready"], true);
         }
         assert!(!body.to_string().contains("@air"));
+        assert!(body["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|route| {
+                !matches!(
+                    route["provider"].as_str(),
+                    Some("ollama" | "llama-cpp" | "mesh" | "openai-compatible")
+                )
+            })
+            .all(|route| route.get("local").is_none()));
 
         // Both tags keep their exact wire ids through selection and a turn.
         for (tag, _) in &STUDIO_TAGS[..2] {
@@ -17592,7 +17615,11 @@ esac
             assert_eq!(entry["provider"], "openai-compatible");
             assert_eq!(entry["ready"], true);
             assert_eq!(entry["effort_levels"], json!([]));
-            assert_eq!(entry.as_object().unwrap().len(), 6, "same entry shape");
+            assert_eq!(entry.as_object().unwrap().len(), 7);
+            assert_eq!(
+                entry["local"],
+                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null})
+            );
         }
         let routes = body["routes"].as_array().expect("routes array");
         let local_routes: Vec<_> = routes

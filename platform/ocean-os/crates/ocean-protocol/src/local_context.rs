@@ -40,13 +40,8 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
         })
         .as_ref()?;
     if model.provider == "llama-cpp" {
-        let props = metadata(
-            client
-                .get(root.join("props").ok()?)
-                .query(&[("model", model.id.as_str()), ("autoload", "false")]),
-        )
-        .await?;
-        return token_count(&props["default_generation_settings"]["n_ctx"]);
+        let props = metadata(llama_cpp_props(client, root.join("props").ok()?, &model.id)).await?;
+        return llama_cpp_context(&props);
     }
 
     if let Some(info) = metadata(
@@ -64,7 +59,17 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
     loaded_ollama_context(&ps, &model.id)
 }
 
-fn configured_ollama_context(info: &Value) -> Option<u32> {
+pub fn llama_cpp_props(client: &Client, url: Url, model: &str) -> RequestBuilder {
+    client
+        .get(url)
+        .query(&[("model", model), ("autoload", "false")])
+}
+
+pub fn llama_cpp_context(props: &Value) -> Option<u32> {
+    token_count(&props["default_generation_settings"]["n_ctx"])
+}
+
+pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     if let Some(window) = token_count(&info["serving_context_length"]) {
         return Some(window);
     }
@@ -88,7 +93,7 @@ fn configured_ollama_context(info: &Value) -> Option<u32> {
     Some(native_limit.map_or(window, |limit| limit.min(window)))
 }
 
-async fn metadata(request: RequestBuilder) -> Option<Value> {
+pub async fn metadata(request: RequestBuilder) -> Option<Value> {
     let mut response = request.send().await.ok()?.error_for_status().ok()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
@@ -100,22 +105,40 @@ async fn metadata(request: RequestBuilder) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn token_count(value: &Value) -> Option<u32> {
+pub fn token_count(value: &Value) -> Option<u32> {
     u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
 }
 
 fn loaded_ollama_context(ps: &Value, wire_id: &str) -> Option<u32> {
+    ollama_running_models(ps)?
+        .iter()
+        .filter(|entry| ollama_runner_matches(entry, wire_id))
+        .find_map(ollama_runner_context)
+}
+
+pub fn ollama_running_models(ps: &Value) -> Option<&[Value]> {
+    let models = ps["models"].as_array()?;
+    models
+        .iter()
+        .all(|entry| {
+            ["name", "model"]
+                .iter()
+                .any(|key| entry[*key].as_str().is_some_and(|name| !name.is_empty()))
+        })
+        .then_some(models)
+}
+
+pub fn ollama_runner_matches(entry: &Value, wire_id: &str) -> bool {
     let wire_id = canonical_ollama_name(wire_id);
-    ps["models"].as_array()?.iter().find_map(|entry| {
-        let name_matches = ["name", "model"].iter().any(|key| {
-            entry[*key]
-                .as_str()
-                .is_some_and(|name| canonical_ollama_name(name) == wire_id)
-        });
-        name_matches
-            .then(|| token_count(&entry["context_length"]))
-            .flatten()
+    ["name", "model"].iter().any(|key| {
+        entry[*key]
+            .as_str()
+            .is_some_and(|name| canonical_ollama_name(name) == wire_id)
     })
+}
+
+pub fn ollama_runner_context(entry: &Value) -> Option<u32> {
+    token_count(&entry["context_length"]).or_else(|| token_count(&entry["num_ctx"]))
 }
 
 fn canonical_ollama_name(wire_id: &str) -> String {

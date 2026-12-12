@@ -73,6 +73,28 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
                 && source.ollama_tags.contains_key(&route.model_id)
         })
     });
+    let peers = ocean_providers::mesh_peers(&env);
+    let local: std::collections::HashMap<_, _> = discovered
+        .iter()
+        .flat_map(|source| {
+            let peer = peers.iter().find(|peer| {
+                peer.base_url.trim_end_matches('/') == source.base_url.trim_end_matches('/')
+            });
+            source.local.iter().map(move |(model, state)| {
+                let id = if source.provider == "mesh" {
+                    format!(
+                        "{}/{}@{}",
+                        source.provider,
+                        model,
+                        peer.map_or("", |peer| peer.name.as_str())
+                    )
+                } else {
+                    format!("{}/{}", source.provider, model)
+                };
+                (id, state.clone())
+            })
+        })
+        .collect();
     let (local_models, local_routes) = discovered_local_entries(env, discovered).await;
     models.extend(local_models);
     for route in local_routes {
@@ -127,6 +149,24 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         .filter_map(|p| {
             ocean_protocol::providers::native_cli::native_cli_sandbox(p).map(|s| (p, s))
         })
+        .collect();
+    let with_local = |provider: &str, id: &str, mut entry: serde_json::Value| {
+        if matches!(
+            provider,
+            "ollama" | "llama-cpp" | "mesh" | "openai-compatible"
+        ) {
+            let key = format!("{provider}/{id}");
+            entry["local"] = json!(local.get(&key).cloned().unwrap_or_default());
+        }
+        entry
+    };
+    let models: Vec<_> = models
+        .iter()
+        .map(|model| with_local(&model.model.provider, &model.model.id, json!(model)))
+        .collect();
+    let routes: Vec<_> = routes
+        .iter()
+        .map(|route| with_local(&route.provider, &route.model_id, json!(route)))
         .collect();
     Json(json!({
         "ok": true,
