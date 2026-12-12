@@ -53,8 +53,13 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   no credential values belong in profiles. The additive column migration keeps
   legacy profiles off and serializes inspection/ALTER in an IMMEDIATE transaction.
   Enabled reads require the current approving decision id, so rollback-era profile
-  replacements fail closed. `room_agent_mention_convening` exposes stored intent for
-  later federation use (no profile means false; unknown room is an error).
+  replacements fail closed. `room_agent_mention_convening` exposes stored intent
+  (no profile means false, unknown room is an error). Confirmed ingestion reads
+  that same policy inside the claims transaction. The sixth consecutive verified
+  agent message exhausts the shared-stream budget until a verified Human message
+  commits. Each new Agent message counts independently of local bindings and
+  opt-in. Replay leaves the budget intact. Verify with
+  `cargo test --locked -p ocean-store --lib ingest_`.
   Profile writes are trusted persistence APIs: daemon callers authenticate the
   operator, and include the policy in the approved decision digest. Verify with
   `cargo test --locked -p ocean-store --lib room_profile::tests`.

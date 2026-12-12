@@ -866,6 +866,41 @@ pub fn check_local_selection(
     }
 }
 
+/// Whether a local, OpenAI-compatible or mesh selection is in its endpoint's
+/// current listing. `Some(false)` only when the endpoint answered on its latest
+/// refresh and does not list the model, so a picker can hide a route that
+/// would fail (an operator-named tag the server never pulled, a model that was
+/// deleted). `None` for non-local selections and endpoints with no fresh
+/// listing: nothing can be said, so nothing is hidden.
+pub fn local_route_listed(
+    env: &ProviderEnv,
+    spec: &str,
+    discovered: &[DiscoveredLocalModels],
+) -> Option<bool> {
+    let mut probe = env.clone();
+    probe.vars.insert("OCEAN_MODEL".into(), spec.trim().into());
+    let selection = resolve_model_selection(&probe).ok()?;
+    if !matches!(
+        selection.provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::OpenAiCompatible | ProviderId::Mesh
+    ) {
+        return None;
+    }
+    let source = discovered.iter().find(|source| {
+        source.provider == selection.provider.as_str()
+            && same_base_url(&source.base_url, &selection.base_url)
+    })?;
+    if !source.reachable {
+        return None;
+    }
+    let served_id = if selection.provider == ProviderId::Mesh {
+        mesh_wire_model(&selection.model)
+    } else {
+        selection.model.as_str()
+    };
+    Some(source.models.iter().any(|model| model == served_id))
+}
+
 /// An env OpenAI key on a daemon whose `OCEAN_OPENAI_BASE_URL` names another
 /// host is that endpoint's key (often a placeholder such as `ollama`). It is
 /// not evidence of an api.openai.com credential, which is where `openai`
@@ -1930,6 +1965,10 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
         // only the three distinct settings are offered (see
         // `glm_reasoning_effort` in ocean-protocol's OpenAI encoder).
         &["off", "medium", "high"]
+    } else if id.starts_with("gemini-3") || id.starts_with("gemini-4") {
+        // Gemini 3+ thinks by `thinkingLevel` and cannot switch thinking off
+        // (see `gemini_thinking_level` in ocean-protocol's Google encoder).
+        &["low", "medium", "high"]
     } else if id.starts_with("MiniMax-")
         || id.starts_with("gemini-")
         || id.starts_with("kimi-k3.1")
@@ -2149,6 +2188,7 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
             label: route.label,
         })
         .or_else(|| chatgpt_account_model(spec))
+        .or_else(|| antigravity_catalog_model(spec))
         .or_else(|| mesh_catalog_model(spec))
         .or_else(|| {
             let (provider, name) = qualified_local_model(spec)
@@ -2160,6 +2200,24 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
                 label: name.into(),
             })
         })
+}
+
+/// A qualified `antigravity/<id>` route that `agy models` listed. Antigravity
+/// ids are discovered per signed-in account and passed to `agy` verbatim (see
+/// `resolve_model_selection`), so like the ChatGPT plan only the shape is
+/// checked here; without this a session pinned on a listed Gemini model is
+/// refused at creation.
+fn antigravity_catalog_model(spec: &str) -> Option<KnownModel> {
+    let id = spec.strip_prefix("antigravity/")?;
+    let valid = !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    valid.then(|| KnownModel {
+        id: id.to_string(),
+        provider: ProviderId::Antigravity.as_str().into(),
+        label: id.to_string(),
+    })
 }
 
 /// A qualified `mesh/<model>@<peer>` route, so a session pin on a mesh model
@@ -5731,6 +5789,17 @@ mod tests {
     }
 
     #[test]
+    fn listed_antigravity_ids_are_catalog_selections() {
+        let known = catalog_model("antigravity/gemini-4-neon-high").expect("listed agy id");
+        assert_eq!(
+            (known.id.as_str(), known.provider.as_str()),
+            ("gemini-4-neon-high", "antigravity")
+        );
+        assert!(catalog_model("antigravity/").is_none());
+        assert!(catalog_model("antigravity/../x").is_none());
+    }
+
+    #[test]
     fn november_2026_refresh_routes_new_ids_with_wire_casing_and_limits() {
         let cases = [
             (
@@ -5811,7 +5880,10 @@ mod tests {
             model_effort_levels("claude-fable-5-2"),
             &["low", "medium", "high", "xhigh", "max"]
         );
-        assert!(model_effort_levels("gemini-4-argon").is_empty());
+        assert_eq!(
+            model_effort_levels("gemini-4-argon"),
+            &["low", "medium", "high"]
+        );
 
         let routes = model_routes();
         for (id, window) in [

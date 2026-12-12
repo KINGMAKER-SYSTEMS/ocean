@@ -545,14 +545,7 @@ fn anchor_span_returns_pair_not_materialized_vector() {
         .anchor_span(),
         Some((3, 9))
     );
-    assert_eq!(
-        Op::Del {
-            start: 2,
-            end: 2
-        }
-        .anchor_span(),
-        Some((2, 2))
-    );
+    assert_eq!(Op::Del { start: 2, end: 2 }.anchor_span(), Some((2, 2)));
     assert_eq!(
         Op::Ins {
             pos: InsertPos::Pre(5),
