@@ -65,6 +65,10 @@ transcripts by session id.
   `cargo check --locked -p ocean-daemon --tests`.
 - Persist the latest admitted turn identity and accepted-user boundary under the
   session operation lease; only its matching unfinished identity can terminalize.
+  History capping and legacy manual compaction remap that checkpoint with row
+  movement, clearing it when the accepted row is removed (never matching text).
+  Verify `cargo test --locked -p ocean-agent --lib cap_session_history` and
+  `cargo test --locked -p ocean-agent --lib compact_session_replaces_transcript_with_summary_and_protected_window`.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
   No daemon startup wiring or continuation is enabled here. Verify with

@@ -5875,10 +5875,27 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
     // request ids (so a hydration can prove a locally-live Stop target names
     // a turn the daemon already finished). `matching` is most-recent first.
     session.steering = state.steering_outcomes.terminal_outcomes(session.id);
-    session.finished_requests = matching
+    let durable_status = durable_terminal_status(session);
+    let mut finished = matching
         .iter()
         .filter(|status| status.state.is_terminal())
-        .map(|status| status.request_id)
+        .map(|status| (status.request_id, status.updated_at.or(status.started_at)))
+        .collect::<Vec<_>>();
+    if let Some(turn) = session
+        .durable_turn
+        .as_ref()
+        .filter(|_| durable_status.is_some())
+    {
+        // The writer can finish before the bridge and steering settle. Only
+        // registry absence permits durable fallback, never a live registry entry.
+        if !requests.contains_key(&turn.request_id) {
+            finished.push((turn.request_id, turn.finished_ms.map(ms_to_datetime)));
+        }
+    }
+    finished.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    session.finished_requests = finished
+        .into_iter()
+        .map(|(id, _)| id)
         .take(FINISHED_REQUESTS_RETAIN)
         .collect();
 
@@ -5892,6 +5909,18 @@ async fn enrich_session_detail(state: &AppState, session: &mut SessionDetail) {
         // writing the potentially sensitive provider body to session storage.
         if latest.state == RequestState::Errored && latest.error.is_some() {
             session.last_turn_error = latest.error.clone();
+        }
+    } else if let Some(status) = durable_status {
+        // The registry is boot-local; a recovered marker remains authoritative
+        // after restart or request GC, without inventing an active request.
+        session.state = match status {
+            AgentTurnStatus::Completed => SessionRunState::Completed,
+            AgentTurnStatus::Cancelled => SessionRunState::Cancelled,
+            _ => SessionRunState::Errored,
+        };
+        session.resumable = true;
+        if session.last_turn_status.as_deref() == Some("interrupted") {
+            session.last_turn_error = Some("daemon_restarted".into());
         }
     }
 
@@ -9956,6 +9985,21 @@ fn ms_to_datetime(ms: i64) -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// Only an explicitly settled marker can supply a durable terminal outcome.
+/// Markerless history and a successor's unfinished admission remain unchanged.
+fn durable_terminal_status(session: &SessionDetail) -> Option<AgentTurnStatus> {
+    session.durable_turn.as_ref()?.finished_ms?;
+    match session.last_turn_status.as_deref()? {
+        "completed" => Some(AgentTurnStatus::Completed),
+        "failed" if session.last_turn_error.as_deref() == Some("cancelled") => {
+            Some(AgentTurnStatus::Cancelled)
+        }
+        "cancelled" => Some(AgentTurnStatus::Cancelled),
+        "failed" | "max_turns" | "interrupted" => Some(AgentTurnStatus::Failed),
+        _ => None,
+    }
+}
+
 /// Derive the SDK `AgentTurn` list from a persisted session transcript.
 ///
 /// A "turn" is one operator instruction plus its execution. The transcript
@@ -10002,6 +10046,42 @@ fn turns_from_detail(session: &SessionDetail) -> Vec<AgentTurn> {
             }
         })
         .collect();
+    if let Some(status) = durable_terminal_status(session) {
+        let marker = session
+            .durable_turn
+            .as_ref()
+            .expect("checked durable marker");
+        let turn = AgentTurn {
+            id: AgentTurnId(marker.request_id),
+            session_id: sid,
+            prompt: marker.prompt.clone(),
+            status,
+            started_at: ms_to_datetime(marker.started_ms),
+            finished_at: marker.finished_ms.map(ms_to_datetime),
+            error: if session.last_turn_status.as_deref() == Some("interrupted") {
+                Some("daemon_restarted".into())
+            } else {
+                session.last_turn_error.clone()
+            },
+        };
+        // The checkpoint is a transcript-row boundary, not a user-turn index
+        // or a text match (prompts may repeat). Never relabel another turn.
+        let accepted_index = marker.accepted_user_boundary.and_then(|boundary| {
+            let index = boundary.checked_sub(1)?;
+            (session.transcript.get(index)?.role == "user").then(|| {
+                session.transcript[..index]
+                    .iter()
+                    .filter(|entry| entry.role == "user")
+                    .count()
+            })
+        });
+        if let Some(index) = accepted_index {
+            turns[index] = turn;
+        } else {
+            // Admission was durable even if no user message was saved.
+            turns.push(turn);
+        }
+    }
     // Newest first per the AgentSessionResponse contract.
     turns.reverse();
     turns
@@ -13985,6 +14065,327 @@ mod tests {
         assert_eq!(turns[0].status, AgentTurnStatus::Running);
         assert!(turns[0].finished_at.is_none());
         assert_eq!(turns[1].status, AgentTurnStatus::Completed);
+    }
+
+    fn interrupted_detail_fixture() -> SessionDetail {
+        let mut detail = detail_fixture(SessionRunState::Stored);
+        detail.last_turn_status = Some("interrupted".into());
+        // Interruption projection uses fixed context, never stale/provider text.
+        detail.last_turn_error = Some("stale error".into());
+        detail.durable_turn = Some(ocean_core::DurableSessionTurn {
+            request_id: RequestId::new_v4(),
+            started_ms: 2_500,
+            finished_ms: Some(4_500),
+            prompt: "exact admitted prompt".into(),
+            accepted_user_boundary: Some(3),
+        });
+        detail
+    }
+
+    #[test]
+    fn turns_from_detail_projects_durable_interruption_at_exact_boundary() {
+        let mut detail = interrupted_detail_fixture();
+        // Repeated prompts and a later user row must not redirect replacement.
+        detail.transcript[0].text = "second ask".into();
+        detail
+            .transcript
+            .push(transcript_entry("user", "later ask", 5_000));
+        let marker = detail.durable_turn.as_ref().unwrap().clone();
+        let turns = turns_from_detail(&detail);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].prompt, "later ask");
+        let turn = &turns[1];
+        assert_eq!(turn.id, AgentTurnId(marker.request_id));
+        assert_eq!(turn.session_id, sdk_sid(detail.id));
+        assert_eq!(turn.prompt, marker.prompt);
+        assert_eq!(turn.status, AgentTurnStatus::Failed);
+        assert_eq!(turn.error.as_deref(), Some("daemon_restarted"));
+        assert_eq!(turn.started_at, ms_to_datetime(2_500));
+        assert_eq!(turn.finished_at, Some(ms_to_datetime(4_500)));
+        assert_eq!(turns[2].status, AgentTurnStatus::Completed);
+        // Session metadata changes and repeated reads cannot move finish time.
+        detail.updated_ms = 99_000;
+        let again = turns_from_detail(&detail);
+        assert_eq!(
+            serde_json::to_value(&again[1]).unwrap(),
+            serde_json::to_value(turn).unwrap()
+        );
+    }
+
+    #[test]
+    fn turns_from_detail_appends_one_pre_transcript_admission() {
+        let mut detail = interrupted_detail_fixture();
+        detail.durable_turn.as_mut().unwrap().accepted_user_boundary = None;
+        for empty in [false, true] {
+            if empty {
+                detail.transcript.clear();
+            }
+            let before = detail.clone();
+            for _ in 0..2 {
+                let turns = turns_from_detail(&detail);
+                assert_eq!(turns.len(), if empty { 1 } else { 3 });
+                assert_eq!(
+                    turns[0].id,
+                    AgentTurnId(detail.durable_turn.as_ref().unwrap().request_id)
+                );
+                assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+                assert_eq!(turns[0].prompt, "exact admitted prompt");
+                assert_eq!(turns[0].finished_at, Some(ms_to_datetime(4_500)));
+            }
+            assert_eq!(detail, before, "projection never writes transcript markers");
+        }
+    }
+
+    #[test]
+    fn turns_from_detail_preserves_terminal_and_markerless_behavior() {
+        for (status, expected, error) in [
+            ("completed", AgentTurnStatus::Completed, None),
+            ("failed", AgentTurnStatus::Failed, Some("provider_rejected")),
+            ("failed", AgentTurnStatus::Cancelled, Some("cancelled")),
+            ("max_turns", AgentTurnStatus::Failed, Some("max_turns")),
+        ] {
+            let mut detail = interrupted_detail_fixture();
+            detail.last_turn_status = Some(status.into());
+            detail.last_turn_error = error.map(str::to_owned);
+            let turns = turns_from_detail(&detail);
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0].status, expected);
+            assert_eq!(turns[0].error.as_deref(), error);
+            assert_eq!(
+                turns[0].id,
+                AgentTurnId(detail.durable_turn.as_ref().unwrap().request_id)
+            );
+        }
+        let mut legacy = interrupted_detail_fixture();
+        legacy.durable_turn = None;
+        assert!(turns_from_detail(&legacy)
+            .iter()
+            .all(|turn| { turn.status == AgentTurnStatus::Completed && turn.error.is_none() }));
+        // An unfinished successor must not inherit the prior interruption.
+        legacy.durable_turn = interrupted_detail_fixture().durable_turn;
+        legacy.durable_turn.as_mut().unwrap().finished_ms = None;
+        legacy.last_turn_status = Some("running".into());
+        legacy.state = SessionRunState::Running;
+        let turns = turns_from_detail(&legacy);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].status, AgentTurnStatus::Running);
+        assert!(turns[0].finished_at.is_none());
+        assert!(turns[0].error.is_none());
+    }
+
+    #[tokio::test]
+    async fn durable_session_detail_merges_finished_ids_and_preserves_live_authority() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&["OCEAN_MODEL"]);
+        let state = permission_test_state();
+        let mut detail = interrupted_detail_fixture();
+        let durable_id = detail.durable_turn.as_ref().unwrap().request_id;
+        // A persisted terminal marker must not preempt registry settlement.
+        let mut live = status(durable_id, RequestState::Running);
+        live.status.session_id = Some(detail.id);
+        state.requests.write().await.insert(durable_id, live);
+        enrich_session_detail(&state, &mut detail).await;
+        assert_eq!(detail.active_requests, vec![durable_id]);
+        assert!(detail.finished_requests.is_empty());
+        assert_eq!(detail.state, SessionRunState::Running);
+        assert!(!detail.resumable);
+        // The same request in both sources appears only once.
+        let mut done = status(durable_id, RequestState::Errored);
+        done.status.session_id = Some(detail.id);
+        done.status.updated_at = Some(ms_to_datetime(4_500));
+        state.requests.write().await.insert(durable_id, done);
+        enrich_session_detail(&state, &mut detail).await;
+        assert_eq!(detail.finished_requests, vec![durable_id]);
+
+        // A live successor retains registry authority even with an older marker.
+        let live_id = RequestId::new_v4();
+        let mut live = status(live_id, RequestState::WaitingForPermission);
+        live.status.session_id = Some(detail.id);
+        state.requests.write().await.insert(live_id, live);
+        enrich_session_detail(&state, &mut detail).await;
+        assert_eq!(detail.state, SessionRunState::WaitingForPermission);
+        assert_eq!(detail.active_requests, vec![live_id]);
+        assert!(!detail.resumable);
+        assert_eq!(detail.finished_requests, vec![durable_id]);
+
+        // GC of the boot-local record must not lose the durable finished id.
+        state.requests.write().await.remove(&durable_id);
+        for i in 0..FINISHED_REQUESTS_RETAIN {
+            let id = RequestId::new_v4();
+            let mut done = status(id, RequestState::Completed);
+            done.status.session_id = Some(detail.id);
+            done.status.updated_at = Some(ms_to_datetime(1_000 + i as i64));
+            state.requests.write().await.insert(id, done);
+        }
+        enrich_session_detail(&state, &mut detail).await;
+        assert_eq!(detail.finished_requests.len(), FINISHED_REQUESTS_RETAIN);
+        assert_eq!(detail.finished_requests[0], durable_id);
+        assert_eq!(detail.active_requests, vec![live_id]);
+        assert_eq!(detail.state, SessionRunState::WaitingForPermission);
+    }
+
+    #[tokio::test]
+    async fn durable_session_detail_projects_cancellation_from_real_writer() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let (id, _, _) = state.runtime.create_session(".", None).unwrap();
+        let lease = state.runtime.try_session_operation(id).unwrap();
+        let request_id = RequestId::new_v4();
+        state
+            .runtime
+            .record_turn_started_with_lease(&lease, request_id, "cancel me")
+            .unwrap();
+        state
+            .runtime
+            .record_turn_completed_with_lease(&lease, &turn_failure(request_id, id, "cancelled"))
+            .unwrap();
+        let mut detail = state.runtime.session_detail(id).unwrap();
+        assert_eq!(detail.last_turn_status.as_deref(), Some("failed"));
+        assert_eq!(detail.last_turn_error.as_deref(), Some("cancelled"));
+        assert!(state.requests.read().await.is_empty());
+        enrich_session_detail(&state, &mut detail).await;
+        assert_eq!(detail.state, SessionRunState::Cancelled);
+        assert_eq!(detail.finished_requests, vec![request_id]);
+        let turns = turns_from_detail(&detail);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, AgentTurnId(request_id));
+        assert_eq!(turns[0].status, AgentTurnStatus::Cancelled);
+        assert_eq!(turns[0].error.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn durable_session_detail_recovers_without_registry_and_protects_successor() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let bucket = tmp.path().join("sessions").join("legacy");
+        std::fs::create_dir_all(&bucket).unwrap();
+        assert!(state.requests.read().await.is_empty());
+        for (status, accepted) in [
+            ("running", true),
+            ("running", false),
+            ("completed", true),
+            ("legacy", true),
+        ] {
+            let id = SessionId::new_v4();
+            let request_id = RequestId::new_v4();
+            let mut stored = json!({
+                "id": id, "created_ms": 1000, "updated_ms": 5000,
+                "model": "fake-ok", "provider": "fake",
+                "last_turn_status": if status == "legacy" { "running" } else { status },
+                "messages": if accepted { json!([
+                    {"role": "user", "content": [{"type": "text", "text": "persisted ask"}], "timestamp": 3000}
+                ]) } else { json!([]) }
+            });
+            if status != "legacy" {
+                stored["durable_turn"] = json!({
+                    "request_id": request_id, "started_ms": 2500,
+                    "finished_ms": if status == "completed" { Some(4500) } else { None },
+                    "prompt": "exact admitted prompt",
+                    "accepted_user_boundary": if accepted { Some(1) } else { None }
+                });
+            }
+            let path = bucket.join(format!("{id}.json"));
+            std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+            let before = state.runtime.session_detail(id).unwrap();
+            let recovered = state.runtime.interrupt_unfinished_turns().unwrap();
+            assert_eq!(recovered.len(), usize::from(status == "running"));
+            let recovered_bytes = std::fs::read(&path).unwrap();
+            assert!(state
+                .runtime
+                .interrupt_unfinished_turns()
+                .unwrap()
+                .is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), recovered_bytes);
+            let mut detail = state.runtime.session_detail(id).unwrap();
+            if status != "running" {
+                assert_eq!(detail, before, "completed/markerless storage is unchanged");
+            }
+            let marker = detail.durable_turn.clone();
+            for _ in 0..2 {
+                enrich_session_detail(&state, &mut detail).await;
+                assert!(detail.active_requests.is_empty());
+                assert!(detail.pending_permissions.is_empty());
+                assert!(detail.resumable);
+                assert_eq!(detail.durable_turn, marker);
+                assert_eq!(
+                    detail.finished_requests,
+                    if status == "legacy" {
+                        vec![]
+                    } else {
+                        vec![request_id]
+                    }
+                );
+                let turns = turns_from_detail(&detail);
+                assert_eq!(turns.len(), 1);
+                if status == "running" {
+                    assert_eq!(detail.state, SessionRunState::Errored);
+                    assert_eq!(detail.last_turn_error.as_deref(), Some("daemon_restarted"));
+                    assert_eq!(turns[0].id, AgentTurnId(request_id));
+                    assert_eq!(turns[0].status, AgentTurnStatus::Failed);
+                    assert_eq!(
+                        turns[0].finished_at,
+                        marker.as_ref().unwrap().finished_ms.map(ms_to_datetime)
+                    );
+                } else {
+                    assert_eq!(turns[0].status, AgentTurnStatus::Completed);
+                    assert_eq!(
+                        detail.state,
+                        if status == "legacy" {
+                            SessionRunState::Stored
+                        } else {
+                            SessionRunState::Completed
+                        }
+                    );
+                }
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), recovered_bytes);
+            if status == "running" {
+                let lease = state.runtime.try_session_operation(id).unwrap();
+                let successor = RequestId::new_v4();
+                state
+                    .runtime
+                    .record_turn_started_with_lease(&lease, successor, "next ask")
+                    .unwrap();
+                let next = state.runtime.session_detail(id).unwrap();
+                let stale = turn_failure(request_id, id, "interrupted");
+                state
+                    .runtime
+                    .record_turn_completed_with_lease(&lease, &stale)
+                    .unwrap();
+                assert_eq!(state.runtime.session_detail(id).unwrap(), next);
+                let mut next = next;
+                enrich_session_detail(&state, &mut next).await;
+                assert!(next.finished_requests.is_empty());
+                assert!(next.last_turn_error.is_none());
+                assert!(turns_from_detail(&next)
+                    .iter()
+                    .all(|turn| turn.status != AgentTurnStatus::Failed));
+                // Settle this successor so the next fixture's recovery is isolated.
+                state
+                    .runtime
+                    .record_turn_completed_with_lease(
+                        &lease,
+                        &turn_failure(successor, id, "failed"),
+                    )
+                    .unwrap();
+            }
+        }
     }
 
     // --- OCEAN-205: active_turn shared between LIST and DETAIL ----------------
