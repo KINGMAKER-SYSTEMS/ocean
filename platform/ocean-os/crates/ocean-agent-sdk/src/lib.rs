@@ -628,7 +628,7 @@ pub enum AgentTurnEvent {
     ///
     /// `reason` is a short classified phrase from a fixed vocabulary
     /// ("connection failed", "rate limited", "server error", "transient error",
-    /// "stream dropped") — never raw provider text. Clients should treat this as
+    /// "stream dropped", "no response") — never raw provider text. Clients should treat this as
     /// transient status, not transcript content: a turn that recovers emits no
     /// further notice, so surfaces should clear it on the next delta or on
     /// `TurnFinished`.

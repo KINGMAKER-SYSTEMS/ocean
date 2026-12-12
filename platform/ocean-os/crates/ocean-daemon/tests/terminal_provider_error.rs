@@ -163,7 +163,8 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
         assert!(error.contains(expected), "{request}");
         assert_eq!(request["error"], request["message"]);
         if timeout {
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            // A silent hang gets exactly one clean retry before the turn fails.
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         } else {
             assert_eq!(calls.load(Ordering::SeqCst), 3);
             assert!(

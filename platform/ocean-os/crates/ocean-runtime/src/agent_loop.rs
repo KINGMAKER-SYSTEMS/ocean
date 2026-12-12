@@ -800,8 +800,11 @@ pub async fn run_agent_with_history(
         // run. This is a *total* per-round deadline (not an idle/inter-chunk
         // timeout, and retries do not extend it).
         let timeout_secs = config.turn_timeout_secs();
-        let round_deadline =
+        let mut round_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs as u64);
+        // A model call that hangs with no output at all never answers, so one
+        // clean retry with a fresh deadline is allowed before the turn fails.
+        let mut hang_retried = false;
 
         // In-loop retry for transient stream failures (OMP-port). The provider
         // layer already retries the *initial request* (ocean-protocol::retry),
@@ -987,9 +990,14 @@ pub async fn run_agent_with_history(
                     let clean_final_synthesis_failure = final_answer_round
                         && !attempt_emitted
                         && !matches!(&e, AgentError::Cancelled);
+                    let clean_hang = matches!(&e, AgentError::Timeout { .. })
+                        && !attempt_emitted
+                        && !hang_retried;
                     let retryable = attempt < MAX_ROUND_ATTEMPTS
                         && !attempt_emitted
-                        && (is_transient_stream_error(&e) || clean_final_synthesis_failure);
+                        && (is_transient_stream_error(&e)
+                            || clean_final_synthesis_failure
+                            || clean_hang);
                     if !retryable {
                         tracing::error!(
                             error = %e,
@@ -998,6 +1006,11 @@ pub async fn run_agent_with_history(
                             "provider round failed"
                         );
                         return Err(e);
+                    }
+                    if clean_hang {
+                        hang_retried = true;
+                        round_deadline = tokio::time::Instant::now()
+                            + std::time::Duration::from_secs(timeout_secs as u64);
                     }
                     // Exponential backoff (500ms, 1s, …), racing the cancel token
                     // so a user halt during the wait still lands promptly.
@@ -1022,7 +1035,12 @@ pub async fn run_agent_with_history(
                             attempt,
                             max_attempts: MAX_ROUND_ATTEMPTS,
                             delay_ms: delay.as_millis() as u64,
-                            reason: "stream dropped".to_string(),
+                            reason: if clean_hang {
+                                "no response"
+                            } else {
+                                "stream dropped"
+                            }
+                            .to_string(),
                             scope: RetryScope::Round,
                         },
                     );
@@ -2885,6 +2903,101 @@ mod tests {
             1,
             "final text round is one assistant checkpoint"
         );
+    }
+
+    /// Scripted provider: per call, `Hang` never yields, `TextThenHang` streams
+    /// one text delta then stalls, `Answer` completes with a final message.
+    #[derive(Clone, Copy)]
+    enum HangStep {
+        Hang,
+        TextThenHang,
+        Answer,
+    }
+
+    struct HangProvider {
+        calls: AtomicUsize,
+        steps: Vec<HangStep>,
+    }
+
+    #[async_trait]
+    impl Provider for HangProvider {
+        async fn stream(
+            &self,
+            _model: &Model,
+            _context: &Context,
+            _options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = self.steps[n.min(self.steps.len() - 1)];
+            let message = |text: &str| AssistantMessage {
+                content: vec![Content::text(text)],
+                api: "test".into(),
+                provider: "test".into(),
+                model: "test".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: ocean_protocol::now_ms(),
+            };
+            Ok(match step {
+                HangStep::Hang => Box::pin(stream::pending()),
+                HangStep::TextThenHang => Box::pin(
+                    stream::iter(vec![Ok(AssistantMessageEvent::TextDelta {
+                        content_index: 0,
+                        delta: "partial".into(),
+                    })])
+                    .chain(stream::pending()),
+                ),
+                HangStep::Answer => Box::pin(stream::iter(vec![Ok(AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message: message("answer"),
+                })])),
+            })
+        }
+    }
+
+    async fn run_hang(steps: Vec<HangStep>) -> (Result<AgentRun>, usize, Vec<AgentEvent>) {
+        let provider = Arc::new(HangProvider {
+            calls: AtomicUsize::default(),
+            steps,
+        });
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_session_id("sess-hang")
+            .with_provider(provider.clone())
+            .with_turn_timeout_secs(Some(1))
+            .with_max_turns(2);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = run_agent(&cfg, user("hi"), Some(tx)).await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (out, provider.calls.load(Ordering::SeqCst), events)
+    }
+
+    #[tokio::test]
+    async fn silent_hang_is_retried_once_then_turn_completes() {
+        let (out, calls, events) = run_hang(vec![HangStep::Hang, HangStep::Answer]).await;
+        out.expect("second attempt should complete the turn");
+        assert_eq!(calls, 2);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ProviderRetrying { reason, .. } if reason == "no response"
+        )));
+    }
+
+    #[tokio::test]
+    async fn silent_hang_twice_fails_with_timeout() {
+        let (out, calls, _) = run_hang(vec![HangStep::Hang]).await;
+        assert!(matches!(out, Err(AgentError::Timeout { secs: 1 })));
+        assert_eq!(calls, 2, "exactly one retry");
+    }
+
+    #[tokio::test]
+    async fn stalled_after_streaming_is_not_retried() {
+        let (out, calls, _) = run_hang(vec![HangStep::TextThenHang, HangStep::Answer]).await;
+        assert!(matches!(out, Err(AgentError::Timeout { .. })));
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]
