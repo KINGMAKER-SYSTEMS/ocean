@@ -37,7 +37,12 @@ fn expand_with_grants(
         intent.arguments.len() <= MAX_ARGUMENTS,
         "project command arguments exceed byte limit"
     );
-    let (catalog, bodies) = load(cwd, grants)?;
+    let (catalog, bodies, enumeration_incomplete) = load(cwd, grants)?;
+    ensure!(
+        !enumeration_incomplete,
+        "project command catalog has an incompletely enumerated source: {}",
+        catalog.diagnostics.join("; ")
+    );
     ensure!(
         catalog.root == intent.root,
         "project command workspace changed; refresh catalog"
@@ -65,17 +70,18 @@ fn expand_with_grants(
 fn load(
     cwd: &Path,
     grants: &[ProjectCompatibility],
-) -> Result<(ProjectCommandCatalog, BTreeMap<String, String>)> {
+) -> Result<(ProjectCommandCatalog, BTreeMap<String, String>, bool)> {
     let project = ProjectInstructions::resolve(cwd, grants)?;
     let mut catalog = ProjectCommandCatalog {
         root: project.root.to_string_lossy().into_owned(),
         ..Default::default()
     };
+    let mut incomplete_source = false;
     let mut candidates: BTreeMap<String, Vec<(ProjectCommandEntry, Result<String>)>> =
         BTreeMap::new();
     for (source, relative, label) in [
         (ProjectSource::Claude, ".claude/commands", "Claude"),
-        (ProjectSource::OpenCode, ".opencode/commands", "OpenCode"),
+        (ProjectSource::Opencode, ".opencode/commands", "OpenCode"),
     ] {
         if !project.sources.contains(&source) {
             continue;
@@ -112,6 +118,7 @@ fn load(
                 continue
             }
             Err(error) => {
+                incomplete_source = true;
                 catalog
                     .diagnostics
                     .push(format!("{label} {relative}: {error:#}"));
@@ -191,7 +198,118 @@ fn load(
             }
         }
     }
-    Ok((catalog, bodies))
+    if incomplete_source {
+        // Keep diagnostics visible, but do not advertise entries that invocation
+        // must reject because combined source uniqueness is unknown.
+        catalog.commands.clear();
+        bodies.clear();
+    }
+    Ok((catalog, bodies, incomplete_source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ProjectCompatibility, ProjectSource};
+
+    #[test]
+    fn incomplete_granted_source_refuses_command_from_other_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::create_dir_all(root.join(".opencode/commands")).unwrap();
+        fs::write(root.join(".claude/commands/deploy.md"), "deploy").unwrap();
+        for index in 0..=MAX_FILES {
+            fs::write(root.join(format!(".opencode/commands/{index}.md")), "x").unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let grants = [ProjectCompatibility {
+            root: root.clone(),
+            sources: vec![ProjectSource::Claude, ProjectSource::Opencode],
+        }];
+        let intent = ProjectCommandIntent {
+            root: root.to_string_lossy().into_owned(),
+            name: "/deploy".into(),
+            arguments: String::new(),
+        };
+        let (catalog, bodies, incomplete) = load(&root, &grants).unwrap();
+        assert!(incomplete);
+        assert!(catalog
+            .diagnostics
+            .iter()
+            .any(|item| item.contains("exceeds 128")));
+        assert!(catalog.commands.is_empty());
+        assert!(!bodies.contains_key("/deploy"));
+        assert!(expand_with_grants(&root, &grants, &intent).is_err());
+    }
+
+    #[test]
+    fn incomplete_source_blocks_both_source_orders_but_missing_optional_source_does_not() {
+        for (overflow_source, valid_source) in [
+            (".opencode/commands", ".claude/commands"),
+            (".claude/commands", ".opencode/commands"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            fs::create_dir(root.join(".git")).unwrap();
+            fs::create_dir_all(root.join(".claude/commands")).unwrap();
+            fs::create_dir_all(root.join(".opencode/commands")).unwrap();
+            fs::write(root.join(valid_source).join("deploy.md"), "deploy").unwrap();
+            for index in 0..=MAX_FILES {
+                fs::write(root.join(overflow_source).join(format!("{index}.md")), "x").unwrap();
+            }
+            let root = root.canonicalize().unwrap();
+            let grants = [ProjectCompatibility {
+                root: root.clone(),
+                sources: vec![ProjectSource::Claude, ProjectSource::Opencode],
+            }];
+            let intent = ProjectCommandIntent {
+                root: root.to_string_lossy().into_owned(),
+                name: "/deploy".into(),
+                arguments: String::new(),
+            };
+            assert!(expand_with_grants(&root, &grants, &intent).is_err());
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::write(root.join(".claude/commands/deploy.md"), "deploy").unwrap();
+        let root = root.canonicalize().unwrap();
+        let grants = [ProjectCompatibility {
+            root: root.clone(),
+            sources: vec![ProjectSource::Claude, ProjectSource::Opencode],
+        }];
+        let intent = ProjectCommandIntent {
+            root: root.to_string_lossy().into_owned(),
+            name: "/deploy".into(),
+            arguments: String::new(),
+        };
+        assert!(expand_with_grants(&root, &grants, &intent).is_ok());
+    }
+
+    #[test]
+    fn entry_diagnostics_do_not_block_unrelated_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::write(root.join(".claude/commands/good.md"), "good").unwrap();
+        fs::write(root.join(".claude/commands/Bad.md"), "bad").unwrap();
+        let root = root.canonicalize().unwrap();
+        let grants = [ProjectCompatibility {
+            root: root.clone(),
+            sources: vec![ProjectSource::Claude],
+        }];
+        let intent = ProjectCommandIntent {
+            root: root.to_string_lossy().into_owned(),
+            name: "/good".into(),
+            arguments: String::new(),
+        };
+        assert!(expand_with_grants(&root, &grants, &intent).is_ok());
+    }
 }
 
 fn parse(text: &str) -> Result<(String, String)> {
