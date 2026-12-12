@@ -2108,6 +2108,7 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
             label: route.label,
         })
         .or_else(|| chatgpt_account_model(spec))
+        .or_else(|| antigravity_catalog_model(spec))
         .or_else(|| mesh_catalog_model(spec))
         .or_else(|| {
             let (provider, name) = qualified_local_model(spec)
@@ -2119,6 +2120,24 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
                 label: name.into(),
             })
         })
+}
+
+/// A qualified `antigravity/<id>` route that `agy models` listed. Antigravity
+/// ids are discovered per signed-in account and passed to `agy` verbatim (see
+/// `resolve_model_selection`), so like the ChatGPT plan only the shape is
+/// checked here; without this a session pinned on a listed Gemini model is
+/// refused at creation.
+fn antigravity_catalog_model(spec: &str) -> Option<KnownModel> {
+    let id = spec.strip_prefix("antigravity/")?;
+    let valid = !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    valid.then(|| KnownModel {
+        id: id.to_string(),
+        provider: ProviderId::Antigravity.as_str().into(),
+        label: id.to_string(),
+    })
 }
 
 /// A qualified `mesh/<model>@<peer>` route, so a session pin on a mesh model
@@ -5567,6 +5586,17 @@ mod tests {
         assert!(!listed.contains("claude-haiku-4-5"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listed_antigravity_ids_are_catalog_selections() {
+        let known = catalog_model("antigravity/gemini-4-neon-high").expect("listed agy id");
+        assert_eq!(
+            (known.id.as_str(), known.provider.as_str()),
+            ("gemini-4-neon-high", "antigravity")
+        );
+        assert!(catalog_model("antigravity/").is_none());
+        assert!(catalog_model("antigravity/../x").is_none());
     }
 
     #[test]

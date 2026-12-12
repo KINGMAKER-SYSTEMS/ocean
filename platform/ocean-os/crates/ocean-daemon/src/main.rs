@@ -17657,10 +17657,18 @@ esac
                 "openai-compatible/qwen3.8:27b-nvfp4"
             ]
         );
-        assert!(picker
+        for entry in picker
             .iter()
             .flat_map(|group| group["models"].as_array().unwrap())
-            .all(|m| m["ready"] == true));
+        {
+            assert_eq!(entry["ready"], true, "{entry}");
+            // Every offered id is one session create accepts as a pin.
+            let id = entry["id"].as_str().unwrap();
+            assert!(
+                ocean_providers::catalog_model(id).is_some(),
+                "picker offers {id}, which session create would refuse"
+            );
+        }
         let listed = body.to_string();
         assert!(!listed.contains("embeddinggemma"));
         assert!(!listed.contains("hf.co/Org"));
