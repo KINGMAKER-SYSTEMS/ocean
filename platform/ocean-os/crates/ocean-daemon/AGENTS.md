@@ -639,7 +639,12 @@ target.
 - `room_profile.rs` owns Stage 2b profile GET/PUT and required-slot status
   against runtime-captured config authority. `agent_mention_convening` is a
   default-off per-room boolean in GET/PUT/inspect, bound to the decision digest;
-  false preserves pre-policy digests. It stores intent only, not dispatch.
+  false preserves pre-policy digests. Confirmed shared-room Agent messages
+  pass their exact ledger mention IDs to the store for opt-in, binding and
+  consecutive-turn checks. The existing mention dispatcher applies target
+  ownership, activation and admission before starting a turn. Authorized
+  outbox replies use the same confirmation path. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon p2c_agent_mentions_dispatch_only_until_the_shared_stream_cap`.
   Fresh opt-in, retained opt-in and disable decisions also require the current
   eligible room owner: Local daemon human, or credential-bound federated User/Owner.
   PUT retains the header-only operator gate (never caller-supplied owner ids) and
