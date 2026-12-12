@@ -110,3 +110,116 @@ fn cancellation(check: &impl Fn() -> Result<(), String>) -> ControlFlow<()> {
         ControlFlow::Break(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{query_targets, validate_syntax};
+    use crate::Lang;
+
+    const RUST_SOURCE: &str = "fn main() {}";
+    const FUNCTIONS: &str = "fn first() {}\nfn second() {}";
+    const RUST_NAMES: &str = "(function_item name: (identifier) @target)";
+
+    #[test]
+    fn requires_target_capture() {
+        let pattern = "(function_item) @other";
+
+        assert_eq!(
+            query_targets(Lang::Rust, RUST_SOURCE, pattern, 1, || Ok(())),
+            Err("query must capture @target".into())
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_query_syntax() {
+        let pattern = "(function_item @target";
+        let error = query_targets(Lang::Rust, RUST_SOURCE, pattern, 1, || Ok(())).unwrap_err();
+
+        assert!(error.starts_with("invalid query:"), "{error}");
+    }
+
+    #[test]
+    fn rejects_custom_predicates() {
+        let pattern = "((identifier) @target (#my-pred? @target))";
+
+        assert_eq!(
+            query_targets(Lang::Rust, RUST_SOURCE, pattern, 1, || Ok(())),
+            Err("only built-in Tree-sitter text predicates are supported".into())
+        );
+    }
+
+    #[test]
+    fn rejects_property_settings() {
+        let pattern = r#"((identifier) @target (#set! role "name"))"#;
+
+        assert_eq!(
+            query_targets(Lang::Rust, RUST_SOURCE, pattern, 1, || Ok(())),
+            Err("only built-in Tree-sitter text predicates are supported".into())
+        );
+    }
+
+    #[test]
+    fn filters_matches_with_eq_predicate() {
+        let source = "def skip():\n    pass\ndef keep():\n    pass\n";
+        let pattern = r#"((function_definition name: (identifier) @target) (#eq? @target "keep"))"#;
+        let start = source.find("keep").unwrap();
+
+        let targets = query_targets(Lang::Python, source, pattern, 2, || Ok(())).unwrap();
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0], start..start + "keep".len());
+    }
+
+    #[test]
+    fn deduplicates_targets_from_distinct_patterns() {
+        let pattern = "(function_item name: (identifier) @target)\n(identifier) @target";
+
+        let targets = query_targets(Lang::Rust, RUST_SOURCE, pattern, 1, || Ok(())).unwrap();
+
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0], 3..7);
+    }
+
+    #[test]
+    fn returns_targets_in_source_order() {
+        let pattern = r#"
+            ((identifier) @target (#eq? @target "second"))
+            ((identifier) @target (#eq? @target "first"))
+        "#;
+
+        assert_eq!(
+            query_targets(Lang::Rust, FUNCTIONS, pattern, 2, || Ok(())),
+            Ok(vec![3..8, 17..23])
+        );
+    }
+
+    #[test]
+    fn rejects_queries_over_target_limit() {
+        let error = query_targets(Lang::Rust, FUNCTIONS, RUST_NAMES, 1, || Ok(())).unwrap_err();
+
+        assert!(error.contains("1-target limit"), "{error}");
+    }
+
+    #[test]
+    fn propagates_cancellation() {
+        let check = || Err("cancelled".into());
+
+        assert_eq!(
+            query_targets(Lang::Rust, RUST_SOURCE, RUST_NAMES, 1, check),
+            Err("cancelled".into())
+        );
+    }
+
+    #[test]
+    fn accepts_valid_rust_syntax() {
+        assert_eq!(validate_syntax(Lang::Rust, RUST_SOURCE, || Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_rust_syntax() {
+        assert_eq!(
+            validate_syntax(Lang::Rust, "fn main( {", || Ok(())),
+            Err("source contains syntax errors".into())
+        );
+    }
+}
