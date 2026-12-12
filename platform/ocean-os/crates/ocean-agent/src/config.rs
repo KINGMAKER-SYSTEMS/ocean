@@ -15,6 +15,7 @@
 //! daemon's process environment (loaded from `tools.env`) at spawn time.
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -46,6 +47,10 @@ pub struct DaemonConfig {
     /// behavior is 100% unchanged and the advisor is off (zero cost).
     #[serde(default)]
     pub roles: HashMap<String, String>,
+    /// Total provider round ceilings in seconds, keyed by provider or by
+    /// "provider/model". Exact routes take precedence over provider defaults.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub provider_round_timeout_secs: HashMap<String, NonZeroU32>,
     /// The `[offshore]` table: dispatch agent work to a remote Ocean daemon
     /// (reachable over the tailnet) inside per-job git worktrees. Absent →
     /// the offshore tool family is not registered (zero behavior change).
@@ -341,6 +346,16 @@ pub(crate) fn valid_search_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_round_timeout_config_requires_positive_seconds() {
+        let cfg: DaemonConfig =
+            toml::from_str("[provider_round_timeout_secs]\nglm = 900\n'glm/glm-5.4' = 2400")
+                .unwrap();
+        assert_eq!(cfg.provider_round_timeout_secs["glm"].get(), 900);
+        assert_eq!(cfg.provider_round_timeout_secs["glm/glm-5.4"].get(), 2400);
+        assert!(toml::from_str::<DaemonConfig>("[provider_round_timeout_secs]\nglm = 0").is_err());
+    }
 
     #[test]
     fn opencode_project_source_keeps_its_wire_name() {

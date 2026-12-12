@@ -90,7 +90,15 @@ transcripts by session id.
   supplied. The daemon projects this text in the errored request and live
   session detail; durable session storage keeps a body-free classification.
   See the daemon's `terminal_provider_error` integration test.
-- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence. OCEAN_PROVIDER_ROUND_TIMEOUT_SECS takes precedence over the OCEAN_TURN_TIMEOUT_SECS alias.
+- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence.
+- In `ocean.toml`, `[provider_round_timeout_secs]` sets positive total ceilings
+  for a provider or exact route, for example `glm = 1800` and
+  `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then
+  `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS`, then its `OCEAN_TURN_TIMEOUT_SECS` alias.
+  The runtime's default ceiling is 1,800 seconds. The byte-level idle timeout
+  remains controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default).
+  Durable errors classify idle stalls as `provider_round_idle_timeout` and
+  total ceilings as `provider_round_timeout`.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
   only for a resolved Claude primary or eligible fallback after primary failure.
   Bounded exchange/publication tasks survive cancelled waiters; singleflight and

@@ -594,6 +594,7 @@ pub struct AgentRuntime {
     /// loggers); those live entirely in operator config. Empty config → zero
     /// cost, zero behavior change.
     hooks: ocean_hooks::HooksConfig,
+    provider_round_timeout_secs: HashMap<String, std::num::NonZeroU32>,
     /// Observed credential refusals affect fallback selection only, shared by
     /// this runtime's clones but isolated from independently constructed runtimes.
     provider_quarantine: Arc<ProviderRefusalQuarantine>,
@@ -665,9 +666,7 @@ impl AgentRuntime {
         // loudly in `build_capability_registry`; the runtime must still start
         // (matching the MCP posture), so hooks degrade to none rather than
         // taking the agent down.
-        let hooks = config::DaemonConfig::load(&config_dir)
-            .map(|cfg| cfg.hooks)
-            .unwrap_or_default();
+        let daemon_config = config::DaemonConfig::load(&config_dir).unwrap_or_default();
         let runtime = Self {
             config_dir: config_dir.clone(),
             state: Arc::new(RwLock::new(state)),
@@ -679,7 +678,8 @@ impl AgentRuntime {
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
-            hooks,
+            hooks: daemon_config.hooks,
+            provider_round_timeout_secs: daemon_config.provider_round_timeout_secs,
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             #[cfg(test)]
             test_env: None,
@@ -3448,6 +3448,14 @@ impl AgentRuntime {
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
         }
+        let selection = &snapshot.provider_config.selection;
+        let provider = selection.provider.as_str();
+        let round_timeout_secs = self
+            .provider_round_timeout_secs
+            .get(&format!("{provider}/{}", selection.model))
+            .or_else(|| self.provider_round_timeout_secs.get(provider))
+            .map(|secs| secs.get())
+            .or_else(turn_timeout_secs_from_env);
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
             .with_tool_discovery(snapshot.provider_config.selection.provider != ProviderId::Fake)
@@ -3456,7 +3464,7 @@ impl AgentRuntime {
                     .or_else(|| positive_env_u32("OCEAN_AGENT_MAX_TURNS"))
                     .unwrap_or(AgentConfig::DEFAULT_MAX_TURNS),
             )
-            .with_turn_timeout_secs(turn_timeout_secs_from_env())
+            .with_turn_timeout_secs(round_timeout_secs)
             .with_permission(permission)
             // Stamp the session onto every runtime AgentEvent so the daemon SSE
             // bridge can route by session natively (OCEAN-54).
@@ -3546,11 +3554,22 @@ impl AgentRuntime {
         // and replay tool side effects). On a connect-failure the loop sees only
         // control events, so this stays `false` and failover is allowed.
         let mut streamed_output = false;
+        let mut round_output_start = (0, 0);
         while let Some(ev) = rx.recv().await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
             }
             match ev {
+                AgentEvent::TurnStart { .. } => {
+                    round_output_start = (stdout.len(), stderr.len());
+                }
+                AgentEvent::ProviderRetrying {
+                    scope: ocean_runtime::types::RetryScope::Round,
+                    ..
+                } => {
+                    stdout.truncate(round_output_start.0);
+                    stderr.truncate(round_output_start.1);
+                }
                 AgentEvent::TextDelta { delta, .. } => {
                     streamed_output = true;
                     stdout.push_str(&delta)
@@ -3871,9 +3890,7 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
     // failure isn't a provider-availability problem (e.g. a join error).
     match turn.error.downcast_ref::<AgentError>() {
         Some(AgentError::Provider(perr)) => perr.is_retryable_availability(),
-        // AgentError::Timeout is a per-turn deadline; a provider that hangs past
-        // the deadline is an availability problem worth trying an alternate for.
-        Some(AgentError::Timeout { .. }) => true,
+        Some(AgentError::Timeout { .. } | AgentError::IdleTimeout { .. }) => true,
         _ => false,
     }
 }
@@ -3894,7 +3911,9 @@ fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
                 }
             }
             ocean_protocol::Error::MissingApiKey(_) => "missing credential",
-            ocean_protocol::Error::Http(_) | ocean_protocol::Error::Io(_) => "connection failed",
+            ocean_protocol::Error::Http(_)
+            | ocean_protocol::Error::Io(_)
+            | ocean_protocol::Error::StreamDropped(_) => "connection failed",
             ocean_protocol::Error::RetryExhausted { source, .. } => classify(source),
             ocean_protocol::Error::Cancelled => "cancelled",
             ocean_protocol::Error::InvalidResponse(_) | ocean_protocol::Error::Json(_) => {
@@ -3910,7 +3929,7 @@ fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     };
     match turn.error.downcast_ref::<AgentError>() {
         Some(AgentError::Provider(pe)) => classify(pe),
-        Some(AgentError::Timeout { .. }) => "timed out",
+        Some(AgentError::Timeout { .. } | AgentError::IdleTimeout { .. }) => "timed out",
         _ => "provider unavailable",
     }
 }
@@ -3974,6 +3993,7 @@ fn prompt_error_status(error: &anyhow::Error) -> (i32, &'static str) {
         Some(AgentError::Cancelled) => (1, "cancelled"),
         Some(AgentError::MaxTurns(_)) => (1, "max_turns"),
         Some(AgentError::Timeout { .. }) => (408, "provider_round_timeout"),
+        Some(AgentError::IdleTimeout { .. }) => (408, "provider_round_idle_timeout"),
         Some(AgentError::Tool { .. }) => (1, "tool_error"),
         Some(AgentError::Provider(error)) => {
             // The retry wrapper retains the last upstream error. Keep its
@@ -10083,6 +10103,7 @@ done
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             steering: SteeringRegistry::default(),
             hooks: ocean_hooks::HooksConfig::default(),
+            provider_round_timeout_secs: HashMap::new(),
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             test_env,
             test_compact_provider: None,
@@ -10387,7 +10408,7 @@ done
                     format!("http_{status}_{class}")
                 }
                 Error::RetryExhausted { source, .. } => error_status(source),
-                Error::Http(_) => "transport".into(),
+                Error::Http(_) | Error::StreamDropped(_) => "transport".into(),
                 Error::MissingApiKey(_) => "missing_credential".into(),
                 Error::Cancelled => "cancelled".into(),
                 Error::UnsupportedProvider(_) => "unsupported_route".into(),

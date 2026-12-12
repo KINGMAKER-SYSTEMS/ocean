@@ -16,14 +16,16 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight GLM tool loops when it fits the trimming margin.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
-- A turn that is waiting must say why. Both retry layers — the provider layer's
-  request retry (via the `retry_observer` the loop installs on `StreamOptions`)
-  and the loop's own clean-round replay — emit `AgentEvent::ProviderRetrying`
-  with a `RetryScope`. Silent retrying is what makes a degraded network
-  indistinguishable from a hung agent; do not add a third quiet wait.
-- A round deadline permits one retry with a fresh deadline if the attempt was
-  silent or streamed only thinking. Text or native tool activity blocks
-  replay. For other failures, thinking still counts as emitted output.
+- Provider request retries and runtime round retries emit
+  `AgentEvent::ProviderRetrying` with their respective scopes.
+- Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
+  for injected and native providers) and a 1,800-second total ceiling per
+  attempt by default. An idle stall, total ceiling, or interrupted stream gets
+  one round replay from the same provider context. Keep completed Ocean tool
+  rounds and block replay after native tool activity. Other transient failures
+  may be retried only before a delta. Agent discards abandoned deltas from
+  aggregated output on a round retry, while the live retry event marks the
+  boundary for streaming consumers.
 - `AgentConfig::thinking_level` is optional. `None` leaves the provider default
   in force; `Some(ThinkingLevel::Off)` is an instruction and must reach
   `StreamOptions::reasoning`, because several models think by default and each
@@ -261,9 +263,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `cargo test --locked -p ocean-runtime --lib agent_loop::tests` cover discovery,
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
   declarations.
-- `cargo test -p ocean-runtime --test round_retry --locked` — scripted availability
-  failures and actual mid-body socket drops: replay clean rounds only, never
-  duplicate visible partial text; each replay remains operator-visible.
+- `cargo test -p ocean-runtime --test round_retry --locked` covers long active
+  streams, idle stalls, and mid-body socket drops, with checkpointed tool
+  results carried across a retry.
 
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`

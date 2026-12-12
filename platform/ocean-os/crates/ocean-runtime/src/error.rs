@@ -14,8 +14,11 @@ pub enum AgentError {
     #[error("agent reached max turns ({0})")]
     MaxTurns(u32),
 
-    #[error("agent turn exceeded {secs}s timeout")]
+    #[error("provider round exceeded its {secs}s total ceiling")]
     Timeout { secs: u32 },
+
+    #[error("provider round idle stall after {secs}s without data")]
+    IdleTimeout { secs: u64 },
 
     #[error("{0}")]
     Other(String),

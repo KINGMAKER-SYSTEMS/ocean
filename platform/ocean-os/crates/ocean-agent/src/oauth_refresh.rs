@@ -363,6 +363,7 @@ fn refresh_error_class(error: &ocean_protocol::Error) -> (&'static str, Option<u
     match error {
         Error::ProviderError { status, .. } => ("provider_status", Some(*status)),
         Error::Http(error) => ("transport", error.status().map(|status| status.as_u16())),
+        Error::StreamDropped(_) => ("transport", None),
         Error::RetryExhausted { source, .. } => refresh_error_class(source),
         Error::InvalidResponse(_) => ("invalid_response", None),
         Error::Json(_) => ("invalid_json", None),

@@ -11,6 +11,9 @@ pub enum Error {
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("provider stream dropped: {0}")]
+    StreamDropped(String),
+
     #[error("invalid response from provider: {0}")]
     InvalidResponse(String),
 
@@ -59,7 +62,7 @@ impl Error {
             // No usable credential for the primary — an alternate may have one.
             Self::MissingApiKey(_) => true,
             // Transport-level failure: connect refused, DNS, TLS, timeout, etc.
-            Self::Http(_) => true,
+            Self::Http(_) | Self::StreamDropped(_) => true,
             // Upstream said it's overloaded (429) or broke (5xx). A 4xx other than
             // 429 is the caller's request being rejected — not an availability
             // problem — and must NOT fail over.
