@@ -622,6 +622,15 @@ target.
   the room-store lock and discards output. Slot status projections omit resolver
   strings and credential values. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon room_profile::tests`.
+  GitHub pins (#820) require one complete positive repository ID and declared
+  credential slot, using the strict `github.com` remote parser; multiple
+  unpinned repos and legacy unpinned remote validation remain supported.
+  Fresh pin creation, retention, replacement and removal also require the
+  current eligible room owner; consumed decisions retain exact-replay semantics.
+  Pinned profile projections retain the ID/slot and slot metadata but omit all
+  slot resolver configuration; slot status and audit records never expose
+  credential values. Focused fixtures cover member refusals, owner writes,
+  restart readback, whole-response redaction and each pin validation rejection.
   `room_resources.rs` owns
   cwd/catalog selection plus scoped list/read authority and content-free audit
   callbacks. Return the stored canonical grant root unchanged to #24 descriptor

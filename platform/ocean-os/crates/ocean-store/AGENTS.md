@@ -58,6 +58,11 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   Profile writes are trusted persistence APIs: daemon callers authenticate the
   operator, and include the policy in the approved decision digest. Verify with
   `cargo test --locked -p ocean-store --lib room_profile::tests`.
+  `RepoRef` optionally stores `github_repository_id` and `credential_slot`
+  (#820); absent pins preserve legacy rows and wire payloads. The focused
+  reopen fixture checks pre-pin JSON and both persisted pin fields, including
+  the full positive u64 ID range. Validate with
+  `cargo test --locked -p ocean-store room_profile`.
 - `src/room_resources.rs` owns `room_resource_grants`, immutable
   `room_resource_decisions` and content-free `room_resource_audit`.
 - `src/room_retirement.rs` owns `room_participant_aliases` and immutable

@@ -41,6 +41,10 @@ pub struct RepoRef {
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repository_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_slot: Option<String>,
 }
 
 /// Which kind of tool surface a [`ToolRef`] names.
@@ -511,6 +515,8 @@ mod tests {
                 remote: "https://github.com/example/app.git".into(),
                 default_branch: Some("main".into()),
                 resource_id: None,
+                github_repository_id: None,
+                credential_slot: None,
             }],
             tools: vec![ToolRef {
                 kind: ToolRefKind::Mcp,
@@ -530,6 +536,50 @@ mod tests {
             decision_id: decision.into(),
             request_digest: digest.into(),
         }
+    }
+
+    #[test]
+    fn github_pin_and_legacy_unpinned_rows_survive_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rooms.db");
+        let key = RoomKey::new("pin");
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            store.create(key.clone(), "Pin", None, Utc::now()).unwrap();
+            store
+                .put_room_profile(&key, input("legacy", "legacy"), Utc::now())
+                .unwrap();
+            // This is the pre-pin JSON shape, not null-valued pin fields.
+            let raw: String = store
+                .conn
+                .query_row(
+                    "SELECT repos FROM room_profiles WHERE room_id = ?1",
+                    [key.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!raw.contains("github_repository_id"));
+            assert!(!raw.contains("credential_slot"));
+        }
+        let expected;
+        {
+            let mut store = SqliteRoomStore::open(&path).unwrap();
+            let legacy = store.room_profile(&key).unwrap().unwrap();
+            assert_eq!(legacy.repos[0].github_repository_id, None);
+            assert_eq!(legacy.repos[0].credential_slot, None);
+            let mut pinned = input("pin", "pin-digest");
+            pinned.repos[0].github_repository_id = Some(u64::MAX);
+            pinned.repos[0].credential_slot = Some("GH_TOKEN".into());
+            expected = store.put_room_profile(&key, pinned, Utc::now()).unwrap().0;
+        }
+        let store = SqliteRoomStore::open(&path).unwrap();
+        let reloaded = store.room_profile(&key).unwrap().unwrap();
+        assert_eq!(reloaded, expected);
+        assert_eq!(reloaded.repos[0].github_repository_id, Some(u64::MAX));
+        assert_eq!(
+            reloaded.repos[0].credential_slot.as_deref(),
+            Some("GH_TOKEN")
+        );
     }
 
     #[test]
