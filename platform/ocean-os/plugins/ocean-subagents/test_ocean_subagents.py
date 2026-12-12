@@ -1887,8 +1887,9 @@ class OceanSubagentTests(unittest.TestCase):
                 self.assertTrue(
                     wait_until(lambda: manager.store.get(run_id)["error"] is not None)
                 )
-                with manager.store.lock:
+                with manager.store._txn():
                     del manager.store.data["runs"][run_id]
+                    manager.store._write_locked()
                 self.assertTrue(wait_until(lambda: not manager.watchdogs))
 
     def test_check_reads_state_without_starting_watchdogs(self):
@@ -1903,6 +1904,60 @@ class OceanSubagentTests(unittest.TestCase):
             ), mock.patch("builtins.print"):
                 self.assertEqual(module.main(["--check"]), 0)
             self.assertEqual(daemon.cancel_calls, [])
+
+
+WRITER_SCRIPT = """
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("m", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+store = m.JsonStore(Path(sys.argv[2]))  # loaded once, then kept cached
+tag = sys.argv[3]
+for i in range(int(sys.argv[4])):
+    run_id = f"{tag}-{i}"
+    store.put({"run_id": run_id, "request_id": "r", "status": "running"})
+    store.update(run_id, status="running", note=str(i))
+"""
+
+
+class SharedCustodyTests(unittest.TestCase):
+    def test_two_writer_processes_never_lose_a_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root) / "state"
+            plugin = str(ROOT / "ocean-subagents.py")
+            procs = [
+                subprocess.Popen([sys.executable, "-c", WRITER_SCRIPT, plugin, str(state), tag, "40"])
+                for tag in ("a", "b")
+            ]
+            for proc in procs:
+                self.assertEqual(proc.wait(timeout=120), 0)
+            runs = module.JsonStore(state).data["runs"]
+            self.assertEqual(
+                sorted(runs), sorted(f"{t}-{i}" for t in ("a", "b") for i in range(40))
+            )
+
+    def test_killed_lock_holder_does_not_block_next_writer(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root) / "state"
+            plugin = str(ROOT / "ocean-subagents.py")
+            holder = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import importlib.util,sys,time\nfrom pathlib import Path\n"
+                    "s=importlib.util.spec_from_file_location('m',sys.argv[1])\n"
+                    "m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n"
+                    "st=m.JsonStore(Path(sys.argv[2]))\n"
+                    "with st._txn():\n print('held',flush=True);time.sleep(600)",
+                    plugin, str(state),
+                ],
+                stdout=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            holder.kill()
+            holder.wait()
+            store = module.JsonStore(state)
+            store.put({"run_id": "x", "request_id": "r", "status": "running"})
+            self.assertIn("x", module.JsonStore(state).data["runs"])
 
 
 if __name__ == "__main__":
