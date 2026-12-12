@@ -2101,7 +2101,10 @@ pub(super) struct MeUpdateRequest {
 }
 
 /// `PUT /v1/me` — rename the daemon owner. The participant id never changes;
-/// the owner's local Human roster rows are renamed in the same transaction.
+/// the owner's local Human roster rows are renamed in the same transaction,
+/// then the new name is pushed to Bedrock once per federated credential
+/// (`PATCH /api/v1/operators/self`; failures keep the local rename and retry
+/// on reconnect).
 /// A mutating owner route: it requires the header-only Room operator before
 /// the body is read, like the other owner mutations (daemon reachability,
 /// including through the Surface proxy, never identifies the owner).
@@ -2123,7 +2126,14 @@ pub(super) async fn me_put(
     match with_rooms(&state, |reg| {
         reg.set_owner_display_name_as(member_id.as_deref(), &default_name, &req.display_name)
     }) {
-        Ok(Some(owner)) => (StatusCode::OK, Json(owner_json(&owner))),
+        Ok(Some(owner)) => {
+            // The local rename is committed and stands whatever Bedrock says.
+            state
+                .room_federation
+                .propagate_owner_rename(&owner.display_name)
+                .await;
+            (StatusCode::OK, Json(owner_json(&owner)))
+        }
         Ok(None) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -8086,6 +8096,77 @@ mod tests {
             "test-room-operator".parse().unwrap(),
         );
         headers
+    }
+
+    /// Bedrock's `PATCH /api/v1/operators/self`: records every body.
+    async fn route_operator_self(
+        State(calls): State<Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>>,
+        Json(body): Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        calls.lock().await.push(body.clone());
+        Json(json!({"operator": body, "members": []})).into_response()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn me_put_renames_the_owner_in_the_federated_room_snapshot() {
+        let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/operators/self",
+                axum::routing::patch(route_operator_self),
+            )
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = with_route_supervisor(fake_convene_state(&tmp), &base);
+        seed_owner(&state, "3f70d29f-0000-4000-8000-000000000001", "smaths");
+        let human = "3f70d29f-0000-4000-8000-000000000002";
+        let key = RoomKey::new("floor");
+        with_rooms(&state, |store| {
+            store.create(key.clone(), "Floor", None, Utc::now())?;
+            store.install_room_credential(&key, "floor-bearer", human)?;
+            store.update_room_access_safe(
+                &key,
+                Some(ocean_core::RoomAccessState::Live),
+                Some(&[ocean_core::FederatedRoomMemberProjection {
+                    display_name: "smaths".into(),
+                    ..dispatch_human_projection(human)
+                }]),
+                None,
+            )
+        })
+        .unwrap();
+
+        let (status, _) = me_put(
+            State(state.clone()),
+            operator_headers(),
+            Ok(Json(MeUpdateRequest {
+                display_name: "Smaths".into(),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(*calls.lock().await, vec![json!({"display_name":"Smaths"})]);
+
+        let (status, body) = room_snapshot(
+            State(state.clone()),
+            Path("floor".into()),
+            Query(TranscriptQuery {
+                after_seq: None,
+                limit: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let members = body.0["access"]["members"].as_array().unwrap();
+        let local = members.iter().find(|m| m["member_id"] == human).unwrap();
+        assert_eq!(local["display_name"], "Smaths");
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

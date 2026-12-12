@@ -75,6 +75,7 @@ const REVOKED_STORE_SENTINEL: &str = "room access revoked";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(35);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const RENAME_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: usize = 64 * 1024;
 pub(super) const OUTBOUND_MESSAGE_BODY_LIMIT: usize = 8 * 1024;
 const SENDER_SCAN_INTERVAL: Duration = Duration::from_secs(2);
@@ -479,6 +480,10 @@ impl FederationClient {
     fn ledger_endpoint(&self) -> Result<Url, BridgeError> {
         self.endpoint(&["api", "v1", "ledger", "events"])
     }
+
+    fn operator_self_endpoint(&self) -> Result<Url, BridgeError> {
+        self.endpoint(&["api", "v1", "operators", "self"])
+    }
 }
 
 #[derive(Clone)]
@@ -510,6 +515,11 @@ struct SupervisorInner {
     trigger_tx: mpsc::UnboundedSender<FederatedTriggerDispatch>,
     shutdown: CancellationToken,
     slots: Mutex<HashMap<RoomKey, Arc<RoomSlot>>>,
+    /// Owner renames Bedrock has not accepted yet, keyed by credential bearer
+    /// token (one Bedrock operator per bearer). Retried on the next epoch of
+    /// any room on that credential. In memory: a restart drops it, and the
+    /// next `PUT /v1/me` re-sends.
+    pending_renames: std::sync::Mutex<HashMap<String, String>>,
     recovery: Mutex<Option<JoinHandle<()>>>,
     shutting_down: AtomicBool,
     next_generation: AtomicU64,
@@ -795,6 +805,7 @@ impl FederationSupervisor {
                 trigger_tx: init.trigger_tx,
                 shutdown: init.shutdown,
                 slots: Mutex::new(HashMap::new()),
+                pending_renames: std::sync::Mutex::new(HashMap::new()),
                 recovery: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
                 next_generation: AtomicU64::new(1),
@@ -972,6 +983,37 @@ impl FederationSupervisor {
             running.cancel.cancel();
             let _ = running.join.await;
         }
+    }
+
+    /// Propagate a daemon-owner rename to Bedrock: one
+    /// `PATCH /api/v1/operators/self` per distinct credential behind a
+    /// non-revoked federated room. The local rename has already committed; a
+    /// failure here never undoes it. Retryable failures are recorded and
+    /// re-sent on the next connection epoch.
+    pub(super) async fn propagate_owner_rename(&self, display_name: &str) {
+        let Some(client) = self.inner.client.clone() else {
+            return;
+        };
+        let bearers = match live_credential_bearers(&self.inner.rooms) {
+            Ok(bearers) => bearers,
+            Err(_) => {
+                tracing::warn!(
+                    outcome = "owner_rename_enumeration_failed",
+                    "owner rename not propagated to federated rooms"
+                );
+                return;
+            }
+        };
+        let mut calls = tokio::task::JoinSet::new();
+        for bearer in bearers {
+            let inner = self.inner.clone();
+            let client = client.clone();
+            let display_name = display_name.to_owned();
+            calls.spawn(async move {
+                rename_credential(&inner, &client, &bearer, &display_name).await;
+            });
+        }
+        while calls.join_next().await.is_some() {}
     }
 
     pub(super) async fn shutdown(&self) {
@@ -2138,6 +2180,172 @@ fn valid_agent_member(member: &ControlEnvelopeMember, owner: &str, name: &str) -
             .is_some_and(|descriptor| descriptor.display_name == name)
 }
 
+/// Distinct bearer tokens of non-revoked credentialed rooms, in room order.
+fn live_credential_bearers(rooms: &RoomStoreHandle) -> Result<Vec<String>, BridgeError> {
+    with_rooms_handle(rooms, |store| {
+        let mut bearers = Vec::<String>::new();
+        for credential in store.list_credentialed_rooms()? {
+            if store.room_access(&credential.room_id)?.state == RoomAccessState::Revoked
+                || bearers.contains(&credential.bearer_token)
+            {
+                continue;
+            }
+            bearers.push(credential.bearer_token);
+        }
+        Ok::<_, ocean_store::RoomStoreError>(bearers)
+    })
+    .map_err(|_| BridgeError::Store)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameOutcome {
+    Applied,
+    /// Network error, 5xx, 429 or 404 (a Bedrock that predates the route).
+    Retry,
+    /// Any other answer (400, 401, 403, ...): retrying cannot help.
+    Rejected,
+}
+
+fn classify_rename_status(status: StatusCode) -> RenameOutcome {
+    if status.is_success() {
+        RenameOutcome::Applied
+    } else if status == StatusCode::NOT_FOUND
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+    {
+        RenameOutcome::Retry
+    } else {
+        RenameOutcome::Rejected
+    }
+}
+
+async fn patch_operator_name(
+    client: &FederationClient,
+    bearer: &str,
+    display_name: &str,
+) -> RenameOutcome {
+    let Ok(url) = client.operator_self_endpoint() else {
+        return RenameOutcome::Rejected;
+    };
+    match client
+        .http
+        .patch(url)
+        .timeout(RENAME_TIMEOUT)
+        .bearer_auth(bearer)
+        .json(&serde_json::json!({ "display_name": display_name }))
+        .send()
+        .await
+    {
+        Ok(response) => classify_rename_status(response.status()),
+        Err(_) => RenameOutcome::Retry,
+    }
+}
+
+/// Send one rename for a credential, then settle the pending record and, on
+/// success, the local federated roster of every room on that credential.
+async fn rename_credential(
+    inner: &Arc<SupervisorInner>,
+    client: &FederationClient,
+    bearer: &str,
+    display_name: &str,
+) {
+    let outcome = patch_operator_name(client, bearer, display_name).await;
+    let mut pending = inner
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match outcome {
+        RenameOutcome::Retry => {
+            pending.insert(bearer.to_owned(), display_name.to_owned());
+            drop(pending);
+            tracing::warn!(
+                outcome = "owner_rename_pending",
+                "Bedrock did not accept the owner rename; retrying on reconnect"
+            );
+        }
+        RenameOutcome::Applied | RenameOutcome::Rejected => {
+            // A newer rename may have queued while this one was in flight.
+            if pending.get(bearer).map(String::as_str) == Some(display_name) {
+                pending.remove(bearer);
+            }
+            drop(pending);
+            if outcome == RenameOutcome::Applied {
+                apply_renamed_owner(inner, bearer, display_name);
+            } else {
+                tracing::warn!(
+                    outcome = "owner_rename_rejected",
+                    "Bedrock rejected the owner rename; not retrying"
+                );
+            }
+        }
+    }
+}
+
+async fn retry_pending_rename(
+    inner: &Arc<SupervisorInner>,
+    client: &FederationClient,
+    bearer: &str,
+) {
+    let display_name = inner
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(bearer)
+        .cloned();
+    if let Some(display_name) = display_name {
+        rename_credential(inner, client, bearer, &display_name).await;
+    }
+}
+
+/// Mirror an accepted rename into the stored roster of every room on this
+/// credential so the snapshot shows it before the next roster refresh. The
+/// read-modify-write holds one store lock; presence is left untouched.
+fn apply_renamed_owner(inner: &Arc<SupervisorInner>, bearer: &str, display_name: &str) {
+    let changed = with_rooms_handle(&inner.rooms, |store| {
+        let mut changed = Vec::new();
+        for credential in store.list_credentialed_rooms()? {
+            if credential.bearer_token != bearer {
+                continue;
+            }
+            let projection = store.room_access(&credential.room_id)?;
+            if projection.state == RoomAccessState::Revoked {
+                continue;
+            }
+            let mut members = projection.members;
+            let mut touched = false;
+            for member in &mut members {
+                if member.member_id == credential.local_human_member_id
+                    && member.display_name != display_name
+                {
+                    member.display_name = display_name.to_owned();
+                    touched = true;
+                }
+            }
+            if touched {
+                store.update_room_access_safe(
+                    &credential.room_id,
+                    Some(projection.state),
+                    Some(&members),
+                    None,
+                )?;
+                changed.push(credential.room_id);
+            }
+        }
+        Ok::<_, ocean_store::RoomStoreError>(changed)
+    });
+    match changed {
+        Ok(rooms) => {
+            for key in rooms {
+                publish_room_access_wake_on(&inner.access_wakes, &key);
+            }
+        }
+        Err(_) => tracing::warn!(
+            outcome = "owner_rename_projection_failed",
+            "owner rename accepted by Bedrock; roster updates on next refresh"
+        ),
+    }
+}
+
 async fn run_room(
     inner: Arc<SupervisorInner>,
     key: RoomKey,
@@ -2322,6 +2530,10 @@ async fn run_epoch(
     let Ok(high_water) = parse_canonical_u64(&hello.snapshot_high_water) else {
         return EpochReport::before_loop(EpochOutcome::Recover);
     };
+
+    // A rename Bedrock has not accepted yet goes out first, so the roster
+    // fetched below already carries the new name.
+    retry_pending_rename(&inner, &client, &credential.bearer_token).await;
 
     // Roster is committed before the first room_event of every connection epoch.
     let members =
@@ -5927,6 +6139,7 @@ mod tests {
 
     type FakeSseTx = mpsc::Sender<Result<Event, Infallible>>;
     type RequestMeta = (String, Option<String>, Option<String>);
+    type OperatorCall = (Option<String>, Value);
 
     #[derive(Clone)]
     struct ReadCursorCall {
@@ -5962,6 +6175,8 @@ mod tests {
         hold_ledger_response: Arc<AtomicBool>,
         release_ledger_response: Arc<Notify>,
         posted: Arc<Notify>,
+        operator_calls: Arc<Mutex<Vec<OperatorCall>>>,
+        operator_status: Arc<AtomicU16>,
     }
 
     impl FakeBedrock {
@@ -5993,6 +6208,8 @@ mod tests {
                 hold_ledger_response: Arc::new(AtomicBool::new(false)),
                 release_ledger_response: Arc::new(Notify::new()),
                 posted: Arc::new(Notify::new()),
+                operator_calls: Arc::new(Mutex::new(Vec::new())),
+                operator_status: Arc::new(AtomicU16::new(200)),
             }
         }
     }
@@ -6069,6 +6286,36 @@ mod tests {
             return status.into_response();
         }
         Json(state.members.lock().await.clone()).into_response()
+    }
+
+    /// `PATCH /api/v1/operators/self`: records the call and, on 200, renames
+    /// every human in the roster like Bedrock's room_members fan-out.
+    async fn fake_operator_self(
+        State(state): State<FakeBedrock>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> axum::response::Response {
+        state
+            .operator_calls
+            .lock()
+            .await
+            .push((bearer(&headers), body.clone()));
+        if bearer(&headers).as_deref() != Some(format!("Bearer {}", state.bearer).as_str()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let status = StatusCode::from_u16(state.operator_status.load(Ordering::Acquire))
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if status != StatusCode::OK {
+            return status.into_response();
+        }
+        let mut roster = state.members.lock().await;
+        if let Some(members) = roster["members"].as_array_mut() {
+            for member in members.iter_mut().filter(|m| m["actor_type"] == "user") {
+                member["display_name"] = body["display_name"].clone();
+            }
+        }
+        Json(json!({"operator": {"display_name": body["display_name"]}, "members": []}))
+            .into_response()
     }
 
     async fn fake_read_cursor_get(
@@ -6157,6 +6404,10 @@ mod tests {
                 get(fake_read_cursor_get).patch(fake_read_cursor_patch),
             )
             .route("/api/v1/ledger/events", post(fake_ledger))
+            .route(
+                "/api/v1/operators/self",
+                axum::routing::patch(fake_operator_self),
+            )
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -8260,6 +8511,7 @@ mod tests {
             trigger_tx,
             shutdown: CancellationToken::new(),
             slots: Mutex::new(HashMap::new()),
+            pending_renames: std::sync::Mutex::new(HashMap::new()),
             recovery: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             next_generation: AtomicU64::new(0),
@@ -8373,6 +8625,194 @@ mod tests {
     /// the roster (and `operator_id` on operator-room members). The strict
     /// envelope once rejected it, so every epoch returned Recover after a
     /// valid hello and rooms never reached Live.
+    const RENAME_HUMAN: &str = "11111111-1111-4111-8111-111111111111";
+
+    /// A Live federated room whose roster lists the local owner as "smaths".
+    async fn rename_fixture(
+        room: &str,
+        bearer: &str,
+    ) -> (
+        RoomStoreHandle,
+        RoomKey,
+        FakeBedrock,
+        FederationSupervisor,
+        JoinHandle<()>,
+    ) {
+        let key = RoomKey::new(room);
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        store
+            .create(key.clone(), "Rename", None, chrono::Utc::now())
+            .unwrap();
+        store
+            .install_room_credential(&key, bearer, RENAME_HUMAN)
+            .unwrap();
+        let rooms = Arc::new(StdMutex::new(store));
+        let fake = FakeBedrock::new(room, bearer);
+        fake.snapshot_high_water.store(0, Ordering::Release);
+        *fake.members.lock().await = json!({
+            "members":[{
+                "member_id":RENAME_HUMAN,
+                "actor_type":"user",
+                "role_in_room":"owner",
+                "display_name":"smaths",
+                "joined_at":"2026-10-09T19:40:15.041Z"
+            }]
+        });
+        let (base, server) = start_fake_bedrock(fake.clone()).await;
+        let supervisor = FederationSupervisor::for_test(
+            &base,
+            rooms.clone(),
+            RoomWakeBus::default(),
+            RoomAccessWakeBus::default(),
+            RoomReadCursorWakeBus::default(),
+            CancellationToken::new(),
+            Duration::from_millis(20),
+        );
+        supervisor.startup().await;
+        wait_for_live(&rooms, &key, &fake, 0).await;
+        (rooms, key, fake, supervisor, server)
+    }
+
+    fn local_member_name(rooms: &RoomStoreHandle, key: &RoomKey) -> Option<String> {
+        with_rooms_handle(rooms, |store| store.room_access(key))
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|member| member.member_id == RENAME_HUMAN)
+            .map(|member| member.display_name)
+    }
+
+    async fn wait_for_local_name(rooms: &RoomStoreHandle, key: &RoomKey, name: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while local_member_name(rooms, key).as_deref() != Some(name) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("roster never showed {name}"));
+    }
+
+    #[tokio::test]
+    async fn owner_rename_reaches_bedrock_once_and_updates_the_roster() {
+        let (rooms, key, fake, supervisor, server) =
+            rename_fixture("rename-ok", "rename-ok-b").await;
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("smaths"));
+
+        supervisor.propagate_owner_rename("Smaths").await;
+
+        let calls = fake.operator_calls.lock().await.clone();
+        assert_eq!(calls.len(), 1, "one call for the one credential");
+        assert_eq!(calls[0].0.as_deref(), Some("Bearer rename-ok-b"));
+        assert_eq!(calls[0].1, json!({"display_name":"Smaths"}));
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("Smaths"));
+        assert!(supervisor.inner.pending_renames.lock().unwrap().is_empty());
+
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn owner_rename_failure_is_retried_on_reconnect() {
+        let (rooms, key, fake, supervisor, server) =
+            rename_fixture("rename-retry", "rename-retry-b").await;
+        fake.operator_status.store(503, Ordering::Release);
+
+        supervisor.propagate_owner_rename("Smaths").await;
+
+        assert_eq!(fake.operator_calls.lock().await.len(), 1);
+        assert_eq!(
+            supervisor
+                .inner
+                .pending_renames
+                .lock()
+                .unwrap()
+                .get("rename-retry-b"),
+            Some(&"Smaths".to_string())
+        );
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("smaths"));
+
+        // Bedrock recovers; the dropped stream forces the next epoch, which
+        // re-sends before it fetches the roster.
+        fake.operator_status.store(200, Ordering::Release);
+        drop(fake.sse_tx.lock().await.take().expect("live lease"));
+        wait_for_local_name(&rooms, &key, "Smaths").await;
+        assert_eq!(fake.operator_calls.lock().await.len(), 2);
+        assert!(supervisor.inner.pending_renames.lock().unwrap().is_empty());
+
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn owner_rename_400_is_not_retried() {
+        let (rooms, key, fake, supervisor, server) =
+            rename_fixture("rename-bad", "rename-bad-b").await;
+        fake.operator_status.store(400, Ordering::Release);
+
+        supervisor.propagate_owner_rename("Smaths").await;
+        assert!(supervisor.inner.pending_renames.lock().unwrap().is_empty());
+
+        drop(fake.sse_tx.lock().await.take().expect("live lease"));
+        wait_for_live(&rooms, &key, &fake, 1).await;
+        assert_eq!(fake.operator_calls.lock().await.len(), 1);
+        assert_eq!(local_member_name(&rooms, &key).as_deref(), Some("smaths"));
+
+        supervisor.shutdown().await;
+        server.abort();
+    }
+
+    #[test]
+    fn owner_rename_status_matrix_retries_only_transient_failures() {
+        for (status, expected) in [
+            (200, RenameOutcome::Applied),
+            (404, RenameOutcome::Retry),
+            (429, RenameOutcome::Retry),
+            (500, RenameOutcome::Retry),
+            (503, RenameOutcome::Retry),
+            (400, RenameOutcome::Rejected),
+            (401, RenameOutcome::Rejected),
+            (403, RenameOutcome::Rejected),
+        ] {
+            assert_eq!(
+                classify_rename_status(StatusCode::from_u16(status).unwrap()),
+                expected,
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_rename_goes_to_each_live_credential_once() {
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        for (room, bearer) in [
+            ("floor", "shared"),
+            ("northstar", "shared"),
+            ("ocean-team", "other"),
+            ("gone", "revoked-only"),
+        ] {
+            let key = RoomKey::new(room);
+            store
+                .create(key.clone(), room, None, chrono::Utc::now())
+                .unwrap();
+            store
+                .install_room_credential(&key, bearer, RENAME_HUMAN)
+                .unwrap();
+        }
+        store
+            .update_room_access_safe(
+                &RoomKey::new("gone"),
+                Some(RoomAccessState::Revoked),
+                None,
+                None,
+            )
+            .unwrap();
+        let rooms: RoomStoreHandle = Arc::new(StdMutex::new(store));
+        assert_eq!(
+            live_credential_bearers(&rooms).unwrap(),
+            vec!["shared".to_string(), "other".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn roster_with_caller_member_ids_reaches_live() {
         let key = RoomKey::new("caller-ids".to_owned());
@@ -9947,6 +10387,7 @@ mod tests {
             trigger_tx,
             shutdown: CancellationToken::new(),
             slots: Mutex::new(HashMap::new()),
+            pending_renames: std::sync::Mutex::new(HashMap::new()),
             recovery: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             next_generation: AtomicU64::new(0),
