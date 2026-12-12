@@ -1278,6 +1278,7 @@ mod tests {
                     credential_slots: vec![],
                     default_resource_id: None,
                     agent_defaults: BTreeMap::new(),
+                    agent_mention_convening: false,
                     updated_by: "fixture-operator".into(),
                     decision_id: cross_decision.clone(),
                     request_digest: digest,
@@ -1432,6 +1433,7 @@ mod tests {
                     tools: vec![],
                     credential_slots: vec![],
                     default_resource_id: Some(room_grant.resource_id.clone()),
+                    agent_mention_convening: false,
                     agent_defaults: BTreeMap::from([(
                         "helper".into(),
                         agent_grant.resource_id.clone(),
@@ -1514,6 +1516,7 @@ mod tests {
                     credential_slots: vec![],
                     default_resource_id: Some(resource.resource_id.clone()),
                     agent_defaults: BTreeMap::new(),
+                    agent_mention_convening: false,
                     updated_by: "fixture-operator".into(),
                     decision_id: "profile".into(),
                     request_digest: "profile".into(),
