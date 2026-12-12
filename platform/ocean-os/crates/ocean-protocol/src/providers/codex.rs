@@ -39,7 +39,7 @@ const ORIGINATOR: &str = "codex_cli_rs";
 const OPENAI_BETA: &str = "responses=experimental";
 // ChatGPT's Codex backend version-gates newly released models. Keep this aligned
 // with the current open-source Codex CLI wire version.
-const CODEX_VERSION: &str = "0.159.2";
+const CODEX_VERSION: &str = "0.169.0";
 
 fn apply_request_headers(
     request: reqwest::RequestBuilder,
@@ -246,9 +246,18 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
 }
 
 fn reasoning_effort(model: &str, level: ThinkingLevel) -> Option<&'static str> {
-    if model.starts_with("gpt-6") || model.starts_with("gpt-5.6") {
+    let always_thinks = matches!(
+        model,
+        "gpt-6.2-sol"
+            | "gpt-6.2-astra"
+            | "gpt-reserve"
+            | "codex-auto-review"
+            | "gpt-6-astra"
+            | "gpt-6.1-sol"
+    );
+    if always_thinks || model.starts_with("gpt-6") || model.starts_with("gpt-5.6") {
         return Some(match level {
-            ThinkingLevel::Off if matches!(model, "gpt-6-astra" | "gpt-6.1-sol") => "low",
+            ThinkingLevel::Off if always_thinks => "low",
             ThinkingLevel::Off => "none",
             ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
             ThinkingLevel::Medium => "medium",
@@ -1354,7 +1363,7 @@ mod tests {
 
         assert_eq!(
             built.headers().get("version").and_then(|v| v.to_str().ok()),
-            Some(CODEX_VERSION),
+            Some("0.169.0"),
             "new Codex models are version-gated by this header"
         );
     }
@@ -2075,8 +2084,21 @@ mod tests {
     // GPT-6/5.6 mappings are covered separately above.
     #[test]
     fn modern_codex_effort_preserves_xhigh_and_normalizes_retired_levels() {
-        for id in ["gpt-6-astra", "gpt-6.1-sol"] {
-            assert_eq!(reasoning_effort(id, ThinkingLevel::Off), Some("low"));
+        let off = StreamOptions {
+            reasoning: Some(ThinkingLevel::Off),
+            ..Default::default()
+        };
+        for id in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-reserve",
+            "codex-auto-review",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+        ] {
+            let model = Model::codex(id, 400_000, 128_000);
+            let body = build_body(&model, &Context::default(), &off);
+            assert_eq!(body["reasoning"]["effort"], "low", "{id}");
             assert_eq!(reasoning_effort(id, ThinkingLevel::Minimal), Some("low"));
             assert_eq!(reasoning_effort(id, ThinkingLevel::Xhigh), Some("xhigh"));
             assert_eq!(reasoning_effort(id, ThinkingLevel::Max), Some("max"));

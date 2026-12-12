@@ -54,7 +54,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   form-encoded public-client grant with the issued client id and
   `resource=https://api.openai.com/v1`.
 - Codex OAuth requests using the `codex_cli_rs` originator must carry a current
-  `version` header; ChatGPT version-gates newly released Codex models.
+  `version` header. GPT-6.2 Sol/Astra require the updated 0.169.0 wire version.
 - Current Fable/Opus/Sonnet adaptive models use `thinking.type=adaptive` and
   `output_config.effort`, never `budget_tokens`; legacy Off/Minimal requests
   normalize to low only on always-thinking models. Sonnet 5 and Opus 4.8/4.7
@@ -70,7 +70,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   takes no other field, so it never carries `display`.
 - An explicit `ThinkingLevel::Off` reaches every encoder (the runtime no longer
   drops it), so each encoder's off shape is live: Anthropic `disabled` or
-  `between_tools`, Codex `none`, DeepSeek `disabled`, GLM `disabled`. `None`
+  `between_tools`, modern Codex `none` or `low` depending on model, DeepSeek
+  `disabled`, GLM `disabled`. `None`
   means the caller made no choice and sends the provider default.
 - Z.AI GLM takes a top-level `reasoning_effort` (Minimal/Low → `low`, Medium →
   `medium`, High/Xhigh/Max → `high`) and `thinking: {"type": "disabled"}` for
@@ -111,8 +112,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Shared `ThinkingLevel::Max` serializes as max. Current adaptive Claude and
   Codex GPT-6/5.6 encode max directly; older provider vocabularies retain their
   existing bounded highest-effort fallback.
-- Codex GPT-6/5.6 preserves xhigh and max. Astra/Sol 6.1 normalize unsupported
-  Off/Minimal to low; other GPT-6 models encode Off as none.
+- Codex GPT-6/5.6, GPT-Reserve and Codex Auto Review preserve xhigh and max.
+  GPT-6.2 Sol/Astra, GPT-6.1 Sol, GPT-6 Astra, GPT-Reserve and Codex Auto Review
+  normalize Off/Minimal to low. Other GPT-6/5.6 models encode Off as none.
 - Usage is what the provider reported, mapped onto one shape. Anthropic
   `message_delta` usage is cumulative for the message: replace the running
   counts, never add, and never let a report that omits the input side erase
