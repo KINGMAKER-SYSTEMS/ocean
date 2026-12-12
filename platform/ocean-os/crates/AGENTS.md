@@ -180,7 +180,7 @@ The workspace currently contains 32 Rust packages.
 - Public picker auth choices are owned by `ocean-providers::model_routes`; qualified selection ids preserve provider identity through runtime resolution and persisted session pins. Legacy wire-id catalog entries are owned by `ocean-providers::known_models`; every advertised id must round-trip through `resolve_model_selection`; older pinned routes remain valid even when absent from the picker. Current subscription-plan routes include the [Codex OAuth model catalog](ocean-providers/AGENTS.md), Claude Opus 5.5 (`claude-opus-5-5`, 1M/128K), Fable 5.1 (`claude-fable-5-1`, 1M/128K) and Sonnet 5.5 (`claude-sonnet-5-5`, 1M/128K) through Claude Code OAuth, and GLM 5.3 plus multimodal GLM 5.3 Flash through the Z.AI coding endpoint; retired ids remain resolver-only for pinned sessions. Kimi K3 is the exact `kimi-k3` route with a 1M context window; its provider-specific dynamic-tool wire belongs to `ocean-protocol`, while bounded search/dispatch enforcement belongs to `ocean-runtime`.
 - The [Kimi Code catalog](ocean-providers/AGENTS.md) defaults to K3.1 Pro
   and keeps retiring K3 ids routable for pinned subscription sessions.
-- Local model discovery and Ollama digests belong to
+- Local model discovery, serving state, and Ollama digests belong to
   `ocean-daemon/src/local_model_discovery.rs`; `ocean-providers` owns the
   resulting picker labels, advertised ids, and alias selection checks.
 

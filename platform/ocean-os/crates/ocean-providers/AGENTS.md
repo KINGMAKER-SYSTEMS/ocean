@@ -63,7 +63,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   routes to integer context budgets above their reserved output. Missing or invalid
   values preserve the normal route defaults.
 - Discovery stays split: this crate names the endpoints that may be asked (`local_model_sources`, configured ones only) and decides how a discovered id routes; the daemon owns the HTTP and cache. A qualified `openai-compatible/<id>` route, and a bare id under an ambient `openai-compatible` pin, is sent verbatim like the local providers' ids. An env OpenAI key beside an `OCEAN_OPENAI_BASE_URL` on another host is that endpoint's key and does not make `openai` routes ready.
-- Discovered Ollama routes advertise one tag per endpoint and digest, preferring
+- Discovered Ollama routes group tags by endpoint, digest, and configured
+  serving context, preferring
   a short alias. Mesh and Ollama picker labels use the Hugging Face repo and
   quantization when available, followed by the peer name or `Local`. All
   served tags keep their original qualified selection ids.

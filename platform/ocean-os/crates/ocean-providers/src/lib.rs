@@ -374,6 +374,23 @@ fn discovered_names(
     name: &str,
     label_tag: &str,
 ) -> Option<(String, String)> {
+    let with_context = |mut label: String| {
+        if let Some(window) = source
+            .local
+            .get(name)
+            .and_then(|state| state.context_window)
+        {
+            let count = if window % 1_048_576 == 0 {
+                format!("{}M", window / 1_048_576)
+            } else if window % 1024 == 0 {
+                format!("{}K", window / 1024)
+            } else {
+                window.to_string()
+            };
+            label.push_str(&format!(" · {count} ctx"));
+        }
+        label
+    };
     if source.provider != ProviderId::Mesh.as_str() {
         let label = if source.provider == ProviderId::Ollama.as_str()
             || source.ollama_tags.contains_key(name)
@@ -382,14 +399,14 @@ fn discovered_names(
         } else {
             format!("{name} ({})", source.provider)
         };
-        return Some((name.to_string(), label));
+        return Some((name.to_string(), with_context(label)));
     }
     let peer = mesh_peers(env)
         .into_iter()
         .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
     Some((
         format!("{name}@{}", peer.name),
-        local_model_label(label_tag, &peer.name),
+        with_context(local_model_label(label_tag, &peer.name)),
     ))
 }
 
@@ -404,15 +421,49 @@ fn local_model_label(tag: &str, location: &str) -> String {
         .rsplit_once(':')
         .filter(|(_, variant)| !variant.contains('/'))
         .unwrap_or((tag, ""));
-    let name = hugging_face_repo(tag).map_or_else(
-        || name.to_owned(),
-        |repo| {
-            repo.strip_suffix("-GGUF")
-                .or_else(|| repo.strip_suffix("_GGUF"))
-                .unwrap_or(repo)
-                .replace(['-', '_'], " ")
-        },
-    );
+    let title = |word: &str| {
+        let mut letters = word.chars();
+        letters.next().map_or_else(String::new, |first| {
+            format!("{}{}", first.to_uppercase(), letters.as_str())
+        })
+    };
+    let (name, variant) = if let Some(repo) = hugging_face_repo(tag) {
+        let name = repo
+            .strip_suffix("-GGUF")
+            .or_else(|| repo.strip_suffix("_GGUF"))
+            .unwrap_or(repo)
+            .replace(['-', '_'], " ");
+        (name, variant.to_owned())
+    } else {
+        let mut name = name
+            .split(['-', '_'])
+            .map(title)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut parts = variant.split('-').peekable();
+        while let Some(size) = parts.next_if(|part| {
+            let size = part.strip_prefix('a').unwrap_or(part);
+            size.strip_suffix(['b', 'm'])
+                .is_some_and(|n| n.parse::<f32>().is_ok())
+        }) {
+            name.push(' ');
+            name.push_str(&size.to_ascii_uppercase());
+        }
+        let variant = parts.collect::<Vec<_>>().join("-");
+        let variant = match variant.to_ascii_lowercase().as_str() {
+            "q4km" | "q4-k-m" => "Q4_K_M".into(),
+            "q8" => "Q8_0".into(),
+            other if other.starts_with("nvfp") || other.starts_with('q') => {
+                variant.to_ascii_uppercase()
+            }
+            _ => variant
+                .split(['-', '_'])
+                .map(title)
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        (name, variant)
+    };
     let mut letters = location.chars();
     let location = letters
         .next()
@@ -483,6 +534,15 @@ pub fn local_model_sources(env: &ProviderEnv) -> Vec<LocalModelSource> {
     sources
 }
 
+/// Serving metadata reported by a local backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LocalModelState {
+    pub loaded: Option<bool>,
+    pub size_bytes: Option<u64>,
+    pub context_window: Option<u32>,
+    pub expires_at: Option<String>,
+}
+
 /// Models one [`LocalModelSource`] reported as served and able to call tools.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscoveredLocalModels {
@@ -491,6 +551,8 @@ pub struct DiscoveredLocalModels {
     pub models: Vec<String>,
     /// Native Ollama digests for served tags. All tags remain in `models`.
     pub ollama_tags: BTreeMap<String, String>,
+    pub local: BTreeMap<String, LocalModelState>,
+    pub configured_contexts: BTreeMap<String, u32>,
     /// Whether the endpoint's latest refresh succeeded. `models` may be an
     /// older listing when it did not. Mesh routes are ready only when it is
     /// true, so a peer that went offline shows its models as unavailable.
@@ -500,10 +562,24 @@ pub struct DiscoveredLocalModels {
 impl DiscoveredLocalModels {
     /// Return (advertised id, label tag), in the order weights first appear.
     fn picker_models(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut default_contexts = BTreeMap::new();
+        for (tag, context) in &self.configured_contexts {
+            if let Some(digest) = self.ollama_tags.get(tag) {
+                default_contexts.entry(digest).or_insert(context);
+            }
+        }
+        let group = move |tag: &String| {
+            let digest = self.ollama_tags.get(tag)?;
+            let context = self
+                .configured_contexts
+                .get(tag)
+                .or_else(|| default_contexts.get(digest).copied());
+            Some((digest, context))
+        };
         let mut groups = BTreeMap::new();
         for tag in &self.models {
-            if let Some(digest) = self.ollama_tags.get(tag) {
-                let (id, label_tag) = groups.entry(digest).or_insert((tag, tag));
+            if let Some(key) = group(tag) {
+                let (id, label_tag) = groups.entry(key).or_insert((tag, tag));
                 if registry_tag(id) && !registry_tag(tag) {
                     *id = tag;
                 }
@@ -513,9 +589,9 @@ impl DiscoveredLocalModels {
             }
         }
         self.models.iter().filter_map(move |tag| {
-            if let Some(digest) = self.ollama_tags.get(tag) {
+            if let Some(key) = group(tag) {
                 groups
-                    .remove(digest)
+                    .remove(&key)
                     .map(|(id, label_tag)| (id.as_str(), label_tag.as_str()))
             } else {
                 Some((tag.as_str(), tag.as_str()))
@@ -4121,6 +4197,8 @@ mod tests {
             base_url: base_url.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
             reachable: true,
         }]
     }
@@ -4139,6 +4217,8 @@ mod tests {
             base_url: STUDIO_PEER.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
             reachable,
         }]
     }
@@ -4263,14 +4343,14 @@ mod tests {
     #[test]
     fn discovered_local_model_labels_preserve_names_and_variants() {
         for (tag, label) in [
-            ("ui-tars-1.5:7b-q8", "ui-tars-1.5 · 7b-q8"),
+            ("ui-tars-1.5:7b-q8", "Ui Tars 1.5 7B · Q8_0"),
             (
                 "hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q8_0",
                 "UI TARS 1.5 7B · Q8_0",
             ),
             (
                 "glm-4.7-flash-heretic:q4-k-m",
-                "glm-4.7-flash-heretic · q4-k-m",
+                "Glm 4.7 Flash Heretic · Q4_K_M",
             ),
             (
                 "hf.co/bartowski/jtl11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M",
@@ -4278,24 +4358,24 @@ mod tests {
             ),
             (
                 "qwen4-uncensored:35b-a3b-q4km",
-                "qwen4-uncensored · 35b-a3b-q4km",
+                "Qwen4 Uncensored 35B A3B · Q4_K_M",
             ),
             (
                 "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
                 "Qwen4 35B A3B Uncensored · Q4_K_M",
             ),
-            ("qwen38-oblit:27b-q4km", "qwen38-oblit · 27b-q4km"),
+            ("qwen38-oblit:27b-q4km", "Qwen38 Oblit 27B · Q4_K_M"),
             (
                 "hf.co/OBLITERATUS/Qwen3.8-27B-OBLITERATED:Q4_K_M",
                 "Qwen3.8 27B OBLITERATED · Q4_K_M",
             ),
-            ("qwen3.8:27b-nvfp4", "qwen3.8 · 27b-nvfp4"),
+            ("qwen3.8:27b-nvfp4", "Qwen3.8 27B · NVFP4"),
             (
                 "inkling-2-mini:26b-a5b-nvfp4",
-                "inkling-2-mini · 26b-a5b-nvfp4",
+                "Inkling 2 Mini 26B A5B · NVFP4",
             ),
-            ("mimo-v2.6:9b-nvfp4", "mimo-v2.6 · 9b-nvfp4"),
-            ("seatC", "seatC"),
+            ("mimo-v2.6:9b-nvfp4", "Mimo V2.6 9B · NVFP4"),
+            ("seatC", "SeatC"),
         ] {
             assert_eq!(
                 local_model_label(tag, "studio"),

@@ -234,6 +234,12 @@ target.
   backend with no capability endpoint lists what it serves. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
+  `/v1/models` attaches `local` metadata to both picker lists for Ollama,
+  llama.cpp, mesh, and OpenAI-compatible routes. The existing discovery budget
+  covers serving-state probes, including a fresh `/api/ps` per Ollama refresh.
+  Unknown load state is null. Tool capability and reachability still determine
+  readiness. Use `cargo test --locked -p ocean-daemon --bin ocean-daemon local_model_discovery::tests`
+  for the serving-state fixtures.
   Discovery is cached, time-bounded and advisory: a dead endpoint adds nothing and never
   fails the listing. A mesh peer (`OCEAN_MESH_PEERS`) is the exception to
   expiry: its last good listing is kept while it is unreachable and its

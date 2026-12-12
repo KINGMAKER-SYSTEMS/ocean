@@ -43,7 +43,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   removed every user message.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
-- `local_context` reads serving context metadata for those native routes only.
+- `local_context` probes native routes and shares Ollama context parsing and
+  llama.cpp no-autoload request construction with daemon discovery.
   Requests are bounded, follow no redirects and never autoload a model.
   Ollama training context metadata alone is insufficient.
 - Google function declarations copy supported Gemini Schema fields recursively

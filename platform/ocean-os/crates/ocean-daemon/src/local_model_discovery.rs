@@ -22,7 +22,12 @@
 //! ([`keep_mesh_peers_warm`]), so readiness stays current while nobody opens
 //! the picker: the first read after a quiet minute reports the peer as it is.
 
-use ocean_providers::{DiscoveredLocalModels, LocalModelSource, ProviderId};
+use ocean_protocol::local_context::{
+    configured_ollama_context, llama_cpp_context, llama_cpp_props, metadata, ollama_runner_context,
+    ollama_runner_matches, ollama_running_models, token_count,
+};
+use ocean_providers::{DiscoveredLocalModels, LocalModelSource, LocalModelState, ProviderId};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -92,25 +97,47 @@ struct Entry {
 struct Listing {
     models: Vec<String>,
     ollama_tags: BTreeMap<String, String>,
+    local: BTreeMap<String, LocalModelState>,
+    configured_contexts: BTreeMap<String, u32>,
 }
 
 impl Listing {
-    fn with_tags(mut self, tags: Vec<OllamaTag>) -> Self {
+    fn with_ollama(mut self, tags: Vec<OllamaTag>, ps: Option<&Value>) -> Self {
         let served: HashSet<_> = self.models.iter().cloned().collect();
         let digests: HashSet<_> = tags
             .iter()
-            .filter(|tag| served.contains(tag.name.as_str()))
+            .filter(|tag| served.contains(&tag.name) && !tag.digest.is_empty())
             .map(|tag| tag.digest.as_str())
             .collect();
-        // A native alias may be absent from the compatible listing.
-        for tag in tags
-            .iter()
-            .filter(|tag| digests.contains(tag.digest.as_str()))
-        {
-            self.ollama_tags
-                .insert(tag.name.clone(), tag.digest.clone());
-            if !served.contains(tag.name.as_str()) {
-                self.models.push(tag.name.clone());
+        for tag in &tags {
+            let grouped = digests.contains(tag.digest.as_str());
+            if grouped {
+                self.ollama_tags
+                    .insert(tag.name.clone(), tag.digest.clone());
+                if !served.contains(&tag.name) {
+                    self.models.push(tag.name.clone());
+                }
+            }
+            if grouped || served.contains(&tag.name) {
+                if let Some(size) = tag.size {
+                    self.local.entry(tag.name.clone()).or_default().size_bytes = Some(size);
+                }
+            }
+        }
+        let running = ps.and_then(ollama_running_models);
+        for id in &self.models {
+            if let Some(running) = running {
+                let state = self.local.entry(id.clone()).or_default();
+                let runner = running
+                    .iter()
+                    .find(|entry| ollama_runner_matches(entry, id));
+                state.loaded = Some(runner.is_some());
+                state.expires_at = runner
+                    .and_then(|entry| entry["expires_at"].as_str())
+                    .map(str::to_owned);
+                state.context_window = runner
+                    .and_then(ollama_runner_context)
+                    .or(state.context_window);
             }
         }
         self
@@ -133,7 +160,13 @@ enum Refresh {
 type CapabilityKey = (String, String, String, Option<i64>);
 /// Capabilities each endpoint reported per model. A model's capabilities do not
 /// change while its listed `created` stamp stays the same.
-type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, Vec<String>>>>;
+type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
+
+#[derive(Clone)]
+struct ShowMetadata {
+    capabilities: Vec<String>,
+    context: Option<u32>,
+}
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
 pub(super) struct LocalModelDiscovery {
@@ -284,6 +317,8 @@ impl LocalModelDiscovery {
                     base_url: source.base_url.clone(),
                     models: listing.models,
                     ollama_tags: listing.ollama_tags,
+                    local: listing.local,
+                    configured_contexts: listing.configured_contexts,
                     reachable,
                 })
             })
@@ -375,7 +410,17 @@ impl LocalModelDiscovery {
         let reachable = entry
             .last_answered
             .is_some_and(|at| at.elapsed() <= self.offline_after);
-        keep.then(|| (models.clone(), reachable))
+        keep.then(|| {
+            let mut listing = models.clone();
+            if entry.refresh_failed || !reachable {
+                for (id, state) in &mut listing.local {
+                    state.loaded = None;
+                    state.expires_at = None;
+                    state.context_window = listing.configured_contexts.get(id).copied();
+                }
+            }
+            (listing, reachable)
+        })
     }
 }
 
@@ -427,11 +472,13 @@ struct ListedModel {
     /// OpenAI-style creation time; Ollama moves it when a model is re-pulled.
     #[serde(default)]
     created: Option<i64>,
+    #[serde(flatten)]
+    metadata: Value,
 }
 
 enum Capabilities {
     /// The backend reported this model's capabilities.
-    Known(Vec<String>),
+    Known(ShowMetadata),
     /// The backend has no capability endpoint (llama.cpp, a hosted gateway).
     NoEndpoint,
     /// The lookup did not complete; nothing is known.
@@ -469,15 +516,20 @@ async fn fetch_tool_capable_models(
         return Refresh::Unreachable;
     };
     let mut models: Vec<(String, Option<i64>)> = Vec::new();
+    let mut local = BTreeMap::new();
     for model in listed.data {
         if ocean_providers::is_local_model_name(&model.id)
             && !models.iter().any(|(id, _)| *id == model.id)
         {
+            if let Some(state) = listed_model_state(&model.metadata, &source.provider) {
+                local.insert(model.id.clone(), state);
+            }
             models.push((model.id, model.created));
         }
     }
     let unfiltered = || Listing {
         models: models.iter().map(|(id, _)| id.clone()).collect(),
+        local: local.clone(),
         ..Listing::default()
     };
 
@@ -485,7 +537,14 @@ async fn fetch_tool_capable_models(
     // model's capabilities. llama.cpp has no such endpoint, and neither does
     // an arbitrary compatible gateway, so everything they list is offered.
     if source.provider == ProviderId::LlamaCpp {
-        return Refresh::Listed(unfiltered());
+        let mut listing = unfiltered();
+        let remaining = budget.refresh.saturating_sub(started.elapsed());
+        let _ = tokio::time::timeout(
+            remaining,
+            enrich_llama_cpp(client, base, &mut listing, budget.request),
+        )
+        .await;
+        return Refresh::Listed(listing);
     }
     let Some(root) = base.strip_suffix("/v1") else {
         return Refresh::Listed(unfiltered());
@@ -497,7 +556,7 @@ async fn fetch_tool_capable_models(
     let cache_key = |(id, created): &(String, Option<i64>)| {
         (provider.clone(), endpoint.clone(), id.clone(), *created)
     };
-    let mut capabilities: Vec<Option<Vec<String>>> = {
+    let mut capabilities: Vec<Option<ShowMetadata>> = {
         let mut cached = cache.lock().expect("capability cache poisoned");
         // Forget models this endpoint no longer lists (or lists re-created).
         let current: Vec<CapabilityKey> = models.iter().map(cache_key).collect();
@@ -506,11 +565,11 @@ async fn fetch_tool_capable_models(
         });
         current.iter().map(|key| cached.get(key).cloned()).collect()
     };
-    let remember = |index: usize, known: &[String]| {
+    let remember = |index: usize, known: &ShowMetadata| {
         cache
             .lock()
             .expect("capability cache poisoned")
-            .insert(cache_key(&models[index]), known.to_vec());
+            .insert(cache_key(&models[index]), known.clone());
     };
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
@@ -560,11 +619,28 @@ async fn fetch_tool_capable_models(
         }
         None
     };
-    let tags = tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer));
-    let (lookups, tags) = tokio::join!(tokio::time::timeout(remaining, lookups), tags);
+    let optional = |path| read_metadata(client, budget.request, root, bearer, path);
+    let (lookups, tags, ps, lm_studio) = tokio::join!(
+        tokio::time::timeout(remaining, lookups),
+        tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer)),
+        tokio::time::timeout(remaining, optional("api/ps")),
+        tokio::time::timeout(remaining, async {
+            if source.provider == ProviderId::OpenAiCompatible {
+                optional("api/v1/models").await
+            } else {
+                None
+            }
+        }),
+    );
     let tags = tags.ok().flatten().unwrap_or_default();
+    let ps = ps.ok().flatten();
     match lookups {
-        Ok(Some(Refresh::Listed(listing))) => return Refresh::Listed(listing.with_tags(tags)),
+        Ok(Some(Refresh::Listed(mut listing))) => {
+            if let Some(info) = lm_studio.ok().flatten() {
+                enrich_lm_studio(&mut listing, &info);
+            }
+            return Refresh::Listed(listing.with_ollama(tags, ps.as_ref()));
+        }
         Ok(Some(early)) => return early,
         Ok(None) => {}
         Err(_) => return Refresh::Unverified,
@@ -579,20 +655,25 @@ async fn fetch_tool_capable_models(
     if capabilities.iter().any(Option::is_none) {
         return Refresh::Unverified;
     }
-    let listing = Listing {
-        models: models
-            .into_iter()
-            .zip(capabilities)
-            .filter(|(_, capabilities)| {
-                capabilities
-                    .as_ref()
-                    .is_some_and(|known| known.iter().any(|capability| capability == "tools"))
-            })
-            .map(|((id, _), _)| id)
-            .collect(),
+    let mut listing = Listing {
+        local,
         ..Listing::default()
     };
-    Refresh::Listed(listing.with_tags(tags))
+    for ((id, _), known) in models.into_iter().zip(capabilities) {
+        let Some(known) = known else { continue };
+        if known
+            .capabilities
+            .iter()
+            .any(|capability| capability == "tools")
+        {
+            if let Some(context) = known.context {
+                listing.configured_contexts.insert(id.clone(), context);
+                listing.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            listing.models.push(id);
+        }
+    }
+    Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
 }
 
 #[derive(serde::Deserialize)]
@@ -603,7 +684,9 @@ struct OllamaTags {
 #[derive(serde::Deserialize)]
 struct OllamaTag {
     name: String,
+    #[serde(default)]
     digest: String,
+    size: Option<u64>,
 }
 
 async fn ollama_tags(
@@ -628,11 +711,112 @@ async fn ollama_tags(
         .models;
     let mut seen = HashSet::new();
     tags.retain(|tag| {
-        !tag.digest.is_empty()
-            && ocean_providers::is_local_model_name(&tag.name)
-            && seen.insert(tag.name.clone())
+        ocean_providers::is_local_model_name(&tag.name) && seen.insert(tag.name.clone())
     });
     Some(tags)
+}
+
+fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelState> {
+    let loaded = match provider {
+        ProviderId::LlamaCpp => {
+            info["loaded"]
+                .as_bool()
+                .or_else(|| match info["status"]["value"].as_str()? {
+                    "loaded" => Some(true),
+                    "unloaded" | "loading" | "sleeping" => Some(false),
+                    _ => None,
+                })
+        }
+        ProviderId::OpenAiCompatible => info["loaded"].as_bool().filter(|loaded| *loaded),
+        // Ollama and its mesh peers report runner state through /api/ps.
+        _ => None,
+    };
+    let state = LocalModelState {
+        loaded,
+        size_bytes: info["size_bytes"]
+            .as_u64()
+            .or_else(|| info["meta"]["size"].as_u64()),
+        context_window: token_count(&info["context_window"])
+            .or_else(|| token_count(&info["context_length"]))
+            .or_else(|| token_count(&info["num_ctx"])),
+        expires_at: (loaded == Some(true))
+            .then(|| info["expires_at"].as_str().map(str::to_owned))
+            .flatten(),
+    };
+    (state != LocalModelState::default()).then_some(state)
+}
+
+async fn read_metadata(
+    client: &reqwest::Client,
+    timeout: Duration,
+    root: &str,
+    bearer: Option<&str>,
+    path: &str,
+) -> Option<Value> {
+    let mut request = client.get(format!("{root}/{path}")).timeout(timeout);
+    if let Some(bearer) = bearer {
+        request = request.bearer_auth(bearer);
+    }
+    metadata(request).await
+}
+
+fn enrich_lm_studio(listing: &mut Listing, info: &Value) {
+    let Some(models) = info["models"].as_array() else {
+        return;
+    };
+    for id in &listing.models {
+        // An instance id identifies the exact runner, even when the same
+        // weights are loaded multiple times with different settings.
+        let instance = models.iter().find_map(|model| {
+            let instances = model["loaded_instances"].as_array()?;
+            let instance = instances
+                .iter()
+                .find(|instance| instance["id"].as_str() == Some(id))?;
+            Some((model, instance))
+        });
+        if let Some((model, instance)) = instance {
+            let state = listing.local.entry(id.clone()).or_default();
+            state.loaded = Some(true);
+            state.size_bytes = model["size_bytes"].as_u64().or(state.size_bytes);
+            state.context_window =
+                token_count(&instance["config"]["context_length"]).or(state.context_window);
+        } else if let Some(model) = models
+            .iter()
+            .find(|model| model["key"].as_str() == Some(id))
+        {
+            let state = listing.local.entry(id.clone()).or_default();
+            state.size_bytes = model["size_bytes"].as_u64().or(state.size_bytes);
+        }
+    }
+}
+
+async fn enrich_llama_cpp(
+    client: &reqwest::Client,
+    base: &str,
+    listing: &mut Listing,
+    timeout: Duration,
+) {
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let Ok(url) = reqwest::Url::parse(&format!("{root}/props")) else {
+        return;
+    };
+    for models in listing.models.chunks(SHOW_CONCURRENCY) {
+        let mut probes = tokio::task::JoinSet::new();
+        for id in models {
+            let request = llama_cpp_props(client, url.clone(), id).timeout(timeout);
+            let id = id.clone();
+            probes.spawn(async move { (id, metadata(request).await) });
+        }
+        while let Some(result) = probes.join_next().await {
+            if let Ok((id, Some(props))) = result {
+                let state = listing.local.entry(id).or_default();
+                if let Some(sleeping) = props["is_sleeping"].as_bool() {
+                    state.loaded = Some(!sleeping);
+                }
+                state.context_window = llama_cpp_context(&props).or(state.context_window);
+            }
+        }
+    }
 }
 
 async fn show_capabilities(
@@ -662,12 +846,13 @@ async fn show_capabilities(
         return Capabilities::NoEndpoint;
     };
     match body.get("capabilities").and_then(|value| value.as_array()) {
-        Some(capabilities) => Capabilities::Known(
-            capabilities
+        Some(capabilities) => Capabilities::Known(ShowMetadata {
+            capabilities: capabilities
                 .iter()
                 .filter_map(|capability| capability.as_str().map(str::to_string))
                 .collect(),
-        ),
+            context: configured_ollama_context(&body),
+        }),
         None => Capabilities::NoEndpoint,
     }
 }
@@ -688,6 +873,7 @@ pub(super) mod tests {
         pub(crate) show_requests: Arc<AtomicUsize>,
         /// How long `/v1/models` takes to answer, in milliseconds.
         pub(crate) listing_delay_ms: Arc<AtomicU64>,
+        pub(crate) running: Arc<Mutex<Option<serde_json::Value>>>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -758,7 +944,10 @@ pub(super) mod tests {
                         }
                         match found {
                             Some(capabilities) => {
-                                Ok(Json(json!({"capabilities": capabilities, "details": {}})))
+                                Ok(Json(json!({
+                                    "capabilities": capabilities,
+                                    "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
+                                })))
                             }
                             None => Err(axum::http::StatusCode::NOT_FOUND),
                         }
@@ -769,7 +958,7 @@ pub(super) mod tests {
         if let Some(tags) = tags {
             let tags = json!({
                 "models": tags.iter().map(|(name, digest)| json!({
-                    "name": name, "model": name, "digest": digest
+                    "name": name, "model": name, "digest": digest, "size": 36_000_000_000_u64
                 })).collect::<Vec<_>>()
             });
             app = app.route("/api/tags", get(move || async move { Json(tags) }));
@@ -787,6 +976,18 @@ pub(super) mod tests {
                 }),
             );
         }
+        let running = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let ps = running.clone();
+        app = app.route(
+            "/api/ps",
+            get(move || async move {
+                ps.lock()
+                    .unwrap()
+                    .clone()
+                    .map(Json)
+                    .ok_or(axum::http::StatusCode::NOT_FOUND)
+            }),
+        );
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .expect("bind stub endpoint");
@@ -799,6 +1000,7 @@ pub(super) mod tests {
             list_requests,
             show_requests,
             listing_delay_ms,
+            running,
             server,
         }
     }
@@ -880,6 +1082,99 @@ pub(super) mod tests {
         assert_eq!(found[0].models.len(), STUDIO_TAGS.len());
     }
 
+    #[tokio::test]
+    async fn ollama_runner_state_refreshes_independently_of_capabilities() {
+        let tags = [
+            ("qwen4-uncensored:35b-a3b-q4km", "first"),
+            ("qwen4-uncensored:long-context", "second"),
+            ("mimo-v2.6:9b-nvfp4", "third"),
+        ];
+        let models = tags.map(|(id, _)| id);
+        let capabilities = models.map(|id| (id, &["tools"][..]));
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &models,
+            Some(&capabilities),
+            &[],
+            Some(&tags),
+        )
+        .await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let discovery = cache(Duration::ZERO);
+        *stub.running.lock().unwrap() = Some(json!({
+            "models": [{
+                "name": "registry.ollama.ai/library/qwen4-uncensored:35b-a3b-q4km",
+                "num_ctx": 32768,
+                "size": 123,
+                "expires_at": "2026-12-12T12:00:00Z"
+            }]
+        }));
+        let warm = discovery.discovered(&sources).await.remove(0);
+        assert_eq!(
+            warm.local[models[0]],
+            LocalModelState {
+                loaded: Some(true),
+                size_bytes: Some(36_000_000_000),
+                context_window: Some(32768),
+                expires_at: Some("2026-12-12T12:00:00Z".into()),
+            }
+        );
+        assert_eq!(warm.local[models[1]].loaded, Some(false));
+        assert_eq!(warm.local[models[1]].context_window, Some(1_048_576));
+        assert_eq!(warm.local[models[2]].loaded, Some(false));
+
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert(
+            "OCEAN_MESH_PEERS".into(),
+            format!("studio={}", stub.base_url),
+        );
+        let routes = ocean_providers::discovered_model_routes(&env, std::slice::from_ref(&warm));
+        assert_eq!(
+            routes[0].label,
+            "Qwen4 Uncensored 35B A3B · Q4_K_M · Studio · 32K ctx"
+        );
+        assert!(routes[1].label.ends_with(" · 1M ctx"));
+
+        *stub.running.lock().unwrap() = None;
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let found = discovery.usable(&sources[0]).unwrap().0;
+        assert_eq!(found.models, warm.models);
+        for state in found.local.values() {
+            assert_eq!(state.loaded, None);
+            assert_eq!(state.expires_at, None);
+            assert_eq!(state.size_bytes, Some(36_000_000_000));
+        }
+        assert_eq!(found.local[models[1]].context_window, Some(1_048_576));
+        assert_eq!(stub.show_requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn lm_studio_state_uses_instance_ids_and_serving_context() {
+        let mut listing = Listing {
+            models: ["gemma", "gemma:large", "gemma:small", "cold"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..Listing::default()
+        };
+        enrich_lm_studio(
+            &mut listing,
+            &json!({"models": [
+                {"key": "gemma", "size_bytes": 123, "max_context_length": 262144, "loaded_instances": [
+                    {"id": "gemma:large", "config": {"context_length": 32768}},
+                    {"id": "gemma:small", "config": {"context_length": 8192}}
+                ]},
+                {"key": "cold", "size_bytes": 456, "loaded_instances": []}
+            ]}),
+        );
+        assert_eq!(listing.local["gemma:large"].context_window, Some(32768));
+        assert_eq!(listing.local["gemma:small"].context_window, Some(8192));
+        assert_eq!(listing.local["gemma:small"].loaded, Some(true));
+        assert_eq!(listing.local["gemma"].context_window, None);
+        assert_eq!(listing.local["gemma"].size_bytes, Some(123));
+        assert_eq!(listing.local["cold"].loaded, None);
+    }
+
     fn source(provider: ProviderId, base_url: &str) -> LocalModelSource {
         LocalModelSource {
             provider,
@@ -906,6 +1201,8 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                local: BTreeMap::new(),
+                configured_contexts: BTreeMap::new(),
                 reachable: true,
             }],
             "the embedding model and the model without tools are skipped"
@@ -966,6 +1263,8 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                local: BTreeMap::new(),
+                configured_contexts: BTreeMap::new(),
                 reachable: true,
             }]
         );
