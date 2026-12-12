@@ -613,6 +613,7 @@ pub async fn run_agent_with_history(
         }
 
         turn += 1;
+        approve_native_relaunch(config, turn).await?;
         // Per-round span (OCEAN-274): one `round` under the `agent_loop` span per
         // provider→tools iteration of the turn. The provider call and each tool
         // execution below are entered as children of this span, so the logs read
@@ -1665,6 +1666,36 @@ const MAX_ROUND_ATTEMPTS: u32 = 3;
 const ROUND_RETRY_BASE_MS: u64 = 500;
 
 /// Upstream availability statuses eligible for retry before a nonblank delta.
+/// Each round of a native CLI turn launches a fresh CLI process. The first
+/// launch is approved before dispatch (ocean-agent); every later one (a
+/// steering continuation) takes its own `native_cli` decision here, so one
+/// approval never covers a launch with new instructions. A skip-all policy
+/// allows it unasked.
+async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> {
+    if turn <= 1 || config.model.api != "native-cli" {
+        return Ok(());
+    }
+    let cwd = config
+        .stream_options
+        .native_cli_cwd
+        .as_deref()
+        .and_then(|path| path.to_str())
+        .unwrap_or_default();
+    let args = ocean_protocol::providers::native_cli::native_cli_permission_args(
+        &config.model.provider,
+        cwd,
+    );
+    if !config.permission.should_check("native_cli", &args, true) {
+        return Ok(());
+    }
+    match config.permission.check("native_cli", &args).await {
+        PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
+        PermissionDecision::Deny { reason } => Err(AgentError::Other(format!(
+            "native_cli_permission_denied: {reason}"
+        ))),
+    }
+}
+
 fn is_transient_stream_error(err: &AgentError) -> bool {
     matches!(
         err,
@@ -2412,6 +2443,68 @@ async fn cancelled(config: &AgentConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CountingPolicy {
+        deny: bool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl crate::types::PermissionPolicy for CountingPolicy {
+        async fn check(&self, tool: &str, args: &Value) -> PermissionDecision {
+            assert_eq!(tool, "native_cli");
+            assert_eq!(args["sandbox"], "enabled");
+            assert_eq!(args["cwd"], "/work");
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.deny {
+                PermissionDecision::Deny {
+                    reason: "no".into(),
+                }
+            } else {
+                PermissionDecision::Allow
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_native_relaunch_after_the_first_round_is_approved_again() {
+        let mut model =
+            ocean_protocol::Model::openai_compat("grok", "grok-4.7", "", 200_000, 16_384);
+        model.api = "native-cli".into();
+        let policy = Arc::new(CountingPolicy {
+            deny: false,
+            asked: Default::default(),
+        });
+        let mut config = AgentConfig::new(model.clone(), "").with_permission(policy.clone());
+        config.stream_options.native_cli_cwd = Some("/work".into());
+        approve_native_relaunch(&config, 1).await.unwrap();
+        assert_eq!(policy.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        approve_native_relaunch(&config, 2).await.unwrap();
+        approve_native_relaunch(&config, 3).await.unwrap();
+        assert_eq!(policy.asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let deny = Arc::new(CountingPolicy {
+            deny: true,
+            asked: Default::default(),
+        });
+        let mut denied = AgentConfig::new(model, "").with_permission(deny);
+        denied.stream_options.native_cli_cwd = Some("/work".into());
+        let error = approve_native_relaunch(&denied, 2)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("native_cli_permission_denied"), "{error}");
+
+        // Non-native rounds are never gated here.
+        let plain = AgentConfig::new(
+            ocean_protocol::Model::openai_compat("glm", "glm-5", "", 200_000, 16_384),
+            "",
+        )
+        .with_permission(Arc::new(CountingPolicy {
+            deny: true,
+            asked: Default::default(),
+        }));
+        approve_native_relaunch(&plain, 5).await.unwrap();
+    }
     use crate::types::AgentConfig;
     use async_trait::async_trait;
     use futures::stream;

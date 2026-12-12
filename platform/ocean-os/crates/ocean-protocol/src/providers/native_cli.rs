@@ -34,6 +34,21 @@ pub fn native_cli_sandbox(provider: &str) -> Option<&'static str> {
     (provider == "grok").then_some(GROK_SANDBOX)
 }
 
+/// The arguments of the one `native_cli` permission decision taken before
+/// every launch of a native CLI (each round of a turn is a fresh process).
+pub fn native_cli_permission_args(provider: &str, cwd: &str) -> serde_json::Value {
+    match native_cli_sandbox(provider) {
+        Some(sandbox) => serde_json::json!({
+            "provider": provider, "cwd": cwd, "sandbox": sandbox,
+            "scope": "native tools including shell, inside a kernel sandbox that writes only the working directory and temp dirs"
+        }),
+        None => serde_json::json!({
+            "provider": provider, "cwd": cwd,
+            "scope": "native tools including shell, writes and configured MCP servers"
+        }),
+    }
+}
+
 const TURN_FAILED: &str = "native CLI turn failed (check CLI login/status)";
 
 fn executable(provider: &str) -> Result<PathBuf> {

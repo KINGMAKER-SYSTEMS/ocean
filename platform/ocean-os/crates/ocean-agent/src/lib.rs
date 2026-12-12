@@ -5264,21 +5264,14 @@ fn native_cli_sandbox(model: &Model) -> Option<&'static str> {
 }
 
 fn native_cli_permission_args(model: &Model, cwd: &str) -> serde_json::Value {
-    match native_cli_sandbox(model) {
-        Some(sandbox) => serde_json::json!({
-            "provider": model.provider, "cwd": cwd, "sandbox": sandbox,
-            "scope": "native tools including shell, inside a kernel sandbox that writes only the working directory and temp dirs"
-        }),
-        None => serde_json::json!({
-            "provider": model.provider, "cwd": cwd,
-            "scope": "native tools including shell, writes and configured MCP servers"
-        }),
-    }
+    ocean_protocol::providers::native_cli::native_cli_permission_args(&model.provider, cwd)
 }
 
-/// One permission decision for a whole sandboxed native CLI launch. Under a
+/// One permission decision for a sandboxed native CLI's first launch. Under a
 /// skip-all policy it is allowed without asking; otherwise the turn's
 /// submitter (an operator, or AgentsWorld holding the decision token) decides.
+/// Later launches in the same turn (steering rounds) are gated again in the
+/// runtime loop (`ocean_runtime::agent_loop`).
 async fn approve_sandboxed_native_cli(
     model: &Model,
     control: &PromptControl,
