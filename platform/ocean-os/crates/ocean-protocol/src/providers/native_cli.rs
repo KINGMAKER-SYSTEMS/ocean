@@ -1,5 +1,11 @@
-//! Native coding hosts. Execution is an explicitly unrestricted delegation,
-//! not a substitute for Ocean's per-tool approval path. Never retry a launch.
+//! Native coding hosts. Execution is a delegation, not a substitute for
+//! Ocean's per-tool approval path. Never retry a launch.
+//!
+//! Grok runs inside its own kernel sandbox (`--sandbox enabled`: writes only
+//! the working directory, temp dirs and `~/.grok`) with commands approved
+//! unasked inside it, because headless grok cancels the whole run on any
+//! command its approval check would ask about. Cursor and Antigravity remain
+//! unrestricted delegations.
 use crate::{types::*, AssistantMessageEventStream, Error, Result};
 use serde_json::Value;
 use std::{
@@ -16,6 +22,33 @@ use tokio::{
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
 const ANTIGRAVITY_SIGN_IN: &str = "antigravity CLI is not signed in";
+/// The kernel sandbox profile every grok launch uses. Clients that must not
+/// run an unsandboxed native CLI (AgentsWorld) read it from `/v1/models`.
+pub const GROK_SANDBOX: &str = "enabled";
+/// The permission mode grok runs with inside [`GROK_SANDBOX`].
+pub const GROK_PERMISSION_MODE: &str = "bypassPermissions";
+
+/// The sandbox profile a native CLI provider runs under, `None` when the
+/// delegation is unrestricted.
+pub fn native_cli_sandbox(provider: &str) -> Option<&'static str> {
+    (provider == "grok").then_some(GROK_SANDBOX)
+}
+
+/// The arguments of the one `native_cli` permission decision taken before
+/// every launch of a native CLI (each round of a turn is a fresh process).
+pub fn native_cli_permission_args(provider: &str, cwd: &str) -> serde_json::Value {
+    match native_cli_sandbox(provider) {
+        Some(sandbox) => serde_json::json!({
+            "provider": provider, "cwd": cwd, "sandbox": sandbox,
+            "scope": "native tools including shell, inside a kernel sandbox that writes only the working directory, temp dirs and ~/.grok"
+        }),
+        None => serde_json::json!({
+            "provider": provider, "cwd": cwd,
+            "scope": "native tools including shell, writes and configured MCP servers"
+        }),
+    }
+}
+
 const TURN_FAILED: &str = "native CLI turn failed (check CLI login/status)";
 
 fn executable(provider: &str) -> Result<PathBuf> {
@@ -64,7 +97,10 @@ fn args(provider: &str, model: &str, cwd: &Path, prompt: &str) -> Result<Vec<Str
             "streaming-json",
             "--cwd",
             cwd,
-            "--always-approve",
+            "--permission-mode",
+            GROK_PERMISSION_MODE,
+            "--sandbox",
+            GROK_SANDBOX,
             "--no-memory",
             "--no-subagents",
         ]
@@ -1148,6 +1184,19 @@ exit 17
         assert!(a
             .windows(2)
             .any(|w| w == ["--prompt-file", "/tmp/ocean-native-x.txt"]));
+    }
+
+    #[test]
+    fn grok_always_runs_in_its_kernel_sandbox() {
+        let a = args("grok", "auto", Path::new("/tmp"), "/tmp/p.txt").unwrap();
+        assert!(!a.contains(&"--always-approve".into()));
+        assert!(a.windows(2).any(|w| w == ["--sandbox", "enabled"]));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "bypassPermissions"]));
+        assert_eq!(native_cli_sandbox("grok"), Some("enabled"));
+        assert_eq!(native_cli_sandbox("cursor"), None);
+        assert_eq!(native_cli_sandbox("antigravity"), None);
     }
 
     #[test]

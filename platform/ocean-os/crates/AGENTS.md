@@ -141,6 +141,13 @@ The workspace currently contains 32 Rust packages.
 
 ## Work Guidance
 
+- `ocean-runtime/src/tools/glob_tool.rs` owns glob lexical output: preserve
+  interior literal-prefix dots, omit leading `./` in unbound relative wildcard
+  results, omit interior dots after wildcards, and never canonicalize symlinks
+  or resolve parents for normalization. This is not exact
+  legacy output parity; see `ocean-runtime/AGENTS.md` and validate with
+  `cargo test --locked -p ocean-runtime --lib tools::glob_tool::tests`.
+
 - `ocean-runtime` owns lossless session artifact byte insertion/recovery and
   exact-byte resolver adaptation (`src/artifacts.rs`, `tools/artifact_resource.rs`).
   Its devlog lists narrow storage, read, session-pressure and spill-wiring tests;
