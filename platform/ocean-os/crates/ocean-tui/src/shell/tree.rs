@@ -207,6 +207,15 @@ mod tests {
         let selected = tree.selected_entry().unwrap().path.clone();
         fs::write(dir.path().join("aardvark.txt"), "new").unwrap();
         tree.rescan();
+        assert_eq!(
+            names(&tree),
+            [
+                Path::new("bravo"),
+                Path::new("aardvark.txt"),
+                Path::new("alpha.txt"),
+                Path::new("zulu.txt")
+            ]
+        );
         assert_eq!(tree.selected_entry().unwrap().path, selected);
         assert!(Path::new(&selected).exists());
     }
