@@ -1388,13 +1388,23 @@ pub fn provider_accounts(env: &ProviderEnv, provider: &ProviderId) -> Vec<Provid
         return Vec::new();
     }
     let mut out: Vec<ProviderAccount> = Vec::new();
-    let push = |out: &mut Vec<ProviderAccount>, account: ProviderAccount| {
+    // Labels are the account identity for cooldowns, so they must be unique:
+    // a repeated label (two CLI homes in folders of the same name, or a CLI
+    // folder named like an auth-file label) gets `-2`, `-3`, ... appended.
+    let push = |out: &mut Vec<ProviderAccount>, mut account: ProviderAccount| {
         if out
             .iter()
-            .all(|seen| seen.credential.secret.expose() != account.credential.secret.expose())
+            .any(|seen| seen.credential.secret.expose() == account.credential.secret.expose())
         {
-            out.push(account);
+            return;
         }
+        let base = account.label.clone();
+        let mut n = 2;
+        while out.iter().any(|seen| seen.label == account.label) {
+            account.label = format!("{base}-{n}");
+            n += 1;
+        }
+        out.push(account);
     };
     if let Ok(Some(credential)) = resolve_credential(env, provider) {
         let account_id = matches!(provider, ProviderId::OpenAiCodex)
@@ -6374,6 +6384,42 @@ mod backup_account_tests {
         assert_eq!(accounts.len(), 2);
         assert_eq!(accounts[1].label, "codex-work");
         assert_eq!(accounts[1].account_id.as_deref(), Some("acct-cli"));
+    }
+
+    #[test]
+    fn repeated_labels_are_made_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for (owner, token) in [("a", "tok-a"), ("b", "tok-b")] {
+            let home = dir.path().join(owner).join(".codex");
+            std::fs::create_dir_all(&home).unwrap();
+            let file = home.join("auth.json");
+            std::fs::write(
+                &file,
+                format!(r#"{{"tokens":{{"access_token":"{token}"}}}}"#),
+            )
+            .unwrap();
+            files.push(file);
+        }
+        let mut env = env_for(
+            dir.path(),
+            serde_json::json!({
+                "openai-codex": {"type":"oauth","access":"main-token"},
+                "openai-codex#codex": {"type":"oauth","access":"file-token"},
+            }),
+        );
+        env.vars.insert(
+            ENV_CODEX_BACKUP_AUTH_FILES.into(),
+            std::env::join_paths(&files)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let labels: Vec<_> = provider_accounts(&env, &ProviderId::OpenAiCodex)
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(labels, ["main", "codex", "codex-2", "codex-3"]);
     }
 
     #[test]
