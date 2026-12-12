@@ -212,3 +212,156 @@ impl Lang {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Lang;
+
+    #[test]
+    fn extensions_map_to_languages_case_insensitively() {
+        for (extension, language) in [
+            ("rs", Lang::Rust),
+            ("ts", Lang::TypeScript),
+            ("mts", Lang::TypeScript),
+            ("cts", Lang::TypeScript),
+            ("tsx", Lang::Tsx),
+            ("js", Lang::JavaScript),
+            ("mjs", Lang::JavaScript),
+            ("cjs", Lang::JavaScript),
+            ("jsx", Lang::JavaScript),
+            ("py", Lang::Python),
+            ("pyi", Lang::Python),
+            ("go", Lang::Go),
+            ("sh", Lang::Bash),
+            ("bash", Lang::Bash),
+            ("zsh", Lang::Bash),
+            ("toml", Lang::Toml),
+            ("json", Lang::Json),
+        ] {
+            assert_eq!(
+                Lang::from_extension(extension),
+                Some(language),
+                "{extension}"
+            );
+            assert_eq!(
+                Lang::from_extension(&extension.to_ascii_uppercase()),
+                Some(language)
+            );
+        }
+        for extension in ["", "txt", "md", "rsx"] {
+            assert_eq!(Lang::from_extension(extension), None, "{extension}");
+        }
+    }
+
+    #[test]
+    fn names_are_distinct() {
+        let names = [
+            Lang::Rust.name(),
+            Lang::TypeScript.name(),
+            Lang::Tsx.name(),
+            Lang::JavaScript.name(),
+            Lang::Python.name(),
+            Lang::Go.name(),
+            Lang::Bash.name(),
+            Lang::Toml.name(),
+            Lang::Json.name(),
+        ];
+        for (index, name) in names.iter().enumerate() {
+            assert!(!names[..index].contains(name), "duplicate name {name}");
+        }
+    }
+
+    #[test]
+    fn node_kind_predicates_are_pinned_per_language() {
+        for (language, elidable, comment, groupable) in [
+            (
+                Lang::Rust,
+                Some("block"),
+                Some("block_comment"),
+                Some("use_declaration"),
+            ),
+            (
+                Lang::TypeScript,
+                Some("statement_block"),
+                Some("comment"),
+                Some("import_statement"),
+            ),
+            (
+                Lang::Tsx,
+                Some("statement_block"),
+                Some("comment"),
+                Some("import_statement"),
+            ),
+            (
+                Lang::JavaScript,
+                Some("statement_block"),
+                Some("comment"),
+                Some("import_statement"),
+            ),
+            (
+                Lang::Python,
+                Some("block"),
+                Some("comment"),
+                Some("import_statement"),
+            ),
+            (
+                Lang::Go,
+                Some("block"),
+                Some("comment"),
+                Some("import_declaration"),
+            ),
+            (Lang::Bash, Some("compound_statement"), None, None),
+            (Lang::Toml, None, None, None),
+            (Lang::Json, Some("object"), None, None),
+        ] {
+            assert_eq!(
+                language.is_elidable_kind(elidable.unwrap_or("identifier")),
+                elidable.is_some(),
+                "{}",
+                language.name()
+            );
+            assert_eq!(
+                language.is_comment_kind(comment.unwrap_or("identifier")),
+                comment.is_some(),
+                "{}",
+                language.name()
+            );
+            assert_eq!(
+                language.is_groupable_kind(groupable.unwrap_or("identifier")),
+                groupable.is_some(),
+                "{}",
+                language.name()
+            );
+            assert!(
+                !language.is_elidable_kind("identifier"),
+                "{}",
+                language.name()
+            );
+            assert!(
+                !language.is_comment_kind("identifier"),
+                "{}",
+                language.name()
+            );
+            assert!(
+                !language.is_groupable_kind("identifier"),
+                "{}",
+                language.name()
+            );
+            assert!(
+                !language.is_elidable_kind("identifier"),
+                "{}",
+                language.name()
+            );
+            assert!(
+                !language.is_comment_kind("identifier"),
+                "{}",
+                language.name()
+            );
+            assert!(
+                !language.is_groupable_kind("identifier"),
+                "{}",
+                language.name()
+            );
+        }
+    }
+}
