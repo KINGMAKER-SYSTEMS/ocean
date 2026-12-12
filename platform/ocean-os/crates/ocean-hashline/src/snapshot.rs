@@ -276,3 +276,97 @@ impl SnapshotStore {
         self.versions.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_ranges_coalesces_inclusive_neighbors_and_sorts_disjoint_ranges() {
+        let mut ranges = vec![(8, 9), (1, 2)];
+        merge_ranges(&mut ranges, [(3, 5), (5, 7), (12, 12), (0, 4), (9, 8)]);
+        assert_eq!(ranges, [(1, 9), (12, 12)]);
+    }
+
+    #[test]
+    fn seen_queries_respect_inclusive_edges_and_empty_provenance() {
+        let mut store = SnapshotStore::new(2, 4);
+        store.record("seen.rs", "one\ntwo\nthree\nfour\nfive", [(2, 4)]);
+        let snapshot = store.head("seen.rs").unwrap();
+        assert!(snapshot.has_seen(2));
+        assert!(snapshot.has_seen(4));
+        assert!(!snapshot.has_seen(1));
+        assert!(!snapshot.has_seen(5));
+        assert!(snapshot.has_seen_range(2, 4));
+        assert!(!snapshot.has_seen_range(1, 2));
+        assert!(!snapshot.has_seen_range(4, 5));
+
+        store.record("empty.rs", "text", []);
+        let empty = store.head("empty.rs").unwrap();
+        assert!(empty.seen_lines.is_empty());
+        assert!(!empty.has_seen(1));
+        assert!(!empty.has_seen_range(1, 1));
+    }
+
+    #[test]
+    fn fifth_version_evicts_oldest_and_recorded_at_increases() {
+        let mut store = SnapshotStore::new(2, 4);
+        let mut stamps = Vec::new();
+        for i in 0..4 {
+            store.record("versions.rs", &format!("v{i}"), []);
+            stamps.push(store.head("versions.rs").unwrap().recorded_at);
+        }
+        assert!(store.by_content("versions.rs", "v0").is_some());
+        store.record("versions.rs", "v4", []);
+        stamps.push(store.head("versions.rs").unwrap().recorded_at);
+        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(store.by_content("versions.rs", "v0").is_none());
+        for version in 1..=4 {
+            assert!(store
+                .by_content("versions.rs", &format!("v{version}"))
+                .is_some());
+        }
+        assert_eq!(store.head("versions.rs").unwrap().text, "v4");
+    }
+
+    #[test]
+    fn path_limit_evicts_least_recently_recorded_path() {
+        let mut store = SnapshotStore::new(2, 4);
+        store.record("old.rs", "old", []);
+        store.record("recent.rs", "recent", []);
+        store.record("old.rs", "old refreshed", []);
+        store.record("new.rs", "new", []);
+        assert!(store.head("recent.rs").is_none());
+        assert!(store.head("old.rs").is_some());
+        assert!(store.head("new.rs").is_some());
+        assert_eq!(store.tracked_paths(), 2);
+    }
+
+    #[test]
+    fn byte_limit_evicts_old_versions_until_within_bound() {
+        let mut store = SnapshotStore::with_byte_limit(4, 4, 8);
+        store.record("a.rs", "aaa", []);
+        store.record("a.rs", "bbbb", []);
+        store.record("a.rs", "ccccc", []);
+        assert!(store.total_bytes() <= 8);
+        assert!(store.by_content("a.rs", "aaa").is_none());
+        assert!(store.by_content("a.rs", "bbbb").is_none());
+        assert_eq!(store.head("a.rs").unwrap().text, "ccccc");
+        assert_eq!(store.total_bytes(), 5);
+    }
+
+    #[test]
+    fn invalidate_and_clear_update_entries_and_accounting() {
+        let mut store = SnapshotStore::new(4, 4);
+        store.record("a.rs", "aaa", []);
+        store.record("b.rs", "bbbb", []);
+        store.invalidate("a.rs");
+        assert!(store.head("a.rs").is_none());
+        assert_eq!(store.tracked_paths(), 1);
+        assert_eq!(store.total_bytes(), 4);
+        store.clear();
+        assert!(store.head("b.rs").is_none());
+        assert_eq!(store.tracked_paths(), 0);
+        assert_eq!(store.total_bytes(), 0);
+    }
+}
