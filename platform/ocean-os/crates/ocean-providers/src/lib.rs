@@ -379,48 +379,79 @@ fn discovered_names(
     name: &str,
     label_tag: &str,
 ) -> Option<(String, String)> {
+    let count = |window: u32| {
+        if window.is_multiple_of(1_048_576) {
+            format!("{}M", window / 1_048_576)
+        } else if window.is_multiple_of(1024) {
+            format!("{}K", window / 1024)
+        } else {
+            window.to_string()
+        }
+    };
+    // The selected alias may not be the tag the backend reported on: a
+    // sibling of the same weights describes the same serving context.
+    let context_window = source
+        .local
+        .get(name)
+        .and_then(|state| state.context_window)
+        .or_else(|| {
+            let digest = source.ollama_tags.get(name)?;
+            source
+                .local
+                .iter()
+                .filter(|(tag, state)| {
+                    state.context_window.is_some()
+                        && source.ollama_tags.get(tag.as_str()) == Some(digest)
+                })
+                .max_by_key(|(_, state)| (state.loaded == Some(true), state.context_window))
+                .and_then(|(_, state)| state.context_window)
+        });
+    let served_quant = source
+        .served_quants
+        .get(name)
+        .map(String::as_str)
+        .or_else(|| {
+            let digest = source.ollama_tags.get(name)?;
+            source
+                .served_quants
+                .iter()
+                .find(|(tag, _)| source.ollama_tags.get(tag.as_str()) == Some(digest))
+                .map(|(_, quant)| quant.as_str())
+        });
     let with_context = |mut label: String| {
-        if let Some(window) = source
-            .local
-            .get(name)
-            .and_then(|state| state.context_window)
-        {
-            let count = if window % 1_048_576 == 0 {
-                format!("{}M", window / 1_048_576)
-            } else if window % 1024 == 0 {
-                format!("{}K", window / 1024)
-            } else {
-                window.to_string()
-            };
-            label.push_str(&format!(" · {count} ctx"));
+        if let Some(window) = context_window {
+            label.push_str(&format!(" · {} ctx", count(window)));
         }
         label
     };
     if source.provider != ProviderId::Mesh.as_str() {
-        let label = if source.provider == ProviderId::Ollama.as_str()
-            || source.ollama_tags.contains_key(name)
-        {
-            local_model_label_with_quant(
-                label_tag,
+        let label = match served_quant {
+            Some(quant) => local_model_label_with_quant(
+                &replace_tag_quant(label_tag, quant),
                 "Local",
-                source.served_quants.get(name).map(String::as_str),
-            )
-        } else {
-            format!("{name} ({})", source.provider)
+                Some(quant),
+            ),
+            None if source.provider == ProviderId::Ollama.as_str()
+                || source.ollama_tags.contains_key(name) =>
+            {
+                local_model_label(label_tag, "Local")
+            }
+            None => format!("{name} ({})", source.provider),
         };
         return Some((name.to_string(), with_context(label)));
     }
     let peer = mesh_peers(env)
         .into_iter()
         .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
-    Some((
-        format!("{name}@{}", peer.name),
-        with_context(local_model_label_with_quant(
-            label_tag,
+    let label = match served_quant {
+        Some(quant) => local_model_label_with_quant(
+            &replace_tag_quant(label_tag, quant),
             &peer.name,
-            source.served_quants.get(name).map(String::as_str),
-        )),
-    ))
+            Some(quant),
+        ),
+        None => local_model_label(label_tag, &peer.name),
+    };
+    Some((format!("{name}@{}", peer.name), with_context(label)))
 }
 
 fn hugging_face_repo(tag: &str) -> Option<&str> {
@@ -687,13 +718,24 @@ impl DiscoveredLocalModels {
                 default_contexts.entry(digest).or_insert(context);
             }
         }
-        let group = move |tag: &String| {
-            let digest = self.ollama_tags.get(tag)?;
-            let context = self
-                .configured_contexts
-                .get(tag)
-                .or_else(|| default_contexts.get(digest).copied());
-            Some((digest, context))
+        // Weights group by their /api/tags digest and serving context; aliases
+        // without a digest share an entry when they report the same
+        // quantization, keyed by the listing position that reported it first.
+        let group = move |tag: &String| -> Option<(String, Option<u32>)> {
+            if let Some(digest) = self.ollama_tags.get(tag) {
+                let context = self
+                    .configured_contexts
+                    .get(tag)
+                    .or_else(|| default_contexts.get(digest).copied());
+                return Some(((*digest).to_owned(), context.copied()));
+            }
+            let quant = self.served_quants.get(tag)?;
+            let position = self
+                .models
+                .iter()
+                .position(|model| self.served_quants.get(model) == Some(quant))
+                .map(|index| index + 1)?;
+            Some((format!("quant:{quant}@{position}"), None))
         };
         let mut groups = BTreeMap::new();
         for tag in &self.models {
@@ -705,6 +747,23 @@ impl DiscoveredLocalModels {
                 if hugging_face_repo(label_tag).is_none() && hugging_face_repo(tag).is_some() {
                     *label_tag = tag;
                 }
+            }
+        }
+        // A group carrying a served quant labels from its native tag instead
+        // of the Hugging Face alias: the quant rewrites onto a served id.
+        for tag in &self.models {
+            let Some(key) = group(tag) else { continue };
+            let Some((_, label_tag)) = groups.get_mut(&key) else {
+                continue;
+            };
+            if hugging_face_repo(label_tag).is_some()
+                && hugging_face_repo(tag).is_none()
+                && self.models.iter().any(|model| {
+                    self.served_quants.contains_key(model.as_str())
+                        && group(model).as_ref() == Some(&key)
+                })
+            {
+                *label_tag = tag;
             }
         }
         self.models.iter().filter_map(move |tag| {
@@ -1560,10 +1619,7 @@ fn is_local_provider(provider: &ProviderId) -> bool {
 /// [`fallback_candidates`] for the route that failed. A local or mesh route
 /// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
 /// route, never a hosted model); every other route keeps the hosted policy.
-pub fn fallback_candidates_for(
-    env: &ProviderEnv,
-    failed: &ModelSelection,
-) -> Vec<ProviderConfig> {
+pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
     if !is_local_provider(&failed.provider) {
         return fallback_candidates(env, &failed.provider);
     }
@@ -1573,7 +1629,9 @@ pub fn fallback_candidates_for(
     let mut out: Vec<ProviderConfig> = Vec::new();
     for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let mut alias_env = env.clone();
-        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env
+            .vars
+            .insert("OCEAN_MODEL".to_string(), alias.to_string());
         alias_env.vars.remove("OCEAN_PROVIDER");
         let Ok(config) = resolve_provider_config(&alias_env) else {
             continue;
@@ -5014,6 +5072,84 @@ mod tests {
     }
 
     #[test]
+    fn served_quant_is_carried_across_grouped_aliases() {
+        let env = mesh_env(&[]);
+        let relay = "qwen4-uncensored:35b-a3b-q4km";
+        let hf = "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M";
+        let found = vec![DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec![relay.into(), hf.into()],
+            ollama_tags: BTreeMap::from([
+                (relay.to_string(), "sha256:abc".to_string()),
+                (hf.to_string(), "sha256:abc".to_string()),
+            ]),
+            served_quants: BTreeMap::from([(hf.to_string(), "oQ4e".to_string())]),
+            local: BTreeMap::from([(
+                hf.to_string(),
+                LocalModelState {
+                    loaded: Some(true),
+                    size_bytes: None,
+                    context_window: Some(32_768),
+                    expires_at: None,
+                },
+            )]),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        }];
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1, "one digest group is one picker entry");
+        assert_eq!(routes[0].id, format!("mesh/{relay}@studio"));
+        assert_eq!(
+            routes[0].label,
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
+        );
+    }
+
+    #[test]
+    fn aliases_served_without_digests_group_by_their_served_quant() {
+        let env = mesh_env(&[]);
+        let found = vec![DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec!["weight-a:q4km".into(), "weight-b:q4km".into()],
+            ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::from([
+                ("weight-a:q4km".to_string(), "Q4_K_M".to_string()),
+                ("weight-b:q4km".to_string(), "Q4_K_M".to_string()),
+            ]),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        }];
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1, "one quant report is one picker entry");
+        assert_eq!(routes[0].id, "mesh/weight-a:q4km@studio");
+        assert_eq!(routes[0].label, "Weight A · Q4_K_M · Studio");
+
+        let found = vec![DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec!["weight-a:q4km".into(), "weight-b:q8".into()],
+            ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::from([
+                ("weight-a:q4km".to_string(), "Q4_K_M".to_string()),
+                ("weight-b:q8".to_string(), "Q8_0".to_string()),
+            ]),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        }];
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 2, "different quants are different weights");
+        let ids: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["mesh/weight-a:q4km@studio", "mesh/weight-b:q8@studio"]
+        );
+    }
+
+    #[test]
     fn discovered_mesh_models_are_routes_that_round_trip_with_their_peer() {
         let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
         let found = mesh_found(&["qwen3.8:27b-nvfp4", "mimo-v2.6:9b-nvfp4"], true);
@@ -5137,7 +5273,13 @@ mod tests {
         };
         let routes: Vec<_> = fallback_candidates_for(&env, &failed)
             .into_iter()
-            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
             .collect();
         assert_eq!(
             routes,
