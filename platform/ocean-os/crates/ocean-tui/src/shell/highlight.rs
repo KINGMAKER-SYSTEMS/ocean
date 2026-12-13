@@ -59,3 +59,37 @@ impl Highlighter {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Highlighter, StyledLine};
+
+    fn text(line: &StyledLine) -> String {
+        line.iter().map(|(_, text)| text.as_str()).collect()
+    }
+
+    #[test]
+    fn highlights_known_rust_extension_without_losing_lines() {
+        let highlighted = Highlighter::new().highlight("fn main() {\n\tprintln!(\"hi\");\n}", "rs");
+
+        assert_eq!(highlighted.len(), 3);
+        assert_eq!(
+            highlighted.iter().map(text).collect::<Vec<_>>(),
+            ["fn main() {", "\tprintln!(\"hi\");", "}"]
+        );
+    }
+
+    #[test]
+    fn unknown_extension_preserves_plain_tabs_and_unicode() {
+        let highlighted = Highlighter::new().highlight("plain\ttext λ", "unknown-extension");
+
+        assert_eq!(highlighted.len(), 1);
+        assert_eq!(highlighted[0].len(), 1);
+        assert_eq!(text(&highlighted[0]), "plain\ttext λ");
+    }
+
+    #[test]
+    fn empty_input_returns_one_empty_line() {
+        assert_eq!(Highlighter::new().highlight("", "rs"), vec![vec![]]);
+    }
+}
