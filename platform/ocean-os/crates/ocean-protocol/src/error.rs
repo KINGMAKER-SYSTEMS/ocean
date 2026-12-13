@@ -83,9 +83,133 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// One provider account hit its limit (HTTP 429). Another login for the same
+/// provider has its own limits, so this is the signal to switch accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountLimit {
+    /// The plan's usage allowance is spent (not a short burst limit).
+    pub quota_exhausted: bool,
+    /// Seconds until the provider said the allowance resets, when it said.
+    pub resets_in_secs: Option<u64>,
+}
+
+impl Error {
+    /// `Some` when the provider refused this account with HTTP 429, including
+    /// after the retry helper gave up on it.
+    pub fn account_limit(&self) -> Option<AccountLimit> {
+        match self {
+            Self::ProviderError { status: 429, body } => Some(AccountLimit {
+                quota_exhausted: quota_exhausted_body(body),
+                resets_in_secs: quota_reset_secs(body),
+            }),
+            Self::RetryExhausted { source, .. } => source.account_limit(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a 429 body says the plan's allowance is spent. Retrying such a
+/// request on the same account only burns the retry budget.
+pub fn quota_exhausted_body(body: &str) -> bool {
+    let compact: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        "usage_limit_reached",
+        "insufficient_quota",
+        "insufficient_balance",
+        "\"code\":\"1310\"",
+        "\"code\":1310,",
+        "\"code\":1310}",
+    ]
+    .iter()
+    .any(|marker| compact.contains(marker))
+}
+
+/// Seconds until reset from a limit body: `resets_in_seconds`, or a
+/// `resets_at` / `reset_at` Unix time (seconds or milliseconds).
+pub fn quota_reset_secs(body: &str) -> Option<u64> {
+    fn find(value: &serde_json::Value, key: &str) -> Option<i64> {
+        match value {
+            serde_json::Value::Object(map) => map
+                .get(key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                .or_else(|| map.values().find_map(|v| find(v, key))),
+            serde_json::Value::Array(items) => items.iter().find_map(|v| find(v, key)),
+            _ => None,
+        }
+    }
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    if let Some(secs) = find(&json, "resets_in_seconds").filter(|s| *s > 0) {
+        return Some(secs as u64);
+    }
+    let at = find(&json, "resets_at").or_else(|| find(&json, "reset_at"))?;
+    let at = if at >= 1_000_000_000_000 {
+        at / 1_000
+    } else {
+        at
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (at > now).then(|| (at - now) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_usage_limit_is_an_exhausted_account_with_its_reset() {
+        let err = Error::ProviderError {
+            status: 429,
+            body: r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":3600}}"#.into(),
+        };
+        let limit = err.account_limit().expect("429 is an account limit");
+        assert!(limit.quota_exhausted);
+        assert_eq!(limit.resets_in_secs, Some(3600));
+        let wrapped = Error::RetryExhausted {
+            attempts: 3,
+            source: Box::new(err),
+        };
+        assert!(wrapped.account_limit().is_some());
+    }
+
+    #[test]
+    fn burst_rate_limit_is_an_account_limit_but_not_exhausted() {
+        let err = Error::ProviderError {
+            status: 429,
+            body: "slow down".into(),
+        };
+        let limit = err.account_limit().unwrap();
+        assert!(!limit.quota_exhausted);
+        assert_eq!(limit.resets_in_secs, None);
+        assert!(Error::ProviderError {
+            status: 503,
+            body: String::new()
+        }
+        .account_limit()
+        .is_none());
+    }
+
+    #[test]
+    fn zai_weekly_limit_and_reset_at_are_recognized() {
+        assert!(quota_exhausted_body(
+            r#"{"error":{"code":"1310","message":"Weekly limit"}}"#
+        ));
+        assert!(quota_exhausted_body(r#"{"error":{"code": 1310}}"#));
+        assert!(!quota_exhausted_body(r#"{"error":{"code":13100}}"#));
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let secs = quota_reset_secs(&format!(r#"{{"error":{{"resets_at":{future}}}}}"#)).unwrap();
+        assert!((590..=600).contains(&secs));
+    }
 
     #[test]
     fn availability_errors_are_failover_worthy() {

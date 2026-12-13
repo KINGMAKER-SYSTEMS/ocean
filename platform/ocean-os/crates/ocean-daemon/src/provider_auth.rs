@@ -269,10 +269,29 @@ fn provider_status(logins: &ProviderLogins, provider: OAuthProvider, now_ms: i64
         }
         Err(_) => json!({ "error": "auth_file_unreadable" }),
     };
+    // Every login for this provider, in the order failover uses them, and
+    // when each resting one is expected back. Labels only, never tokens.
+    let provider_key = provider_id(provider);
+    let cooling = ocean_agent::cooling_accounts();
+    let accounts: Vec<Value> =
+        ocean_providers::provider_accounts(&logins.provider_env(), &provider_key)
+            .into_iter()
+            .map(|account| {
+                let resting = cooling.iter().find(|row| {
+                    row.provider == provider_key.as_str() && row.account == account.label
+                });
+                json!({
+                    "account": account.label,
+                    "status": if resting.is_some() { "resting" } else { "ready" },
+                    "resets_in_secs": resting.map(|row| row.resets_in_secs),
+                })
+            })
+            .collect();
     json!({
         "provider": provider.label(),
         "label": display_label(provider),
         "kind": "oauth",
+        "accounts": accounts,
         "status": status,
         "source": source,
         // Expiry is known here only for the stored Ocean OAuth block.
@@ -334,9 +353,15 @@ pub(crate) async fn start_inner(
     logins: &Arc<ProviderLogins>,
     headers: &HeaderMap,
     raw_provider: &str,
+    account: Option<&str>,
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
     let provider = provider_from_path(raw_provider).map_err(ApiError::response)?;
+    if account.is_some_and(|label| {
+        !ocean_oauth::valid_account_label(label) || provider == OAuthProvider::ChatGptPlan
+    }) {
+        return Err(ApiError::bad_request("invalid_account").response());
+    }
     let _operation = logins.operation(provider).lock_owned().await;
 
     // A new login replaces a pending one: cancel it and wait for its task to
@@ -350,7 +375,13 @@ pub(crate) async fn start_inner(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let session = loop {
         match ocean_oauth::begin(provider, logins.auth_file.clone()).await {
-            Ok(session) => break session,
+            Ok(session) => match account {
+                Some(label) => match session.as_backup_account(label) {
+                    Ok(session) => break session,
+                    Err(_) => return Err(ApiError::bad_request("invalid_account").response()),
+                },
+                None => break session,
+            },
             Err(_) if superseding && tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -527,10 +558,19 @@ pub(crate) async fn list(
     flatten(list_inner(&state.room_operator, &state.provider_logins, &headers).await)
 }
 
-/// `POST /v1/auth/providers/{provider}/login`.
+/// Optional query on the login route.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct LoginQuery {
+    /// Save the login as a backup account with this label instead of
+    /// replacing the main login.
+    account: Option<String>,
+}
+
+/// `POST /v1/auth/providers/{provider}/login[?account=<label>]`.
 pub(crate) async fn start(
     State(state): State<AppState>,
     Path(provider): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<LoginQuery>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     flatten(
@@ -539,6 +579,7 @@ pub(crate) async fn start(
             &state.provider_logins,
             &headers,
             &provider,
+            query.account.as_deref(),
         )
         .await,
     )
@@ -791,7 +832,8 @@ mod tests {
             axum::http::header::ORIGIN,
             HeaderValue::from_static("https://evil.example"),
         );
-        let (status, value) = body(start_inner(&operator(), &logins, &headers, "claude").await);
+        let (status, value) =
+            body(start_inner(&operator(), &logins, &headers, "claude", None).await);
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(value["error"], "foreign_origin_rejected");
         assert!(logins.attempts().is_empty(), "no login started");
@@ -826,7 +868,7 @@ mod tests {
     #[tokio::test]
     async fn logout_settles_a_pending_login_before_removing_the_block() {
         let (_dir, logins) = logins(Some(r#"{"claude-code":{"type":"oauth","access":"a"}}"#));
-        let (_, started) = body(start_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, started) = body(start_inner(&operator(), &logins, &authed(), "claude", None).await);
         let attempt = started["attempt_id"].as_str().unwrap().to_string();
         let (_, out) = body(logout_inner(&operator(), &logins, &authed(), "claude").await);
         assert_eq!(out["removed"], true);
@@ -848,7 +890,8 @@ mod tests {
     #[tokio::test]
     async fn a_claude_login_starts_pending_is_pollable_and_cancels() {
         let (_dir, logins) = logins(None);
-        let (status, started) = body(start_inner(&operator(), &logins, &authed(), "claude").await);
+        let (status, started) =
+            body(start_inner(&operator(), &logins, &authed(), "claude", None).await);
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let attempt = started["attempt_id"].as_str().unwrap().to_string();
         assert!(started["authorize_url"]
@@ -869,7 +912,8 @@ mod tests {
         assert_eq!(listed["providers"][0]["login"]["attempt_id"], attempt);
 
         // A second start supersedes the first; the old id stops resolving.
-        let (_, restarted) = body(start_inner(&operator(), &logins, &authed(), "claude").await);
+        let (_, restarted) =
+            body(start_inner(&operator(), &logins, &authed(), "claude", None).await);
         let newer = restarted["attempt_id"].as_str().unwrap().to_string();
         assert_ne!(newer, attempt);
         let (status, _) = body(poll_inner(
@@ -988,8 +1032,8 @@ mod tests {
         let release = blocked_writer(&logins).await;
         let op = operator();
         let headers = authed();
-        let first = start_inner(&op, &logins, &headers, "claude");
-        let second = start_inner(&op, &logins, &headers, "claude");
+        let first = start_inner(&op, &logins, &headers, "claude", None);
+        let second = start_inner(&op, &logins, &headers, "claude", None);
         tokio::pin!(first, second);
         assert!(poll_once(first.as_mut()).await.is_pending());
         assert!(poll_once(second.as_mut()).await.is_pending());
