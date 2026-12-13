@@ -181,3 +181,76 @@ async fn run_once(model: &Model, ctx: Context, options: StreamOptions) -> anyhow
     }
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocean_providers::{
+        CredentialKind, CredentialSource, ModelSelection, ProviderId, ResolvedCredential,
+        SecretString,
+    };
+
+    /// Hand-written provider config: no network, no real keys, no env reads.
+    fn config(provider: ProviderId, model: &str, key: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            selection: ModelSelection {
+                provider,
+                model: model.to_string(),
+                base_url: "https://example.test/v1".to_string(),
+                context_window: 65_536,
+                max_output_tokens: 4_096,
+            },
+            credential: key.map(|k| ResolvedCredential {
+                secret: SecretString::new(k).expect("non-empty test key"),
+                source: CredentialSource::Env {
+                    name: "TEST_KEY".to_string(),
+                },
+                kind: CredentialKind::ApiKey,
+            }),
+            account_id: None,
+        }
+    }
+
+    fn deepseek(key: Option<&str>) -> ProviderConfig {
+        config(ProviderId::DeepSeek, "deepseek-v4-flash", key)
+    }
+
+    #[test]
+    fn model_id_is_the_underlying_model_not_the_alias() {
+        let handle = ModelHandle::from_provider_config("my-local-alias", deepseek(Some("sk-x")));
+        assert_eq!(handle.model_id(), "deepseek-v4-flash");
+        // The alias is carried separately and never reinterpreted as the id.
+        assert_eq!(handle.alias, "my-local-alias");
+    }
+
+    #[test]
+    fn correlation_group_groups_aliases_of_one_provider() {
+        // Two roster aliases that resolve to the same provider/model share one
+        // evidence budget.
+        let a = ModelHandle::from_provider_config("seat-alpha", deepseek(Some("sk-x")));
+        let b = ModelHandle::from_provider_config("seat-beta", deepseek(Some("sk-y")));
+        assert_eq!(a.correlation_group(), b.correlation_group());
+        assert_eq!(a.correlation_group(), "deepseek:deepseek-v4-flash");
+    }
+
+    #[test]
+    fn correlation_group_separates_two_providers() {
+        let deep = ModelHandle::from_provider_config("seat-deep", deepseek(Some("sk-x")));
+        let kimi = ModelHandle::from_provider_config(
+            "seat-kimi",
+            config(ProviderId::Kimi, "deepseek-v4-flash", Some("sk-y")),
+        );
+        // Same model id, different provider: still distinct groups.
+        assert_eq!(deep.model_id(), kimi.model_id());
+        assert_ne!(deep.correlation_group(), kimi.correlation_group());
+        assert_eq!(kimi.correlation_group(), "kimi:deepseek-v4-flash");
+    }
+
+    #[test]
+    fn has_credential_reflects_the_resolved_key() {
+        assert!(
+            ModelHandle::from_provider_config("seat-1", deepseek(Some("sk-x"))).has_credential()
+        );
+        assert!(!ModelHandle::from_provider_config("seat-2", deepseek(None)).has_credential());
+    }
+}
