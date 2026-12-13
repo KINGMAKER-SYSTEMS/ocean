@@ -107,6 +107,8 @@ struct Entry {
 struct Listing {
     models: Vec<String>,
     ollama_tags: BTreeMap<String, String>,
+    served_quants: BTreeMap<String, String>,
+    reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
 }
@@ -118,6 +120,7 @@ impl Listing {
             base_url: source.base_url.clone(),
             models: self.models,
             ollama_tags: self.ollama_tags,
+            served_quants: self.served_quants,
             local: self.local,
             configured_contexts: self.configured_contexts,
             reachable,
@@ -162,6 +165,23 @@ impl Listing {
                     .or(state.context_window);
             }
         }
+        self.finish()
+    }
+
+    fn finish(mut self) -> Self {
+        let reported = self.served_quants.clone();
+        for (tag, digest) in &self.ollama_tags {
+            if self.reported_digests.get(tag) != Some(digest) || reported.contains_key(tag) {
+                continue;
+            }
+            if let Some(quant) = reported.iter().find_map(|(sibling, quant)| {
+                (self.reported_digests.get(sibling) == Some(digest)
+                    && self.ollama_tags.get(sibling) == Some(digest))
+                .then_some(quant)
+            }) {
+                self.served_quants.insert(tag.clone(), quant.clone());
+            }
+        }
         self
     }
 }
@@ -188,6 +208,8 @@ type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
 struct ShowMetadata {
     capabilities: Vec<String>,
     context: Option<u32>,
+    quantization: Option<String>,
+    digest: Option<String>,
 }
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
@@ -651,6 +673,17 @@ async fn fetch_tool_capable_models(
     if models.is_empty() {
         return Refresh::Listed(Listing::default());
     }
+    let remaining = budget.refresh.saturating_sub(started.elapsed());
+    let tags = tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let tag_digests: BTreeMap<_, _> = tags
+        .iter()
+        .filter(|tag| !tag.digest.is_empty())
+        .map(|tag| (tag.name.as_str(), tag.digest.as_str()))
+        .collect();
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
         (provider.clone(), endpoint.clone(), id.clone(), *created)
@@ -662,13 +695,29 @@ async fn fetch_tool_capable_models(
         cached.retain(|stored, _| {
             stored.0 != provider || stored.1 != endpoint || current.contains(stored)
         });
-        current.iter().map(|key| cached.get(key).cloned()).collect()
+        current
+            .iter()
+            .map(|key| {
+                cached
+                    .get(key)
+                    .filter(|known| {
+                        tag_digests
+                            .get(key.2.as_str())
+                            .is_none_or(|digest| known.digest.as_deref() == Some(*digest))
+                    })
+                    .cloned()
+            })
+            .collect()
     };
     let remember = |index: usize, known: &ShowMetadata| {
+        let mut known = known.clone();
+        known.digest = tag_digests
+            .get(models[index].0.as_str())
+            .map(|digest| (*digest).to_string());
         cache
             .lock()
             .expect("capability cache poisoned")
-            .insert(cache_key(&models[index]), known.clone());
+            .insert(cache_key(&models[index]), known);
     };
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
@@ -719,9 +768,8 @@ async fn fetch_tool_capable_models(
         None
     };
     let optional = |path| read_metadata(client, budget.request, root, bearer, path);
-    let (lookups, tags, ps, lm_studio) = tokio::join!(
+    let (lookups, ps, lm_studio) = tokio::join!(
         tokio::time::timeout(remaining, lookups),
-        tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer)),
         tokio::time::timeout(remaining, optional("api/ps")),
         tokio::time::timeout(remaining, async {
             if source.provider == ProviderId::OpenAiCompatible {
@@ -731,7 +779,6 @@ async fn fetch_tool_capable_models(
             }
         }),
     );
-    let tags = tags.ok().flatten().unwrap_or_default();
     let ps = ps.ok().flatten();
     match lookups {
         Ok(Some(Refresh::Listed(mut listing))) => {
@@ -754,6 +801,13 @@ async fn fetch_tool_capable_models(
     if capabilities.iter().any(Option::is_none) {
         return Refresh::Unverified;
     }
+    for (index, known) in capabilities.iter_mut().enumerate() {
+        let known = known.as_mut().expect("checked above");
+        known.digest = tag_digests
+            .get(models[index].0.as_str())
+            .map(|digest| (*digest).to_string());
+        remember(index, known);
+    }
     let mut listing = Listing {
         local,
         ..Listing::default()
@@ -765,6 +819,12 @@ async fn fetch_tool_capable_models(
             .iter()
             .any(|capability| capability == "tools")
         {
+            if let Some(quantization) = known.quantization {
+                listing.served_quants.insert(id.clone(), quantization);
+            }
+            if let Some(digest) = known.digest {
+                listing.reported_digests.insert(id.clone(), digest);
+            }
             if let Some(context) = known.context {
                 listing.configured_contexts.insert(id.clone(), context);
                 listing.local.entry(id.clone()).or_default().context_window = Some(context);
@@ -952,9 +1012,34 @@ async fn show_capabilities(
                 .filter_map(|capability| capability.as_str().map(str::to_string))
                 .collect(),
             context: configured_ollama_context(&body),
+            quantization: reported_quantization(&body),
+            digest: None,
         }),
         None => Capabilities::NoEndpoint,
     }
+}
+
+fn reported_quantization(body: &Value) -> Option<String> {
+    let quantization = body["details"]["quantization_level"]
+        .as_str()
+        .or_else(|| body["quantization_level"].as_str())
+        .or_else(|| {
+            let info = body.get("model_info")?.as_object()?;
+            info.iter().find_map(|(key, value)| {
+                if key.ends_with("quantization_level") {
+                    value.as_str()
+                } else {
+                    value.as_object()?.iter().find_map(|(nested, value)| {
+                        nested
+                            .ends_with("quantization_level")
+                            .then(|| value.as_str())
+                            .flatten()
+                    })
+                }
+            })
+        })?
+        .trim();
+    (!quantization.is_empty()).then(|| quantization.to_string())
 }
 
 #[cfg(test)]
@@ -987,7 +1072,7 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
     ) -> StubEndpoint {
-        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], None).await
+        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], &[], &[], None).await
     }
 
     /// A stub on `address`; `/api/show` never answers for `unreachable` models.
@@ -995,6 +1080,8 @@ pub(super) mod tests {
         address: &str,
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
         unreachable: &[&str],
         tags: Option<&[(&str, &str)]>,
     ) -> StubEndpoint {
@@ -1029,6 +1116,14 @@ pub(super) mod tests {
                     )
                 })
                 .collect();
+            let quants: HashMap<String, String> = quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
+            let model_info_quants: HashMap<String, String> = model_info_quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
             let unreachable: Vec<String> = unreachable.iter().map(|id| (*id).to_string()).collect();
             let counter = show_requests.clone();
             app = app.route(
@@ -1037,6 +1132,8 @@ pub(super) mod tests {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or_default().to_string();
                     let found = capabilities.get(&model).cloned();
+                    let quant = quants.get(&model).cloned();
+                    let model_info_quant = model_info_quants.get(&model).cloned();
                     async move {
                         // A busy model never answers.
                         if unreachable.contains(&model) {
@@ -1046,6 +1143,10 @@ pub(super) mod tests {
                             Some(capabilities) => {
                                 Ok(Json(json!({
                                     "capabilities": capabilities,
+                                    "details": {"quantization_level": quant},
+                                    "model_info": model_info_quant.map(|quant| json!({
+                                        "general.quantization_level": quant
+                                    })).unwrap_or_default(),
                                     "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
                                 })))
                             }
@@ -1184,6 +1285,8 @@ pub(super) mod tests {
             &models,
             Some(&capabilities),
             &[],
+            &[],
+            &[],
             Some(&STUDIO_TAGS),
         )
         .await
@@ -1217,6 +1320,8 @@ pub(super) mod tests {
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
+            &[],
+            &[],
             &[],
             Some(&tags),
         )
@@ -1331,6 +1436,60 @@ pub(super) mod tests {
         LocalModelDiscovery::new(fresh_for, Duration::ZERO, Duration::from_secs(300))
     }
 
+    #[test]
+    fn reported_quantization_reads_a_flat_model_info_key() {
+        assert_eq!(
+            reported_quantization(&json!({
+                "model_info": {"general.quantization_level": " Q5_K_M "}
+            })),
+            Some("Q5_K_M".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn served_quants_flow_from_api_show_to_picker_labels() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["weights:latest"],
+            Some(&[("weights:latest", &["tools"])]),
+            &[("weights:latest", "Q5_K_M")],
+            &[],
+            &[],
+            Some(&[("weights:latest", "digest")]),
+        )
+        .await;
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        assert_eq!(found[0].served_quants["weights:latest"], "Q5_K_M");
+
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert(
+            "OCEAN_MESH_PEERS".into(),
+            format!("studio={}", stub.base_url),
+        );
+        let routes = ocean_providers::discovered_model_routes(&env, &found);
+        assert_eq!(routes[0].label, "Weights · Q5_K_M · Studio");
+    }
+
+    #[tokio::test]
+    async fn a_flat_model_info_quantization_key_names_the_served_quant() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["weights:latest"],
+            Some(&[("weights:latest", &["tools"])]),
+            &[],
+            &[("weights:latest", "IQ4_XS")],
+            &[],
+            Some(&[("weights:latest", "digest")]),
+        )
+        .await;
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        assert_eq!(found[0].served_quants["weights:latest"], "IQ4_XS");
+    }
+
     #[tokio::test]
     async fn ollama_backend_lists_only_tool_capable_models() {
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
@@ -1345,6 +1504,7 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 reachable: true,
@@ -1407,6 +1567,7 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 reachable: true,
@@ -1582,6 +1743,8 @@ pub(super) mod tests {
                         &address,
                         &models,
                         Some(&capabilities),
+                        &[],
+                        &[],
                         &["qwen3.9:32b"],
                         None,
                     )

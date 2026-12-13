@@ -13,7 +13,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/refusals.rs` owns credential-scoped storage in `provider-refusals.json`.
   It fingerprints credentials with SHA-256 and uses auth-file custody for
   atomic writes. Refusals expire at the supplied reset or after six hours,
-  whichever comes first. Verify with `cargo test -p ocean-providers refusals`.
+  whichever comes first; each publication prunes expired scopes and accounts.
+  Verify with `cargo test -p ocean-providers refusals`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
@@ -77,7 +78,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
   a short alias. Mesh and Ollama picker labels use the Hugging Face repo and
-  quantization when available, followed by the peer name or `Local`. All
+  backend-reported quantization when available (otherwise the tag), followed
+  by the peer name or `Local`. All
   served tags keep their original qualified selection ids.
 - Quant tag rewriting recognizes compact, underscored and hyphenated GGUF/oMLX
   spellings without treating model names or size segments as quantizations.
