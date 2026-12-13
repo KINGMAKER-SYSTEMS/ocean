@@ -52,7 +52,9 @@ pub async fn stream_simple(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<AssistantMessageEventStream> {
-    if !context.dynamic_tool_declarations.is_empty() && !model.supports_dynamic_tools() {
+    if !context.dynamic_tool_declarations.is_empty()
+        && !(model.supports_dynamic_tools() || model.supports_dynamic_tools_via_hub())
+    {
         return Err(Error::UnsupportedProvider(format!(
             "dynamic tool declarations require exact kimi-k3 route, got {}/{}",
             model.provider, model.id
@@ -68,6 +70,11 @@ pub async fn stream_simple(
         "openai-completions" => OpenAiProvider::new().stream(model, context, options).await,
         "codex-responses" | "openai-responses" => {
             CodexProvider::new().stream(model, context, options).await
+        }
+        "ocean-hub" => {
+            providers::hub::HubProvider::new()
+                .stream(model, context, options)
+                .await
         }
         "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
         other => Err(Error::UnsupportedProvider(other.into())),

@@ -159,7 +159,7 @@ pub struct Tool {
 /// Groups remain separate because Kimi visibility begins at the declaration's
 /// position. Merging later discoveries into an earlier declaration would mutate
 /// the cached prefix and falsely make tools visible before they were loaded.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicToolDeclaration {
     pub tools: Vec<Tool>,
     /// Transcript-message index before which this content-less system message
@@ -168,7 +168,8 @@ pub struct DynamicToolDeclaration {
 }
 
 /// Provider request policy for model-authored tool calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ToolChoice {
     /// Preserve provider default selection behavior.
     #[default]
@@ -285,6 +286,15 @@ impl Model {
             && self.provider == "kimi"
             && self.id == "kimi-k3"
             && self.base_url.trim_end_matches('/') == "https://api.moonshot.ai/v1"
+    }
+
+    /// Whether a turn relayed through the login hub (`api == "ocean-hub"`, the
+    /// base URL being the relay) targets Kimi K3. The relay hides the upstream
+    /// api/base URL, so only provider and id are checked here; the hub re-runs
+    /// the exact-route check ([`Self::supports_dynamic_tools`]) against its own
+    /// upstream model and fails closed.
+    pub fn supports_dynamic_tools_via_hub(&self) -> bool {
+        self.api == "ocean-hub" && self.provider == "kimi" && self.id == "kimi-k3"
     }
 
     /// Anthropic Claude Sonnet 5 — current Sonnet generation. Verified live
@@ -613,7 +623,8 @@ impl Model {
 }
 
 /// Events emitted by streaming completions, matching `AssistantMessageEvent` in ocean-protocol.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantMessageEvent {
     /// Native stdout activity; usage is the latest cumulative turn snapshot.
     NativeProgress {
