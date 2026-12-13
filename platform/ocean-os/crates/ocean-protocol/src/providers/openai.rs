@@ -17,8 +17,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, retry_config, with_retry_observed,
-    Attempt,
+    classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -1060,7 +1059,7 @@ impl Provider for OpenAiProvider {
         };
 
         let resp = with_retry_observed(
-            retry_config(),
+            options.effective_retry_config(),
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {

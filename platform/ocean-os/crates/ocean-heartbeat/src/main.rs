@@ -521,7 +521,7 @@ fn nearest_model<'a>(query: &str, candidates: &[&'a str]) -> Option<&'a str> {
         .iter()
         .filter_map(|c| {
             let dist = levenshtein(&q, &c.to_lowercase());
-            let max_len = q.len().max(c.len());
+            let max_len = q.chars().count().max(c.chars().count());
             // Only suggest if the distance is at most 3/4 the longer length.
             if max_len > 0 && dist * 4 <= max_len * 3 {
                 Some((dist, *c))
@@ -810,6 +810,105 @@ fn launchd_plist(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static HOME_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct HomeGuard(Option<std::ffi::OsString>);
+
+    impl HomeGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+
+    fn temporary_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ocean-heartbeat-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn levenshtein_handles_basic_and_non_ascii_edits() {
+        assert_eq!(levenshtein("", "abc"), 3);
+        assert_eq!(levenshtein("same", "same"), 0);
+        assert_eq!(levenshtein("cat", "cart"), 1);
+        assert_eq!(levenshtein("cart", "cat"), 1);
+        assert_eq!(levenshtein("cat", "cut"), 1);
+        assert_eq!(levenshtein("café", "cafe"), 1);
+    }
+
+    #[test]
+    fn nearest_model_picks_closest_candidate_case_insensitively() {
+        let candidates = ["openai/gpt-4o", "anthropic/claude-sonnet"];
+        assert_eq!(
+            nearest_model("openai/gpt-4", &candidates),
+            Some("openai/gpt-4o")
+        );
+        assert_eq!(
+            nearest_model("OPENAI/GPT-4O", &candidates),
+            Some("openai/gpt-4o")
+        );
+    }
+
+    #[test]
+    fn nearest_model_rejects_candidates_past_threshold() {
+        assert_eq!(nearest_model("abcd", &["wxyz"]), None);
+    }
+
+    #[test]
+    fn nearest_model_threshold_counts_chars_not_utf8_bytes() {
+        assert_eq!(nearest_model("éééé", &["àààx"]), None);
+    }
+
+    #[test]
+    fn expand_home_handles_home_relative_and_unrelated_paths() {
+        let _lock = HOME_ENV_LOCK.lock().unwrap();
+        let home = temporary_path("home");
+        let _home = HomeGuard::set(&home);
+
+        assert_eq!(expand_home(PathBuf::from("~")), home);
+        assert_eq!(
+            expand_home(PathBuf::from("~/models/config")),
+            home.join("models/config")
+        );
+        assert_eq!(
+            expand_home(PathBuf::from("models/config")),
+            PathBuf::from("models/config")
+        );
+    }
+
+    #[test]
+    fn init_config_round_trips_through_load_config() {
+        let directory = temporary_path("config");
+        let path = directory.join("routine.toml");
+        let cwd = PathBuf::from("/tmp/ocean-heartbeat-workspace");
+
+        init_config(&path, &cwd, "daily-docs").unwrap();
+        let config = load_config(&path).unwrap();
+
+        assert_eq!(config.id, "daily-docs");
+        assert_eq!(config.cwd, cwd);
+        assert_eq!(config.timeout_seconds, default_timeout_seconds());
+
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn preflight_prefers_qualified_routes_and_rejects_unready_or_unknown_models() {

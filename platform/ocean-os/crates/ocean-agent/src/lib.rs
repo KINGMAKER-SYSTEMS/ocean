@@ -653,6 +653,7 @@ pub struct AgentRuntime {
     /// cost, zero behavior change.
     hooks: ocean_hooks::HooksConfig,
     provider_round_timeout_secs: HashMap<String, std::num::NonZeroU32>,
+    provider_retry: HashMap<String, config::ProviderRetryConfig>,
     /// Observed credential refusals affect fallback selection only, shared by
     /// this runtime's clones but isolated from independently constructed runtimes.
     provider_quarantine: Arc<ProviderRefusalQuarantine>,
@@ -738,6 +739,7 @@ impl AgentRuntime {
             steering: SteeringRegistry::default(),
             hooks: daemon_config.hooks,
             provider_round_timeout_secs: daemon_config.provider_round_timeout_secs,
+            provider_retry: daemon_config.provider_retry,
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             #[cfg(test)]
             test_env: None,
@@ -3851,6 +3853,12 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_authorized = true;
         }
         cfg.stream_options.api_key = snapshot.api_key.clone();
+        cfg.stream_options.retry_config = Some(provider_retry_config(
+            &self.provider_retry,
+            provider,
+            &selection.model,
+            ocean_protocol::retry::retry_config(),
+        ));
         cfg.stream_options.readiness_provider =
             Some(snapshot.provider_config.selection.provider.as_str().into());
         cfg.stream_options.readiness_observer = Some(readiness_observer(
@@ -4440,6 +4448,41 @@ fn provider_round_timeout_secs(
         .or_else(|| configured.get(provider))
         .map(|secs| secs.get())
         .or_else(turn_timeout_secs_from_env)
+}
+
+fn provider_retry_config(
+    configured: &HashMap<String, config::ProviderRetryConfig>,
+    provider: &str,
+    model: &str,
+    fallback: &ocean_protocol::retry::RetryConfig,
+) -> ocean_protocol::retry::RetryConfig {
+    let exact_key = format!("{provider}/{model}");
+    let exact = configured.get(&exact_key);
+    let provider = configured.get(provider);
+    if exact.is_none() && provider.is_none() {
+        return fallback.clone();
+    }
+    let max_attempts = exact
+        .and_then(|config| config.max_attempts)
+        .or_else(|| provider.and_then(|config| config.max_attempts))
+        .map(|value| value.clamp(1, u32::MAX as u64) as u32)
+        .unwrap_or(fallback.max_attempts);
+    let base_delay = exact
+        .and_then(|config| config.base_backoff_ms)
+        .or_else(|| provider.and_then(|config| config.base_backoff_ms))
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(fallback.base_delay);
+    let max_delay = exact
+        .and_then(|config| config.max_backoff_ms)
+        .or_else(|| provider.and_then(|config| config.max_backoff_ms))
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(fallback.max_delay)
+        .max(base_delay);
+    ocean_protocol::retry::RetryConfig {
+        max_attempts,
+        base_delay,
+        max_delay,
+    }
 }
 
 fn turn_timeout_secs_from_env() -> Option<u32> {
@@ -8744,6 +8787,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn provider_retry_override_is_scoped_to_matching_provider() {
+        let daemon_config: config::DaemonConfig = toml::from_str(
+            "[provider_retry]\nglm = { max_attempts = 8 }\n\"glm/glm-5.4\" = { base_backoff_ms = 2000 }",
+        )
+        .unwrap();
+        let fallback = ocean_protocol::retry::RetryConfig::default();
+
+        let glm = provider_retry_config(&daemon_config.provider_retry, "glm", "glm-5.4", &fallback);
+        let anthropic = provider_retry_config(
+            &daemon_config.provider_retry,
+            "anthropic",
+            "claude-sonnet-4",
+            &fallback,
+        );
+
+        assert_eq!(glm.max_attempts, 8);
+        assert_eq!(glm.base_delay, std::time::Duration::from_millis(2000));
+        assert_eq!(anthropic.max_attempts, 3);
+        assert_eq!(anthropic.base_delay, fallback.base_delay);
+    }
+
     #[tokio::test]
     async fn native_usage_snapshots_survive_failed_turn_without_transcript_rows() {
         let config_dir = temp_config_dir("native-usage");
@@ -10856,6 +10921,7 @@ done
             steering: SteeringRegistry::default(),
             hooks: ocean_hooks::HooksConfig::default(),
             provider_round_timeout_secs: HashMap::new(),
+            provider_retry: HashMap::new(),
             provider_quarantine: Arc::new(ProviderRefusalQuarantine::default()),
             test_env,
             test_compact_provider: None,

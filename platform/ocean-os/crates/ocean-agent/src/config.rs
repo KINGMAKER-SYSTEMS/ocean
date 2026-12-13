@@ -51,6 +51,9 @@ pub struct DaemonConfig {
     /// "provider/model". Exact routes take precedence over provider defaults.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub provider_round_timeout_secs: HashMap<String, NonZeroU32>,
+    /// Retry overrides keyed by provider or "provider/model". Exact routes win.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub provider_retry: HashMap<String, ProviderRetryConfig>,
     /// The `[offshore]` table: dispatch agent work to a remote Ocean daemon
     /// (reachable over the tailnet) inside per-job git worktrees. Absent →
     /// the offshore tool family is not registered (zero behavior change).
@@ -64,6 +67,14 @@ pub struct DaemonConfig {
     pub project_compatibility: Vec<ProjectCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_mcp: Vec<ProjectMcpApproval>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRetryConfig {
+    pub max_attempts: Option<u64>,
+    pub base_backoff_ms: Option<u64>,
+    pub max_backoff_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -355,6 +366,24 @@ mod tests {
         assert_eq!(cfg.provider_round_timeout_secs["glm"].get(), 900);
         assert_eq!(cfg.provider_round_timeout_secs["glm/glm-5.4"].get(), 2400);
         assert!(toml::from_str::<DaemonConfig>("[provider_round_timeout_secs]\nglm = 0").is_err());
+    }
+
+    #[test]
+    fn provider_retry_config_parses_partial_overrides_and_rejects_invalid_values() {
+        let cfg: DaemonConfig = toml::from_str(
+            "[provider_retry]\nglm = { max_attempts = 8 }\n'glm/glm-5.4' = { base_backoff_ms = 2000, max_backoff_ms = 30000 }",
+        )
+        .unwrap();
+        assert_eq!(cfg.provider_retry["glm"].max_attempts, Some(8));
+        assert_eq!(
+            cfg.provider_retry["glm/glm-5.4"].base_backoff_ms,
+            Some(2000)
+        );
+        assert!(toml::from_str::<DaemonConfig>(
+            "[provider_retry]\nglm = { max_attempts = 'many' }"
+        )
+        .is_err());
+        assert!(toml::from_str::<DaemonConfig>("[provider_retry]\nglm = { unknown = 1 }").is_err());
     }
 
     #[test]
