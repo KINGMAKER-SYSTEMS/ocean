@@ -179,6 +179,55 @@ The same `OCEAN_`-prefixed-first precedence holds for the other providers:
 
 The current health endpoint reports daemon availability and backend name; it does not fully prove provider credential readiness. Run a prompt smoke test before declaring the runtime healthy.
 
+### Provider retries and round timeouts
+
+HTTP-backed providers share a request-level retry helper (`crates/ocean-protocol/src/retry.rs`), and the agent loop enforces a per-attempt round timeout ceiling (`crates/ocean-agent/src/lib.rs`, `crates/ocean-runtime/src/types.rs`, `crates/ocean-runtime/src/agent_loop.rs`).
+
+#### Retry policy (`OCEAN_RETRY_*`)
+
+Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HTTP `5xx`, and connection/timeout errors (`Error::Http`) are retried with exponential backoff (`base_delay * 2^min(attempt, 6)` using a 1-based `attempt` counter, so without a `Retry-After` hint or a lower `max_delay` cap, the first wait after attempt 1 fails is `2 * base_delay` — `1000` ms with defaults). The policy is resolved once on first use (`ocean_protocol::retry::retry_config`):
+
+| Env var | Field | Default | Notes |
+|---|---|---|---|
+| `OCEAN_RETRY_MAX_ATTEMPTS` | `max_attempts` | `3` | Total HTTP request-helper attempts (initial try + request retries); clamped to `>= 1` (`1` disables request-helper retries only — it does not disable agent-loop round replays or account switching). |
+| `OCEAN_RETRY_BASE_BACKOFF_MS` | `base_delay` | `500` | Exponential backoff base multiplier in milliseconds (with 1-based `attempt`, the first wait without `Retry-After` or a lower cap is `2 * base_delay`, i.e., `1000` ms by default). |
+| `OCEAN_RETRY_MAX_BACKOFF_MS` | `max_delay` | `60000` | Per-wait ceiling in milliseconds (60s); raised to `base_delay` if configured lower. |
+
+- Unset or blank values keep the defaults above. Daemon startup (`validate_u64_envs` in `crates/ocean-daemon/src/startup.rs`) parses each nonblank value as a `u64` and fails fast if any of these three variables is not a non-negative integer that fits in `u64` (so inputs such as `-1`, `0.5`, non-numeric text, or values exceeding `u64::MAX` prevent startup).
+- If a retryable response includes a numeric `Retry-After` header (seconds), Ocean sleeps for that duration instead of the exponential step, capped at the effective `max_delay` (`max(OCEAN_RETRY_MAX_BACKOFF_MS, OCEAN_RETRY_BASE_BACKOFF_MS)`). Because `RetryConfig::from_env` raises `max_delay` to `base_delay` whenever `OCEAN_RETRY_MAX_BACKOFF_MS` is configured lower, lowering the `Retry-After` cap below the base backoff also requires lowering `OCEAN_RETRY_BASE_BACKOFF_MS` (for example, `OCEAN_RETRY_MAX_BACKOFF_MS=100` with the default `500` ms base still allows a `500` ms wait).
+- `OCEAN_RETRY_*` only governs retries inside the HTTP request helper (`RetryScope::Request`). Independently, `crates/ocean-runtime/src/agent_loop.rs` can replay a failed model round (`RetryScope::Round`, up to `MAX_ROUND_ATTEMPTS = 3`, `500` ms base backoff doubling per attempt) after an idle stall, dropped stream, per-attempt timeout ceiling, or transient stream error when replay preconditions hold.
+- Note: the supervised LaunchAgent template (`deploy/dev.risingtides.ocean-daemon.plist`) sets `8` / `400` / `8000` for degraded residential links, which overrides the binary defaults when running under launchd.
+
+#### Quota-exhausted responses skip HTTP request-helper retries
+
+In the HTTP request helper (`classify_response` in `crates/ocean-protocol/src/retry.rs` and `quota_exhausted_body` in `crates/ocean-protocol/src/error.rs`), a `429` whose response body indicates a spent plan or account allowance is treated as fatal for that request instead of retrying in place. Recognized body markers are `usage_limit_reached`, `insufficient_quota`, `insufficient_balance`, and `"code":"1310"` / `"code":1310`. Skipping request-level retry avoids burning the `OCEAN_RETRY_*` budget on a spent account and lets `ocean-agent`'s account pool switch to another configured account for the same provider.
+
+For Google/Gemini (`crates/ocean-protocol/src/providers/google.rs`), structured `429` `RESOURCE_EXHAUSTED` responses carrying a daily free-tier `google.rpc.QuotaFailure` (`GenerateRequestsPerDayPerProjectPerModel-FreeTier` or `GenerateContentInputTokensPerModelPerDay-FreeTier`) also skip HTTP request-helper retry.
+
+This exemption applies only to the HTTP request helper: if no alternate account is available and the `429` surfaces to `crates/ocean-runtime/src/agent_loop.rs`, `is_transient_stream_error` still treats any HTTP `429` `ProviderError` as transient and can replay the round (up to `MAX_ROUND_ATTEMPTS = 3`) when no nonblank output was emitted.
+
+#### Per-attempt round timeout ceiling (`[provider_round_timeout_secs]`)
+
+Each stream attempt inside a model round's retry loop is bounded by a per-attempt wall-clock ceiling (`provider_round_timeout_secs` in `crates/ocean-agent/src/lib.rs`, config schema in `crates/ocean-agent/src/config.rs`, enforced per attempt in `crates/ocean-runtime/src/agent_loop.rs`). Resolution order (first match wins):
+
+1. `[provider_round_timeout_secs]` exact route key `"<provider>/<model>"` in `<config_dir>/ocean.toml` (positive integer seconds, `>= 1`).
+2. `[provider_round_timeout_secs]` provider key `<provider>` in `<config_dir>/ocean.toml` (positive integer seconds, `>= 1`).
+3. `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS` environment variable (positive integer seconds; `0` or non-numeric is ignored).
+4. `OCEAN_TURN_TIMEOUT_SECS` environment variable (historical alias, positive integer seconds).
+5. Built-in default (`crates/ocean-runtime/src/types.rs`): **`1800` seconds** (`AgentConfig::DEFAULT_TURN_TIMEOUT_SECS`) for HTTP provider rounds, or **`7200` seconds** (`AgentConfig::DEFAULT_NATIVE_TURN_TIMEOUT_SECS`) for delegated `native-cli` turns.
+
+- **Per-attempt, not whole-round:** the timeout wraps each individual stream attempt inside the agent loop's round-retry loop (`crates/ocean-runtime/src/agent_loop.rs`). An HTTP attempt that hits the configured ceiling (with no native tool activity observed and no interrupted-round replay used yet) can be replayed once with a fresh ceiling budget plus round-retry backoff (`500` ms base), so a single model round can outlast the configured ceiling. For `native-cli`, replay is also skipped if any stream delta was already emitted.
+- **Zero values in `ocean.toml` do not stop startup:** setting any `[provider_round_timeout_secs]` key to `0` causes `DaemonConfig::load` to reject the entire `ocean.toml`, but startup still succeeds — `AgentRuntime::with_config_dir` falls back to default config and `build_capability_registry` logs an error and runs with built-in tools only, silently dropping all `ocean.toml` timeout overrides, hooks, and MCP/offshore configuration.
+
+```toml
+# <config_dir>/ocean.toml
+[provider_round_timeout_secs]
+glm = 1800
+"glm/glm-5.4" = 2400
+```
+
+Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`).
+
 ### Session/config directory
 
 `ocean-agent` chooses its config directory from:

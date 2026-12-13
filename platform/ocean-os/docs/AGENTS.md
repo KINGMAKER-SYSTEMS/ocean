@@ -18,7 +18,10 @@ This child contract governs current architecture, operations, cross-repository r
 - Start from source, manifests, tests, workflows, and deployment scripts. Do not promote an old plan or handoff into current truth.
 - `README.md` classifies current contracts, references, plans, and history.
 - [`ocean.toml.example`](ocean.toml.example) documents opt-in `web_search`
-  recipients and the ordered Brave MCP configuration.
+  recipients, the ordered Brave MCP configuration, and commented
+  `[provider_round_timeout_secs]` overrides (see
+  [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) for the
+  provider retry and round-timeout defaults).
 - `OCEAN_PROJECT_MAP.md` is the canonical full four-repository map. Sibling repositories keep local boundary summaries rather than copied implementation inventories.
 - `ARCHITECTURE.md` describes implemented composition and state authority; package inventory belongs only in `../crates/AGENTS.md`.
 - `OPERATIONS.md` documents project instruction and skill compatibility grants and is the concise runbook. The extended runtime operator guide is reference material and remains subordinate to source and current scripts.
