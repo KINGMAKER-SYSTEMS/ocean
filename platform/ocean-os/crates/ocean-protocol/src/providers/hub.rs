@@ -1,15 +1,190 @@
-//! Wire types for relaying model streams through the Ocean hub.
+//! Wire types and client for relaying model streams through the Ocean hub.
 
+use std::time::Duration;
+
+use async_stream::stream;
+use async_trait::async_trait;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use super::{unterminated_stream_error, Provider};
+use crate::error::{Error, Result};
+use crate::stream::AssistantMessageEventStream;
 use crate::types::{
-    Context, DynamicToolDeclaration, Message, Model, StreamOptions, ThinkingLevel, Tool, ToolChoice,
+    AssistantMessageEvent, Context, DynamicToolDeclaration, Message, Model, StreamOptions,
+    ThinkingLevel, Tool, ToolChoice,
 };
 
 pub const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
 pub const ENV_HUB_CONNECT_TIMEOUT_SECS: &str = "OCEAN_HUB_CONNECT_TIMEOUT_SECS";
 pub const DEFAULT_HUB_CONNECT_TIMEOUT_SECS: u64 = 5;
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct HubProvider {
+    client: reqwest::Client,
+}
+
+impl HubProvider {
+    pub fn new() -> Self {
+        let connect_timeout = std::env::var(ENV_HUB_CONNECT_TIMEOUT_SECS)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_HUB_CONNECT_TIMEOUT_SECS);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(connect_timeout))
+            .build()
+            .expect("hub HTTP client configuration is valid");
+        Self { client }
+    }
+}
+
+impl Default for HubProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn parse_line(line: &[u8]) -> Result<Option<AssistantMessageEvent>> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return Ok(None);
+    }
+    if line.len() > MAX_EVENT_BYTES {
+        return Err(Error::InvalidResponse(format!(
+            "hub event exceeded {MAX_EVENT_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice(line).map(Some).map_err(Error::from)
+}
+
+async fn error_body(
+    response: reqwest::Response,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<String> {
+    let read = async move {
+        let mut chunks = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            if chunk.len() > MAX_EVENT_BYTES.saturating_sub(body.len()) {
+                return Err(Error::InvalidResponse(format!(
+                    "hub error body exceeded {MAX_EVENT_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    };
+    match cancel {
+        Some(cancel) => tokio::select! {
+            result = read => result,
+            () = cancel.cancelled() => Err(Error::Cancelled),
+        },
+        None => read.await,
+    }
+}
+
+#[async_trait]
+impl Provider for HubProvider {
+    async fn stream(
+        &self,
+        model: &Model,
+        context: &Context,
+        options: &StreamOptions,
+    ) -> Result<AssistantMessageEventStream> {
+        let api_key = options
+            .api_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| Error::MissingApiKey("ocean-hub".into()))?;
+        let base_url = options
+            .base_url
+            .as_deref()
+            .unwrap_or(&model.base_url)
+            .trim_end_matches('/');
+        let request = self
+            .client
+            .post(format!("{base_url}{HUB_STREAM_PATH}"))
+            .bearer_auth(api_key)
+            .header("accept", "application/x-ndjson")
+            .json(&HubStreamRequest::new(model, context, options));
+        let send = request.send();
+        let response = match options.cancel.as_ref() {
+            Some(cancel) => tokio::select! {
+                result = send => result?,
+                () = cancel.cancelled() => return Err(Error::Cancelled),
+            },
+            None => send.await?,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let body = error_body(response, options.cancel.as_ref()).await?;
+            return Err(Error::ProviderError {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let cancel = options.cancel.clone();
+        Ok(stream! {
+            let mut chunks = response.bytes_stream();
+            let mut pending = Vec::new();
+            let mut terminal = false;
+            loop {
+                let next = match cancel.as_ref() {
+                    Some(cancel) => tokio::select! {
+                        chunk = chunks.next() => chunk,
+                        () = cancel.cancelled() => { yield Err(Error::Cancelled); return; },
+                    },
+                    None => chunks.next().await,
+                };
+                let Some(chunk) = next else { break };
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => { yield Err(Error::Http(error)); return; }
+                };
+                pending.extend_from_slice(&chunk);
+                while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+                    let mut rest = pending.split_off(newline + 1);
+                    std::mem::swap(&mut pending, &mut rest);
+                    rest.truncate(newline);
+                    match parse_line(&rest) {
+                        Ok(Some(event)) => {
+                            terminal = matches!(event, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. });
+                            yield Ok(event);
+                            if terminal { return; }
+                        }
+                        Ok(None) => {}
+                        Err(error) => { yield Err(error); return; }
+                    }
+                }
+                if pending.len() > MAX_EVENT_BYTES {
+                    yield Err(Error::InvalidResponse(format!("hub event exceeded {MAX_EVENT_BYTES} bytes")));
+                    return;
+                }
+            }
+            if !pending.is_empty() {
+                match parse_line(&pending) {
+                    Ok(Some(event)) => {
+                        terminal = matches!(event, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. });
+                        yield Ok(event);
+                    }
+                    Ok(None) => {}
+                    Err(error) => { yield Err(error); return; }
+                }
+            }
+            if !terminal {
+                yield Err(unterminated_stream_error("Ocean Hub", "Done/Error"));
+            }
+        }.boxed())
+    }
+
+    fn uses_http_transport(&self) -> bool {
+        true
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubStreamRequest {
@@ -81,7 +256,13 @@ impl From<(&Model, &Context, &StreamOptions)> for HubStreamRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use futures::StreamExt;
     use serde_json::{json, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{oneshot, Notify};
 
     use super::*;
     use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason, Usage};
@@ -97,6 +278,239 @@ mod tests {
             error_message: None,
             timestamp: 0,
         }
+    }
+
+    fn model(base_url: String) -> Model {
+        Model {
+            id: "kimi-k3".into(),
+            name: "Kimi K3".into(),
+            api: "ocean-hub".into(),
+            provider: "kimi".into(),
+            base_url,
+            reasoning: true,
+            supports_images: false,
+            context_window: 262_144,
+            max_tokens: 32_768,
+        }
+    }
+
+    fn options() -> StreamOptions {
+        StreamOptions {
+            api_key: Some("operator-key".into()),
+            ..StreamOptions::default()
+        }
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        let mut request = Vec::new();
+        let header_end = loop {
+            let mut buffer = [0; 4096];
+            let count = socket.read(&mut buffer).await.expect("read request");
+            assert!(count > 0, "request ended before headers");
+            request.extend_from_slice(&buffer[..count]);
+            if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(str::to_owned)
+            })
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let mut buffer = [0; 4096];
+            let count = socket.read(&mut buffer).await.expect("read request body");
+            assert!(count > 0, "request body ended early");
+            request.extend_from_slice(&buffer[..count]);
+        }
+        request
+    }
+
+    async fn server(response: Vec<u8>) -> (String, oneshot::Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let address = listener.local_addr().expect("stub address");
+        let (request_tx, request_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let request = read_request(&mut socket).await;
+            let _ = request_tx.send(request);
+            socket.write_all(&response).await.expect("write response");
+        });
+        (format!("http://{address}"), request_rx)
+    }
+
+    fn response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    #[tokio::test]
+    async fn hub_success_stream_sends_bearer_key() {
+        let done = serde_json::to_string(&AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: message(),
+        })
+        .expect("encode event");
+        let body = format!("{{\"type\":\"start\"}}\n{done}\n");
+        let (base_url, request_rx) = server(response("200 OK", body.as_bytes())).await;
+        let mut stream = HubProvider::new()
+            .stream(&model(base_url), &Context::default(), &options())
+            .await
+            .expect("open stream");
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(AssistantMessageEvent::Start))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(AssistantMessageEvent::Done { .. }))
+        ));
+        assert!(stream.next().await.is_none());
+        let request =
+            String::from_utf8(request_rx.await.expect("captured request")).expect("utf8 request");
+        assert!(request.starts_with("POST /v1/hub/model-stream HTTP/1.1\r\n"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer operator-key\r\n"));
+        assert!(
+            !request.contains("operator-key\""),
+            "key leaked into JSON body"
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_401_maps_to_provider_error() {
+        let (base_url, _) = server(response("401 Unauthorized", b"bad key")).await;
+        let result = HubProvider::new()
+            .stream(&model(base_url), &Context::default(), &options())
+            .await;
+        let Err(error) = result else {
+            panic!("401 must fail");
+        };
+        assert!(
+            matches!(error, Error::ProviderError { status: 401, ref body } if body == "bad key")
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_connection_refused_returns_error() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve port");
+        let address = listener.local_addr().expect("reserved address");
+        drop(listener);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            HubProvider::new().stream(
+                &model(format!("http://{address}")),
+                &Context::default(),
+                &options(),
+            ),
+        )
+        .await
+        .expect("connect failure must be quick");
+        assert!(matches!(result, Err(Error::Http(_))));
+    }
+
+    #[tokio::test]
+    async fn hub_truncated_stream_is_stream_dropped() {
+        let (base_url, _) = server(response("200 OK", b"{\"type\":\"start\"}\n")).await;
+        let stream = HubProvider::new()
+            .stream(&model(base_url), &Context::default(), &options())
+            .await
+            .expect("open stream");
+        let events: Vec<_> = stream.collect().await;
+        assert!(matches!(events.last(), Some(Err(Error::StreamDropped(_)))));
+    }
+
+    #[tokio::test]
+    async fn hub_rejects_oversized_line() {
+        let body = vec![b'x'; MAX_EVENT_BYTES + 1];
+        let (base_url, _) = server(response("200 OK", &body)).await;
+        let mut stream = HubProvider::new()
+            .stream(&model(base_url), &Context::default(), &options())
+            .await
+            .expect("open stream");
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(Error::InvalidResponse(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hub_does_not_follow_redirects() {
+        let redirect = b"HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:9/secret\r\ncontent-length: 0\r\n\r\n".to_vec();
+        let (base_url, _) = server(redirect).await;
+        let result = HubProvider::new()
+            .stream(&model(base_url), &Context::default(), &options())
+            .await;
+        let Err(error) = result else {
+            panic!("redirect must be returned");
+        };
+        assert!(matches!(error, Error::ProviderError { status: 302, .. }));
+    }
+
+    #[tokio::test]
+    async fn hub_cancel_interrupts_stalled_error_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let address = listener.local_addr().expect("stub address");
+        let hold = Arc::new(Notify::new());
+        let server_hold = hold.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let _ = read_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\n\r\npartial")
+                .await
+                .expect("write partial error");
+            server_hold.notified().await;
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut stream_options = options();
+        stream_options.cancel = Some(cancel.clone());
+        let task = tokio::spawn(async move {
+            HubProvider::new()
+                .stream(
+                    &model(format!("http://{address}")),
+                    &Context::default(),
+                    &stream_options,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancellation must interrupt body")
+            .expect("task join");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        hold.notify_one();
+    }
+
+    #[tokio::test]
+    async fn hub_rejects_missing_key_before_connecting() {
+        let mut stream_options = options();
+        stream_options.api_key = None;
+        let result = HubProvider::new()
+            .stream(
+                &model("http://127.0.0.1:9".into()),
+                &Context::default(),
+                &stream_options,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(Error::MissingApiKey(ref provider)) if provider == "ocean-hub")
+        );
     }
 
     #[test]
