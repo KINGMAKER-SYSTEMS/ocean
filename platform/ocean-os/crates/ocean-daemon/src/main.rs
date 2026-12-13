@@ -198,6 +198,8 @@ mod room_summary;
 mod room_tools;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
+/// Restart continuation of interrupted ordinary turns (#635, issue 943).
+mod turn_continuation;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
@@ -1355,6 +1357,14 @@ async fn main() -> anyhow::Result<()> {
     // Missing/invalid client config cannot leave credentialed rooms stale Live:
     // startup downgrades them to Recovering and spawns no network tasks.
     state.room_federation.startup().await;
+
+    // #635: continue each interrupted ordinary turn the startup sweep owes a
+    // continuation, once, through normal admission. Detached so readiness
+    // never waits on it; each continuation queues on the turn limiter.
+    tokio::spawn(turn_continuation::continue_after_restart(
+        state.clone(),
+        state.runtime.pending_continuations(),
+    ));
 
     // Background GC: the request/permission/canvas-fulfillment registries are
     // otherwise unbounded and accrete one entry per turn/permission/fulfilled
@@ -7128,7 +7138,7 @@ fn session_workspace_binding(
 
 /// Capture the named profile once at admission. Strict callers never substitute
 /// the surface profile after a missing, invalid, or unusable definition.
-fn resolve_turn_agent(
+pub(crate) fn resolve_turn_agent(
     name: Option<&str>,
     required: bool,
 ) -> Result<Option<persistent_rooms::ResolvedAgent>, &'static str> {
@@ -7229,7 +7239,7 @@ async fn agent_turn(
     }
 }
 
-async fn agent_turn_admission(
+pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
     _turn_permit: tokio::sync::OwnedSemaphorePermit,
@@ -7546,6 +7556,10 @@ async fn agent_turn_admission(
         Some(request_id),
         None,
     );
+    // #635: a daemon-submitted restart continuation is stamped on its marker,
+    // so if it is itself interrupted the sweep settles it without owing another.
+    let turn_origin = (client_type.as_deref() == Some(turn_continuation::CONTINUATION_CLIENT))
+        .then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
         images,
@@ -7569,7 +7583,7 @@ async fn agent_turn_admission(
         &state.runtime,
         &session_lease,
         &prompt_req,
-        None,
+        turn_origin,
         agent.clone(),
         require_named_agent,
     ) {
@@ -14527,6 +14541,352 @@ mod tests {
         assert_eq!(turns[0].id, AgentTurnId(request_id));
         assert_eq!(turns[0].status, AgentTurnStatus::Cancelled);
         assert_eq!(turns[0].error.as_deref(), Some("cancelled"));
+    }
+
+    // ── #635 / issue 943: restart continuation of interrupted ordinary turns ──
+
+    const RESTART_ENV: &[&str] = &[
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+        "OCEAN_AUTH_FILE",
+        "OCEAN_CODEX_AUTH_FILE",
+        "OCEAN_LONGHOUSE_PREPARE",
+        "OCEAN_AGENTS_DIR",
+    ];
+
+    /// Boot a daemon state over `tmp` (a "restart" when called again on the
+    /// same directory: a fresh runtime over the same session store).
+    fn restart_fixture_state(tmp: &tempfile::TempDir) -> AppState {
+        let state = isolated_room_fixture_state(tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        std::env::set_var("OCEAN_AGENTS_DIR", tmp.path().join("agents"));
+        state
+    }
+
+    /// Leave a session with a running, unfinished ordinary turn, as a daemon
+    /// that died mid-turn would. The request is never saved to the transcript.
+    fn seed_running_turn(
+        state: &AppState,
+        session_cwd: &str,
+        marker_cwd: &str,
+        prompt: &str,
+        agent: Option<(&str, bool)>,
+        origin: Option<&str>,
+    ) -> (ocean_core::SessionId, RequestId) {
+        let (id, _, _) = state.runtime.create_session(session_cwd, None).unwrap();
+        let lease = state.runtime.try_session_operation(id).unwrap();
+        let request_id = RequestId::new_v4();
+        state
+            .runtime
+            .record_strict_provenanced_turn_started_with_lease(
+                &lease,
+                request_id,
+                prompt,
+                Some(marker_cwd.to_string()),
+                agent.map(|(name, _)| name.to_string()),
+                agent.is_some_and(|(_, strict)| strict),
+                origin.map(str::to_string),
+            )
+            .unwrap();
+        (id, request_id)
+    }
+
+    /// Restart over `tmp`: fresh runtime, run the startup sweep, return the
+    /// new state and what it owes.
+    fn restart(
+        tmp: &tempfile::TempDir,
+    ) -> (
+        AppState,
+        Vec<(ocean_core::SessionId, ocean_core::PendingContinuation)>,
+    ) {
+        let state = restart_fixture_state(tmp);
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        let owed = state.runtime.pending_continuations();
+        (state, owed)
+    }
+
+    /// Wait for the session's in-flight turn to release its lease, then read it.
+    async fn settled_detail(state: &AppState, id: ocean_core::SessionId) -> SessionDetail {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let lease = state.runtime.session_operation(id).await;
+                let detail = state.runtime.session_detail(id).unwrap();
+                drop(lease);
+                if detail.last_turn_status.as_deref() != Some("running") {
+                    return detail;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("continuation settles")
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_is_continued_exactly_once_after_restart() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let first = restart_fixture_state(&tmp);
+        let (id, interrupted) =
+            seed_running_turn(&first, &cwd, &cwd, "rename the widget module", None, None);
+        let other = seed_running_turn(&first, &cwd, &cwd, "second session", None, None).0;
+        drop(first);
+
+        let (state, owed) = restart(&tmp);
+        assert_eq!(owed.len(), 2, "one continuation per interrupted session");
+        let mine = owed.iter().find(|(sid, _)| *sid == id).unwrap().1.clone();
+        assert_eq!(mine.request_id, interrupted);
+        assert!(
+            mine.full_request,
+            "request was never saved to the transcript"
+        );
+
+        let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes
+            .iter()
+            .all(|(_, o)| matches!(o, turn_continuation::ContinuationOutcome::Continued(_))));
+
+        for sid in [id, other] {
+            let detail = settled_detail(&state, sid).await;
+            assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+            let marker = detail.durable_turn.unwrap();
+            assert_ne!(marker.request_id, interrupted);
+            assert_eq!(
+                marker.origin.as_deref(),
+                Some(ocean_core::TURN_ORIGIN_CONTINUATION)
+            );
+            let continuation = detail
+                .transcript
+                .iter()
+                .filter(|e| e.role == "user")
+                .filter(|e| e.text.contains(turn_continuation::CONTINUATION_MARKER))
+                .count();
+            assert_eq!(
+                continuation, 1,
+                "exactly one continuation in the transcript"
+            );
+        }
+        let detail = state.runtime.session_detail(id).unwrap();
+        assert!(detail
+            .transcript
+            .iter()
+            .any(|e| e.text.contains("rename the widget module")));
+        let (events, _) = state.agent_events.subscribe_with_full_replay();
+        let continued = events
+            .iter()
+            .filter(|env| {
+                matches!(&env.event, AgentTurnEvent::Extension { extension, scope, .. }
+                    if extension == turn_continuation::TURN_CONTINUED_EXTENSION
+                        && *scope == Some(AgentSessionId(id)))
+            })
+            .count();
+        assert_eq!(continued, 1);
+
+        // A second boot owes nothing: the continuation consumed the record.
+        drop(state);
+        let (_state, owed) = restart(&tmp);
+        assert!(owed.is_empty(), "repeated boot must owe nothing: {owed:?}");
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_continuation_that_is_itself_interrupted_is_not_retried() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let first = restart_fixture_state(&tmp);
+        let (id, _) = seed_running_turn(
+            &first,
+            &cwd,
+            &cwd,
+            turn_continuation::CONTINUATION_MARKER,
+            None,
+            Some(ocean_core::TURN_ORIGIN_CONTINUATION),
+        );
+        drop(first);
+        let (state, owed) = restart(&tmp);
+        assert!(owed.is_empty());
+        let detail = state.runtime.session_detail(id).unwrap();
+        assert_eq!(detail.last_turn_status.as_deref(), Some("interrupted"));
+        assert_eq!(detail.last_turn_error.as_deref(), Some("daemon_restarted"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_recovers_marker_cwd_and_unsaved_request() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let session_dir = tmp.path().join("old");
+        let marker_dir = tmp.path().join("new");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        let session_cwd = canonical_test_workspace(&session_dir);
+        let marker_cwd = canonical_test_workspace(&marker_dir);
+        let first = restart_fixture_state(&tmp);
+        let (id, _) = seed_running_turn(
+            &first,
+            &session_cwd,
+            &marker_cwd,
+            "migrate the ledger\nsecond line of detail",
+            None,
+            None,
+        );
+        drop(first);
+        let (state, owed) = restart(&tmp);
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].1.cwd, marker_cwd);
+        turn_continuation::continue_after_restart(state.clone(), owed).await;
+        let detail = settled_detail(&state, id).await;
+        assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+        assert_eq!(
+            detail.durable_turn.unwrap().cwd.as_deref(),
+            Some(&*marker_cwd)
+        );
+        let quoted = detail
+            .transcript
+            .iter()
+            .find(|e| e.text.contains(turn_continuation::CONTINUATION_MARKER))
+            .unwrap();
+        assert!(quoted
+            .text
+            .contains("migrate the ledger\nsecond line of detail"));
+        assert!(quoted.text.contains("context only"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_continuation_queues_behind_the_turn_limiter() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let first = restart_fixture_state(&tmp);
+        let (id, _) = seed_running_turn(&first, &cwd, &cwd, "queued work", None, None);
+        drop(first);
+        let (state, owed) = restart(&tmp);
+        let held = state
+            .turn_limiter
+            .clone()
+            .acquire_many_owned(state.turn_limiter.available_permits() as u32)
+            .await
+            .unwrap();
+        let task = tokio::spawn(turn_continuation::continue_after_restart(
+            state.clone(),
+            owed,
+        ));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "continuation must wait for capacity");
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(id)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("interrupted")
+        );
+        drop(held);
+        let outcomes = task.await.unwrap();
+        assert!(matches!(
+            outcomes[0].1,
+            turn_continuation::ContinuationOutcome::Continued(_)
+        ));
+        assert_eq!(
+            settled_detail(&state, id).await.last_turn_status.as_deref(),
+            Some("completed")
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_keeps_strict_named_agent_or_stays_interrupted() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let agents = tmp.path().join("agents");
+        let first = restart_fixture_state(&tmp);
+        write_agent_fixture(&agents, "reader", "tools = ['read']", Some("read only"));
+        let (kept, _) = seed_running_turn(&first, &cwd, &cwd, "keep", Some(("reader", true)), None);
+        let (gone, gone_request) =
+            seed_running_turn(&first, &cwd, &cwd, "gone", Some(("vanished", true)), None);
+        let (loose, loose_request) =
+            seed_running_turn(&first, &cwd, &cwd, "loose", Some(("vanished", false)), None);
+        drop(first);
+
+        let (state, owed) = restart(&tmp);
+        assert_eq!(owed.len(), 3);
+        let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
+        let outcome = |sid| outcomes.iter().find(|(s, _)| *s == sid).unwrap().1.clone();
+        assert!(matches!(
+            outcome(kept),
+            turn_continuation::ContinuationOutcome::Continued(_)
+        ));
+        assert_eq!(
+            outcome(gone),
+            turn_continuation::ContinuationOutcome::Refused(
+                "required_named_agent_unavailable".into()
+            )
+        );
+        assert_eq!(
+            outcome(loose),
+            turn_continuation::ContinuationOutcome::Refused("named_agent_unavailable".into())
+        );
+        let detail = settled_detail(&state, kept).await;
+        let marker = detail.durable_turn.unwrap();
+        assert_eq!(marker.agent.as_deref(), Some("reader"));
+        assert!(marker.agent_strict);
+        for (sid, request) in [(gone, gone_request), (loose, loose_request)] {
+            let detail = state.runtime.session_detail(sid).unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some("interrupted"));
+            assert_eq!(detail.durable_turn.unwrap().request_id, request);
+        }
+        drop(state);
+        assert!(restart(&tmp).1.is_empty(), "refusals are never retried");
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_lease_recheck_refuses_moved_on_sessions() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let first = restart_fixture_state(&tmp);
+        let (cancelled, _) = seed_running_turn(&first, &cwd, &cwd, "a", None, None);
+        let (completed, _) = seed_running_turn(&first, &cwd, &cwd, "b", None, None);
+        let (unroutable, _) = seed_running_turn(&first, &cwd, &cwd, "c", None, None);
+        drop(first);
+        let (state, owed) = restart(&tmp);
+        assert_eq!(owed.len(), 3);
+        for (sid, status) in [(cancelled, "cancelled"), (completed, "completed")] {
+            let mut stored = state.runtime.session_write_for_test(sid);
+            stored.last_turn_status = Some(status.into());
+            state.runtime.save_session_for_test(stored);
+        }
+        {
+            let lease = state.runtime.session_operation(unroutable).await;
+            state
+                .runtime
+                .set_session_model_with_lease(
+                    &lease,
+                    "no-such-model".into(),
+                    "no-such-provider".into(),
+                )
+                .unwrap();
+        }
+        let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
+        let outcome = |sid| outcomes.iter().find(|(s, _)| *s == sid).unwrap().1.clone();
+        let refused = |code: &str| turn_continuation::ContinuationOutcome::Refused(code.into());
+        assert_eq!(outcome(cancelled), refused("session_not_interrupted"));
+        assert_eq!(outcome(completed), refused("session_not_interrupted"));
+        assert_eq!(outcome(unroutable), refused("model_unavailable"));
+        assert!(state.requests.read().await.is_empty(), "nothing admitted");
+        drop(state);
+        assert!(restart(&tmp).1.is_empty());
     }
 
     #[tokio::test]
