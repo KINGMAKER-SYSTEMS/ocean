@@ -779,6 +779,19 @@ pub enum AgentEvent {
         effective: String,
         reason: String,
     },
+    /// One login for the provider hit its limit before the request produced
+    /// anything, and the same request moved to the next login for that
+    /// provider (same model). `from`/`to` are account labels, never
+    /// credentials. `resets_in_secs` is when `from` becomes usable again, when
+    /// the provider said.
+    AccountSwitched {
+        session_id: Option<String>,
+        provider: String,
+        from: String,
+        to: String,
+        reason: String,
+        resets_in_secs: Option<u64>,
+    },
     /// A provider call failed transiently and is being retried after `delay_ms`.
     ///
     /// Retries were `tracing::warn!`-only, so a turn on a degraded link could
@@ -861,6 +874,7 @@ impl AgentEvent {
             | AgentEvent::ToolExecutionEnd { .. }
             | AgentEvent::PermissionDenied { .. }
             | AgentEvent::ModelRerouted { .. }
+            | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
@@ -897,6 +911,7 @@ impl AgentEvent {
             | AgentEvent::ToolExecutionEnd { session_id, .. }
             | AgentEvent::PermissionDenied { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
+            | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }

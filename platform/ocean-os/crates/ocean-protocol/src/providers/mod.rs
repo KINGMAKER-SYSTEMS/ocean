@@ -36,4 +36,12 @@ pub trait Provider: Send + Sync {
         context: &Context,
         options: &StreamOptions,
     ) -> Result<AssistantMessageEventStream>;
+
+    /// Whether this provider streams over Ocean's HTTP transport, whose byte
+    /// read timeout already bounds a stall. Wrappers that delegate to
+    /// [`crate::stream_simple`] return `true` so the agent loop treats them
+    /// exactly like the unwrapped route.
+    fn uses_http_transport(&self) -> bool {
+        false
+    }
 }
