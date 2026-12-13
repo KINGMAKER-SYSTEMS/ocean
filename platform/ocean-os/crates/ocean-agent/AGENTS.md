@@ -124,6 +124,9 @@ transcripts by session id.
   a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
+- In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
+  provider or exact `provider/model`; exact routes win. Missing fields fall back
+  to the process-wide `OCEAN_RETRY_*` policy and then protocol defaults.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
   for the daemon model catalog and for turns with a resolved Claude primary
   or eligible fallback after primary failure.

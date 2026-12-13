@@ -254,6 +254,20 @@ pub struct StreamOptions {
     /// instead of leaving a client on a silent spinner. `None` (the default)
     /// keeps retries log-only, exactly as before.
     pub retry_observer: Option<crate::retry::RetryObserver>,
+    /// Request-specific retry policy. Daemon callers use this for provider/model
+    /// overrides; standalone callers retain the process-wide environment policy.
+    pub retry_config: Option<crate::retry::RetryConfig>,
+}
+
+impl StreamOptions {
+    /// Resolve this request's retry policy, falling back to the cached process
+    /// policy when the caller did not supply an override.
+    pub fn effective_retry_config(&self) -> &crate::retry::RetryConfig {
+        match self.retry_config.as_ref() {
+            Some(config) => config,
+            None => crate::retry::retry_config(),
+        }
+    }
 }
 
 /// Model descriptor — analogous to the Model<TApi> interface in ocean-protocol.
