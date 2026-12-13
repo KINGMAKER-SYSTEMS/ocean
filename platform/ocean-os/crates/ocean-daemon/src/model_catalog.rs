@@ -14,7 +14,7 @@ pub(super) async fn model_get(State(state): State<AppState>) -> Json<serde_json:
 }
 
 /// List the models the daemon can route to, the currently selected one, and
-/// each credentialed provider's non-secret login readiness.
+/// each credentialed provider's non-secret login readiness in `provider_accounts`.
 pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (provider, model) = state.runtime.current_model();
     // Per-model readiness (credential visible to THIS daemon process) so a

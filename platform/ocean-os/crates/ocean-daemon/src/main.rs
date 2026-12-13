@@ -17827,10 +17827,25 @@ esac
         let expected_static = expected_static.as_array().unwrap();
         let models = body["models"].as_array().expect("models array");
         assert_eq!(&models[..expected_static.len()], &expected_static[..]);
+        let mut response_keys: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        response_keys.sort_unstable();
         assert_eq!(
-            body.as_object().unwrap().len(),
-            7,
-            "response keys: legacy keys plus auth routes, picker, native status and native sandbox"
+            response_keys,
+            [
+                "current",
+                "models",
+                "native_cli_sandbox",
+                "native_cli_status",
+                "ok",
+                "picker",
+                "provider_accounts",
+                "routes",
+            ]
         );
 
         // Tool-capable models are listed; the embedder and the model without
