@@ -404,7 +404,7 @@ pub(super) fn render_mesh_peers(peers: &[super::local_model_discovery::MeshPeerH
         );
     }
     out.push_str(
-        "# HELP ocean_mesh_peer_models Tool-capable models in the mesh peer's last good listing.\n",
+        "# HELP ocean_mesh_peer_models Models the mesh peer's last good listing puts in the picker (tags serving the same weights count once).\n",
     );
     out.push_str("# TYPE ocean_mesh_peer_models gauge\n");
     for peer in peers {
