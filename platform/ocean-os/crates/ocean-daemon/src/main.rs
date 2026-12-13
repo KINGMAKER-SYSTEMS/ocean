@@ -17532,9 +17532,13 @@ esac
         let _env = TestEnvRestore::capture(&MESH_ENDPOINT_ENV);
         let state = permission_test_state();
         let studio = studio_endpoint().await;
+        // The oMLX build also runs: its runner window is the 32K it serves.
         *studio.running.lock().unwrap() = Some(json!({"models": [{
             "name": "mimo-v2.6:9b-nvfp4",
             "context_length": 32768
+        }, {
+            "name": "qwen4-uncensored:35b-a3b-q4km",
+            "num_ctx": 32768
         }]}));
         let workspace = tempfile::tempdir().unwrap();
         std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
@@ -17572,7 +17576,7 @@ esac
             ),
             (
                 "qwen4-uncensored:35b-a3b-q4km",
-                "Qwen4 35B A3B Uncensored · Q4_K_M",
+                "Qwen4 Uncensored 35B A3B · oQ4e",
             ),
             ("qwen38-oblit:27b-q4km", "Qwen3.8 27B OBLITERATED · Q4_K_M"),
             ("qwen3.8:27b-nvfp4", "Qwen3.8 27B · NVFP4"),
@@ -17586,14 +17590,15 @@ esac
         for (route, (id, label)) in mesh.iter().zip(expected) {
             assert_eq!(route["id"], format!("mesh/{id}@studio"));
             assert_eq!(route["model_id"], format!("{id}@studio"));
-            let running = id == "mimo-v2.6:9b-nvfp4";
+            let running = matches!(id, "mimo-v2.6:9b-nvfp4" | "qwen4-uncensored:35b-a3b-q4km");
             let context = if running { " · 32K ctx" } else { "" };
             assert_eq!(route["label"], format!("{label} · Studio{context}"));
-            assert_eq!(route["local"]["loaded"], running);
+            assert_eq!(route["local"]["loaded"], running, "{id}");
             assert_eq!(route["local"]["size_bytes"], 36_000_000_000_u64);
             assert_eq!(
                 route["local"]["context_window"],
-                if running { json!(32768) } else { Value::Null }
+                if running { json!(32768) } else { Value::Null },
+                "{id}"
             );
             assert_eq!(route["ready"], true);
         }

@@ -802,6 +802,10 @@ async fn fetch_tool_capable_models(
         ..Listing::default()
     };
     for ((id, _), known) in models.into_iter().zip(capabilities) {
+        let listed_window = listing
+            .local
+            .get(&id)
+            .and_then(|state| state.context_window);
         let Some(known) = known else { continue };
         if let Some(quantization) = known.quantization {
             listing.served_quants.insert(id.clone(), quantization);
@@ -814,6 +818,11 @@ async fn fetch_tool_capable_models(
         if let Some(context) = known.context {
             listing.configured_contexts.insert(id.clone(), context);
             listing.local.entry(id.clone()).or_default().context_window = Some(context);
+        } else if let Some(window) = listed_window {
+            // No show-reported override: what the listing says the endpoint
+            // serves is this model's configured context (a relay's
+            // `max_model_len`), usable by the digest-group context fallback.
+            listing.configured_contexts.insert(id.clone(), window);
         }
         if known
             .capabilities
@@ -1019,6 +1028,8 @@ pub(super) mod tests {
 
     /// A stub endpoint. `capabilities` maps a model id to what `/api/show`
     /// reports; `None` serves no `/api/show` at all (the llama.cpp shape).
+    /// `stub_endpoint_with_details_on` adds a per-model extra-details slot
+    /// merged into each `/api/show` body.
     pub(crate) struct StubEndpoint {
         pub(crate) base_url: String,
         pub(crate) list_requests: Arc<AtomicUsize>,
@@ -1173,6 +1184,209 @@ pub(super) mod tests {
         }
     }
 
+    /// One capability table entry: model id, its capabilities, and the extra
+    /// `/api/show` body details for that model, if any.
+    type DetailCaps<'a> = [(&'a str, &'a [&'a str], Option<&'a serde_json::Value>)];
+
+    /// `stub_endpoint_on` with an optional per-model extra-details slot: the
+    /// `serde_json::Value` for an id is merged into that model's `/api/show`
+    /// body, so a test can pin whatever the endpoint really reports.
+    pub(crate) async fn stub_endpoint_with_details_on(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&DetailCaps<'_>>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+    ) -> StubEndpoint {
+        // The 4-arg shape carries no extra details; borrow the merged table.
+        let capabilities = capabilities.map(|caps| {
+            caps.iter()
+                .map(|(id, caps, details)| (*id, *caps, *details))
+                .collect::<Vec<_>>()
+        });
+        stub_endpoint_with_details_inner(
+            address,
+            models,
+            capabilities.as_deref(),
+            quants,
+            model_info_quants,
+            unreachable,
+            tags,
+            false,
+        )
+        .await
+    }
+
+    /// An OpenAI-only relay on `address`: `/api/show` answers the merged
+    /// capability table, but `/v1/models` carries `max_model_len` and no
+    /// `created` stamp, and the stub serves no `/api/tags` of its own.
+    pub(crate) async fn relay_endpoint_on(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&DetailCaps<'_>>,
+    ) -> StubEndpoint {
+        stub_endpoint_with_details_inner(address, models, capabilities, &[], &[], &[], None, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stub_endpoint_with_details_inner(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&DetailCaps<'_>>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+        relay_shape: bool,
+    ) -> StubEndpoint {
+        let list_requests = Arc::new(AtomicUsize::new(0));
+        let show_requests = Arc::new(AtomicUsize::new(0));
+        let data: Vec<serde_json::Value> = models
+            .iter()
+            .map(|id| {
+                if relay_shape {
+                    // A relay fronts the serving backend: it allows this
+                    // context and has no pull history to stamp.
+                    json!({"id": id, "object": "model", "max_model_len": 1_048_576})
+                } else {
+                    json!({"id": id, "object": "model"})
+                }
+            })
+            .collect();
+        let listing = json!({
+            "object": "list",
+            "data": data,
+        });
+        let listing_delay_ms = Arc::new(AtomicU64::new(0));
+        let counter = list_requests.clone();
+        let delay = listing_delay_ms.clone();
+        let mut app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let listing = listing.clone();
+                let delay = Duration::from_millis(delay.load(Ordering::SeqCst));
+                async move {
+                    tokio::time::sleep(delay).await;
+                    Json(listing)
+                }
+            }),
+        );
+        if let Some(capabilities) = capabilities {
+            let capabilities: HashMap<String, (Vec<String>, Option<serde_json::Value>)> =
+                capabilities
+                    .iter()
+                    .map(|(id, caps, details)| {
+                        (
+                            (*id).to_string(),
+                            (
+                                caps.iter().map(|cap| (*cap).to_string()).collect(),
+                                details.map(|details| (*details).clone()),
+                            ),
+                        )
+                    })
+                    .collect();
+            let quants: HashMap<String, String> = quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
+            let model_info_quants: HashMap<String, String> = model_info_quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
+            let unreachable: Vec<String> = unreachable.iter().map(|id| (*id).to_string()).collect();
+            let counter = show_requests.clone();
+            app = app.route(
+                "/api/show",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let model = body["model"].as_str().unwrap_or_default().to_string();
+                    let found = capabilities.get(&model).cloned();
+                    let quant = quants.get(&model).cloned();
+                    let model_info_quant = model_info_quants.get(&model).cloned();
+                    async move {
+                        // A busy model never answers.
+                        if unreachable.contains(&model) {
+                            std::future::pending::<()>().await;
+                        }
+                        match found {
+                            Some((capabilities, details)) => {
+                                let mut info = json!({
+                                    "capabilities": capabilities,
+                                    "details": {"quantization_level": quant},
+                                    "model_info": model_info_quant.map(|quant| json!({
+                                        "general.quantization_level": quant
+                                    })).unwrap_or_default(),
+                                    "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
+                                });
+                                if let Some(object) =
+                                    details.and_then(|details| details.as_object().cloned())
+                                {
+                                    for (key, value) in object {
+                                        info[key] = value;
+                                    }
+                                }
+                                Ok(Json(info))
+                            }
+                            None => Err(axum::http::StatusCode::NOT_FOUND),
+                        }
+                    }
+                }),
+            );
+        }
+        if let Some(tags) = tags {
+            let tags = json!({
+                "models": tags.iter().map(|(name, digest)| json!({
+                    "name": name, "model": name, "digest": digest, "size": 36_000_000_000_u64
+                })).collect::<Vec<_>>()
+            });
+            app = app.route("/api/tags", get(move || async move { Json(tags) }));
+            app = app.route(
+                "/v1/chat/completions",
+                post(move |Json(request): Json<serde_json::Value>| async move {
+                    let model = request["model"].as_str().unwrap();
+                    let chunk = json!({
+                        "choices": [{"index": 0, "delta": {"content": model}, "finish_reason": "stop"}]
+                    });
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                }),
+            );
+        }
+        let running = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let ps = running.clone();
+        app = app.route(
+            "/api/ps",
+            get(move || async move {
+                ps.lock()
+                    .unwrap()
+                    .clone()
+                    .map(Json)
+                    .ok_or(axum::http::StatusCode::NOT_FOUND)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .expect("bind stub endpoint");
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        StubEndpoint {
+            base_url,
+            list_requests,
+            show_requests,
+            listing_delay_ms,
+            running,
+            server,
+        }
+    }
+
     impl StubEndpoint {
         /// The `host:port` this stub answers on.
         pub(crate) fn address(&self) -> String {
@@ -1219,6 +1433,27 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", &["completion", "tools", "thinking"]),
     ];
 
+    /// What the Studio's MLX backend really serves for the Qwen4 tags: a
+    /// quantization the tag names do not carry, and a serving window pinned
+    /// to the model's native 1M context.
+    pub(crate) fn mlx_show_details(model: &str) -> Option<serde_json::Value> {
+        let quantized = || {
+            json!({
+                "parameters": "num_ctx 1048576",
+                "model_info": {
+                    "general.architecture": "qwen4moe",
+                    "qwen4moe.context_length": 1_048_576,
+                    "general.quantization_level": "oQ4e-MTP"
+                }
+            })
+        };
+        match model {
+            "qwen4-uncensored:35b-a3b-q4km"
+            | "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M" => Some(quantized()),
+            _ => None,
+        }
+    }
+
     pub(crate) const STUDIO_TAGS: [(&str, &str); 11] = [
         ("hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q8_0", "ui-tars"),
         ("ui-tars-1.5:7b-q8", "ui-tars"),
@@ -1247,7 +1482,14 @@ pub(super) mod tests {
             .collect();
         models.push("embeddinggemma-2:740m");
         capabilities.push(("embeddinggemma-2:740m", &["embedding"]));
-        stub_endpoint_on(
+        // The oMLX fixture: both Qwen4 Studio routes run at the full 1M ctx.
+        let slots: Vec<_> = models.iter().map(|&id| mlx_show_details(id)).collect();
+        let capabilities: Vec<_> = capabilities
+            .into_iter()
+            .zip(&slots)
+            .map(|((id, caps), details)| (id, caps, details.as_ref()))
+            .collect();
+        stub_endpoint_with_details_on(
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
@@ -1257,6 +1499,81 @@ pub(super) mod tests {
             Some(&STUDIO_TAGS),
         )
         .await
+    }
+
+    /// The #881 relay shape: an OpenAI-only oMLX front answering `/v1/models`
+    /// (each entry's `max_model_len`, no `created` stamp) and `/api/show`, but
+    /// no `/api/tags`. One MLX build under two aliases still reports its real
+    /// quant and context, and stays one picker route.
+    #[tokio::test]
+    async fn a_relay_without_ollama_endpoints_reports_serving_metadata() {
+        let tags = [
+            "qwen4-uncensored:35b-a3b-q4km",
+            "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+        ];
+        // The show body names the served quant but reports no serving
+        // context, so the asserted window can only come from the listing's
+        // `max_model_len` fallback.
+        let show = json!({"model_info": {"general.quantization_level": "oQ4e-MTP"}});
+        let capabilities: Vec<_> = tags
+            .iter()
+            .map(|&tag| (tag, &["completion", "tools"][..], Some(&show)))
+            .collect();
+        let stub = relay_endpoint_on("127.0.0.1:0", &tags, Some(&capabilities)).await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let found = cache(Duration::ZERO).discovered(&sources).await;
+        let warm = &found[0];
+        assert_eq!(warm.models, tags, "the relay lists what it serves");
+        assert_eq!(warm.ollama_tags.len(), 0, "no digests without /api/tags");
+        for tag in tags {
+            assert_eq!(
+                warm.served_quants.get(tag).map(String::as_str),
+                Some("oQ4e"),
+                "the show body's level names the served quant"
+            );
+            assert_eq!(
+                warm.configured_contexts.get(tag).copied(),
+                Some(1_048_576),
+                "the listing's max_model_len is the serving context"
+            );
+            assert_eq!(
+                warm.local.get(tag).and_then(|state| state.context_window),
+                Some(1_048_576)
+            );
+        }
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert(
+            "OCEAN_MESH_PEERS".into(),
+            format!("studio={}", stub.base_url),
+        );
+        let routes = ocean_providers::discovered_model_routes(&env, std::slice::from_ref(warm));
+        // The stub serves only these two aliases, so assert the whole route
+        // list: one entry per distinct model name and no duplicates. Without
+        // /api/tags there are no digests, and the two names differ beyond
+        // their quantization, so the picker keeps them as two entries rather
+        // than guessing one build; each carries the same reported metadata.
+        assert_eq!(
+            routes.len(),
+            2,
+            "one entry per alias, no duplicates: {:?}",
+            routes
+                .iter()
+                .map(|route| route.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(routes[0].id, "mesh/qwen4-uncensored:35b-a3b-q4km@studio");
+        assert_eq!(
+            routes[0].label, "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 1M ctx",
+            "the label carries the reported quant and the listing's context"
+        );
+        assert_eq!(
+            routes[1].id,
+            "mesh/hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M@studio"
+        );
+        assert_eq!(
+            routes[1].label, "Qwen4 35B A3B Uncensored · oQ4e · Studio · 1M ctx",
+            "the second alias reports the same build's quant and context"
+        );
     }
 
     #[tokio::test]
@@ -1272,6 +1589,13 @@ pub(super) mod tests {
         assert_eq!(routes[0].id, "ollama/ui-tars-1.5:7b-q8");
         assert_eq!(routes[0].label, "UI TARS 1.5 7B · Q8_0 · Local");
         assert_eq!(found[0].models.len(), STUDIO_TAGS.len());
+        // The endpoint reported the MLX quant for both Qwen4 tags; the labels
+        // follow it, not the GGUF spelling in the tag names.
+        for route in &routes {
+            if route.id.contains("qwen4-uncensored") {
+                assert!(route.label.contains(" · oQ4e · "), "{}", route.label);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1282,8 +1606,13 @@ pub(super) mod tests {
             ("mimo-v2.6:9b-nvfp4", "third"),
         ];
         let models = tags.map(|(id, _)| id);
-        let capabilities = models.map(|id| (id, &["tools"][..]));
-        let stub = stub_endpoint_on(
+        let slots: Vec<_> = models.iter().map(|&id| mlx_show_details(id)).collect();
+        let capabilities: Vec<_> = models
+            .iter()
+            .zip(&slots)
+            .map(|(&id, details)| (id, &["tools"][..], details.as_ref()))
+            .collect();
+        let stub = stub_endpoint_with_details_on(
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
@@ -1325,7 +1654,7 @@ pub(super) mod tests {
         let routes = ocean_providers::discovered_model_routes(&env, std::slice::from_ref(&warm));
         assert_eq!(
             routes[0].label,
-            "Qwen4 Uncensored 35B A3B · Q4_K_M · Studio · 32K ctx"
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
         );
         assert!(routes[1].label.ends_with(" · 1M ctx"));
 
