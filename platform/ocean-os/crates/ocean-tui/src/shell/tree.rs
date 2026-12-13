@@ -126,3 +126,97 @@ impl Tree {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn fixture() -> (tempfile::TempDir, Tree) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bravo")).unwrap();
+        fs::write(dir.path().join("zulu.txt"), "z").unwrap();
+        fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+        fs::write(dir.path().join("bravo/inside.txt"), "i").unwrap();
+        let tree = Tree::new(dir.path().to_path_buf());
+        (dir, tree)
+    }
+
+    fn names(tree: &Tree) -> Vec<PathBuf> {
+        tree.entries
+            .iter()
+            .map(|entry| entry.path.strip_prefix(&tree.root).unwrap().to_path_buf())
+            .collect()
+    }
+
+    #[test]
+    fn entries_are_sorted_with_directories_first() {
+        let (_dir, tree) = fixture();
+        assert_eq!(
+            names(&tree),
+            [
+                Path::new("bravo"),
+                Path::new("alpha.txt"),
+                Path::new("zulu.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn move_selection_clamps_at_both_ends() {
+        let (_dir, mut tree) = fixture();
+        tree.move_sel(-1);
+        assert_eq!(tree.selected, 0);
+        tree.move_sel(isize::MAX);
+        assert_eq!(tree.selected, tree.entries.len() - 1);
+        tree.move_sel(1);
+        assert_eq!(tree.selected, tree.entries.len() - 1);
+    }
+
+    #[test]
+    fn activate_toggles_directories_and_returns_files() {
+        let (_dir, mut tree) = fixture();
+        assert_eq!(tree.activate(), None);
+        assert_eq!(
+            names(&tree),
+            [
+                Path::new("bravo"),
+                Path::new("bravo").join("inside.txt").as_path(),
+                Path::new("alpha.txt"),
+                Path::new("zulu.txt"),
+            ]
+        );
+        assert_eq!(tree.activate(), None);
+        assert_eq!(
+            names(&tree),
+            [
+                Path::new("bravo"),
+                Path::new("alpha.txt"),
+                Path::new("zulu.txt")
+            ]
+        );
+        tree.selected = 1;
+        assert_eq!(tree.activate(), Some(tree.root.join("alpha.txt")));
+    }
+
+    #[test]
+    fn rescan_preserves_selected_path_when_new_file_is_added() {
+        let (dir, mut tree) = fixture();
+        tree.selected = 1;
+        let selected = tree.selected_entry().unwrap().path.clone();
+        fs::write(dir.path().join("aardvark.txt"), "new").unwrap();
+        tree.rescan();
+        assert_eq!(
+            names(&tree),
+            [
+                Path::new("bravo"),
+                Path::new("aardvark.txt"),
+                Path::new("alpha.txt"),
+                Path::new("zulu.txt")
+            ]
+        );
+        assert_eq!(tree.selected_entry().unwrap().path, selected);
+        assert!(Path::new(&selected).exists());
+    }
+}
