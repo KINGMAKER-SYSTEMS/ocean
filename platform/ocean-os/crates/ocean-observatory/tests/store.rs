@@ -501,3 +501,67 @@ fn replay_after_retention_boundary_returns_the_retained_tail() {
     assert_eq!(page.events[0].cursor, Cursor::new(3));
     assert!(page.complete);
 }
+
+/// The restart sweep's input: `nonterminal_executions` lists executions whose
+/// latest event left them admitted/running and omits ones closed by a
+/// terminal event.
+#[test]
+fn nonterminal_executions_lists_live_and_omits_finished_executions() {
+    let d = tempdir().unwrap();
+    let s = ObservatoryStore::open(&d.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+    s.append_event(event_for("live-1", "live", 0, false))
+        .unwrap();
+    s.append_event(event_for("done-1", "done", 0, false))
+        .unwrap();
+    s.append_event(event_for("done-2", "done", 0, true))
+        .unwrap(); // terminal
+    let nonterminal = s.nonterminal_executions().unwrap();
+    assert_eq!(
+        nonterminal,
+        vec![("live".to_string(), "admitted".to_string())]
+    );
+}
+
+/// `events_page` walks the log in cursor order: each page reports the next
+/// cursor, has-more until the page reaches the watermark, and the tail past
+/// the latest cursor is an empty, complete page.
+#[test]
+fn events_page_walks_cursors_and_reports_boundaries() {
+    let d = tempdir().unwrap();
+    let s = ObservatoryStore::open(&d.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+    for i in 0..5 {
+        let mut e = event_for(&format!("e{i}"), &format!("x{i}"), 0, true);
+        e.cursor = Cursor::new(0);
+        assert_eq!(s.append_event(e).unwrap(), Cursor::new(i + 1));
+    }
+    let page1 = s.events_page(Cursor::new(0), None, 2).unwrap();
+    assert_eq!(
+        page1.events.iter().map(|e| e.cursor).collect::<Vec<_>>(),
+        [Cursor::new(1), Cursor::new(2)]
+    );
+    assert_eq!(page1.next_after, Some(Cursor::new(2)));
+    assert!(page1.has_more);
+    assert!(!page1.complete);
+
+    let page2 = s.events_page(page1.next_after.unwrap(), None, 2).unwrap();
+    assert_eq!(
+        page2.events.iter().map(|e| e.cursor).collect::<Vec<_>>(),
+        [Cursor::new(3), Cursor::new(4)]
+    );
+    assert!(page2.has_more);
+
+    let page3 = s.events_page(page2.next_after.unwrap(), None, 2).unwrap();
+    assert_eq!(
+        page3.events.iter().map(|e| e.cursor).collect::<Vec<_>>(),
+        [Cursor::new(5)]
+    );
+    assert_eq!(page3.next_after, Some(Cursor::new(5)));
+    assert!(!page3.has_more);
+    assert!(page3.complete, "the final short page completes the walk");
+
+    let past = s.events_page(page3.next_after.unwrap(), None, 2).unwrap();
+    assert!(past.events.is_empty());
+    assert_eq!(past.next_after, None);
+    assert!(!past.has_more);
+    assert!(past.complete);
+}
