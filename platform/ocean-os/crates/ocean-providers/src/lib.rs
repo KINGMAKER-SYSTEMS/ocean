@@ -31,6 +31,10 @@ use serde::{Deserialize, Serialize};
 const DEEPSEEK_FLASH_MODEL: &str = "deepseek-flash";
 const DEEPSEEK_FLASH_ALIASES: &[&str] = &[
     DEEPSEEK_FLASH_MODEL,
+    // A bare provider name means the cheap model: pro costs ~5x per token and
+    // must be asked for by name (deepseek-v4-pro / deepseek-pro).
+    "deepseek",
+    "deepseek-v4",
     "deepseek-v4.1-flash",
     "deepseek-v4-1-flash",
     "deepseek-v4-flash",
@@ -1599,7 +1603,7 @@ pub const ENV_PROVIDER_FALLBACK: &str = "OCEAN_PROVIDER_FALLBACK";
 pub const DEFAULT_FALLBACK_ORDER: &[&str] = &[
     "claude-sonnet-5-5", // claude-code oauth
     "gpt-6-astra",       // openai-codex
-    "deepseek-v4-pro",   // deepseek
+    "deepseek-flash",    // deepseek: the cheap model; pro is opt-in only
     "gemini-4-hydrogen", // google
     "kimi-k2.6",         // kimi
     "MiniMax-M2.7",      // minimax
@@ -3004,15 +3008,13 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
             DEEPSEEK_CONTEXT_WINDOW,
             DEEPSEEK_MAX_OUTPUT_TOKENS,
         )),
-        "deepseek" | "deepseek-v4-pro" | "deepseek-v4" | "deepseek-pro" | "v4-pro" => {
-            Ok(model_selection(
-                ProviderId::DeepSeek,
-                "deepseek-v4-pro",
-                DEEPSEEK_BASE_URL,
-                DEEPSEEK_CONTEXT_WINDOW,
-                DEEPSEEK_MAX_OUTPUT_TOKENS,
-            ))
-        }
+        "deepseek-v4-pro" | "deepseek-pro" | "v4-pro" => Ok(model_selection(
+            ProviderId::DeepSeek,
+            "deepseek-v4-pro",
+            DEEPSEEK_BASE_URL,
+            DEEPSEEK_CONTEXT_WINDOW,
+            DEEPSEEK_MAX_OUTPUT_TOKENS,
+        )),
         "gpt-4o" => Ok(model_selection(
             ProviderId::OpenAi,
             "gpt-4o",
@@ -4192,6 +4194,20 @@ mod tests {
         assert!(!known_models()
             .iter()
             .any(|model| model.id == "deepseek-v4-flash"));
+    }
+
+    #[test]
+    fn bare_deepseek_means_flash_and_pro_only_by_name() {
+        for alias in ["deepseek", "deepseek-v4"] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
+            assert_eq!(selection.model, DEEPSEEK_FLASH_MODEL, "{alias}");
+        }
+        for alias in ["deepseek-v4-pro", "deepseek-pro", "v4-pro"] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
+            assert_eq!(selection.model, "deepseek-v4-pro", "{alias}");
+        }
+        assert!(DEFAULT_FALLBACK_ORDER.contains(&DEEPSEEK_FLASH_MODEL));
+        assert!(!DEFAULT_FALLBACK_ORDER.contains(&"deepseek-v4-pro"));
     }
 
     // The registry's capacity numbers feed `compact_history` / `trim_to_context_window`.
@@ -6344,7 +6360,7 @@ mod tests {
         let baseline = catalog(&env);
         assert!(baseline.len() > 2);
         baseline.iter().for_each(assert_ready);
-        assert_eq!(fallback(&env), ["glm-5.4", "deepseek-v4-pro"]);
+        assert_eq!(fallback(&env), ["glm-5.4", "deepseek-flash"]);
 
         let store = RefusalStore::in_config_dir(dir.path());
         let config = resolve_provider_config(&env).unwrap();
@@ -6374,7 +6390,7 @@ mod tests {
         }
         assert!(config.readiness().ok);
         assert!(!config.readiness_with_refusals(&store.projection()).ok);
-        assert_eq!(fallback(&env), ["deepseek-v4-pro"]);
+        assert_eq!(fallback(&env), ["deepseek-flash"]);
 
         env.vars
             .insert("OCEAN_GLM_API_KEY".into(), "rotated".into());
@@ -6392,10 +6408,10 @@ mod tests {
                 assert_ready(&row);
             }
         }
-        assert_eq!(fallback(&env), ["glm-5.3", "deepseek-v4-pro"]);
+        assert_eq!(fallback(&env), ["glm-5.3", "deepseek-flash"]);
         write(Some("glm-5.4"), now);
         assert_eq!(catalog(&env), baseline);
-        assert_eq!(fallback(&env), ["glm-5.4", "deepseek-v4-pro"]);
+        assert_eq!(fallback(&env), ["glm-5.4", "deepseek-flash"]);
     }
 
     // ---- Fallback / failover (OCEAN-275) ----------------------------------
