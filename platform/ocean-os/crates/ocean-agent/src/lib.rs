@@ -171,11 +171,14 @@ impl ProviderRefusalQuarantine {
         env: &ProviderEnv,
         failed: &ocean_providers::ModelSelection,
         now: Instant,
+        fallback: Option<&agentdir::ModelFallback>,
     ) -> Vec<ProviderConfig> {
-        ocean_providers::fallback_candidates_for(env, failed)
-            .into_iter()
-            .filter(|config| !self.is_quarantined(&config.selection.provider, now))
-            .collect()
+        ocean_providers::fallback_candidates_for_matching(env, failed, |selection| {
+            fallback.is_none_or(|policy| policy.allows(selection))
+        })
+        .into_iter()
+        .filter(|config| !self.is_quarantined(&config.selection.provider, now))
+        .collect()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Instant>> {
@@ -1067,7 +1070,7 @@ impl AgentRuntime {
         let primary = self.snapshot().provider_config.selection;
         let env = self.turn_env();
         self.provider_quarantine
-            .fallback_candidates(&env, &primary, self.provider_now())
+            .fallback_candidates(&env, &primary, self.provider_now(), None)
             .into_iter()
             .map(|cfg| {
                 format!(
@@ -1300,6 +1303,21 @@ impl AgentRuntime {
         // launched even when tool/session execution used a different cwd.
         let cwd = req.cwd.clone();
 
+        let provider_unavailable = |error: String| PromptResponse {
+            request_id: Some(request_id),
+            ok: false,
+            session_id: req.session_id,
+            code: Some(503),
+            stop_reason: "provider_unavailable".into(),
+            wall_ms: start.elapsed().as_millis() as u64,
+            stdout: String::new(),
+            terminal_error: control.agent_fallback.as_ref().map(|_| error.clone()),
+            stderr: error,
+            cwd: cwd.clone(),
+            usage: TokenUsage::default(),
+            tool_activity: String::new(),
+        };
+
         // Keep OAuth subscription tokens fresh BEFORE credential resolution
         // reads auth.json — an expired claude-code/codex block used to
         // hard-fail the turn as "missing credential" until the user re-ran the
@@ -1339,14 +1357,15 @@ impl AgentRuntime {
                     };
                 }
             },
-            // No explicit model: a folder-as-agent's declared `agent.toml` model
-            // drives the turn, but fail SOFT — an unresolvable / not-yet-mapped
-            // agent model (e.g. an eve-style gateway id Ocean doesn't map) falls
-            // back to the global model with a warning, never breaking the turn.
+            // An unresolved package model uses the global model only under
+            // the legacy, unrestricted policy.
             None => match control.agent_model.as_deref() {
                 Some(model_spec) => match self.resolve_state_for_model(model_spec) {
                     Ok(state) => Some(state),
                     Err(e) => {
+                        if control.agent_fallback.is_some() {
+                            return provider_unavailable(e.to_string());
+                        }
                         tracing::warn!(
                             agent_model = %model_spec,
                             error = %e,
@@ -1372,7 +1391,9 @@ impl AgentRuntime {
         let primary = &turn_snapshot.provider_config.selection.provider;
         if *primary == ProviderId::ClaudeCode
             || (!turn_snapshot.provider_config.readiness().ok
-                && ocean_providers::has_claude_fallback(&env, primary)
+                && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
+                    control.permits_fallback(selection)
+                })
                 && !self
                     .provider_quarantine
                     .is_quarantined(&ProviderId::ClaudeCode, self.provider_now()))
@@ -1404,22 +1425,7 @@ impl AgentRuntime {
             &cwd,
         ) {
             Ok(state) => state,
-            Err(stderr) => {
-                return PromptResponse {
-                    request_id: Some(request_id),
-                    ok: false,
-                    session_id: req.session_id,
-                    code: Some(503),
-                    stop_reason: "provider_unavailable".into(),
-                    wall_ms: start.elapsed().as_millis() as u64,
-                    stdout: String::new(),
-                    terminal_error: None,
-                    stderr,
-                    cwd,
-                    usage: TokenUsage::default(),
-                    tool_activity: String::new(),
-                };
-            }
+            Err(error) => return provider_unavailable(error),
         };
         if let Some(credential) = &effective.provider_config.credential {
             use ocean_providers::CredentialSource;
@@ -1622,16 +1628,20 @@ impl AgentRuntime {
     ) -> Result<RuntimeState, String> {
         // Ready primary → use it as-is. This is the overwhelmingly common path
         // and adds only a readiness check (no env re-resolution).
-        if Self::preflight_error_for(&requested).is_none() {
+        let Some(primary_detail) = Self::preflight_error_for(&requested) else {
             return Ok(requested);
-        }
+        };
 
         // Primary is degraded. Look for a ready alternate, resolved from the same
         // environment the primary used (so credentials line up).
         let primary = requested.provider_config.selection.provider.clone();
         let primary_model = requested.provider_config.selection.model.clone();
-        let candidates =
-            quarantine.fallback_candidates(env, &requested.provider_config.selection, now);
+        let candidates = quarantine.fallback_candidates(
+            env,
+            &requested.provider_config.selection,
+            now,
+            control.agent_fallback.as_ref(),
+        );
         match compatible_fallback(candidates, control, cwd) {
             Some(alt_state) => {
                 tracing::warn!(
@@ -1645,10 +1655,9 @@ impl AgentRuntime {
                 Ok(alt_state)
             }
             None => {
-                // Nothing ready anywhere — surface the primary's own reason plus
-                // the explicit "all providers degraded" signal.
-                let primary_detail = Self::preflight_error_for(&requested)
-                    .unwrap_or_else(|| "provider is not ready".to_string());
+                if let Some(fallback) = &control.agent_fallback {
+                    return Err(fallback.unavailable(&primary_model, &primary_detail));
+                }
                 Err(format!(
                     "all providers degraded: {primary_detail}. No compatible ready fallback provider \
                      is configured (set credentials for an alternate, or configure \
@@ -1672,9 +1681,8 @@ impl AgentRuntime {
     ///   compatible with native dispatch controls), so failover can never fan out or
     ///   loop. If the alternate also fails, its error is returned.
     ///
-    /// The returned error is always the plain underlying `anyhow::Error` (the
-    /// internal [`TurnFailure`] wrapper is unwrapped here), so `prompt`'s existing
-    /// `AgentError` downcast — e.g. the 408 timeout mapping — is unchanged.
+    /// Unwrap the internal [`TurnFailure`] and keep the underlying error type
+    /// when adding terminal context, so status mapping still sees `AgentError`.
     ///
     /// `env` is the same per-turn environment snapshot used for selection-time
     /// failover, so the connect-failure fallback draws from the identical
@@ -1728,13 +1736,28 @@ impl AgentRuntime {
                 if !failover_eligible(&e) {
                     // Mid-stream, user-error, or non-availability — final. Unwrap
                     // any TurnFailure wrapper so the caller sees the bare error.
-                    return Err(take_turn_failure(e, failure));
+                    let refusal = control.agent_fallback.is_some()
+                        && e.downcast_ref::<TurnFailure>()
+                            .is_some_and(|turn| !turn.streamed_output)
+                        && auth_rejection_status(&e).is_some();
+                    let error = take_turn_failure(e, failure);
+                    return if refusal {
+                        let model = &state.provider_config.selection.model;
+                        Err(error.context(control.with_requested_model_error(format!(
+                            "{model} is not available (provider refused login)"
+                        ))))
+                    } else {
+                        Err(error)
+                    };
                 }
                 // A ready unrelated primary never waits on Claude's issuer.
-                if ocean_providers::has_claude_fallback(env, &attempted_provider)
-                    && !self
-                        .provider_quarantine
-                        .is_quarantined(&ProviderId::ClaudeCode, self.provider_now())
+                if ocean_providers::has_claude_fallback_matching(
+                    env,
+                    &attempted_provider,
+                    |selection| control.permits_fallback(selection),
+                ) && !self
+                    .provider_quarantine
+                    .is_quarantined(&ProviderId::ClaudeCode, self.provider_now())
                 {
                     oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
                 }
@@ -1743,10 +1766,17 @@ impl AgentRuntime {
                     env,
                     &state.provider_config.selection,
                     self.provider_now(),
+                    control.agent_fallback.as_ref(),
                 );
                 let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
+                    let reason = reroute_reason_for(&e);
                     let error = take_turn_failure(e, failure);
-                    return if attempted_provider == ProviderId::Mesh {
+                    return if let Some(fallback) = &control.agent_fallback {
+                        let model = &state.provider_config.selection.model;
+                        Err(error.context(
+                            control.with_requested_model_error(fallback.unavailable(model, reason)),
+                        ))
+                    } else if attempted_provider == ProviderId::Mesh {
                         Err(error.context("The mesh model is not answering."))
                     } else {
                         Err(error)
@@ -3590,6 +3620,7 @@ impl AgentRuntime {
             // resolution); discarded here so the destructure stays exhaustive.
             model_id: _,
             agent_model: _,
+            agent_fallback: _,
             tool_allowlist,
             strict_tool_allowlist,
             agent_capabilities,
@@ -4459,9 +4490,10 @@ pub struct PromptControl {
     strict_tool_allowlist: Option<Vec<String>>,
     /// Per-turn model declared by a folder-as-agent (`agent.toml` `model`). Used
     /// ONLY when `model_id` (an explicit per-request override) is unset. Unlike
-    /// `model_id` it fails SOFT — an unresolvable agent model falls back to the
-    /// global model rather than failing the turn. `None` = no agent model.
+    /// `model_id` it can fail soft to the global model when the agent
+    /// has no fallback policy. `None` = no agent model.
     pub agent_model: Option<String>,
+    agent_fallback: Option<agentdir::ModelFallback>,
     /// A folder-as-agent's declared tier-1 subprocess capabilities plus the agent
     /// folder they resolve relative to (A2 capability binding). When `Some`, the
     /// turn launches each spec as an `ocean-plugin` subprocess and merges its
@@ -4818,6 +4850,7 @@ impl PromptControl {
             tool_allowlist: None,
             strict_tool_allowlist: None,
             agent_model: None,
+            agent_fallback: None,
             agent_capabilities: None,
             authorized_capabilities: None,
             memory: PromptMemory::Operator,
@@ -4969,6 +5002,27 @@ impl PromptControl {
     pub fn with_agent_model(mut self, model: Option<String>) -> Self {
         self.agent_model = model.filter(|m| !m.trim().is_empty());
         self
+    }
+
+    /// Apply the named agent's stand-in policy independently of model selection.
+    pub fn with_agent_fallback(mut self, fallback: Option<agentdir::ModelFallback>) -> Self {
+        self.agent_fallback = fallback;
+        self
+    }
+
+    fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
+        self.agent_fallback
+            .as_ref()
+            .is_none_or(|policy| policy.allows(selection))
+    }
+
+    fn with_requested_model_error(&self, attempt_error: String) -> String {
+        match (&self.requested_model, &self.reroute_reason) {
+            (Some(model), Some(reason)) => {
+                format!("{model} could not run ({reason}). {attempt_error}")
+            }
+            _ => attempt_error,
+        }
     }
 
     pub fn yolo(allow_mutating: bool) -> Self {
@@ -12560,6 +12614,195 @@ done
                 assert_eq!(*attempts, ["mesh"]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn agent_fallback_limits_selection_and_pre_stream_substitutions() {
+        for primary_ready in [false, true] {
+            for (manifest, allowed) in [
+                ("fallback = 'none'", false),
+                ("fallback = ['mesh/allowed']", false),
+                ("fallback = ['ollama/allowed']", true),
+                ("fallback = ['allowed']", true),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut vars = vec![
+                    (
+                        "OCEAN_PROVIDER_FALLBACK",
+                        "fake-ok,ollama/skipped,ollama/allowed",
+                    ),
+                    ("OCEAN_LOCAL_CONTEXT_WINDOWS", r#"{"ollama/allowed":32768}"#),
+                ];
+                if primary_ready {
+                    vars.push(("DEEPSEEK_API_KEY", "fixture"));
+                }
+                let mut runtime = runtime_with_env(
+                    dir.path().to_path_buf(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(provider_env(&vars)),
+                );
+                runtime.test_dispatch_status.insert("deepseek", 429);
+                let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+                runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(
+                    StrictToolCaptureProvider(calls.clone()),
+                )));
+                let config: agentdir::AgentConfig = toml::from_str(manifest).unwrap();
+                let response = runtime
+                    .prompt(
+                        prompt_req("hello", None),
+                        PromptControl::yolo(true)
+                            .with_agent_model(Some("fake-ok".into()))
+                            .with_model_id(Some("deepseek/deepseek-v4-pro".into()))
+                            .with_agent_fallback(config.fallback),
+                    )
+                    .await;
+                let mut expected = Vec::new();
+                if primary_ready {
+                    expected.push("deepseek");
+                }
+                if allowed {
+                    expected.push("ollama");
+                    assert!(response.ok, "{}", response.stderr);
+                    let detail = runtime
+                        .session_detail(response.session_id.unwrap())
+                        .unwrap();
+                    assert_eq!(detail.effective_model.as_deref(), Some("allowed"));
+                    assert_eq!(detail.requested_model.as_deref(), Some("deepseek-v4-pro"));
+                } else {
+                    let error = response.terminal_error.as_deref().expect("terminal error");
+                    assert!(error.contains("deepseek-v4-pro"), "{error}");
+                    let reason = if primary_ready {
+                        "rate limited"
+                    } else {
+                        "credential"
+                    };
+                    assert!(error.contains(reason), "{error}");
+                    assert!(
+                        error.contains(if manifest.contains("none") {
+                            "this agent allows no stand-in"
+                        } else {
+                            "no stand-in allowed by this agent is ready"
+                        }),
+                        "{error}"
+                    );
+                    assert!(response.tool_activity.is_empty());
+                }
+                assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), expected);
+                assert_eq!(calls.lock().unwrap().len(), usize::from(allowed));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_agent_fallback_reports_login_refusal_and_unresolved_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(provider_env(&[
+                ("DEEPSEEK_API_KEY", "fixture"),
+                ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+            ])),
+        );
+        runtime.test_dispatch_status.insert("deepseek", 401);
+        let config: agentdir::AgentConfig = toml::from_str("fallback = 'none'").unwrap();
+        let control = PromptControl::yolo(true).with_agent_fallback(config.fallback);
+
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                control
+                    .clone()
+                    .with_agent_model(Some("missing-provider/unknown-model".into())),
+            )
+            .await;
+        let error = response
+            .terminal_error
+            .as_deref()
+            .expect("model resolution error");
+        assert!(error.contains("missing-provider/unknown-model"), "{error}");
+        assert!(runtime.test_dispatch_attempts.lock().unwrap().is_empty());
+
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                control.with_agent_model(Some("deepseek/deepseek-v4-pro".into())),
+            )
+            .await;
+        assert_eq!(response.code, Some(401));
+        assert_eq!(
+            response.terminal_error.as_deref(),
+            Some("deepseek-v4-pro is not available (provider refused login)"),
+        );
+        assert_eq!(
+            *runtime.test_dispatch_attempts.lock().unwrap(),
+            ["deepseek"]
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_fallback_reports_both_failures_after_a_selection_reroute() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::DeepSeek, "deepseek-v4-pro", false),
+            Some(provider_env(&[
+                ("OCEAN_PROVIDER_FALLBACK", "ollama/fixture,fake-ok"),
+                ("OCEAN_LOCAL_CONTEXT_WINDOWS", r#"{"ollama/fixture":32768}"#),
+            ])),
+        );
+        runtime.test_dispatch_status.insert("ollama", 503);
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                PromptControl::yolo(true).with_agent_fallback(Some(
+                    agentdir::ModelFallback::Allow(vec!["ollama/fixture".into()]),
+                )),
+            )
+            .await;
+        let error = response.terminal_error.as_deref().expect("terminal error");
+        assert!(error.contains("deepseek-v4-pro could not run"), "{error}");
+        assert!(error.contains("missing credential"), "{error}");
+        assert!(
+            error.contains("fixture is not available (server error)"),
+            "{error}"
+        );
+        assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["ollama"]);
+    }
+
+    #[tokio::test]
+    async fn mesh_fallback_respects_agent_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(provider_env(&[
+                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                ("OCEAN_LOCAL_FALLBACK", "ollama/fixture"),
+                (
+                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                    r#"{"mesh/fixture@studio":32768}"#,
+                ),
+            ])),
+        );
+        runtime.test_dispatch_status.insert("mesh", 503);
+        let config: agentdir::AgentConfig = toml::from_str("fallback = 'none'").unwrap();
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                PromptControl::yolo(true)
+                    .with_agent_model(Some("mesh/fixture@studio".into()))
+                    .with_agent_fallback(config.fallback),
+            )
+            .await;
+        assert_eq!(
+            response.terminal_error.as_deref(),
+            Some(
+                "fixture@studio is not available (server error) and this agent allows no stand-in"
+            ),
+        );
+        assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["mesh"]);
+        assert!(response.tool_activity.is_empty());
     }
 
     // A selection-time reroute must be visible in the persisted session record,
