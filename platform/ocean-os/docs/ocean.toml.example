@@ -62,3 +62,16 @@ enabled = false
 [[hooks.Stop]]
 command = "/path/to/any/plugin-or-local-adapter"
 timeout_secs = 15
+
+# Per-attempt provider round timeout ceilings in seconds (positive integers, >= 1).
+# Note: setting any key to 0 invalidates the entire ocean.toml without stopping
+# startup — the daemon logs an error, runs with built-in tools only, and drops
+# all ocean.toml timeout overrides, hooks, and MCP/offshore config.
+# Because this ceiling wraps each stream attempt inside the round-retry loop,
+# an interrupted attempt can be replayed once with a fresh budget plus backoff.
+# Resolution order: exact "provider/model" key -> provider key ->
+# OCEAN_PROVIDER_ROUND_TIMEOUT_SECS -> OCEAN_TURN_TIMEOUT_SECS ->
+# default 1800s (HTTP rounds) or 7200s (delegated native-cli turns).
+# [provider_round_timeout_secs]
+# glm = 1800
+# "glm/glm-5.4" = 2400
