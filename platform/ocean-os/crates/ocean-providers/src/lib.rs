@@ -724,6 +724,86 @@ pub fn discovered_ready_models(
     models
 }
 
+/// How a bare model id that [`catalog_model`] does not know maps onto this
+/// daemon's configured local, OpenAI-compatible and mesh endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BareLocalModel {
+    /// Nothing local routes to it or lists it.
+    NotServed,
+    /// The local route the bare id already takes in this daemon: the pair a
+    /// session pin stores.
+    Route(KnownModel),
+    /// Served, but not where the bare id routes: the qualified ids that select
+    /// it, in discovery order.
+    NeedsQualifiedId(Vec<String>),
+}
+
+/// Resolve a bare model id that [`catalog_model`] does not know to the pair a
+/// session pin stores. `GET /v1/models` lists a discovered model with a bare
+/// `id` (`<name>`, or `<name>@<peer>` on a mesh peer), so a client may send
+/// that id back.
+///
+/// The bare id is pinned only as the local route [`resolve_model_selection`]
+/// already gives it in `env`, which is also where a turn carrying the same
+/// bare `model_id` runs; a pin on any other endpoint would disagree with the
+/// turn. As with a qualified id, discovery can veto that route (its endpoint
+/// answered and does not serve the model) but an endpoint with no usable
+/// listing cannot. A bare id that routes elsewhere, or nowhere, while a
+/// configured endpoint serves it gets that endpoint's qualified ids instead.
+pub fn discovered_bare_model(
+    env: &ProviderEnv,
+    name: &str,
+    discovered: &[DiscoveredLocalModels],
+) -> BareLocalModel {
+    if !local_model_name(name) {
+        return BareLocalModel::NotServed;
+    }
+    let mut probe = env.clone();
+    probe.vars.insert("OCEAN_MODEL".into(), name.into());
+    if let Ok(selection) = resolve_model_selection(&probe) {
+        let local = matches!(
+            selection.provider,
+            ProviderId::OpenAiCompatible
+                | ProviderId::Mesh
+                | ProviderId::Ollama
+                | ProviderId::LlamaCpp
+        );
+        let provider = selection.provider.as_str();
+        let id = format!("{provider}/{}", selection.model);
+        if local
+            && matches!(
+                check_local_selection(env, name, discovered),
+                LocalSelectionCheck::Served | LocalSelectionCheck::Unverified
+            )
+            && resolves_to(env, &id, provider, &selection.base_url, &selection.model)
+        {
+            if let Some(known) = catalog_model(&id) {
+                return BareLocalModel::Route(known);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for source in discovered {
+        if !source.models.iter().any(|model| model == name) {
+            continue;
+        }
+        let Some((model_id, _)) = discovered_names(env, source, name, name) else {
+            continue;
+        };
+        let id = format!("{}/{model_id}", source.provider);
+        if resolves_to(env, &id, &source.provider, &source.base_url, &model_id)
+            && !candidates.contains(&id)
+        {
+            candidates.push(id);
+        }
+    }
+    if candidates.is_empty() {
+        BareLocalModel::NotServed
+    } else {
+        BareLocalModel::NeedsQualifiedId(candidates)
+    }
+}
+
 /// Outcome of checking a requested selection against discovered local models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalSelectionCheck {
@@ -1649,7 +1729,7 @@ fn resolve_codex_auth(env: &ProviderEnv) -> Result<Option<CodexAuth>, ProviderCo
 
 /// A user-selectable model: the canonical id to pass to `OCEAN_MODEL` /
 /// `POST /v1/model`, its provider, and a short human label for a picker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownModel {
     /// Canonical model id (also a valid alias for selection).
     pub id: String,
@@ -4926,6 +5006,126 @@ mod tests {
         let models = discovered_ready_models(&unpinned, &found);
         let ids: Vec<_> = models.iter().map(|model| model.model.id.as_str()).collect();
         assert_eq!(ids, ["qwen3.8:27b-nvfp4"]);
+    }
+
+    #[test]
+    fn a_bare_id_is_pinned_as_the_local_route_the_daemon_already_gives_it() {
+        let name = "qwen4-uncensored:35b-a3b-q4km";
+        let route = |env: &ProviderEnv, bare: &str, found: &[DiscoveredLocalModels]| {
+            match discovered_bare_model(env, bare, found) {
+                BareLocalModel::Route(known) => Some((known.provider, known.id)),
+                _ => None,
+            }
+        };
+        // The seat's own endpoint: the bare id `GET /v1/models` lists is the
+        // pair its qualified route pins, and the route a turn with the same
+        // bare `model_id` takes.
+        let seat = studio_seat_env();
+        let found = discovered("openai-compatible", STUDIO_OLLAMA, &[name, "seatC"]);
+        assert!(
+            catalog_model(name).is_none(),
+            "the static catalog alone does not know a discovered bare id"
+        );
+        assert_eq!(
+            route(&seat, name, &found),
+            Some(("openai-compatible".into(), name.into()))
+        );
+        // The endpoint answered and does not serve it, or it is no model name.
+        for refused in ["qwen4-uncensored:long-context", "has space", ""] {
+            assert_eq!(
+                discovered_bare_model(&seat, refused, &found),
+                BareLocalModel::NotServed,
+                "{refused}"
+            );
+        }
+        // No usable listing: discovery can veto a route, never the lack of one.
+        assert_eq!(
+            route(&seat, name, &[]),
+            Some(("openai-compatible".into(), name.into()))
+        );
+
+        // A mesh model's listed bare id keeps its peer. The wire id alone
+        // routes nowhere on this daemon, so it gets the qualified id back.
+        let mesh = mesh_env(&[]);
+        let found = mesh_found(&["qwen3.8:27b-nvfp4"], true);
+        assert_eq!(
+            route(&mesh, "qwen3.8:27b-nvfp4@studio", &found),
+            Some(("mesh".into(), "qwen3.8:27b-nvfp4@studio".into()))
+        );
+        assert_eq!(
+            discovered_bare_model(&mesh, "qwen3.8:27b-nvfp4", &found),
+            BareLocalModel::NeedsQualifiedId(vec!["mesh/qwen3.8:27b-nvfp4@studio".into()])
+        );
+        assert_eq!(
+            discovered_bare_model(&mesh, "gone:7b@studio", &found),
+            BareLocalModel::NotServed
+        );
+
+        // An operator-named model stays selectable bare under its provider pin
+        // even when the endpoint's listing omits it.
+        let mut ollama = env_local();
+        ollama.vars.insert("OCEAN_PROVIDER".into(), "ollama".into());
+        let listed = discovered("ollama", "http://127.0.0.1:11434/v1", &["mimo:9b"]);
+        assert_eq!(
+            route(&ollama, "pinned:1b", &listed),
+            Some(("ollama".into(), "pinned:1b".into()))
+        );
+        assert_eq!(
+            discovered_bare_model(&ollama, "other:1b", &listed),
+            BareLocalModel::NotServed
+        );
+    }
+
+    #[test]
+    fn a_bare_id_is_never_pinned_where_a_turn_with_that_id_would_not_run() {
+        let name = "qwen4-uncensored:35b-a3b-q4km";
+        let qualified = |ids: &[&str]| {
+            BareLocalModel::NeedsQualifiedId(ids.iter().map(|id| (*id).to_string()).collect())
+        };
+        // Two peers serve it and the bare id routes to neither.
+        let peers = "studio=http://100.64.0.7:11434/v1,studio-fast=http://100.64.0.7:8001/v1";
+        let mut found = mesh_found(&[name], true);
+        found.push(DiscoveredLocalModels {
+            base_url: "http://100.64.0.7:8001/v1".into(),
+            ..found[0].clone()
+        });
+        let mesh = env(&[(MESH_PEERS_ENV, peers)]);
+        assert_eq!(
+            discovered_bare_model(&mesh, name, &found),
+            qualified(&[
+                "mesh/qwen4-uncensored:35b-a3b-q4km@studio",
+                "mesh/qwen4-uncensored:35b-a3b-q4km@studio-fast",
+            ])
+        );
+
+        // The seat's own endpoint is where the bare id runs, whatever the
+        // peers also serve.
+        let mut seat = studio_seat_env();
+        seat.vars.insert(MESH_PEERS_ENV.into(), peers.into());
+        found.extend(discovered("openai-compatible", STUDIO_OLLAMA, &[name]));
+        assert_eq!(
+            discovered_bare_model(&seat, name, &found),
+            BareLocalModel::Route(catalog_model(&format!("openai-compatible/{name}")).unwrap())
+        );
+
+        // A hosted provider pin sends the bare id to that provider, and a
+        // hosted alias keeps its hosted route: neither is pinned on the local
+        // endpoint that happens to list the same name.
+        let local = discovered("openai-compatible", STUDIO_OLLAMA, &[name, "sonnet"]);
+        let mut hosted = studio_seat_env();
+        hosted
+            .vars
+            .insert("OCEAN_PROVIDER".into(), "anthropic".into());
+        assert_eq!(
+            discovered_bare_model(&hosted, name, &local),
+            qualified(&["openai-compatible/qwen4-uncensored:35b-a3b-q4km"])
+        );
+        let mut unpinned = studio_seat_env();
+        unpinned.vars.remove("OCEAN_PROVIDER");
+        assert_eq!(
+            discovered_bare_model(&unpinned, "sonnet", &local),
+            qualified(&["openai-compatible/sonnet"])
+        );
     }
 
     #[test]
