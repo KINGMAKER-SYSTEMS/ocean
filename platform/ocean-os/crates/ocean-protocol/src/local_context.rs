@@ -69,21 +69,37 @@ pub fn llama_cpp_context(props: &Value) -> Option<u32> {
     token_count(&props["default_generation_settings"]["n_ctx"])
 }
 
+pub fn served_ollama_quantization(info: &Value) -> Option<String> {
+    let quantization = info["model_info"]["general.quantization_level"]
+        .as_str()
+        .or_else(|| info["details"]["quantization_level"].as_str())?
+        .trim();
+    let quantization = quantization.strip_suffix("-MTP").unwrap_or(quantization);
+    if quantization.is_empty() {
+        return None;
+    }
+    Some(
+        quantization
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { '_' })
+            .collect(),
+    )
+}
+
 pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     if let Some(window) = token_count(&info["serving_context_length"]) {
         return Some(window);
     }
 
-    let window = info["parameters"].as_str()?.lines().find_map(|line| {
-        let (key, value) = line.trim().split_once(char::is_whitespace)?;
-        if key != "num_ctx" {
-            return None;
-        }
-        // Older Ollama servers can format this JSON number in scientific notation.
-        let number = value.trim().parse::<f64>().ok()?;
-        (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
-            .then_some(number as u32)
+    let value = info["parameters"].as_str()?.lines().find_map(|line| {
+        let line = line.trim();
+        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        (key == "num_ctx").then_some(value)
     })?;
+    // Older Ollama servers can format this JSON number in scientific notation.
+    let number = value.trim().parse::<f64>().ok()?;
+    let window = (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
+        .then_some(number as u32)?;
     let model_info = &info["model_info"];
     let native_limit = model_info["general.architecture"]
         .as_str()
@@ -224,20 +240,49 @@ mod tests {
     fn serving_context_takes_priority_and_legacy_overrides_respect_the_model_limit() {
         let mut info = json!({
             "serving_context_length": 32768,
-            "parameters": "temperature 0.7\nnum_ctx 1048576",
+            "parameters": "num_ctx invalid",
             "model_info": {"general.architecture": "qwen", "qwen.context_length": 262144}
         });
         assert_eq!(configured_ollama_context(&info), Some(32_768));
         info.as_object_mut()
             .unwrap()
             .remove("serving_context_length");
+        info["parameters"] = json!("temperature 0.7\nnum_ctx 1048576");
         assert_eq!(configured_ollama_context(&info), Some(262_144));
         info["parameters"] = json!("num_ctx 1.048576e+06");
         assert_eq!(configured_ollama_context(&info), Some(262_144));
         info["parameters"] = json!("num_ctx 32768.5");
         assert_eq!(configured_ollama_context(&info), None);
+        info["parameters"] = json!("num_ctx invalid\nnum_ctx 32768");
+        assert_eq!(configured_ollama_context(&info), None);
+        info["parameters"] = json!("num_ctx\nnum_ctx 32768");
+        assert_eq!(configured_ollama_context(&info), None);
+        info["parameters"] = json!("temperature 0.7");
+        assert_eq!(configured_ollama_context(&info), None);
         info.as_object_mut().unwrap().remove("parameters");
         assert_eq!(configured_ollama_context(&info), None);
+    }
+
+    #[test]
+    fn served_quantization_prefers_model_info_and_normalizes_reports() {
+        for (reported, expected) in [
+            ("oQ4e", Some("oQ4e")),
+            (" oQ4e-MTP ", Some("oQ4e")),
+            ("Q4_K_M", Some("Q4_K_M")),
+            ("Q4-K/M", Some("Q4_K_M")),
+            ("oQ4e-mtp", Some("oQ4e_mtp")),
+            ("  ", None),
+            ("-MTP", None),
+        ] {
+            let info = json!({
+                "model_info": {"general.quantization_level": reported},
+                "details": {"quantization_level": "Q8_0"}
+            });
+            assert_eq!(served_ollama_quantization(&info).as_deref(), expected);
+        }
+        let info = json!({"details": {"quantization_level": "Q4_K_M"}});
+        assert_eq!(served_ollama_quantization(&info).as_deref(), Some("Q4_K_M"));
+        assert_eq!(served_ollama_quantization(&json!({})), None);
     }
 
     #[test]
