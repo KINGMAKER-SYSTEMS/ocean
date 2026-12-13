@@ -31022,6 +31022,39 @@ esac
             .unwrap()
             .contains("workspace changed"));
         req.cwd = root.path().to_string_lossy().into_owned();
+        // A previously valid intent must fail closed if a granted source later
+        // exceeds the enumeration budget, without mutating the admitted session.
+        let commands = root.path().join(".opencode/commands");
+        for index in 0..=128 {
+            std::fs::write(commands.join(format!("overflow-{index}.md")), "x").unwrap();
+        }
+        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(response
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("incompletely enumerated"));
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(core_sid(admitted_session))
+                .unwrap(),
+            history
+        );
+        std::fs::remove_dir_all(&commands).unwrap();
+        std::fs::write(&commands, "not a directory").unwrap();
+        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(core_sid(admitted_session))
+                .unwrap(),
+            history
+        );
+        std::fs::remove_file(&commands).unwrap();
+        std::fs::create_dir(&commands).unwrap();
         std::fs::write(config.path().join("ocean.toml"), "").unwrap();
         let (status, _) = agent_turn(State(state.clone()), Json(req.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

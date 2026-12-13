@@ -19,8 +19,14 @@ transcripts by session id.
 
 ## Local Contracts
 
-- `run_prompt` builds model identity from the effective provider attempt,
-  including retries after a reroute. The turn system prompt names the wire
+- Named project command catalogs are invocable only when every granted source
+  was completely enumerated. Missing optional source directories remain valid;
+  read, canonicalization, or bounded-enumeration failures retain diagnostics but
+  clear combined commands and bodies, so unknown cross-source duplicates cannot
+  reach daemon session admission. Native source precedence and workspace trust
+  remain enforced. Verify with `cargo test --locked -p ocean-agent project_command::tests`.
+- `run_prompt` derives model identity from the effective provider attempt, including
+  retries after a reroute. The turn system prompt names the wire
   model, provider route, and endpoint hostname or configured mesh peer when
   available. It excludes URL credentials, paths, queries, and fragments.
   Verify with `cargo test --locked -p ocean-agent --lib turn_model_context`.
