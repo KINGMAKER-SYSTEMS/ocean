@@ -9,7 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{auth_file::lock_auth_file, ProviderId, SecretString};
+use crate::{
+    auth_file::lock_auth_file, mesh_wire_model, resolve_credential, resolve_model_selection,
+    ModelRoute, ModelSelection, ProviderConfig, ProviderEnv, ProviderId, ReadyModel, SecretString,
+};
 
 /// Maximum lifetime of a refusal in seconds.
 pub const MAX_REFUSAL_TTL: i64 = 6 * 60 * 60;
@@ -23,6 +26,23 @@ pub enum UnreadyReason {
     NoSubscription,
     QuotaExhausted,
     CliUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadyDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unready_reason: Option<UnreadyReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_again_at: Option<i64>,
+}
+
+impl From<UnreadyReason> for UnreadyDetails {
+    fn from(reason: UnreadyReason) -> Self {
+        Self {
+            unready_reason: Some(reason),
+            ready_again_at: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,14 +147,138 @@ impl RefusalStore {
         model: &str,
         now: i64,
     ) -> Option<UnreadyReason> {
-        let refusals: Refusals = serde_json::from_slice(&fs::read(self.path()).ok()?).ok()?;
-        let scopes = refusals.get(&account.0)?;
+        self.projection_at(now)
+            .lookup(account, model)
+            .map(|refusal| refusal.reason)
+    }
+
+    fn projection_at(&self, now: i64) -> RefusalProjection {
+        let refusals = fs::read(self.path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        RefusalProjection { refusals, now }
+    }
+
+    /// Take one passive snapshot for an entire readiness response.
+    pub fn projection(&self) -> RefusalProjection {
+        self.projection_at(crate::unix_epoch_secs())
+    }
+}
+
+pub struct RefusalProjection {
+    refusals: Refusals,
+    now: i64,
+}
+
+impl RefusalProjection {
+    pub(crate) fn for_env(env: &ProviderEnv) -> Self {
+        let dir = crate::config_dir_from(
+            env.get("OCEAN_CONFIG_DIR").map(std::ffi::OsStr::new),
+            env.get("XDG_CONFIG_HOME").map(std::ffi::OsStr::new),
+            env.get("HOME").map(std::ffi::OsStr::new),
+            env.get("USERPROFILE").map(std::ffi::OsStr::new),
+        )
+        .unwrap_or_else(|| PathBuf::from(".ocean-rs"));
+        RefusalStore::in_config_dir(&dir).projection()
+    }
+
+    fn lookup(&self, account: &RefusalAccount, model: &str) -> Option<&StoredRefusal> {
+        let scopes = self.refusals.get(&account.0)?;
         scopes
             .provider_wide
             .iter()
             .chain(scopes.models.get(model))
-            .find(|refusal| now < refusal.ready_again_at)
-            .map(|refusal| refusal.reason)
+            .find(|refusal| self.now < refusal.ready_again_at)
+    }
+
+    fn lookup_selection(
+        &self,
+        account: &RefusalAccount,
+        selection: &ModelSelection,
+    ) -> Option<UnreadyDetails> {
+        let model = selection.model.as_str();
+        // Match the protocol model ids used by the observer.
+        let claude;
+        let wire_model = match selection.provider {
+            ProviderId::KimiCoding => "k3",
+            ProviderId::Mesh => mesh_wire_model(model),
+            ProviderId::ClaudeCode => {
+                claude = model.replacen("claude-code-", "claude-", 1);
+                &claude
+            }
+            _ => model,
+        };
+        self.lookup(account, wire_model)
+            .map(|refusal| UnreadyDetails {
+                unready_reason: Some(refusal.reason),
+                ready_again_at: Some(refusal.ready_again_at),
+            })
+    }
+
+    pub(crate) fn for_config(&self, config: &ProviderConfig) -> Option<UnreadyDetails> {
+        if self.refusals.is_empty() {
+            return None;
+        }
+        let account = account_key(
+            &config.selection.provider,
+            config.credential.as_ref().map(|cred| &cred.secret),
+        );
+        self.lookup_selection(&account, &config.selection)
+    }
+
+    /// Overlay remembered availability on rows with established configuration readiness.
+    pub fn apply_catalog(
+        &self,
+        env: &ProviderEnv,
+        models: &mut [ReadyModel],
+        routes: &mut [ModelRoute],
+    ) {
+        if self.refusals.is_empty() {
+            return;
+        }
+        let mut probe = env.clone();
+        probe.vars.remove("OCEAN_PROVIDER");
+        let mut accounts = BTreeMap::new();
+        let mut apply = |spec: String, ready: &mut bool, details: &mut UnreadyDetails| {
+            if !*ready {
+                return;
+            }
+            probe.vars.insert("OCEAN_MODEL".into(), spec);
+            let Ok(selection) = resolve_model_selection(&probe) else {
+                return;
+            };
+            let provider = &selection.provider;
+            let account = accounts.entry(provider.as_str()).or_insert_with(|| {
+                let credential = resolve_credential(env, provider).ok()?;
+                if provider.requires_credential() && credential.is_none() {
+                    return None;
+                }
+                Some(account_key(
+                    provider,
+                    credential.as_ref().map(|cred| &cred.secret),
+                ))
+            });
+            if let Some(refusal) = account
+                .as_ref()
+                .and_then(|key| self.lookup_selection(key, &selection))
+            {
+                *ready = false;
+                *details = refusal;
+            }
+        };
+        for model in models {
+            let id = &model.model.id;
+            let spec = if id.starts_with(&format!("{}/", model.model.provider)) {
+                id.clone()
+            } else {
+                format!("{}/{id}", model.model.provider)
+            };
+            apply(spec, &mut model.ready, &mut model.unready);
+        }
+        for route in routes {
+            apply(route.id.clone(), &mut route.ready, &mut route.unready);
+        }
     }
 }
 
