@@ -14,7 +14,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   It fingerprints credentials with SHA-256 and uses auth-file custody for
   atomic writes. Refusals expire at the supplied reset or after six hours,
   whichever comes first; each publication prunes expired scopes and accounts.
-  Verify with `cargo test -p ocean-providers refusals`.
+  Refusal-store tests cover concurrent writes, credential redaction, missing and
+  unreadable files, and expiry pruning across reopening. Verify with
+  `cargo test -p ocean-providers refusals`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.

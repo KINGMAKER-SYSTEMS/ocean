@@ -390,8 +390,100 @@ mod tests {
     }
 
     #[test]
-    fn publishing_prunes_expired_entries_and_empty_accounts() {
+    fn concurrent_recordings_keep_every_update() {
         let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, None);
+        let start = std::sync::Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            for model in [MODEL, OTHER_MODEL] {
+                let writer = RefusalStore::at(store.path());
+                let account = &account;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    write(
+                        &writer,
+                        account,
+                        Some(model),
+                        refused(UnreadyReason::QuotaExhausted, None),
+                    );
+                });
+            }
+        });
+
+        for model in [MODEL, OTHER_MODEL] {
+            assert_eq!(
+                avail(&store, &account, model),
+                Some(UnreadyReason::QuotaExhausted)
+            );
+        }
+    }
+
+    #[test]
+    fn the_store_file_never_contains_the_credential() {
+        let (_dir, store, _fixture) = new_store();
+        let secret = "refusal-fixture-secret";
+        let account = account_key(&ProviderId::OpenAi, Some(&credential(secret)));
+        write(
+            &store,
+            &account,
+            Some(MODEL),
+            refused(UnreadyReason::QuotaExhausted, None),
+        );
+
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains(secret));
+        let key = "openai:96007eacfcc3e0b43d055c7cd52ad40459fac3e9316be9f9e888bd4d2386fa00";
+        assert_eq!(
+            read_file(&store)[key]["models"][MODEL]["reason"],
+            "quota_exhausted"
+        );
+    }
+
+    #[test]
+    fn a_store_without_data_reports_no_refusal() {
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, None);
+        assert!(!store.path().exists());
+        assert_eq!(avail(&store, &account, MODEL), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_store_aborts_the_update_instead_of_replacing_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, None);
+        write(
+            &store,
+            &account,
+            Some(MODEL),
+            refused(UnreadyReason::QuotaExhausted, None),
+        );
+        let before = fs::read(store.path()).unwrap();
+
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged Unix processes may still be able to read a mode-000 file.
+        if fs::File::open(store.path()).is_ok() {
+            fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        let update = store.record(&account, Some(MODEL), None, NOW);
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(update.is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), before);
+        assert_eq!(
+            avail(&store, &account, MODEL),
+            Some(UnreadyReason::QuotaExhausted)
+        );
+    }
+
+    #[test]
+    fn publishing_prunes_expired_entries_and_empty_accounts() {
+        let (dir, store, _fixture) = new_store();
         let stale = account_key(&ProviderId::OpenAi, Some(&credential("rotated-away")));
         let live = account_key(&ProviderId::OpenAi, Some(&credential("current-token")));
         write(
@@ -419,7 +511,9 @@ mod tests {
             refused(UnreadyReason::NoBalance, Some(NOW + 600)),
         );
 
-        store
+        drop(store);
+        let reopened = RefusalStore::in_config_dir(dir.path());
+        reopened
             .record(
                 &live,
                 Some("fresh"),
@@ -428,7 +522,7 @@ mod tests {
             )
             .unwrap();
 
-        let file = read_file(&store);
+        let file = read_file(&reopened);
         let stale_key = &stale.0;
         let live_key = &live.0;
         assert!(file.get(stale_key).is_none());
