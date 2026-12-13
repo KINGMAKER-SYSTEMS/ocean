@@ -94,6 +94,11 @@ limit), and every later request tries the main login first again, so work
 returns to it on its own. Only when every login is refused does the turn fall
 through to cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
 
+Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
+logins instead. The rotation is daemon-wide per provider, skips resting logins,
+and keeps one turn on its starting login across rounds unless that login is
+refused. Unset it or set it to `0` to retain priority-order behavior.
+
 A local or mesh turn never fails over to a hosted model. To keep local chats
 answering when one engine is stuck, list other local routes in
 `OCEAN_LOCAL_FALLBACK`, in order, for example
