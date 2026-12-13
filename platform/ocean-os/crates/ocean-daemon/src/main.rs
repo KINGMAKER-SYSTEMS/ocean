@@ -8994,6 +8994,57 @@ async fn agent_sessions(
     })
 }
 
+/// Why a requested session model cannot be pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionModelRejection {
+    /// Not a catalog id, and no configured local endpoint routes to it.
+    Unknown,
+    /// A bare id that a configured endpoint serves but that does not route
+    /// there by itself; the qualified ids that select it.
+    NeedsQualifiedId(Vec<String>),
+}
+
+impl SessionModelRejection {
+    /// Kept short and reason-first: a surface shows this on one line. The
+    /// requested id is client text, so only a bounded prefix is echoed.
+    fn message(&self, requested: &str) -> String {
+        match self {
+            Self::Unknown => {
+                let shown: String = requested.chars().take(96).collect();
+                format!(
+                    "unknown model id `{shown}`; GET /v1/models lists the ids this daemon can run"
+                )
+            }
+            Self::NeedsQualifiedId(candidates) => format!(
+                "model id needs its provider; pick one: {}",
+                candidates.join(", ")
+            ),
+        }
+    }
+}
+
+/// The durable (wire model, provider) pair for a requested session model: a
+/// catalog id (legacy or provider-qualified), else a bare id that already
+/// routes to one of the daemon's configured local, OpenAI-compatible or mesh
+/// endpoints (`ocean_providers::discovered_bare_model`). `GET /v1/models`
+/// lists a discovered model's bare `id`, so the session endpoints accept that
+/// id back instead of refusing what the daemon listed. The static catalog
+/// always wins; the endpoints are consulted only on a miss.
+async fn resolve_session_model(
+    requested: &str,
+) -> Result<ocean_providers::KnownModel, SessionModelRejection> {
+    if let Some(known) = ocean_providers::catalog_model(requested) {
+        return Ok(known);
+    }
+    match model_catalog::discovered_bare_model(requested).await {
+        ocean_providers::BareLocalModel::Route(known) => Ok(known),
+        ocean_providers::BareLocalModel::NeedsQualifiedId(candidates) => {
+            Err(SessionModelRejection::NeedsQualifiedId(candidates))
+        }
+        ocean_providers::BareLocalModel::NotServed => Err(SessionModelRejection::Unknown),
+    }
+}
+
 /// `POST /v1/agent/sessions` — explicit session creation before the first turn.
 ///
 /// Per `OCEAN_ECOSYSTEM_CONTRACT`, a surface mints its session here, then posts
@@ -9028,6 +9079,8 @@ async fn agent_sessions_create(
                     session_id: AgentSessionId::new_v4(),
                     cwd: String::new(),
                     client_type: None,
+                    // The same text the turn endpoints return for this failure.
+                    error: Some(error.to_string()),
                 }),
             );
         }
@@ -9043,6 +9096,7 @@ async fn agent_sessions_create(
                     session_id: AgentSessionId::new_v4(),
                     cwd: String::new(),
                     client_type: None,
+                    error: Some(error.to_string()),
                 }),
             );
         }
@@ -9051,17 +9105,26 @@ async fn agent_sessions_create(
     let initial_model = match model {
         Some(requested) => {
             let requested = requested.trim();
-            let Some(known) = ocean_providers::catalog_model(requested) else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(AgentSessionCreateResponse {
-                        session_id: AgentSessionId::new_v4(),
-                        cwd: String::new(),
-                        client_type: None,
-                    }),
-                );
-            };
-            Some((known.id, known.provider))
+            match resolve_session_model(requested).await {
+                Ok(known) => Some((known.id, known.provider)),
+                Err(rejection) => {
+                    let error = rejection.message(requested);
+                    tracing::warn!(
+                        model = ?requested,
+                        reason = ?rejection,
+                        "agent_sessions_create: model rejected"
+                    );
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(AgentSessionCreateResponse {
+                            session_id: AgentSessionId::new_v4(),
+                            cwd: String::new(),
+                            client_type: None,
+                            error: Some(error),
+                        }),
+                    );
+                }
+            }
         }
         None => None,
     };
@@ -9106,6 +9169,7 @@ async fn agent_sessions_create(
                     session_id,
                     cwd: bound_cwd,
                     client_type: stored_client_type,
+                    error: None,
                 }),
             )
         }
@@ -9117,6 +9181,8 @@ async fn agent_sessions_create(
                     session_id: AgentSessionId::new_v4(),
                     cwd: String::new(),
                     client_type: None,
+                    // Storage errors can name paths; the detail stays in the log.
+                    error: Some("session could not be created".into()),
                 }),
             )
         }
@@ -9293,8 +9359,10 @@ struct AgentSessionConfigPatchRequest {
 
 /// `PATCH /v1/agent/sessions/{id}/config` — session-config RPC v1 (write).
 /// Rejects malformed or extra-key JSON as sanitized `400 invalid_request`,
-/// resolves `model` against the model catalog (unknown → 400 listing the valid
-/// ids), pins it (with its catalog provider) on the persisted session,
+/// resolves `model` against the model catalog, then as a bare id that already
+/// routes to a configured local endpoint (unknown → 400 listing the valid ids;
+/// served only under a qualified id → 400 listing those ids), pins it (with
+/// its provider) on the persisted session,
 /// announces the change on the session's event stream, and returns the same
 /// projection as the GET.
 async fn agent_session_config_patch(
@@ -9309,28 +9377,38 @@ async fn agent_session_config_patch(
         );
     };
     let requested = req.model.trim();
-    let Some(known) = ocean_providers::catalog_model(requested) else {
-        let valid: Vec<String> = ocean_providers::model_routes()
-            .into_iter()
-            .map(|route| route.id)
-            .chain(
-                ocean_agent::known_models()
-                    .into_iter()
-                    .map(|model| model.id),
-            )
-            .chain(model_catalog::discovered_route_ids().await)
-            .collect();
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": format!(
-                    "unknown model id `{requested}`; valid ids: {}",
-                    valid.join(", ")
-                ),
-                "valid_models": valid,
-            })),
-        );
+    let known = match resolve_session_model(requested).await {
+        Ok(known) => known,
+        Err(rejection) => {
+            let (error, valid) = match rejection {
+                SessionModelRejection::NeedsQualifiedId(ref candidates) => {
+                    (rejection.message(requested), candidates.clone())
+                }
+                SessionModelRejection::Unknown => {
+                    let valid: Vec<String> = ocean_providers::model_routes()
+                        .into_iter()
+                        .map(|route| route.id)
+                        .chain(
+                            ocean_agent::known_models()
+                                .into_iter()
+                                .map(|model| model.id),
+                        )
+                        .chain(model_catalog::discovered_route_ids().await)
+                        .collect();
+                    (
+                        format!(
+                            "unknown model id `{requested}`; valid ids: {}",
+                            valid.join(", ")
+                        ),
+                        valid,
+                    )
+                }
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": error, "valid_models": valid })),
+            );
+        }
     };
     // A qualified local route is a catalog id by shape alone; refuse one its
     // endpoint reports it does not serve, the same as `POST /v1/model`. The
@@ -17898,6 +17976,143 @@ esac
         );
     }
 
+    /// `GET /v1/models` lists a discovered local model with a bare id. A surface
+    /// that sends that id back, at session creation or in a later model change,
+    /// gets the session it asked for, pinned on the endpoint where a turn with
+    /// the same bare id runs. A rejection says why.
+    #[tokio::test]
+    async fn session_create_and_config_accept_the_bare_id_of_a_discovered_model() {
+        // Bare ids resolve through every configured endpoint, so the runner's
+        // own provider environment must not reach this fixture.
+        if run_isolated_model_catalog_fixture(
+            "tests::session_create_and_config_accept_the_bare_id_of_a_discovered_model",
+        ) {
+            return;
+        }
+        use local_model_discovery::tests::{stub_endpoint, OLLAMA_CAPABILITIES, OLLAMA_MODELS};
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+            "OCEAN_PROVIDER",
+            "OCEAN_OPENAI_BASE_URL",
+            "OCEAN_OPENAI_API_KEY",
+            "OPENAI_API_KEY",
+            ocean_providers::MESH_PEERS_ENV,
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let workspace = tmp.path().to_string_lossy().into_owned();
+        let create = |model: &str| {
+            agent_sessions_create(
+                State(state.clone()),
+                Json(AgentSessionCreateRequest {
+                    workspace_root: workspace.clone(),
+                    project_id: None,
+                    model: Some(model.to_owned()),
+                    client_type: Some("tui".to_owned()),
+                }),
+            )
+        };
+
+        // A local seat: its own endpoint is where a bare id runs.
+        use_local_endpoint(&stub.base_url);
+        std::env::set_var("OCEAN_PROVIDER", "openai-compatible");
+        let (status, created) = create("qwen3.8:27b-nvfp4").await;
+        assert_eq!(status, StatusCode::OK, "{:?}", created.error);
+        assert_eq!(created.error, None);
+        let pinned = state
+            .runtime
+            .session_detail(core_sid(created.session_id))
+            .unwrap();
+        assert_eq!(pinned.model, "qwen3.8:27b-nvfp4");
+        assert_eq!(pinned.provider, "openai-compatible");
+
+        // A model the endpoint does not serve with tool calls, and a name it
+        // does not list, are refused with the reason in the body.
+        let before = state.runtime.list_sessions(None).unwrap().len();
+        for refused in ["embeddinggemma-2:740m", "qwen4-uncensored:long-context"] {
+            let (status, rejected) = create(refused).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(
+                rejected.error.as_deref(),
+                Some(
+                    format!(
+                        "unknown model id `{refused}`; GET /v1/models lists the ids this \
+                         daemon can run"
+                    )
+                    .as_str()
+                )
+            );
+        }
+        assert_eq!(state.runtime.list_sessions(None).unwrap().len(), before);
+
+        // The same bare id is accepted when changing an existing session.
+        let (session_id, _, _) = state.runtime.create_session(&workspace, None).unwrap();
+        let uri = format!("/v1/agent/sessions/{}/config", sdk_sid(session_id));
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": "mimo-v2.6:9b-nvfp4" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let changed = state.runtime.session_detail(session_id).unwrap();
+        assert_eq!(changed.model, "mimo-v2.6:9b-nvfp4");
+        assert_eq!(changed.provider, "openai-compatible");
+
+        // The same endpoint as a mesh peer of a daemon with no local seat. A
+        // bare wire id routes nowhere here, so it is not pinned on the peer
+        // behind a turn that could not run; the reply names the id to use.
+        for name in [
+            "OCEAN_PROVIDER",
+            "OCEAN_OPENAI_BASE_URL",
+            "OCEAN_OPENAI_API_KEY",
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var(
+            ocean_providers::MESH_PEERS_ENV,
+            format!("studio={}", stub.base_url),
+        );
+        let before = state.runtime.list_sessions(None).unwrap().len();
+        let (status, rejected) = create("qwen3.8:27b-nvfp4").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            rejected.error.as_deref(),
+            Some("model id needs its provider; pick one: mesh/qwen3.8:27b-nvfp4@studio")
+        );
+        assert_eq!(state.runtime.list_sessions(None).unwrap().len(), before);
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::PATCH,
+            uri,
+            Some(json!({ "model": "qwen3.8:27b-nvfp4" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+        assert_eq!(
+            session_config_response_json(&raw)["valid_models"],
+            json!(["mesh/qwen3.8:27b-nvfp4@studio"])
+        );
+
+        // The bare id the mesh listing shows keeps its peer.
+        let (status, created) = create("qwen3.8:27b-nvfp4@studio").await;
+        assert_eq!(status, StatusCode::OK, "{:?}", created.error);
+        let pinned = state
+            .runtime
+            .session_detail(core_sid(created.session_id))
+            .unwrap();
+        assert_eq!(pinned.model, "qwen3.8:27b-nvfp4@studio");
+        assert_eq!(pinned.provider, "mesh");
+    }
+
     /// A session pin is validated as the pair that is persisted, not as the
     /// bare request string. Under the Studio seat's ambient
     /// `OCEAN_PROVIDER=openai-compatible` pin a legacy hosted id such as
@@ -18437,7 +18652,9 @@ esac
             Json(AgentSessionCreateRequest {
                 workspace_root: workspace.path().to_string_lossy().into_owned(),
                 project_id: None,
-                model: Some("not-a-catalog-model".into()),
+                // Not a model name any endpoint could serve, so the refusal
+                // does not depend on this process's provider environment.
+                model: Some("not a catalog model".into()),
                 client_type: Some("cli".to_owned()),
             }),
         )
