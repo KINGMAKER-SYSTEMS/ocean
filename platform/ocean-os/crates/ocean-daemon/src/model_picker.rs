@@ -177,6 +177,7 @@ mod tests {
             provider: provider.into(),
             label: label.into(),
             ready,
+            unready: Default::default(),
             effort_levels: Vec::new(),
             aliases: Vec::new(),
         }

@@ -1022,7 +1022,11 @@ impl AgentRuntime {
         if let Some(env) = &self.test_env {
             return env.clone();
         }
-        ProviderEnv::from_process()
+        let mut env = ProviderEnv::from_process();
+        if let Some(dir) = self.config_dir.to_str() {
+            env.vars.insert("OCEAN_CONFIG_DIR".into(), dir.into());
+        }
+        env
     }
 
     fn provider_now(&self) -> Instant {
@@ -1038,7 +1042,10 @@ impl AgentRuntime {
     }
 
     pub fn provider_readiness(&self) -> ProviderReadiness {
-        self.snapshot().provider_config.readiness()
+        let refusals = RefusalStore::in_config_dir(&self.config_dir).projection();
+        self.snapshot()
+            .provider_config
+            .readiness_with_refusals(&refusals)
     }
 
     /// The ordered list of **ready fallback providers** for the current model

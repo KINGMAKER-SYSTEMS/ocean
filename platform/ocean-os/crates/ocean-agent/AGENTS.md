@@ -22,6 +22,8 @@ transcripts by session id.
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
 
+- Status and hosted fallback read the runtime refusal store. Explicit turn
+  admission uses configuration readiness so a real turn can clear a refusal.
 - Named project command catalogs are invocable only when every granted source
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but

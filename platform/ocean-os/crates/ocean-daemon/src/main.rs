@@ -17044,7 +17044,7 @@ mod tests {
         let Json(body) = models_list(State(state.clone())).await;
         let expected_models = tokio::task::spawn_blocking(|| {
             let env = ocean_agent::ProviderEnv::from_process();
-            ocean_agent::known_models_with_readiness(&env)
+            ocean_providers::configured_models(&env)
         })
         .await
         .expect("canonical picker catalog task must join");
@@ -17155,9 +17155,13 @@ mod tests {
                     ["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&level)
                 })
             }));
-            assert!(
-                entry.len() == 5 || (entry.len() == 6 && entry.contains_key("credential_source")),
-                "picker entries contain required catalog fields and optional credential_source: {entry:?}"
+            let refusal_fields = usize::from(entry.contains_key("unready_reason"))
+                + usize::from(entry.contains_key("ready_again_at"));
+            assert!(entry["ready"] != true || refusal_fields == 0);
+            assert_eq!(
+                entry.len(),
+                5 + usize::from(entry.contains_key("credential_source")) + refusal_fields,
+                "unexpected picker fields: {entry:?}"
             );
         }
     }

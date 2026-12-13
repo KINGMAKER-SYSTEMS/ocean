@@ -248,6 +248,8 @@ target.
   selections. Session creation/config accept both legacy ids and qualified
   catalog routes, persist the wire model/provider pair, and reconstruct the
   qualified route for resumed turns through `SessionModelConfig::model_spec`.
+- `model_catalog.rs` projects remembered refusals after merging discovery and
+  account catalogs, before building the picker.
 - `local_model_discovery.rs` adds the models a configured local or
   OpenAI-compatible endpoint serves (`ocean_providers::local_model_sources`)
   to `/v1/models` as `<provider>/<wire id>` routes, plus legacy entries only

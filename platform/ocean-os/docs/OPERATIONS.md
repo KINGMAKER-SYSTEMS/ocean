@@ -75,9 +75,13 @@ no safe reason for entry-point docs to freeze a copied model list; the current
 catalog and aliases live in `ocean-providers::known_models` and are exposed by
 the daemon's model routes/TUI picker.
 
-A model is ready only when its provider and credentials resolve. `/health`
-proves liveness; use `/ready` and the model readiness surfaces when validating a
-real turn.
+`/ready`, `/v1/models`, and hosted fallback selection honor refusals observed
+on real turns for the current credential and affected account or model. This
+lookup makes no provider requests. Unready rows can report `unready_reason`
+and `ready_again_at` in Unix seconds. Refusals expire at the provider reset
+or after six hours, whichever comes first. A new credential has its own
+availability. Explicit turns still use configuration readiness, so a success
+can clear the account-wide refusal and any refusal for that model.
 
 ### Backup accounts for one provider
 
