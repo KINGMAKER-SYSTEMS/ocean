@@ -447,4 +447,126 @@ mod tests {
         assert!(store.record(&account, Some(MODEL), None, NOW).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), b"{");
     }
+
+    #[test]
+    fn concurrent_recordings_keep_every_update() {
+        let (_dir, store, _fixture) = new_store();
+        let path = store.path().to_path_buf();
+        let first = credential("concurrent-a");
+        let second = credential("concurrent-b");
+        let accounts = [
+            account_key(&ProviderId::OpenAi, Some(&first)),
+            account_key(&ProviderId::Anthropic, Some(&second)),
+        ];
+
+        std::thread::scope(|scope| {
+            for (account, model) in accounts.iter().zip([MODEL, OTHER_MODEL]) {
+                let recorder = RefusalStore::at(path.clone());
+                scope.spawn(move || {
+                    recorder
+                        .record(
+                            account,
+                            Some(model),
+                            refused(UnreadyReason::NoBalance, None),
+                            NOW,
+                        )
+                        .unwrap();
+                });
+            }
+        });
+
+        let file = read_file(&store);
+        assert_eq!(
+            avail(&store, &accounts[0], MODEL),
+            Some(UnreadyReason::NoBalance)
+        );
+        assert_eq!(
+            avail(&store, &accounts[1], OTHER_MODEL),
+            Some(UnreadyReason::NoBalance)
+        );
+        assert_eq!(
+            file[&accounts[0].0]["models"][MODEL]["reason"],
+            "no_balance"
+        );
+        assert_eq!(
+            file[&accounts[1].0]["models"][OTHER_MODEL]["reason"],
+            "no_balance"
+        );
+    }
+
+    #[test]
+    fn the_store_file_never_contains_the_credential() {
+        let (_dir, store, _fixture) = new_store();
+        let secret = "super-secret-credential";
+        let account = account_key(&ProviderId::OpenAi, Some(&credential(secret)));
+        write(
+            &store,
+            &account,
+            Some(MODEL),
+            refused(UnreadyReason::QuotaExhausted, None),
+        );
+
+        let bytes = fs::read(store.path()).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains(secret),
+            "store leaked the credential: {text}"
+        );
+        let fingerprint = format!("{:x}", Sha256::digest(secret.as_bytes()));
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            text.contains(&fingerprint),
+            "store missed the fingerprint: {text}"
+        );
+        let stored = &read_file(&store)[&account.0]["models"][MODEL];
+        assert_eq!(stored["reason"], "quota_exhausted");
+        assert!(stored["model"].is_string());
+    }
+
+    #[test]
+    fn a_store_without_data_reports_no_refusal() {
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, None);
+        assert!(!store.path().exists());
+        assert_eq!(avail(&store, &account, MODEL), None);
+        assert_eq!(store.availability(&account, MODEL, 0), None);
+        assert_eq!(store.availability(&account, MODEL, i64::MAX), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_store_aborts_the_update_instead_of_replacing_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, None);
+        write(
+            &store,
+            &account,
+            Some(MODEL),
+            refused(UnreadyReason::QuotaExhausted, None),
+        );
+        let before = fs::read(store.path()).unwrap();
+
+        let mut permissions = fs::metadata(store.path()).unwrap().permissions();
+        permissions.set_mode(0o000);
+        fs::set_permissions(store.path(), permissions.clone()).unwrap();
+
+        let attempt = store.record(
+            &account,
+            Some(OTHER_MODEL),
+            refused(UnreadyReason::NoBalance, None),
+            NOW,
+        );
+        assert!(attempt.is_err());
+
+        permissions.set_mode(0o644);
+        fs::set_permissions(store.path(), permissions).unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), before);
+        assert_eq!(
+            avail(&store, &account, MODEL),
+            Some(UnreadyReason::QuotaExhausted)
+        );
+        assert_eq!(avail(&store, &account, OTHER_MODEL), None);
+    }
 }
