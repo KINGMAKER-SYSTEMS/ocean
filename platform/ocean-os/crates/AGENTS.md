@@ -172,7 +172,7 @@ The workspace currently contains 32 Rust packages.
   `cargo test --locked -p ocean-cli --test extension_author` builds the generated
   plugin and verifies stdio, namespacing, and the runtime adapter's permission
   flag. See [plugin authoring](../docs/PLUGINS.md#scaffold-a-local-tool-plugin).
-- `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its wake regression uses a local HTTP fixture to verify completed/failed exit codes without provider access.
+- `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its unit tests pin character-counted model suggestions, home expansion, config round trips, and use a local HTTP fixture to verify completed/failed wake exit codes without provider access.
 - Prefer small, explicit package boundaries.
 - Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
