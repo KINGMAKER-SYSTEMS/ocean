@@ -167,6 +167,8 @@ The workspace currently contains 32 Rust packages.
 - `ocean-cli` normalizes the daemon base URL once before command dispatch; all daemon requests, including the prompt permission bridge, use that base. `cargo test -p ocean-cli` covers real CLI requests with flag/environment URLs and zero, one, or multiple trailing slashes.
 - `ocean-rs extension init` writes a fresh subprocess tool project and `validate`
   statically checks its `plugin.toml` and entry. The author builds separately.
+  Unit tests for both live in `extension_author.rs`:
+  `cargo test -p ocean-cli extension_author`. The integration target
   `cargo test --locked -p ocean-cli --test extension_author` builds the generated
   plugin and verifies stdio, namespacing, and the runtime adapter's permission
   flag. See [plugin authoring](../docs/PLUGINS.md#scaffold-a-local-tool-plugin).
