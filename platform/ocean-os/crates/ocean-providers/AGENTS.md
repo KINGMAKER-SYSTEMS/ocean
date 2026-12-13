@@ -13,6 +13,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
+- `src/refusals.rs` owns the persisted credential-scoped refusal store: account keys,
+  observation records and availability queries. Storage only — it sends no requests and
+  changes no catalog or fallback behavior; its config-directory file never holds a
+  credential or a provider error body.
 
 ## Local Contracts
 

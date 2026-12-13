@@ -7,11 +7,15 @@
 mod auth_file;
 mod native_claude;
 mod native_cli;
+mod refusals;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
+};
+pub use refusals::{
+    account_key, RefusalAccount, RefusalObservation, RefusalStore, UnreadyReason, MAX_REFUSAL_TTL,
 };
 
 use std::{
@@ -1447,10 +1451,7 @@ fn is_local_provider(provider: &ProviderId) -> bool {
 /// [`fallback_candidates`] for the route that failed. A local or mesh route
 /// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
 /// route, never a hosted model); every other route keeps the hosted policy.
-pub fn fallback_candidates_for(
-    env: &ProviderEnv,
-    failed: &ModelSelection,
-) -> Vec<ProviderConfig> {
+pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
     if !is_local_provider(&failed.provider) {
         return fallback_candidates(env, &failed.provider);
     }
@@ -1460,7 +1461,9 @@ pub fn fallback_candidates_for(
     let mut out: Vec<ProviderConfig> = Vec::new();
     for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let mut alias_env = env.clone();
-        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env
+            .vars
+            .insert("OCEAN_MODEL".to_string(), alias.to_string());
         alias_env.vars.remove("OCEAN_PROVIDER");
         let Ok(config) = resolve_provider_config(&alias_env) else {
             continue;
@@ -4963,7 +4966,13 @@ mod tests {
         };
         let routes: Vec<_> = fallback_candidates_for(&env, &failed)
             .into_iter()
-            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
             .collect();
         assert_eq!(
             routes,
