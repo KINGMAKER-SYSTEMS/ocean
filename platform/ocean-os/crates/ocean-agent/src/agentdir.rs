@@ -8,7 +8,7 @@
 //! ```text
 //! agents/
 //!   <name>/
-//!     agent.toml        runtime config: model, description, tools, permissions
+//!     agent.toml        runtime config: model, fallback, description, tools, permissions
 //!     instructions.md   base system prompt (the only required slot)
 //!     skills/*.md       on-demand procedures, discovered by filename
 //!     tools/*           tool allowlist entries, discovered by filename stem
@@ -35,6 +35,9 @@ pub struct AgentConfig {
     /// inherit the daemon default.
     #[serde(default)]
     pub model: Option<String>,
+    /// Limits the daemon's automatic stand-ins for a selected turn model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<ModelFallback>,
     /// One-line description. Required-by-convention on a subagent: the parent
     /// reads it to decide when to delegate (mirrors eve's subagent rule).
     #[serde(default)]
@@ -87,6 +90,67 @@ pub struct AgentConfig {
     /// Coarse permission posture for this agent. `None` = inherit daemon policy.
     #[serde(default)]
     pub yolo: Option<bool>,
+}
+
+/// A package can forbid substitutions or allow exact model/route identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    untagged,
+    expecting = "the string \"none\" or a list of exact fallback model identifiers"
+)]
+pub enum ModelFallback {
+    Disabled(NoModelFallback),
+    Allow(#[serde(deserialize_with = "deserialize_fallback_patterns")] Vec<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NoModelFallback {
+    None,
+}
+
+fn deserialize_fallback_patterns<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let patterns = Vec::<String>::deserialize(deserializer)?;
+    if patterns.iter().any(|pattern| {
+        pattern.is_empty()
+            || pattern.chars().any(|c| c.is_whitespace() || c.is_control())
+            || pattern
+                .split_once('/')
+                .is_some_and(|(provider, model)| provider.is_empty() || model.is_empty())
+    }) {
+        return Err(serde::de::Error::custom(
+            "expected an exact fallback model or provider/model",
+        ));
+    }
+    Ok(patterns)
+}
+
+impl ModelFallback {
+    pub(crate) fn allows(&self, selection: &ocean_providers::ModelSelection) -> bool {
+        let Self::Allow(patterns) = self else {
+            return false;
+        };
+        patterns
+            .iter()
+            .any(|pattern| match pattern.split_once('/') {
+                Some((provider, model)) => {
+                    provider == selection.provider.as_str() && model == selection.model
+                }
+                None => pattern == &selection.model,
+            })
+    }
+
+    pub(crate) fn unavailable(&self, model: &str, reason: &str) -> String {
+        let detail = match self {
+            Self::Allow(patterns) if !patterns.is_empty() => {
+                "no stand-in allowed by this agent is ready"
+            }
+            _ => "this agent allows no stand-in",
+        };
+        format!("{model} is not available ({reason}) and {detail}")
+    }
 }
 
 /// A concrete tier-1 subprocess capability declared in `agent.toml`. The turn
@@ -623,6 +687,44 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn manifest_fallback_validates_through_package_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("fixture");
+        fs::create_dir(&agent).unwrap();
+        for (toml, expected) in [
+            ("", None),
+            (
+                "fallback = 'none'",
+                Some(ModelFallback::Disabled(NoModelFallback::None)),
+            ),
+            (
+                "fallback = ['claude-opus-5-5', 'mesh/model@peer']",
+                Some(ModelFallback::Allow(vec![
+                    "claude-opus-5-5".into(),
+                    "mesh/model@peer".into(),
+                ])),
+            ),
+            ("fallback = []", Some(ModelFallback::Allow(vec![]))),
+        ] {
+            fs::write(agent.join("agent.toml"), toml).unwrap();
+            assert_eq!(
+                resolve(root.path(), "fixture").unwrap().config.fallback,
+                expected
+            );
+        }
+        for toml in [
+            "fallback = true",
+            "fallback = 'any'",
+            "fallback = [42]",
+            "fallback = ['ollama/']",
+            "fallback = ['']",
+        ] {
+            fs::write(agent.join("agent.toml"), toml).unwrap();
+            assert!(resolve(root.path(), "fixture").is_err(), "{toml}");
+        }
+    }
 
     /// Build a throwaway agents tree under a unique temp dir. Returns the root.
     /// `tag` makes the path unique per test so parallel tests don't wipe each

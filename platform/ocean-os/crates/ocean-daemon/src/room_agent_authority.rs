@@ -213,6 +213,7 @@ pub(super) struct ResolvedPackage {
     pub(super) skills_layer: Vec<(String, String)>,
     pub(super) tool_allowlist: Vec<String>,
     pub(super) model: Option<String>,
+    fallback: Option<ocean_agent::agentdir::ModelFallback>,
     pub(super) root: std::path::PathBuf,
     pub(super) subprocess_capabilities: Vec<ocean_agent::agentdir::SubprocessCapability>,
 }
@@ -474,6 +475,7 @@ fn resolve_captured_package(
         skills_layer,
         tool_allowlist: tools,
         model: definition.config.model,
+        fallback: definition.config.fallback,
         root: definition.root,
         subprocess_capabilities: definition.config.subprocess_capabilities,
     })
@@ -2561,18 +2563,20 @@ pub(super) fn apply_admission_to_control(
     if !admission.package.tool_allowlist.is_empty() {
         control = control.with_tool_allowlist(admission.package.tool_allowlist.clone());
     }
-    control = control.with_agent_model(
-        admission
-            .settings_snapshot
-            .model
-            .as_ref()
-            // Keep the admitted package fallback when a room override cannot
-            // use the runtime's actual resolver. Picker membership/readiness
-            // would reject valid legacy routes or change failover semantics.
-            .filter(|model| runtime.model_is_routable(model))
-            .cloned()
-            .or_else(|| admission.package.model.clone()),
-    );
+    control = control
+        .with_agent_fallback(admission.package.fallback.clone())
+        .with_agent_model(
+            admission
+                .settings_snapshot
+                .model
+                .as_ref()
+                // Keep the admitted package fallback when a room override cannot
+                // use the runtime's actual resolver. Picker membership/readiness
+                // would reject valid legacy routes or change failover semantics.
+                .filter(|model| runtime.model_is_routable(model))
+                .cloned()
+                .or_else(|| admission.package.model.clone()),
+        );
     if !subprocess.is_empty() {
         control = control.with_agent_capabilities(admission.package.root.clone(), subprocess);
     }
@@ -2825,7 +2829,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(
             root.join("agent.toml"),
-            "model = 'captured-model'\ntools = ['read']\n",
+            "model = 'captured-model'\nfallback = ['ollama/captured']\ntools = ['read']\n",
         )
         .unwrap();
         std::fs::write(root.join("instructions.md"), "captured instructions\n").unwrap();
@@ -2842,6 +2846,12 @@ mod tests {
         let admitted = resolve_captured_package("builder", snapshot).unwrap();
         assert_eq!(admitted.definition_digest, approved_digest);
         assert_eq!(admitted.model.as_deref(), Some("captured-model"));
+        assert_eq!(
+            admitted.fallback,
+            Some(ocean_agent::agentdir::ModelFallback::Allow(vec![
+                "ollama/captured".into()
+            ]))
+        );
         assert_eq!(
             admitted.instructions_layer.as_deref(),
             Some("captured instructions")
@@ -2947,6 +2957,7 @@ mod tests {
             skills_layer: Vec::new(),
             tool_allowlist: vec!["read".into()],
             model: None,
+            fallback: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
         };
@@ -3092,6 +3103,7 @@ argv = ["status", "--requester", "{requester}"]
             skills_layer: Vec::new(),
             tool_allowlist: Vec::new(),
             model: None,
+            fallback: None,
             root: std::path::PathBuf::from("builder"),
             subprocess_capabilities: Vec::new(),
         };
