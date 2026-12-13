@@ -42,6 +42,9 @@ fn status_cache() -> &'static StatusCache {
 pub enum NativeCliStatus {
     Ready,
     Unauthenticated,
+    /// Signed in, but the provider reports its usage balance is spent (HTTP 402).
+    /// Top-up is required; re-signing in does not help.
+    OutOfCredit,
     Unavailable,
 }
 
@@ -230,7 +233,9 @@ fn probe_status(provider: &ProviderId, executable: &Path, args: &[&str]) -> Nati
             NativeCliStatus::Unauthenticated
         };
     }
-    if output.contains("not authenticated") || output.contains("not logged in") {
+    if output.contains("usage balance exhausted") || output.contains("status 402") {
+        NativeCliStatus::OutOfCredit
+    } else if output.contains("not authenticated") || output.contains("not logged in") {
         NativeCliStatus::Unauthenticated
     } else if success {
         NativeCliStatus::Ready
@@ -359,9 +364,18 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// Serializes stub-CLI tests. A fork that runs while another test still
+    /// holds a stub open for writing makes its exec fail with ETXTBSY, which
+    /// the probe reads as Unavailable.
+    fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[cfg(unix)]
     #[test]
     fn path_wins_and_status_uses_only_safe_provider_command() {
+        let _spawn = spawn_lock();
         let temp = tempfile::tempdir().unwrap();
         let path_bin = temp.path().join("path-bin");
         let home_bin = temp.path().join("home/.local/bin");
@@ -391,7 +405,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn grok_spent_balance_is_out_of_credit_not_signed_out() {
+        let _spawn = spawn_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let path_bin = temp.path().join("path-bin");
+        fs::create_dir_all(&path_bin).unwrap();
+        script(
+            &path_bin.join("grok"),
+            "[ \"$1\" = models ] || exit 9\necho 'API error (status 402 Payment Required): Grok Build usage balance exhausted' >&2\nexit 1",
+        );
+        let vars = BTreeMap::from([("PATH".into(), path_bin.to_string_lossy().into_owned())]);
+        assert_eq!(
+            native_cli_status_with(&ProviderId::Grok, &vars),
+            NativeCliStatus::OutOfCredit
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cursor_agent_home_fallback_reports_unauthenticated_without_auth_reads() {
+        let _spawn = spawn_lock();
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
         let home_bin = home.join(".local/bin");
@@ -418,6 +451,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn antigravity_status_and_catalog_require_cli_sign_in() {
+        let _spawn = spawn_lock();
         let codex_cache = tempfile::tempdir().unwrap();
         crate::TEST_CODEX_HOME.with(|home| home.replace(Some(codex_cache.path().into())));
         for (body, api_key, expected) in [
@@ -482,7 +516,7 @@ mod tests {
                     NativeCliStatus::Ready => None,
                     NativeCliStatus::Unauthenticated =>
                         Some("native antigravity CLI is not signed in"),
-                    NativeCliStatus::Unavailable =>
+                    NativeCliStatus::Unavailable | NativeCliStatus::OutOfCredit =>
                         Some("native antigravity CLI executable is unavailable"),
                 },
             );
@@ -611,6 +645,7 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
     #[cfg(unix)]
     #[test]
     fn antigravity_model_listing_is_gated_and_cached() {
+        let _spawn = spawn_lock();
         for (status, listing, expected) in [
             (
                 "Signed in as fixture@example.invalid",
@@ -666,6 +701,7 @@ esac"#,
     #[cfg(unix)]
     #[test]
     fn a_probe_is_reused_while_fresh() {
+        let _spawn = spawn_lock();
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -709,6 +745,7 @@ esac"#,
     #[cfg(unix)]
     #[test]
     fn grok_unauthenticated_and_non_executable_are_not_ready() {
+        let _spawn = spawn_lock();
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         fs::create_dir_all(&bin).unwrap();

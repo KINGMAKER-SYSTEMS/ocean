@@ -1305,6 +1305,10 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliUnauthenticated {
             provider: config.selection.provider.as_str().to_string(),
         })
+    } else if native_status == NativeCliStatus::OutOfCredit {
+        Some(ProviderConfigError::NativeCliOutOfCredit {
+            provider: config.selection.provider.as_str().to_string(),
+        })
     } else if native {
         Some(ProviderConfigError::NativeCliUnavailable {
             provider: config.selection.provider.as_str().to_string(),
@@ -1318,6 +1322,9 @@ fn provider_readiness(
         Some(ProviderConfigError::MissingCredential { .. }) => UnreadyReason::NoCredential.into(),
         Some(ProviderConfigError::NativeCliUnauthenticated { .. }) => {
             UnreadyReason::Unauthenticated.into()
+        }
+        Some(ProviderConfigError::NativeCliOutOfCredit { .. }) => {
+            UnreadyReason::QuotaExhausted.into()
         }
         Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
             UnreadyReason::CliUnavailable.into()
@@ -1377,6 +1384,9 @@ pub enum ProviderConfigError {
     NativeCliUnauthenticated {
         provider: String,
     },
+    NativeCliOutOfCredit {
+        provider: String,
+    },
     InvalidAuthFile {
         path: String,
         message: String,
@@ -1403,6 +1413,9 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::NativeCliUnauthenticated { provider } => {
                 write!(f, "native {provider} CLI is not signed in")
+            }
+            Self::NativeCliOutOfCredit { provider } => {
+                write!(f, "native {provider} CLI usage balance is exhausted")
             }
             Self::InvalidAuthFile { path, message } => {
                 write!(f, "invalid Ocean auth file {path}: {message}")
@@ -1751,7 +1764,9 @@ pub fn fallback_candidates_for_matching(
     let mut out: Vec<ProviderConfig> = Vec::new();
     for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let mut alias_env = env.clone();
-        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env
+            .vars
+            .insert("OCEAN_MODEL".to_string(), alias.to_string());
         alias_env.vars.remove("OCEAN_PROVIDER");
         let Ok(config) = resolve_provider_config(&alias_env) else {
             continue;
@@ -5442,7 +5457,13 @@ mod tests {
         };
         let routes: Vec<_> = fallback_candidates_for(&env, &failed)
             .into_iter()
-            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
             .collect();
         assert_eq!(
             routes,
@@ -7324,6 +7345,14 @@ mod native_readiness_tests {
             assert_eq!(status.unready, UnreadyReason::Unauthenticated.into());
             let unavailable = provider_readiness(&cfg, NativeCliStatus::Unavailable);
             assert_eq!(unavailable.unready, UnreadyReason::CliUnavailable.into());
+            let spent = provider_readiness(&cfg, NativeCliStatus::OutOfCredit);
+            assert!(!spent.ok);
+            assert!(spent
+                .error
+                .unwrap()
+                .to_string()
+                .contains("balance is exhausted"));
+            assert_eq!(spent.unready, UnreadyReason::QuotaExhausted.into());
         }
     }
 }
