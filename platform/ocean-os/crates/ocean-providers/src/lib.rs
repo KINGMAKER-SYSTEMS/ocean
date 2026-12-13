@@ -627,6 +627,12 @@ fn registry_tag(tag: &str) -> bool {
 /// `qwen3-8b:q4km` and `qwen3-8b-q4_k_m` all name `qwen3-8b`. Case does not
 /// distinguish models, and a revision that is not a quantization is kept.
 fn tag_name(tag: &str) -> String {
+    tag_name_opt(tag).unwrap_or_else(|| tag.to_ascii_lowercase())
+}
+
+/// Like [`tag_name`], but `None` when the tag carries no quantization at all,
+/// so a caller can tell "name-only" tags from quantized ones.
+fn tag_name_opt(tag: &str) -> Option<String> {
     let (name, variant) = tag.rsplit_once(':').unwrap_or(("", tag));
     let parts: Vec<&str> = variant.split('-').collect();
     for start in 0..parts.len() {
@@ -634,16 +640,18 @@ fn tag_name(tag: &str) -> String {
             continue;
         }
         let model = parts[..start].join("-");
-        return if name.is_empty() {
-            model
-        } else if model.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{name}:{model}")
-        }
-        .to_ascii_lowercase();
+        return Some(
+            if name.is_empty() {
+                model
+            } else if model.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}:{model}")
+            }
+            .to_ascii_lowercase(),
+        );
     }
-    tag.to_ascii_lowercase()
+    None
 }
 
 /// One endpoint whose served models the daemon may discover for the picker.
@@ -746,8 +754,12 @@ impl DiscoveredLocalModels {
         // Weights group by their /api/tags digest and serving context. A tag
         // without a digest joins the siblings that name the same model at the
         // same reported quantization: that is evidence the backend serves one
-        // model under two ids. A quantization alone is a weight format, not
-        // model identity, so differently named models never share an entry.
+        // model under two ids. The family key is the model a tag names
+        // without its quantization ([`tag_name`]), folded to case and
+        // separator spelling, so `qwen3-8b:q4km` and `qwen3-8b:Q4_K_M` name
+        // the same model while `qwen3.8` stays distinct. A quantization alone
+        // is a weight format, not model identity, so differently named models
+        // never share an entry.
         let group = move |tag: &String| -> Option<(String, Option<u32>)> {
             if let Some(digest) = self.ollama_tags.get(tag) {
                 let context = self
