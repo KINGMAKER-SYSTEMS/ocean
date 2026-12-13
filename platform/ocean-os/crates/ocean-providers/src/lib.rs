@@ -4938,7 +4938,7 @@ mod tests {
     }
 
     /// A mesh source whose relay alias and HF tag share digest `sha256:abc`
-    /// while only the HF tag reported `oQ4e` at 32K context.
+    /// while only the HF tag reported `oQ4e` at 1M context.
     fn shared_digest_mesh_found(relay: &str, hf: &str) -> Vec<DiscoveredLocalModels> {
         vec![DiscoveredLocalModels {
             provider: "mesh".into(),
@@ -4954,7 +4954,7 @@ mod tests {
                 LocalModelState {
                     loaded: Some(true),
                     size_bytes: None,
-                    context_window: Some(32_768),
+                    context_window: Some(1_048_576),
                     expires_at: None,
                 },
             )]),
@@ -4974,7 +4974,7 @@ mod tests {
         assert_eq!(routes[0].id, format!("mesh/{relay}@studio"));
         assert_eq!(
             routes[0].label,
-            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 1M ctx"
         );
     }
 
