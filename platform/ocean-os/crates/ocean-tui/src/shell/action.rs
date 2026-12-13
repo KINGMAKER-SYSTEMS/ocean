@@ -18,12 +18,12 @@ pub enum Nav {
 }
 
 /// Provider login target for `/login`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginTarget {
     /// Claude Code / Claude subscription OAuth.
-    Claude,
+    Claude(Option<String>),
     /// Codex / ChatGPT subscription OAuth.
-    Codex,
+    Codex(Option<String>),
     /// ChatGPT plan OAuth for the public Responses API.
     ChatGptPlan,
 }
@@ -288,7 +288,7 @@ pub enum Action {
     /// `/thinking <level>` — override the thinking level for subsequent turns
     /// this session (`None` = daemon default; rides `AgentTurnRequest`).
     SetThinking(Option<ThinkingLevel>),
-    /// `/login [claude|codex|chatgpt]` — open a browser login flow for provider OAuth.
+    /// `/login [claude|codex|chatgpt] [label]` — open a browser provider OAuth flow.
     Login(LoginTarget),
     /// Terminal status of an async `/login` OAuth flow (begin → browser → token
     /// exchange). Lands the final success/failure message in the status line and
