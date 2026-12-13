@@ -552,13 +552,25 @@ mod tests {
         permissions.set_mode(0o000);
         fs::set_permissions(store.path(), permissions.clone()).unwrap();
 
+        // An unreadable store must fail before merging, regardless of the
+        // effective uid: root reads 0o000 through DAC_OVERRIDE.
         let attempt = store.record(
             &account,
             Some(OTHER_MODEL),
             refused(UnreadyReason::NoBalance, None),
             NOW,
         );
-        assert!(attempt.is_err());
+        let error = attempt.expect_err("an unreadable store must fail before merging");
+        assert!(
+            error
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| matches!(
+                    io.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                )),
+            "unexpected error: {error:?}"
+        );
 
         permissions.set_mode(0o644);
         fs::set_permissions(store.path(), permissions).unwrap();
