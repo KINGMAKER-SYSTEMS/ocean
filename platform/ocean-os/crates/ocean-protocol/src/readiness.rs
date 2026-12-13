@@ -1,0 +1,245 @@
+//! Observe real provider turns without probing or depending on provider storage.
+
+use std::{fmt, sync::Arc};
+
+use futures::StreamExt;
+
+use crate::{
+    AssistantMessageEvent, AssistantMessageEventStream, Error, Model, Result, StreamOptions,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadinessReason {
+    Unauthenticated,
+    NoBalance,
+    NoSubscription,
+    QuotaExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadinessObservation {
+    pub reason: ReadinessReason,
+    pub model_scoped: bool,
+    /// Provider reset time in Unix seconds.
+    pub ready_again_at: Option<i64>,
+}
+
+type ObserverFn =
+    dyn Fn(&str, &str, Option<ReadinessObservation>) -> std::io::Result<()> + Send + Sync;
+
+#[derive(Clone)]
+pub struct ReadinessObserver(Arc<ObserverFn>);
+
+impl ReadinessObserver {
+    pub fn new(
+        observer: impl Fn(&str, &str, Option<ReadinessObservation>) -> std::io::Result<()>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self(Arc::new(observer))
+    }
+}
+
+impl fmt::Debug for ReadinessObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ReadinessObserver")
+    }
+}
+
+fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
+    let (status, body) = match error {
+        Error::ProviderError { status, body } => (*status, body),
+        Error::RetryExhausted { source, .. } => return classify(source, model),
+        _ => return None,
+    };
+    let body = body.to_ascii_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|word| body.contains(word));
+    let model_specific = mentions(&[
+        "model_not_found",
+        "unknown model",
+        "model not found",
+        "model_not_supported",
+        "unsupported model",
+    ]) || (body.contains(&model.to_ascii_lowercase())
+        && mentions(&["permission", "access", "plan", "not available"]));
+    let ready_again_at = crate::error::quota_reset_secs(&body)
+        .map(|seconds| (crate::now_ms() / 1_000).saturating_add(seconds as i64));
+    let reason = if crate::error::quota_exhausted_body(&body) && ready_again_at.is_some() {
+        ReadinessReason::QuotaExhausted
+    } else {
+        match status {
+            401 => ReadinessReason::Unauthenticated,
+            403 if mentions(&[
+                "authentication",
+                "invalid api key",
+                "invalid_api_key",
+                "invalid token",
+                "invalid credential",
+            ]) =>
+            {
+                ReadinessReason::Unauthenticated
+            }
+            402 => ReadinessReason::NoBalance,
+            403 if mentions(&["balance", "billing", "payment", "credit"]) => {
+                ReadinessReason::NoBalance
+            }
+            403 if mentions(&["subscription", "permission", "access", "plan"]) => {
+                ReadinessReason::NoSubscription
+            }
+            400 | 403 | 404 if model_specific => ReadinessReason::NoSubscription,
+            _ => return None,
+        }
+    };
+    Some(ReadinessObservation {
+        reason,
+        model_scoped: model_specific && reason == ReadinessReason::NoSubscription,
+        ready_again_at,
+    })
+}
+
+async fn record(
+    observer: ReadinessObserver,
+    credential: String,
+    model: String,
+    observation: Option<ReadinessObservation>,
+) {
+    let persisted =
+        tokio::task::spawn_blocking(move || (observer.0)(&credential, &model, observation)).await;
+    if !matches!(persisted, Ok(Ok(()))) {
+        tracing::warn!("could not persist provider readiness observation");
+    }
+}
+
+pub(crate) async fn observe(
+    model: &Model,
+    options: &StreamOptions,
+    result: Result<AssistantMessageEventStream>,
+) -> Result<AssistantMessageEventStream> {
+    let (Some(credential), Some(_provider), Some(observer)) = (
+        options.api_key.as_deref(),
+        options.readiness_provider.as_deref(),
+        options.readiness_observer.clone(),
+    ) else {
+        return result;
+    };
+    let credential = credential.to_owned();
+    let model_id = model.id.clone();
+    match result {
+        Err(error) => {
+            if let Some(observation) = classify(&error, &model_id) {
+                record(observer, credential, model_id, Some(observation)).await;
+            }
+            Err(error)
+        }
+        Ok(mut stream) => Ok(Box::pin(async_stream::stream! {
+            while let Some(event) = stream.next().await {
+                match &event {
+                    Ok(AssistantMessageEvent::Done { .. }) => {
+                        record(observer.clone(), credential.clone(), model_id.clone(), None).await;
+                    }
+                    Err(error) => {
+                        if let Some(observation) = classify(error, &model_id) {
+                            record(observer.clone(), credential.clone(), model_id.clone(), Some(observation)).await;
+                        }
+                    }
+                    _ => {}
+                }
+                yield event;
+            }
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[test]
+    fn classifies_only_durable_account_refusals() {
+        for (status, body, expected) in [
+            (
+                401,
+                "invalid_api_key",
+                Some(ReadinessReason::Unauthenticated),
+            ),
+            (
+                402,
+                "insufficient_balance_error",
+                Some(ReadinessReason::NoBalance),
+            ),
+            (
+                403,
+                "subscription denied",
+                Some(ReadinessReason::NoSubscription),
+            ),
+            (
+                403,
+                "model_not_supported",
+                Some(ReadinessReason::NoSubscription),
+            ),
+            (
+                403,
+                "invalid_api_key",
+                Some(ReadinessReason::Unauthenticated),
+            ),
+            (403, "content_filter", None),
+            (429, "rate_limit_error", None),
+            (500, "billing", None),
+        ] {
+            let error = Error::ProviderError {
+                status,
+                body: body.into(),
+            };
+            assert_eq!(classify(&error, "model-a").map(|r| r.reason), expected);
+        }
+        let wrapped = Error::RetryExhausted {
+            attempts: 3,
+            source: Box::new(Error::ProviderError {
+                status: 403,
+                body: "model-a access denied".into(),
+            }),
+        };
+        assert!(classify(&wrapped, "model-a").unwrap().model_scoped);
+    }
+
+    #[tokio::test]
+    async fn observes_wrapped_stream_failures_and_preserves_them() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observer = ReadinessObserver::new({
+            let seen = seen.clone();
+            move |_, _, observation| {
+                seen.lock().unwrap().push(observation);
+                Ok(())
+            }
+        });
+        let options = StreamOptions {
+            api_key: Some("credential".into()),
+            readiness_provider: Some("provider".into()),
+            readiness_observer: Some(observer),
+            ..Default::default()
+        };
+        let expected = Error::RetryExhausted {
+            attempts: 2,
+            source: Box::new(Error::ProviderError {
+                status: 401,
+                body: "invalid token".into(),
+            }),
+        };
+        let input: AssistantMessageEventStream = Box::pin(futures::stream::iter([Err(expected)]));
+        let model = Model::openai_compat("provider", "model", "http://localhost", 10, 5);
+        let mut output = observe(&model, &options, Ok(input)).await.unwrap();
+        let error = output.next().await.unwrap().unwrap_err();
+        assert!(matches!(error, Error::RetryExhausted { attempts: 2, .. }));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[Some(ReadinessObservation {
+                reason: ReadinessReason::Unauthenticated,
+                model_scoped: false,
+                ready_again_at: None,
+            })]
+        );
+    }
+}
