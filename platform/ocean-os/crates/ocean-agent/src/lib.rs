@@ -1336,6 +1336,8 @@ impl AgentRuntime {
             &env,
             &self.provider_quarantine,
             self.provider_now(),
+            &control,
+            &cwd,
         ) {
             Ok(state) => state,
             Err(stderr) => {
@@ -1532,9 +1534,8 @@ impl AgentRuntime {
     /// Given the effective per-turn state, returns a state whose provider is
     /// *ready* to serve the turn:
     /// - if the requested provider is already ready, returns it unchanged;
-    /// - otherwise resolves the highest-priority ready *alternate* (see
-    ///   [`ocean_providers::resolve_fallback_config`]), logs the reroute, and
-    ///   returns the alternate's state;
+    /// - otherwise resolves the highest-priority ready *alternate* that
+    ///   passes native dispatch controls, logs the reroute, and returns its state;
     /// - if no alternate is ready, returns `Err(message)` describing that **all**
     ///   providers are degraded — a clear failure instead of a silent hang or a
     ///   bare single-provider preflight error.
@@ -1552,6 +1553,8 @@ impl AgentRuntime {
         env: &ProviderEnv,
         quarantine: &ProviderRefusalQuarantine,
         now: Instant,
+        control: &PromptControl,
+        cwd: &str,
     ) -> Result<RuntimeState, String> {
         // Ready primary → use it as-is. This is the overwhelmingly common path
         // and adds only a readiness check (no env re-resolution).
@@ -1563,12 +1566,9 @@ impl AgentRuntime {
         // environment the primary used (so credentials line up).
         let primary = requested.provider_config.selection.provider.clone();
         let primary_model = requested.provider_config.selection.model.clone();
-        let alternate = quarantine
-            .fallback_candidates(env, &requested.provider_config.selection, now)
-            .into_iter()
-            .next();
-
-        match alternate.and_then(|cfg| state_from_provider_config(cfg).ok()) {
+        let candidates =
+            quarantine.fallback_candidates(env, &requested.provider_config.selection, now);
+        match compatible_fallback(candidates, control, cwd) {
             Some(alt_state) => {
                 tracing::warn!(
                     primary_provider = primary.as_str(),
@@ -1586,7 +1586,7 @@ impl AgentRuntime {
                 let primary_detail = Self::preflight_error_for(&requested)
                     .unwrap_or_else(|| "provider is not ready".to_string());
                 Err(format!(
-                    "all providers degraded: {primary_detail}. No ready fallback provider \
+                    "all providers degraded: {primary_detail}. No compatible ready fallback provider \
                      is configured (set credentials for an alternate, or configure \
                      {} to point at a ready one).",
                     ocean_providers::ENV_PROVIDER_FALLBACK
@@ -1605,7 +1605,7 @@ impl AgentRuntime {
     ///   be replayed) **and** the error is transient/availability. A mid-stream
     ///   failure, a user/content error, or a cancellation is returned as-is;
     /// - at most ONE alternate is tried (the highest-priority ready provider
-    ///   other than the one that just failed), so failover can never fan out or
+    ///   compatible with native dispatch controls), so failover can never fan out or
     ///   loop. If the alternate also fails, its error is returned.
     ///
     /// The returned error is always the plain underlying `anyhow::Error` (the
@@ -1675,15 +1675,18 @@ impl AgentRuntime {
                     oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
                 }
                 // Pre-stream availability failure: try ONE ready alternate.
-                let alternate = self
-                    .provider_quarantine
-                    .fallback_candidates(env, &state.provider_config.selection, self.provider_now())
-                    .into_iter()
-                    .next()
-                    .and_then(|cfg| state_from_provider_config(cfg).ok());
-                let Some(alt_state) = alternate else {
-                    // No alternate to try — return the original failure as-is.
-                    return Err(take_turn_failure(e, failure));
+                let candidates = self.provider_quarantine.fallback_candidates(
+                    env,
+                    &state.provider_config.selection,
+                    self.provider_now(),
+                );
+                let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
+                    let error = take_turn_failure(e, failure);
+                    return if attempted_provider == ProviderId::Mesh {
+                        Err(error.context("The mesh model is not answering."))
+                    } else {
+                        Err(error)
+                    };
                 };
                 tracing::warn!(
                     primary_provider = attempted_provider.as_str(),
@@ -5275,6 +5278,19 @@ fn validate_dispatch_control(
         "required_named_agent_tools_unavailable"
     );
     Ok(())
+}
+
+// A rejected native route cannot serve as an automatic fallback. Keep the
+// explicit route and dispatch checks in place for all actual attempts.
+fn compatible_fallback(
+    candidates: Vec<ProviderConfig>,
+    control: &PromptControl,
+    cwd: &str,
+) -> Option<RuntimeState> {
+    candidates
+        .into_iter()
+        .filter_map(|config| state_from_provider_config(config).ok())
+        .find(|state| validate_native_cli_control(&state.model, control, cwd).is_ok())
 }
 
 // Native delegation is unrestricted host execution, not Ocean tool mediation.
@@ -12116,6 +12132,90 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
+    #[test]
+    fn mesh_fallback_compatibility_skips_native_cli_with_client_tools() {
+        let native = provider_config(ProviderId::Grok, "grok-4.7", false);
+        let api = provider_config(ProviderId::Ollama, "fixture", false);
+        let control =
+            PromptControl::yolo(true).with_extra_tools(vec![tool("plugin__factory__fixture")]);
+        let selected = compatible_fallback(vec![native.clone(), api], &control, ".")
+            .expect("the API route can serve the turn");
+        assert_eq!(
+            selected.provider_config.selection.provider,
+            ProviderId::Ollama
+        );
+        assert!(compatible_fallback(vec![native.clone()], &control, ".").is_none());
+
+        let unrestricted = PromptControl::yolo(true);
+        let selected = compatible_fallback(vec![native], &unrestricted, ".")
+            .expect("an unrestricted turn can still use the native route");
+        assert_eq!(selected.model.api, "native-cli");
+    }
+
+    #[tokio::test]
+    async fn mesh_fallback_keeps_factory_tools_and_reports_unavailable_without_an_alternate() {
+        for fallback in ["cursor/auto,ollama/fixture", "cursor/auto"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = provider_env(&[
+                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                ("OCEAN_LOCAL_FALLBACK", fallback),
+                ("OCEAN_PROVIDER_FALLBACK", "cursor/auto"),
+                (
+                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                    r#"{"mesh/qwen4-uncensored:35b-a3b-q4km@studio":32768,"ollama/fixture":32768}"#,
+                ),
+            ]);
+            let mut runtime = runtime_with_env(
+                dir.path().to_path_buf(),
+                provider_config(ProviderId::Cursor, "auto", false),
+                Some(env),
+            );
+            runtime.test_dispatch_status.insert("mesh", 503);
+            let tools = Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(
+                StrictToolCaptureProvider(tools.clone()),
+            )));
+
+            let mut req = prompt_req("hello", None);
+            req.cwd = dir.path().display().to_string();
+            let response = runtime
+                .prompt(
+                    req,
+                    PromptControl::yolo(false)
+                        .with_model_id(Some("mesh/qwen4-uncensored:35b-a3b-q4km@studio".into()))
+                        .with_strict_tool_allowlist(vec!["plugin__factory__fixture".into()])
+                        .with_extra_tools(vec![tool("plugin__factory__fixture")]),
+                )
+                .await;
+
+            let attempts = runtime.test_dispatch_attempts.lock().unwrap();
+            if fallback.contains("ollama") {
+                assert!(response.ok, "{}", response.stderr);
+                assert!(response.stdout.contains("done"));
+                assert!(response.terminal_error.is_none());
+                assert_eq!(*attempts, ["mesh", "ollama"]);
+                let seen = tools.lock().unwrap();
+                assert_eq!(seen.len(), 1);
+                assert!(seen[0]
+                    .iter()
+                    .any(|name| name == "plugin__factory__fixture"));
+                let detail = runtime
+                    .session_detail(response.session_id.unwrap())
+                    .unwrap();
+                assert_eq!(detail.provider, "mesh");
+                assert_eq!(detail.effective_provider.as_deref(), Some("ollama"));
+            } else {
+                assert!(!response.ok);
+                assert_eq!(response.code, Some(503));
+                assert_eq!(
+                    response.terminal_error.as_deref(),
+                    Some("The mesh model is not answering.")
+                );
+                assert_eq!(*attempts, ["mesh"]);
+            }
+        }
+    }
+
     // A selection-time reroute must be visible in the persisted session record,
     // so a client reading `GET /v1/sessions/{id}` afterwards can see the model
     // it asked for was not the model that actually ran.
@@ -13049,6 +13149,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .expect("ready primary must resolve");
         assert_eq!(
@@ -13079,6 +13181,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .expect("a ready alternate must be selected");
         assert_eq!(
@@ -13110,6 +13214,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .expect_err("no ready provider anywhere must be an error");
         assert!(
@@ -13144,6 +13250,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .unwrap();
         assert_eq!(out.provider_config.selection.provider, ProviderId::DeepSeek);
@@ -13262,6 +13370,8 @@ done
             &env,
             &quarantine,
             now,
+            &PromptControl::yolo(false),
+            ".",
         )
         .unwrap();
         assert_eq!(
@@ -13273,6 +13383,8 @@ done
             &env,
             &quarantine,
             now + PROVIDER_REFUSAL_TTL,
+            &PromptControl::yolo(false),
+            ".",
         )
         .unwrap();
         assert_eq!(
@@ -13285,8 +13397,15 @@ done
             true,
         ))
         .unwrap();
-        let explicit =
-            AgentRuntime::resolve_turn_state_with_failover(ready, &env, &quarantine, now).unwrap();
+        let explicit = AgentRuntime::resolve_turn_state_with_failover(
+            ready,
+            &env,
+            &quarantine,
+            now,
+            &PromptControl::yolo(false),
+            ".",
+        )
+        .unwrap();
         assert_eq!(
             explicit.provider_config.selection.provider,
             ProviderId::ClaudeCode
@@ -13299,9 +13418,15 @@ done
             false,
         ))
         .unwrap();
-        let error =
-            AgentRuntime::resolve_turn_state_with_failover(degraded, &env, &quarantine, now)
-                .unwrap_err();
+        let error = AgentRuntime::resolve_turn_state_with_failover(
+            degraded,
+            &env,
+            &quarantine,
+            now,
+            &PromptControl::yolo(false),
+            ".",
+        )
+        .unwrap_err();
         assert!(error.contains("all providers degraded"));
         assert!(error.contains(ocean_providers::ENV_PROVIDER_FALLBACK));
     }
