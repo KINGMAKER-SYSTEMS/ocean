@@ -17,6 +17,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   Refusal-store tests cover concurrent writes, credential redaction, missing and
   unreadable files, and expiry pruning across reopening. Verify with
   `cargo test -p ocean-providers refusals`.
+- `RefusalProjection` overlays remembered availability on configuration-ready
+  catalog rows and hosted fallbacks using the selected credential and wire id.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.

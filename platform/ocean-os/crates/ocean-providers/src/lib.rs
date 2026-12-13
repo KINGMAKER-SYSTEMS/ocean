@@ -16,7 +16,8 @@ pub use native_cli::{
 };
 
 pub use refusals::{
-    account_key, RefusalAccount, RefusalObservation, RefusalStore, UnreadyReason, MAX_REFUSAL_TTL,
+    account_key, RefusalAccount, RefusalObservation, RefusalProjection, RefusalStore,
+    UnreadyDetails, UnreadyReason, MAX_REFUSAL_TTL,
 };
 
 use std::{
@@ -258,6 +259,7 @@ fn local_model_routes(env: &ProviderEnv) -> Vec<ModelRoute> {
                     provider: provider.as_str().into(),
                     label: format!("{name} ({})", provider.as_str()),
                     ready: false,
+                    unready: Default::default(),
                     effort_levels: Vec::new(),
                     aliases: Vec::new(),
                 });
@@ -829,15 +831,29 @@ fn resolves_to(env: &ProviderEnv, spec: &str, provider: &str, base_url: &str, mo
     })
 }
 
-fn provider_ready(env: &ProviderEnv, spec: &str) -> (bool, Option<CredentialSource>) {
+fn provider_ready(
+    env: &ProviderEnv,
+    spec: &str,
+) -> (bool, Option<CredentialSource>, UnreadyDetails) {
     let mut probe = env.clone();
     probe.vars.insert("OCEAN_MODEL".into(), spec.into());
     match resolve_provider_config(&probe) {
         Ok(config) => {
-            let readiness = config.readiness();
-            (readiness.ok, readiness.credential_source)
+            let status =
+                native_cli::native_cli_status_with(&config.selection.provider, &probe.vars);
+            let readiness = provider_readiness(&config, status);
+            if config.selection.provider == ProviderId::OpenAi
+                && openai_env_key_belongs_to_compatible_endpoint(
+                    env,
+                    readiness.credential_source.as_ref(),
+                )
+            {
+                (false, None, UnreadyReason::NoCredential.into())
+            } else {
+                (readiness.ok, readiness.credential_source, readiness.unready)
+            }
         }
-        Err(_) => (false, None),
+        Err(_) => Default::default(),
     }
 }
 
@@ -845,6 +861,15 @@ fn provider_ready(env: &ProviderEnv, spec: &str) -> (bool, Option<CredentialSour
 /// emitted only when that id resolves back to the discovering provider and
 /// base URL in `env`, so every listed route is selectable as listed.
 pub fn discovered_model_routes(
+    env: &ProviderEnv,
+    discovered: &[DiscoveredLocalModels],
+) -> Vec<ModelRoute> {
+    let mut rows = configured_discovered_routes(env, discovered);
+    RefusalProjection::for_env(env).apply_catalog(env, &mut [], &mut rows);
+    rows
+}
+
+pub fn configured_discovered_routes(
     env: &ProviderEnv,
     discovered: &[DiscoveredLocalModels],
 ) -> Vec<ModelRoute> {
@@ -866,14 +891,14 @@ pub fn discovered_model_routes(
             {
                 continue;
             }
-            let ready = *ready
-                .get_or_insert_with(|| provider_ready(env, &id).0 && (!mesh || source.reachable));
+            let (ready, _, unready) = ready.get_or_insert_with(|| provider_ready(env, &id));
             routes.push(ModelRoute {
                 id,
                 model_id,
                 provider: source.provider.clone(),
                 label,
-                ready,
+                ready: *ready && (!mesh || source.reachable),
+                unready: *unready,
                 effort_levels: Vec::new(),
                 aliases: Vec::new(),
             });
@@ -889,6 +914,15 @@ pub fn discovered_model_routes(
 /// under an ambient `OCEAN_PROVIDER`). Every discovered model is still
 /// selectable through its qualified [`discovered_model_routes`] id.
 pub fn discovered_ready_models(
+    env: &ProviderEnv,
+    discovered: &[DiscoveredLocalModels],
+) -> Vec<ReadyModel> {
+    let mut rows = configured_discovered_models(env, discovered);
+    RefusalProjection::for_env(env).apply_catalog(env, &mut rows, &mut []);
+    rows
+}
+
+pub fn configured_discovered_models(
     env: &ProviderEnv,
     discovered: &[DiscoveredLocalModels],
 ) -> Vec<ReadyModel> {
@@ -910,11 +944,8 @@ pub fn discovered_ready_models(
             {
                 continue;
             }
-            let (ready, credential_source) = ready
-                .get_or_insert_with(|| {
-                    let (ready, credential_source) = provider_ready(env, &id);
-                    (ready && (!mesh || source.reachable), credential_source)
-                })
+            let (ready, credential_source, unready) = ready
+                .get_or_insert_with(|| provider_ready(env, &id))
                 .clone();
             models.push(ReadyModel {
                 model: KnownModel {
@@ -922,7 +953,8 @@ pub fn discovered_ready_models(
                     provider: source.provider.clone(),
                     label,
                 },
-                ready,
+                ready: ready && (!mesh || source.reachable),
+                unready,
                 effort_levels: Vec::new(),
                 credential_source,
             });
@@ -1236,6 +1268,19 @@ impl ProviderConfig {
             native_cli::native_cli_status(&self.selection.provider),
         )
     }
+
+    /// Readiness for status displays. Turns use configuration-only readiness
+    /// so explicit requests can re-prove availability.
+    pub fn readiness_with_refusals(&self, refusals: &RefusalProjection) -> ProviderReadiness {
+        let mut readiness = self.readiness();
+        if readiness.ok {
+            if let Some(details) = refusals.for_config(self) {
+                readiness.ok = false;
+                readiness.unready = details;
+            }
+        }
+        readiness
+    }
 }
 
 fn provider_readiness(
@@ -1269,6 +1314,16 @@ fn provider_readiness(
             provider: config.selection.provider.as_str().to_string(),
         })
     };
+    let unready = match &error {
+        Some(ProviderConfigError::MissingCredential { .. }) => UnreadyReason::NoCredential.into(),
+        Some(ProviderConfigError::NativeCliUnauthenticated { .. }) => {
+            UnreadyReason::Unauthenticated.into()
+        }
+        Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
+            UnreadyReason::CliUnavailable.into()
+        }
+        _ => UnreadyDetails::default(),
+    };
     ProviderReadiness {
         ok,
         provider: config.selection.provider.clone(),
@@ -1278,6 +1333,7 @@ fn provider_readiness(
         credential_source,
         credential_kind,
         error,
+        unready,
     }
 }
 
@@ -1295,6 +1351,8 @@ pub struct ProviderReadiness {
     pub credential_kind: Option<CredentialKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ProviderConfigError>,
+    #[serde(flatten)]
+    pub unready: UnreadyDetails,
 }
 
 /// Structured provider/auth configuration errors.
@@ -1602,6 +1660,7 @@ pub fn fallback_candidates(
     ) {
         return Vec::new();
     }
+    let refusals = RefusalProjection::for_env(env);
     let mut out: Vec<ProviderConfig> = Vec::new();
     for alias in fallback_order(env) {
         // Resolve this alias as if it were the selected model: same env, so the
@@ -1622,7 +1681,7 @@ pub fn fallback_candidates(
         if &provider == exclude_provider {
             continue;
         }
-        if !config.readiness().ok {
+        if !config.readiness_with_refusals(&refusals).ok {
             // Not ready (e.g. its own credential is missing) — not a usable
             // failover target right now. Skip silently; this is the common,
             // expected case for providers the operator hasn't configured.
@@ -2402,6 +2461,8 @@ pub struct ReadyModel {
     pub effort_levels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_source: Option<CredentialSource>,
+    #[serde(flatten)]
+    pub unready: UnreadyDetails,
 }
 
 /// Effort choices supported by Ocean's current wire encoder for this model.
@@ -2496,7 +2557,13 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
 /// can still 429/5xx at call time. It answers "could a turn select this model
 /// right now", which is what a model picker needs.
 pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
-    let mut by_provider: BTreeMap<String, (bool, Option<CredentialSource>)> = BTreeMap::new();
+    let mut rows = configured_models(env);
+    RefusalProjection::for_env(env).apply_catalog(env, &mut rows, &mut []);
+    rows
+}
+
+pub fn configured_models(env: &ProviderEnv) -> Vec<ReadyModel> {
+    let mut by_provider = BTreeMap::new();
     known_models()
         .into_iter()
         .chain(XAI_MODELS.map(|(id, label, _)| KnownModel {
@@ -2505,41 +2572,17 @@ pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
             label: label.into(),
         }))
         .map(|m| {
-            let (ready, credential_source) = by_provider
+            let (ready, credential_source, unready) = by_provider
                 .entry(m.provider.clone())
                 .or_insert_with(|| {
                     let mut probe = env.clone();
+                    probe.vars.remove("OCEAN_PROVIDER");
                     let spec = if m.provider == "antigravity" {
                         format!("{}/{}", m.provider, m.id)
                     } else {
                         m.id.clone()
                     };
-                    probe.vars.insert("OCEAN_MODEL".into(), spec);
-                    probe.vars.remove("OCEAN_PROVIDER");
-                    match resolve_provider_config(&probe) {
-                        Ok(cfg) => {
-                            // Probe with `probe.vars`, the probed environment, so
-                            // native CLI readiness follows the same PATH/HOME.
-                            let r = provider_readiness(
-                                &cfg,
-                                native_cli::native_cli_status_with(
-                                    &cfg.selection.provider,
-                                    &probe.vars,
-                                ),
-                            );
-                            if cfg.selection.provider == ProviderId::OpenAi
-                                && openai_env_key_belongs_to_compatible_endpoint(
-                                    env,
-                                    r.credential_source.as_ref(),
-                                )
-                            {
-                                (false, None)
-                            } else {
-                                (r.ok, r.credential_source)
-                            }
-                        }
-                        Err(_) => (false, None),
-                    }
+                    provider_ready(&probe, &spec)
                 })
                 .clone();
             ReadyModel {
@@ -2550,6 +2593,7 @@ pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
                 model: m,
                 ready,
                 credential_source,
+                unready,
             }
         })
         .collect()
@@ -2566,6 +2610,8 @@ pub struct ModelRoute {
     pub ready: bool,
     pub effort_levels: Vec<String>,
     pub aliases: Vec<String>,
+    #[serde(flatten)]
+    pub unready: UnreadyDetails,
 }
 
 /// Pure catalog; readiness is resolved separately from the caller's environment.
@@ -2584,6 +2630,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: model.provider.clone(),
             label,
             ready: false,
+            unready: Default::default(),
             effort_levels: model_effort_levels(&model.id)
                 .iter()
                 .map(|s| (*s).into())
@@ -2637,6 +2684,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: api_provider.into(),
             label,
             ready: false,
+            unready: Default::default(),
             aliases: Vec::new(),
         });
     }
@@ -2652,6 +2700,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: "xai".into(),
             label: label.into(),
             ready: false,
+            unready: Default::default(),
             aliases: Vec::new(),
         });
     }
@@ -2671,6 +2720,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: "openai-chatgpt".into(),
             label: label.into(),
             ready: false,
+            unready: Default::default(),
             effort_levels: model_effort_levels(model_id)
                 .iter()
                 .map(|level| (*level).into())
@@ -2757,26 +2807,22 @@ fn chatgpt_account_model(spec: &str) -> Option<KnownModel> {
 }
 
 pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
+    let mut rows = configured_routes(env);
+    RefusalProjection::for_env(env).apply_catalog(env, &mut [], &mut rows);
+    rows
+}
+
+pub fn configured_routes(env: &ProviderEnv) -> Vec<ModelRoute> {
     let mut readiness = BTreeMap::new();
     model_routes()
         .into_iter()
         .chain(local_model_routes(env))
         .map(|mut route| {
-            route.ready = *readiness.entry(route.provider.clone()).or_insert_with(|| {
-                let mut probe = env.clone();
-                probe.vars.insert("OCEAN_MODEL".into(), route.id.clone());
-                resolve_provider_config(&probe).is_ok_and(|config| {
-                    let status =
-                        native_cli::native_cli_status_with(&config.selection.provider, &probe.vars);
-                    let readiness = provider_readiness(&config, status);
-                    readiness.ok
-                        && !(config.selection.provider == ProviderId::OpenAi
-                            && openai_env_key_belongs_to_compatible_endpoint(
-                                env,
-                                readiness.credential_source.as_ref(),
-                            ))
-                })
-            });
+            let (ready, _, unready) = readiness
+                .entry(route.provider.clone())
+                .or_insert_with(|| provider_ready(env, &route.id));
+            route.ready = *ready;
+            route.unready = *unready;
             route
         })
         .collect()
@@ -4685,6 +4731,10 @@ mod tests {
         let readiness = config.readiness();
         assert!(!readiness.ok);
         assert!(!readiness.credential_present);
+        assert_eq!(
+            serde_json::to_value(&readiness).unwrap()["unready_reason"],
+            "no_credential"
+        );
         assert_eq!(readiness.provider, ProviderId::DeepSeek);
         assert_eq!(
             readiness.error,
@@ -6210,6 +6260,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn remembered_refusals_project_catalog_readiness_and_filter_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = env(&[
+            ("OCEAN_CONFIG_DIR", dir.path().to_str().unwrap()),
+            ("OCEAN_GLM_API_KEY", "first"),
+            ("DEEPSEEK_API_KEY", "alternate"),
+            (ENV_PROVIDER_FALLBACK, "zhipu/glm-5.4,glm-5.3,deepseek"),
+            ("OCEAN_MODEL", "glm-5.4"),
+            ("PATH", ""),
+            ("HOME", dir.path().to_str().unwrap()),
+        ]);
+        let catalog = |env: &ProviderEnv| {
+            let models = known_models_with_readiness(env)
+                .into_iter()
+                .filter(|row| row.model.provider == "glm")
+                .map(|row| serde_json::to_value(row).unwrap());
+            let routes = model_routes_with_readiness(env)
+                .into_iter()
+                .filter(|row| row.provider == "glm")
+                .map(|row| serde_json::to_value(row).unwrap());
+            models.chain(routes).collect::<Vec<_>>()
+        };
+        let fallback = |env: &ProviderEnv| {
+            fallback_candidates(env, &ProviderId::OpenAi)
+                .into_iter()
+                .map(|config| config.selection.model)
+                .collect::<Vec<_>>()
+        };
+        let assert_ready = |row: &serde_json::Value| {
+            assert_eq!(row["ready"], true);
+            assert!(row.get("unready_reason").is_none());
+            assert!(row.get("ready_again_at").is_none());
+        };
+        let baseline = catalog(&env);
+        assert!(baseline.len() > 2);
+        baseline.iter().for_each(assert_ready);
+        assert_eq!(fallback(&env), ["glm-5.4", "deepseek-v4-pro"]);
+
+        let store = RefusalStore::in_config_dir(dir.path());
+        let config = resolve_provider_config(&env).unwrap();
+        let account = account_key(
+            &ProviderId::Glm,
+            config.credential.as_ref().map(|c| &c.secret),
+        );
+        let now = unix_epoch_secs();
+        let write = |model, expiry| {
+            store
+                .record(
+                    &account,
+                    model,
+                    Some(RefusalObservation {
+                        reason: UnreadyReason::NoBalance,
+                        ready_again_at: Some(expiry),
+                    }),
+                    now,
+                )
+                .unwrap()
+        };
+        write(None, now + 60);
+        for row in catalog(&env) {
+            assert_eq!(row["ready"], false);
+            assert_eq!(row["unready_reason"], "no_balance");
+            assert_eq!(row["ready_again_at"], now + 60);
+        }
+        assert!(config.readiness().ok);
+        assert!(!config.readiness_with_refusals(&store.projection()).ok);
+        assert_eq!(fallback(&env), ["deepseek-v4-pro"]);
+
+        env.vars
+            .insert("OCEAN_GLM_API_KEY".into(), "rotated".into());
+        assert_eq!(catalog(&env), baseline);
+        env.vars.insert("OCEAN_GLM_API_KEY".into(), "first".into());
+
+        store.record(&account, None, None, now).unwrap();
+        assert_eq!(catalog(&env), baseline);
+        write(Some("glm-5.4"), now + 60);
+        for row in catalog(&env) {
+            if row["id"].as_str().unwrap().ends_with("glm-5.4") {
+                assert_eq!(row["ready"], false);
+                assert_eq!(row["unready_reason"], "no_balance");
+            } else {
+                assert_ready(&row);
+            }
+        }
+        assert_eq!(fallback(&env), ["glm-5.3", "deepseek-v4-pro"]);
+        write(Some("glm-5.4"), now);
+        assert_eq!(catalog(&env), baseline);
+        assert_eq!(fallback(&env), ["glm-5.4", "deepseek-v4-pro"]);
+    }
+
     // ---- Fallback / failover (OCEAN-275) ----------------------------------
 
     #[test]
@@ -7154,6 +7295,9 @@ mod native_readiness_tests {
             let status = provider_readiness(&cfg, NativeCliStatus::Unauthenticated);
             assert!(!status.ok);
             assert!(status.error.unwrap().to_string().contains("not signed in"));
+            assert_eq!(status.unready, UnreadyReason::Unauthenticated.into());
+            let unavailable = provider_readiness(&cfg, NativeCliStatus::Unavailable);
+            assert_eq!(unavailable.unready, UnreadyReason::CliUnavailable.into());
         }
     }
 }

@@ -42,8 +42,8 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-        let mut models = ocean_agent::known_models_with_readiness(&env);
-        let mut routes = ocean_providers::model_routes_with_readiness(&env);
+        let mut models = ocean_providers::configured_models(&env);
+        let mut routes = ocean_providers::configured_routes(&env);
         let antigravity = antigravity_routes(&env.vars);
         models.extend(antigravity.iter().map(|route| ocean_providers::ReadyModel {
             model: ocean_providers::KnownModel {
@@ -52,6 +52,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
                 label: route.label.clone(),
             },
             ready: route.ready,
+            unready: route.unready,
             effort_levels: Vec::new(),
             credential_source: None,
         }));
@@ -133,7 +134,9 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         .filter(|model| model.model.provider == "openai-chatgpt")
     {
         model.ready = listed_ids.contains(&model.model.id);
-        if !model.ready {
+        if model.ready {
+            model.unready = Default::default();
+        } else {
             model.credential_source = None;
         }
     }
@@ -143,27 +146,22 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     {
         route.ready = listed_ids.contains(&route.model_id);
     }
-    // A configured local route whose endpoint answered without it would fail
-    // when picked (a tag the server never pulled, a model since deleted), so
-    // the picker does not offer it. The route stays selectable by id.
     let current_route = format!("{provider}/{model}");
-    let picker = tokio::task::spawn_blocking({
-        let routes = routes.clone();
-        move || {
-            let offered: Vec<_> = routes
-                .into_iter()
-                .filter(|route| {
-                    ocean_providers::local_route_listed(&picker_env, &route.id, &picker_discovered)
-                        != Some(false)
-                })
-                .collect();
-            let show = super::model_picker::id_list(picker_env.get(super::model_picker::SHOW_ENV));
-            let hide = super::model_picker::id_list(picker_env.get(super::model_picker::HIDE_ENV));
-            super::model_picker::build(&offered, &current_route, &show, &hide)
-        }
+    let config_dir = state.runtime.config_dir().to_owned();
+    let (models, routes, picker) = tokio::task::spawn_blocking(move || {
+        // Apply observations after discovery and OAuth refresh have finalized the rows.
+        let picker = catalog_picker(
+            &config_dir,
+            &picker_env,
+            &picker_discovered,
+            &current_route,
+            &mut models,
+            &mut routes,
+        );
+        (models, routes, picker)
     })
     .await
-    .unwrap_or_else(|_| json!([]));
+    .unwrap_or_else(|_| (Vec::new(), Vec::new(), json!([])));
     // Sandbox profile per native CLI route; a provider absent here runs
     // unrestricted. AgentsWorld routes grok work through Ocean only when this
     // says grok is sandboxed.
@@ -202,6 +200,31 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     }))
 }
 
+fn catalog_picker(
+    config_dir: &std::path::Path,
+    env: &ocean_providers::ProviderEnv,
+    discovered: &[ocean_providers::DiscoveredLocalModels],
+    current_route: &str,
+    models: &mut [ocean_providers::ReadyModel],
+    routes: &mut [ocean_providers::ModelRoute],
+) -> serde_json::Value {
+    ocean_providers::RefusalStore::in_config_dir(config_dir)
+        .projection()
+        .apply_catalog(env, models, routes);
+    // Hide local routes missing from a fresh endpoint listing. Direct
+    // selection by id remains available.
+    let offered: Vec<_> = routes
+        .iter()
+        .filter(|route| {
+            ocean_providers::local_route_listed(env, &route.id, discovered) != Some(false)
+        })
+        .cloned()
+        .collect();
+    let show = super::model_picker::id_list(env.get(super::model_picker::SHOW_ENV));
+    let hide = super::model_picker::id_list(env.get(super::model_picker::HIDE_ENV));
+    super::model_picker::build(&offered, current_route, &show, &hide)
+}
+
 /// The process environment and the tool-capable models its configured local
 /// endpoints currently serve. Blocking reads ride `spawn_blocking`.
 async fn discovered_local_models() -> (
@@ -237,8 +260,8 @@ async fn discovered_local_entries(
     }
     tokio::task::spawn_blocking(move || {
         (
-            ocean_providers::discovered_ready_models(&env, &discovered),
-            ocean_providers::discovered_model_routes(&env, &discovered),
+            ocean_providers::configured_discovered_models(&env, &discovered),
+            ocean_providers::configured_discovered_routes(&env, &discovered),
         )
     })
     .await
@@ -317,6 +340,7 @@ fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_prov
                 provider: "antigravity".into(),
                 label: format!("{label} (Antigravity)"),
                 ready: true,
+                unready: Default::default(),
                 effort_levels: efforts.into_iter().map(str::to_owned).collect(),
                 aliases: Vec::new(),
             })
@@ -461,6 +485,7 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
                 .unwrap_or(&model.slug)
                 .to_string(),
             ready: true,
+            unready: Default::default(),
             effort_levels: ocean_providers::model_effort_levels(&model.slug)
                 .iter()
                 .map(|level| (*level).into())
@@ -536,17 +561,58 @@ mod tests {
     }
 
     #[test]
-    fn account_catalog_builds_routable_dynamic_models_with_server_labels() {
-        let models = vec![OpenAiListedModel {
-            slug: "gpt-next-preview".into(),
-            display_name: Some("GPT Next Preview".into()),
+    fn account_catalog_builds_routable_dynamic_models_and_hides_refusals() {
+        use ocean_providers::{
+            account_key, ProviderEnv, ProviderId, RefusalObservation, RefusalStore, SecretString,
+            UnreadyReason,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            r#"{"openai-chatgpt":{"type":"oauth","access":"fixture"}}"#,
+        )
+        .unwrap();
+        let env = ProviderEnv {
+            auth_file: Some(auth_file),
+            ..ProviderEnv::default()
+        };
+        let store = RefusalStore::in_config_dir(dir.path());
+        let account = account_key(
+            &ProviderId::OpenAiChatGpt,
+            SecretString::new("fixture").as_ref(),
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        store
+            .record(
+                &account,
+                Some("gpt-next-preview"),
+                Some(RefusalObservation {
+                    reason: UnreadyReason::NoBalance,
+                    ready_again_at: None,
+                }),
+                now,
+            )
+            .unwrap();
+
+        let listed = ["gpt-next-preview", "gpt-next-general"].map(|slug| OpenAiListedModel {
+            slug: slug.into(),
+            display_name: Some(format!("{slug} (ChatGPT)")),
             visibility: Some("list".into()),
-        }];
-        let routes = account_model_routes(&models);
-        assert_eq!(routes.len(), 1);
+        });
+        let mut routes = account_model_routes(&listed);
         assert_eq!(routes[0].id, "openai-chatgpt/gpt-next-preview");
-        assert_eq!(routes[0].label, "GPT Next Preview");
-        assert!(routes[0].ready);
+        assert_eq!(routes[0].label, "gpt-next-preview (ChatGPT)");
+        let current = routes[0].id.clone();
+        let picker = catalog_picker(dir.path(), &env, &[], &current, &mut [], &mut routes);
+        assert_eq!(json!(routes[0])["unready_reason"], "no_balance");
+        assert!(!routes[0].ready);
+        assert_eq!(picker[0]["models"], json!([routes[1]]));
+        assert!(routes[1].ready);
     }
 
     #[test]
