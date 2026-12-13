@@ -36,7 +36,7 @@ SOURCE_URL="${OCEAN_UPDATE_ORIGIN:-https://github.com/KINGMAKER-SYSTEMS/ocean.gi
 # A token is never required for public repositories; set GITHUB_TOKEN in the
 # plist EnvironmentVariables block for a private fork.
 BIND="${OCEAN_UPDATE_BIND:-127.0.0.1:4780}"
-IDLE_MAX_WAIT="${OCEAN_UPDATE_IDLE_MAX_WAIT:-1800}"   # seconds to wait for idle
+IDLE_MAX_WAIT="${OCEAN_UPDATE_IDLE_MAX_WAIT:-900}"    # seconds to wait for idle: the floor drains a host 15 min at most
 HEALTH_TIMEOUT="${OCEAN_UPDATE_HEALTH_TIMEOUT:-60}"    # seconds to come up healthy
 UNLOAD_TIMEOUT="${OCEAN_UPDATE_UNLOAD_TIMEOUT:-60}"    # allow graceful daemon drain
 BOOTSTRAP_TIMEOUT="${OCEAN_UPDATE_BOOTSTRAP_TIMEOUT:-10}"
