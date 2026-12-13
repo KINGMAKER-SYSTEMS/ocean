@@ -26,7 +26,7 @@
 
 use ocean_protocol::local_context::{
     configured_ollama_context, llama_cpp_context, llama_cpp_props, metadata, ollama_runner_context,
-    ollama_runner_matches, ollama_running_models, token_count,
+    ollama_runner_matches, ollama_running_models, served_ollama_quantization, token_count,
 };
 use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
@@ -109,6 +109,9 @@ struct Listing {
     ollama_tags: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
+    /// The quantization each endpoint-reported model really serves, from
+    /// `/api/show`; a tag name's quant spelling is only a guess.
+    served_quants: BTreeMap<String, String>,
 }
 
 impl Listing {
@@ -120,6 +123,7 @@ impl Listing {
             ollama_tags: self.ollama_tags,
             local: self.local,
             configured_contexts: self.configured_contexts,
+            served_quants: self.served_quants,
             reachable,
         }
     }
@@ -178,8 +182,8 @@ enum Refresh {
     Unreachable,
 }
 
-/// `(provider, base url, model id, listed created stamp)`.
-type CapabilityKey = (String, String, String, Option<i64>);
+/// `(provider, base url, model id, listed created stamp, weights digest)`.
+type CapabilityKey = (String, String, String, Option<i64>, Option<String>);
 /// Capabilities each endpoint reported per model. A model's capabilities do not
 /// change while its listed `created` stamp stays the same.
 type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
@@ -188,6 +192,7 @@ type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
 struct ShowMetadata {
     capabilities: Vec<String>,
     context: Option<u32>,
+    quantization: Option<String>,
 }
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
@@ -652,8 +657,35 @@ async fn fetch_tool_capable_models(
         return Refresh::Listed(Listing::default());
     }
     let (provider, endpoint) = key(source);
+    // The weights digests `/api/tags` reports decide the cache keys below; a
+    // relay without that endpoint yields none and keeps `created` as the only
+    // revision signal. Asked before the capability cache is read.
+    let tags_before_keys = ollama_tags(client, budget.request, root, bearer);
+    let digests: HashMap<String, String> = tokio::time::timeout(budget.request, async {
+        tags_before_keys
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|tag| !tag.digest.is_empty())
+            .map(|tag| (tag.name, tag.digest))
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+
     let cache_key = |(id, created): &(String, Option<i64>)| {
-        (provider.clone(), endpoint.clone(), id.clone(), *created)
+        // A relay that omits `created` never moves the stamp, so the key
+        // carries the weights' digest too: re-pointing an alias at a
+        // re-quantized build invalidates its cached capabilities even though
+        // `created` did not change.
+        let digest = digests.get(id).cloned();
+        (
+            provider.clone(),
+            endpoint.clone(),
+            id.clone(),
+            *created,
+            digest,
+        )
     };
     let mut capabilities: Vec<Option<ShowMetadata>> = {
         let mut cached = cache.lock().expect("capability cache poisoned");
@@ -760,15 +792,18 @@ async fn fetch_tool_capable_models(
     };
     for ((id, _), known) in models.into_iter().zip(capabilities) {
         let Some(known) = known else { continue };
+        if let Some(quantization) = known.quantization {
+            listing.served_quants.insert(id.clone(), quantization);
+        }
+        if let Some(context) = known.context {
+            listing.configured_contexts.insert(id.clone(), context);
+            listing.local.entry(id.clone()).or_default().context_window = Some(context);
+        }
         if known
             .capabilities
             .iter()
             .any(|capability| capability == "tools")
         {
-            if let Some(context) = known.context {
-                listing.configured_contexts.insert(id.clone(), context);
-                listing.local.entry(id.clone()).or_default().context_window = Some(context);
-            }
             listing.models.push(id);
         }
     }
@@ -837,6 +872,7 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
             .or_else(|| info["meta"]["size"].as_u64()),
         context_window: token_count(&info["context_window"])
             .or_else(|| token_count(&info["context_length"]))
+            .or_else(|| token_count(&info["max_model_len"]))
             .or_else(|| token_count(&info["num_ctx"])),
         expires_at: (loaded == Some(true))
             .then(|| info["expires_at"].as_str().map(str::to_owned))
@@ -951,6 +987,7 @@ async fn show_capabilities(
                 .filter_map(|capability| capability.as_str().map(str::to_string))
                 .collect(),
             context: configured_ollama_context(&body),
+            quantization: served_ollama_quantization(&body),
         }),
         None => Capabilities::NoEndpoint,
     }
@@ -966,6 +1003,8 @@ pub(super) mod tests {
 
     /// A stub endpoint. `capabilities` maps a model id to what `/api/show`
     /// reports; `None` serves no `/api/show` at all (the llama.cpp shape).
+    /// An entry's optional `details` object is merged into the show body, so
+    /// a test can pin the quantization the endpoint really serves.
     pub(crate) struct StubEndpoint {
         pub(crate) base_url: String,
         pub(crate) list_requests: Arc<AtomicUsize>,
@@ -997,11 +1036,66 @@ pub(super) mod tests {
         unreachable: &[&str],
         tags: Option<&[(&str, &str)]>,
     ) -> StubEndpoint {
+        // A caller's capability slice carries no extra show details; give
+        // every entry the empty slot through an owned collect.
+        let capabilities = capabilities.map(|caps| {
+            caps.iter()
+                .copied()
+                .map(|(id, caps)| (id, caps, None))
+                .collect::<Vec<_>>()
+        });
+        stub_endpoint_with_details_on(address, models, capabilities.as_deref(), unreachable, tags)
+            .await
+    }
+
+    /// A stub whose `/api/show` bodies may carry extra per-model `details`
+    /// (a `serde_json::Value` object, merged into the response).
+    pub(crate) async fn stub_endpoint_with_details_on(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+    ) -> StubEndpoint {
+        stub_endpoint_relay_on_inner(address, models, capabilities, unreachable, tags, false).await
+    }
+
+    /// The same stub with an OpenAI-only listing shape: each `/v1/models`
+    /// entry carries `max_model_len` and no `created` stamp, and the stub
+    /// serves no `/api/tags` (a relay that exposes none of Ollama's own API).
+    pub(crate) async fn stub_endpoint_relay_on(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+    ) -> StubEndpoint {
+        stub_endpoint_relay_on_inner(address, models, capabilities, &[], None, true).await
+    }
+
+    async fn stub_endpoint_relay_on_inner(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+        relay_shape: bool,
+    ) -> StubEndpoint {
         let list_requests = Arc::new(AtomicUsize::new(0));
         let show_requests = Arc::new(AtomicUsize::new(0));
+        let data: Vec<serde_json::Value> = models
+            .iter()
+            .map(|id| {
+                if relay_shape {
+                    // An OpenAI-only relay: the serving context it allows,
+                    // and no `created` revision to key a cache by.
+                    json!({"id": id, "object": "model", "max_model_len": 1_048_576})
+                } else {
+                    json!({"id": id, "object": "model"})
+                }
+            })
+            .collect();
         let listing = json!({
             "object": "list",
-            "data": models.iter().map(|id| json!({"id": id, "object": "model"})).collect::<Vec<_>>(),
+            "data": data,
         });
         let listing_delay_ms = Arc::new(AtomicU64::new(0));
         let counter = list_requests.clone();
@@ -1019,15 +1113,19 @@ pub(super) mod tests {
             }),
         );
         if let Some(capabilities) = capabilities {
-            let capabilities: HashMap<String, Vec<String>> = capabilities
-                .iter()
-                .map(|(id, caps)| {
-                    (
-                        (*id).to_string(),
-                        caps.iter().map(|cap| (*cap).to_string()).collect(),
-                    )
-                })
-                .collect();
+            let capabilities: HashMap<String, (Vec<String>, Option<serde_json::Value>)> =
+                capabilities
+                    .iter()
+                    .map(|(id, caps, details)| {
+                        (
+                            (*id).to_string(),
+                            (
+                                caps.iter().map(|cap| (*cap).to_string()).collect(),
+                                details.map(|details| details.clone()),
+                            ),
+                        )
+                    })
+                    .collect();
             let unreachable: Vec<String> = unreachable.iter().map(|id| (*id).to_string()).collect();
             let counter = show_requests.clone();
             app = app.route(
@@ -1042,11 +1140,15 @@ pub(super) mod tests {
                             std::future::pending::<()>().await;
                         }
                         match found {
-                            Some(capabilities) => {
-                                Ok(Json(json!({
-                                    "capabilities": capabilities,
-                                    "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
-                                })))
+                            Some((capabilities, details)) => {
+                                let mut info = json!({ "capabilities": capabilities });
+                                if let Some(details) = details.and_then(|d| d.as_object().cloned())
+                                {
+                                    for (key, value) in details {
+                                        info[key] = value;
+                                    }
+                                }
+                                Ok(Json(info))
                             }
                             None => Err(axum::http::StatusCode::NOT_FOUND),
                         }
@@ -1148,6 +1250,27 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", "mimo"),
     ];
 
+    /// What the Studio's MLX server really serves for the Qwen4 tags: a
+    /// quantization the tag name does not carry, and a native context far
+    /// above any tag default.
+    pub(crate) fn mlx_show_details(model: &str) -> Option<serde_json::Value> {
+        let quantized = || {
+            json!({
+                "model_info": {
+                    "general.architecture": "qwen4moe",
+                    "qwen4moe.context_length": 1_048_576,
+                    "general.quantization_level": "oQ4e-MTP"
+                }
+            })
+        };
+        match model {
+            "qwen4-uncensored:35b-a3b-q4km"
+            | "qwen4-uncensored:long-context"
+            | "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M" => Some(quantized()),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn studio_endpoint() -> StubEndpoint {
         let mut models = STUDIO_TAGS.map(|(tag, _)| tag).to_vec();
         let mut capabilities: Vec<_> = models
@@ -1156,7 +1279,15 @@ pub(super) mod tests {
             .collect();
         models.push("embeddinggemma-2:740m");
         capabilities.push(("embeddinggemma-2:740m", &["embedding"]));
-        stub_endpoint_on(
+        let details = capabilities
+            .into_iter()
+            .map(|(id, caps)| (id, caps, mlx_show_details(id)))
+            .collect::<Vec<_>>();
+        let capabilities: Vec<_> = details
+            .iter()
+            .map(|(id, caps, details)| (*id, *caps, details.as_ref()))
+            .collect();
+        stub_endpoint_with_details_on(
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
@@ -1164,6 +1295,81 @@ pub(super) mod tests {
             Some(&STUDIO_TAGS),
         )
         .await
+    }
+
+    /// The #881 relay shape: an OpenAI-compatible oMLX front that answers
+    /// `/v1/models` (with each model's real context in `max_model_len`) and
+    /// `/api/show`, but no `/api/tags` and no `/api/ps` of its own. The same
+    /// MLX build appears under two aliases; the endpoint reports the
+    /// quantization the tag names do not carry.
+    pub(crate) async fn relay_endpoint() -> StubEndpoint {
+        let qwen4_tags = [
+            "qwen4-uncensored:35b-a3b-q4km",
+            "qwen4-uncensored:long-context",
+        ];
+        let details = [
+            mlx_show_details(qwen4_tags[0]).unwrap(),
+            mlx_show_details(qwen4_tags[1]).unwrap(),
+        ];
+        let capabilities: Vec<_> = qwen4_tags
+            .iter()
+            .zip(&details)
+            .map(|(&tag, details)| (tag, &["completion", "tools"][..], Some(details)))
+            .collect();
+        stub_endpoint_relay_on("127.0.0.1:0", &qwen4_tags, Some(&capabilities)).await
+    }
+
+    /// A mesh relay without Ollama's API still labels what it really serves:
+    /// the listing's `max_model_len` is the context, `/api/show`'s report is
+    /// the quant, and one MLX build under two aliases stays one picker row
+    /// (shared show metadata, no digests) with the real quant on its label.
+    #[tokio::test]
+    async fn a_relay_without_ollama_endpoints_reports_serving_metadata() {
+        let stub = relay_endpoint().await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let found = cache(Duration::ZERO).discovered(&sources).await;
+        let warm = &found[0];
+        assert_eq!(
+            warm.models,
+            [
+                "qwen4-uncensored:35b-a3b-q4km",
+                "qwen4-uncensored:long-context"
+            ],
+            "a backend with a capability endpoint lists only tool models"
+        );
+        // The listing carried each model's serving context even though the
+        // relay has no `/api/show`-independent capability table.
+        for id in [
+            "qwen4-uncensored:35b-a3b-q4km",
+            "qwen4-uncensored:long-context",
+        ] {
+            assert_eq!(
+                warm.local.get(id).and_then(|state| state.context_window),
+                Some(1_048_576)
+            );
+        }
+        assert_eq!(warm.ollama_tags.len(), 0, "no digests without /api/tags");
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert(
+            "OCEAN_MESH_PEERS".into(),
+            format!("studio={}", stub.base_url),
+        );
+        let routes = ocean_providers::discovered_model_routes(&env, std::slice::from_ref(warm));
+        let qwen4: Vec<_> = routes
+            .iter()
+            .filter(|route| route.model_id.starts_with("qwen4-uncensored"))
+            .collect();
+        assert_eq!(
+            qwen4.len(),
+            1,
+            "aliases of one reported build stay one row: {:?}",
+            routes.iter().map(|route| &route.id).collect::<Vec<_>>()
+        );
+        assert_eq!(qwen4[0].id, "mesh/qwen4-uncensored:35b-a3b-q4km@studio");
+        assert_eq!(
+            qwen4[0].label, "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 1M ctx",
+            "the label carries the reported quant and the listing's context"
+        );
     }
 
     #[tokio::test]
@@ -1179,6 +1385,13 @@ pub(super) mod tests {
         assert_eq!(routes[0].id, "ollama/ui-tars-1.5:7b-q8");
         assert_eq!(routes[0].label, "UI TARS 1.5 7B · Q8_0 · Local");
         assert_eq!(found[0].models.len(), STUDIO_TAGS.len());
+        // The endpoint reported the MLX quant for both Qwen4 tags; the labels
+        // follow it, not the GGUF spelling in the tag names.
+        for route in &routes {
+            if route.id.contains("qwen4-uncensored") {
+                assert!(route.label.contains(" · oQ4e · "), "{}", route.label);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1189,8 +1402,33 @@ pub(super) mod tests {
             ("mimo-v2.6:9b-nvfp4", "third"),
         ];
         let models = tags.map(|(id, _)| id);
-        let capabilities = models.map(|id| (id, &["tools"][..]));
-        let stub = stub_endpoint_on(
+        let show_details = [
+            (
+                "qwen4-uncensored:35b-a3b-q4km",
+                json!({
+                    "parameters": "num_ctx 1048576",
+                    "model_info": {"general.quantization_level": "oQ4e-MTP"}
+                }),
+            ),
+            (
+                "qwen4-uncensored:long-context",
+                json!({
+                    "parameters": "num_ctx 1048576",
+                    "model_info": {"general.quantization_level": "oQ4e-MTP"}
+                }),
+            ),
+        ];
+        let capabilities: Vec<_> = models
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    &["tools"][..],
+                    show_details.iter().find(|(m, _)| *m == *id).map(|(_, d)| d),
+                )
+            })
+            .collect();
+        let stub = stub_endpoint_with_details_on(
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
@@ -1230,7 +1468,7 @@ pub(super) mod tests {
         let routes = ocean_providers::discovered_model_routes(&env, std::slice::from_ref(&warm));
         assert_eq!(
             routes[0].label,
-            "Qwen4 Uncensored 35B A3B · Q4_K_M · Studio · 32K ctx"
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
         );
         assert!(routes[1].label.ends_with(" · 1M ctx"));
 
@@ -1302,6 +1540,7 @@ pub(super) mod tests {
                 ollama_tags: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 reachable: true,
             }],
             "the embedding model and the model without tools are skipped"
@@ -1364,6 +1603,7 @@ pub(super) mod tests {
                 ollama_tags: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 reachable: true,
             }]
         );

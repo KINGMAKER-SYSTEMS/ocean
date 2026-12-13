@@ -73,24 +73,63 @@ pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     if let Some(window) = token_count(&info["serving_context_length"]) {
         return Some(window);
     }
-
-    let window = info["parameters"].as_str()?.lines().find_map(|line| {
-        let (key, value) = line.trim().split_once(char::is_whitespace)?;
-        if key != "num_ctx" {
-            return None;
-        }
-        // Older Ollama servers can format this JSON number in scientific notation.
-        let number = value.trim().parse::<f64>().ok()?;
-        (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
-            .then_some(number as u32)
-    })?;
     let model_info = &info["model_info"];
-    let native_limit = model_info["general.architecture"]
+    let native = model_info["general.architecture"]
         .as_str()
         .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
         .and_then(token_count);
-    // Older Ollama versions expose the raw model parameter without clamping.
-    Some(native_limit.map_or(window, |limit| limit.min(window)))
+
+    let window = info["parameters"].as_str().and_then(|parameters| {
+        parameters.lines().find_map(|line| {
+            let (key, value) = line.trim().split_once(char::is_whitespace)?;
+            if key != "num_ctx" {
+                return None;
+            }
+            // Older Ollama servers can format this JSON number in scientific notation.
+            let number = value.trim().parse::<f64>().ok()?;
+            (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
+                .then_some(number as u32)
+        })
+    });
+    match window {
+        // Older Ollama versions expose the raw model parameter without
+        // clamping to the model's native limit.
+        Some(window) => Some(window.min(native.unwrap_or(window))),
+        // Training-length metadata alone does not describe the runner that
+        // would serve a turn; stay unknown so the caller probes `/api/ps`
+        // and falls back conservatively.
+        None => None,
+    }
+}
+
+/// Ollama reports the quantization a model really serves as
+/// `general.quantization_level` (recent builds; oMLX serves `oQ4e-MTP`,
+/// GGUF builds `Q4_K_M`). Older versions report nothing here. The value
+/// is reported as the endpoint spelled it, except that a decoding
+/// qualifier like oMLX's `-MTP` (multi-token prediction) is dropped: it
+/// says how tokens are decoded, not how the weights are quantized.
+pub fn served_ollama_quantization(info: &Value) -> Option<String> {
+    // oMLX-style relays report the level beside the model's other metadata;
+    // stock Ollama serves it as `details.quantization_level`.
+    let level = info["model_info"]["general.quantization_level"]
+        .as_str()
+        .or_else(|| info["details"]["quantization_level"].as_str())?;
+    let level = level.trim();
+    if level.is_empty() {
+        return None;
+    }
+    // oMLX appends `-MTP`; a GGUF quant never carries a hyphen. Any other
+    // hyphenated report is kept whole rather than half-parsed.
+    let level = match level.split_once('-') {
+        Some((quant, "MTP")) if !quant.is_empty() => quant,
+        Some(("", _)) => return None,
+        _ => level,
+    };
+    let normalized: String = level
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    (normalized.chars().any(|c| c.is_ascii_alphanumeric())).then_some(normalized)
 }
 
 pub async fn metadata(request: RequestBuilder) -> Option<Value> {
@@ -221,6 +260,61 @@ mod tests {
     }
 
     #[test]
+    fn served_quantization_reads_the_reported_level_and_drops_decoding_qualifiers() {
+        let quant =
+            |model_info: Value| served_ollama_quantization(&json!({ "model_info": model_info }));
+        // The endpoint's own spelling stands: oMLX keeps its lower-case o.
+        assert_eq!(
+            quant(json!({"general.quantization_level": "oQ4e"})),
+            Some("oQ4e".into())
+        );
+        // A trailing decoding qualifier is not part of the quant.
+        assert_eq!(
+            quant(json!({"general.quantization_level": "oQ4e-MTP"})),
+            Some("oQ4e".into())
+        );
+        // Only the exact oMLX suffix counts as a qualifier; anything else
+        // is kept as spelled (separators become `_`).
+        assert_eq!(
+            quant(json!({"general.quantization_level": "oQ4e_mtp"})),
+            Some("oQ4e_mtp".into())
+        );
+        assert_eq!(
+            quant(json!({"general.quantization_level": "Q4_K_M"})),
+            Some("Q4_K_M".into())
+        );
+        assert_eq!(
+            quant(json!({"general.quantization_level": "Q8_0"})),
+            Some("Q8_0".into())
+        );
+        // No report, or an empty one, is no quant.
+        assert_eq!(quant(json!({"general.architecture": "qwen4moe"})), None);
+        assert_eq!(quant(json!({"general.quantization_level": ""})), None);
+        // A qualifier-only report degrades to nothing rather than lying.
+        assert_eq!(quant(json!({"general.quantization_level": "-MTP"})), None);
+        // Stock Ollama reports the level in `details`, not `model_info`.
+        assert_eq!(
+            served_ollama_quantization(&json!({
+                "details": {"quantization_level": "Q8_0"}
+            })),
+            Some("Q8_0".into())
+        );
+        assert_eq!(
+            served_ollama_quantization(&json!({
+                "details": {"quantization_level": "oQ4e-MTP"}
+            })),
+            Some("oQ4e".into())
+        );
+        // Metadata without any quantization report stays None.
+        assert_eq!(
+            served_ollama_quantization(&json!({
+                "model_info": {"general.architecture": "qwen4moe"}
+            })),
+            None
+        );
+    }
+
+    #[test]
     fn serving_context_takes_priority_and_legacy_overrides_respect_the_model_limit() {
         let mut info = json!({
             "serving_context_length": 32768,
@@ -235,8 +329,12 @@ mod tests {
         info["parameters"] = json!("num_ctx 1.048576e+06");
         assert_eq!(configured_ollama_context(&info), Some(262_144));
         info["parameters"] = json!("num_ctx 32768.5");
+        // An unparseable override is no override; training metadata alone
+        // never budgets a turn.
         assert_eq!(configured_ollama_context(&info), None);
         info.as_object_mut().unwrap().remove("parameters");
+        assert_eq!(configured_ollama_context(&info), None);
+        info["model_info"] = json!({"general.architecture": "qwen"});
         assert_eq!(configured_ollama_context(&info), None);
     }
 
