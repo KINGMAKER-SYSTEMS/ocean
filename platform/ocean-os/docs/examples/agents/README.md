@@ -7,7 +7,7 @@ the folder, edit the files. Full convention: [`docs/specs/folder-as-agent.md`](.
 
 ```
 researcher/                      the agent name IS the folder name
-├── agent.toml                   model, description, tools, capabilities
+├── agent.toml                   model, fallback, description, tools, capabilities
 ├── instructions.md              the system prompt (the only required slot)
 ├── skills/
 │   └── summarize.md             an on-demand procedure
@@ -28,6 +28,10 @@ Identity comes from the path — you never write a `name`/`id` field. The nested
 3. Run it on a turn: `POST /v1/agent/turns` with `"agent": "researcher"` — the
    agent's `instructions.md` drives the turn. Omit `agent` for the default
    surface profile (unchanged).
+
+Set `fallback = "none"` in an agent's `agent.toml` to forbid model
+substitutions. A list of exact model IDs or `provider/model` routes limits
+substitutions to those entries. Omit the key to inherit daemon-wide fallback.
 
 Hot-read: edit a file, the next turn picks it up — no rebuild.
 
