@@ -76,6 +76,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   backend-reported quantization when available (otherwise the tag), followed
   by the peer name or `Local`. All
   served tags keep their original qualified selection ids.
+- Quant tag rewriting recognizes compact, underscored and hyphenated GGUF/oMLX
+  spellings without treating model names or size segments as quantizations.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
 - Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K2.8 Preview and K2.7
   Code Highspeed. The `kimi-coding` and `kimi-code` aliases select K3.1 Pro.
