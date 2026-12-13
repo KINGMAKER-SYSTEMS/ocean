@@ -727,6 +727,7 @@ mod tests {
                 id: "c1".into(),
                 name: "run".into(),
                 arguments: json!({"x":1}),
+                thought_signature: None,
             },
             json!({"type":"toolCall","id":"c1","name":"run","arguments":{"x":1}}),
         );
