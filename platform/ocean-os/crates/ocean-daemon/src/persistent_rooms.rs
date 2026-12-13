@@ -963,12 +963,7 @@ pub(super) fn room_store_error_response(
 // only an Agent participant that resolves to a real AgentDef may be convened;
 // a default assistant is never silently substituted for an unresolved name.
 
-/// A resolved folder-as-agent, reduced to the four turn-driving values. Each
-/// field is independently `Option`, and a valid data-only agent (an
-/// `agent.toml` that declares none of instructions/tools/model/caps)
-/// legitimately resolves to all-four-`None` — that is NOT an error. Resolution
-/// failure (empty name or an unresolvable folder) is signaled only by
-/// [`resolve_named_agent`] returning `Err`, never by an all-`None` `Ok`.
+/// The owned turn settings of a successfully resolved folder-as-agent.
 #[derive(Debug, Clone)]
 pub(super) struct ResolvedAgent {
     /// Trimmed `instructions.md` when the agent authored any. Prepended as a
@@ -980,6 +975,7 @@ pub(super) struct ResolvedAgent {
     /// Declared per-agent model. Fail-soft to the global model when `None`/empty
     /// (the emptiness trim happens inside `PromptControl::with_agent_model`).
     pub(super) model: Option<String>,
+    pub(super) fallback: Option<ocean_agent::agentdir::ModelFallback>,
     /// Declared tier-1 subprocess capabilities plus the agent root used to
     /// resolve relative commands. Non-empty only when the agent declares caps;
     /// applied via `PromptControl::with_agent_capabilities`.
@@ -1042,14 +1038,7 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
     }
 }
 
-/// Resolve a named folder-as-agent to the four turn-driving values above.
-///
-/// Returns `Err` ONLY for an empty name or an `agentdir::resolve` failure
-/// (missing folder, bad name, unparseable `agent.toml`). A resolved-but-
-/// data-only agent returns `Ok` with all four fields `None` — that distinction
-/// is load-bearing: all-`None` `Ok` is a real, bound agent that declares no
-/// overrides, NOT a sentinel for "unresolved". Callers must branch on the
-/// `Result`, never on the presence of any single field.
+/// An agent with no declared overrides still resolves successfully.
 pub(super) fn resolve_named_agent(
     name: &str,
 ) -> Result<ResolvedAgent, ocean_agent::agentdir::ResolveError> {
@@ -1059,7 +1048,6 @@ pub(super) fn resolve_named_agent(
         let tools = def.effective_tools();
         (!tools.is_empty()).then_some(tools)
     };
-    let model = def.config.model.clone();
     let subprocess_caps = {
         let caps = def.config.subprocess_capabilities.clone();
         (!caps.is_empty()).then(|| (def.root.clone(), caps))
@@ -1067,7 +1055,8 @@ pub(super) fn resolve_named_agent(
     Ok(ResolvedAgent {
         instructions_layer,
         tool_allowlist,
-        model,
+        model: def.config.model,
+        fallback: def.config.fallback,
         subprocess_caps,
     })
 }

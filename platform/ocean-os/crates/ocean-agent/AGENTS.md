@@ -124,6 +124,9 @@ transcripts by session id.
   a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
+- In `ocean.toml`, `[provider_retry]` supplies partial retry overrides keyed by
+  provider or exact `provider/model`; exact routes win. Missing fields fall back
+  to the process-wide `OCEAN_RETRY_*` policy and then protocol defaults.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
   for the daemon model catalog and for turns with a resolved Claude primary
   or eligible fallback after primary failure.
@@ -286,9 +289,19 @@ transcripts by session id.
 - Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Automatic failover skips native CLI candidates that would reject the turn's
   controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
-  If a mesh attempt fails before output and has no eligible alternate, its
-  terminal error reads “The mesh model is not answering.” Verify with
+  With the default policy, a mesh attempt that fails before output and has no
+  eligible alternate reports “The mesh model is not answering.” Verify with
   `cargo test --locked -p ocean-agent --lib mesh_fallback`.
+- Named-agent `agent.toml` can set `fallback = "none"` to forbid substitutions,
+  or `fallback = ["model-id", "provider/model-id"]` to allow exact stand-ins from
+  the daemon's ordered candidates. Omission preserves daemon-wide behavior.
+  Apply the policy before provider deduplication on selection-time and pre-stream
+  failover, including local/mesh routes. A blocked reroute ends before a tool
+  call and reports the requested model and reason. The selected model,
+  explicit per-turn overrides, and same-provider account retries keep their
+  normal precedence. An unresolvable package model fails the turn when the
+  package declares a fallback policy. Verify the package policy with
+  `cargo test --locked -p ocean-agent --lib -- fallback`.
 - Selection-time and pre-stream failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
   `SessionDetail` (serde default + skip-if-none; legacy files deserialize them
@@ -473,9 +486,11 @@ transcripts by session id.
   `ocean_providers::provider_accounts` returns more than one login. A request
   refused with HTTP 429 moves to the next login with the same model and
   context; nothing streamed, so this is safe at any round. Refused logins rest
-  in daemon-wide memory until the stated reset (bounded), and each request
-  tries logins in priority order, so the main login takes work back after it
-  resets. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
+  in daemon-wide memory until the stated reset (bounded). By default each turn
+  starts in priority order, so the main login takes work back after it resets.
+  `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
+  ready logins, daemon-wide per provider; later rounds retain that start unless
+  it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
   log line. When every login is refused the last refusal reaches the turn and
   cross-provider failover applies as before. Native CLI routes and single
   logins are untouched. Verify with

@@ -7462,15 +7462,16 @@ pub(crate) async fn agent_turn_admission(
     // the first turn of every session, after a rollover and after compaction,
     // and an edited file lands on the next turn — without one ~9 KB copy per
     // user message piling up in the persisted transcript.
-    let (agent_instructions, agent_tool_allowlist, agent_model, agent_capabilities) =
+    let (agent_instructions, agent_tool_allowlist, agent_model, agent_fallback, agent_capabilities) =
         match resolved_agent {
             Some(resolved) => (
                 resolved.instructions_layer,
                 resolved.tool_allowlist,
                 resolved.model,
+                resolved.fallback,
                 resolved.subprocess_caps,
             ),
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
 
     // Resolve the complete model precedence only after folder-as-agent lookup,
@@ -8200,15 +8201,16 @@ pub(crate) async fn agent_turn_admission(
     .with_model_id(model_resolution.model_id.clone());
     // Folder-as-agent: a named agent's declared tool allowlist narrows this
     // turn's toolset (fail-safe to the full set if it matches nothing), and its
-    // declared model drives the turn (fail-soft to the global model if the model
-    // doesn't resolve). Both no-op for every non-agent turn (`agent: None`); the
-    // agent model also defers to an explicit per-request model_id.
+    // declared model drives the turn unless the caller or role selects another.
+    // The fallback policy limits substitutions for whichever model is selected.
     let control = match agent_tool_allowlist {
         Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
         Some(tools) => control.with_tool_allowlist(tools),
         None => control,
     };
-    let control = control.with_agent_model(model_resolution.agent_model);
+    let control = control
+        .with_agent_model(model_resolution.agent_model)
+        .with_agent_fallback(agent_fallback);
     // Folder-as-agent rules as system-level context (see `agent_instructions`
     // above). No-op for every non-agent turn.
     let control = control.with_agent_instructions(agent_instructions);
@@ -19048,11 +19050,22 @@ esac
             }
             assert!(resolve_turn_agent(Some("reader"), true).is_err());
         }
-        write_agent_fixture(root.path(), "reader", "tools = ['read']", Some("read only"));
+        write_agent_fixture(
+            root.path(),
+            "reader",
+            "tools = ['read']\nfallback = ['ollama/fixture']",
+            Some("read only"),
+        );
         let admitted = resolve_turn_agent(Some("reader"), true).unwrap().unwrap();
         std::fs::remove_dir_all(root.path().join("reader")).unwrap();
         assert_eq!(admitted.tool_allowlist, Some(vec!["read".to_string()]));
         assert_eq!(admitted.instructions_layer.as_deref(), Some("read only"));
+        assert_eq!(
+            admitted.fallback,
+            Some(ocean_agent::agentdir::ModelFallback::Allow(vec![
+                "ollama/fixture".into()
+            ]))
+        );
         assert!(resolve_turn_agent(Some("reader"), true).is_err());
         assert!(resolve_turn_agent(Some("reader"), false).unwrap().is_none());
         assert!(resolve_turn_agent(None, false).unwrap().is_none());
