@@ -17,6 +17,7 @@ fn call(name: &str, arguments: serde_json::Value) -> Content {
         id: format!("call_{name}"),
         name: name.into(),
         arguments,
+        thought_signature: None,
     }
 }
 

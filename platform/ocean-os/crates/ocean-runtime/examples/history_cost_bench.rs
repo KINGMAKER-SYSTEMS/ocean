@@ -247,6 +247,7 @@ fn synthetic_round_additions(rounds: usize) -> Vec<(Message, Message)> {
                     id: call_id.clone(),
                     name: "benchmark_noop".into(),
                     arguments: json!({"round": round}),
+                    thought_signature: None,
                 }],
                 api: "benchmark".into(),
                 provider: "benchmark".into(),

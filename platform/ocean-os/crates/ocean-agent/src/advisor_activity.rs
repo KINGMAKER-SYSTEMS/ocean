@@ -142,6 +142,7 @@ pub fn advisor_activity_view(messages: &[Message]) -> AdvisorActivityView {
                 id,
                 name,
                 arguments,
+                ..
             } = block
             else {
                 continue;
@@ -251,6 +252,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             arguments,
+            thought_signature: None,
         }
     }
 

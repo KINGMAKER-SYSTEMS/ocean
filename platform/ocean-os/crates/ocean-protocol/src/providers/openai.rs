@@ -542,6 +542,7 @@ fn convert_messages(
                             id,
                             name,
                             arguments,
+                            ..
                         } => {
                             tool_calls.push(json!({
                                 "id": id,
@@ -1433,6 +1434,7 @@ impl Provider for OpenAiProvider {
                     id: tc.id,
                     name: tc.name,
                     arguments: args,
+                    thought_signature: None,
                 });
             }
 
@@ -1446,7 +1448,7 @@ impl Provider for OpenAiProvider {
                     name: name.clone(),
                     arguments: arguments.clone(),
                 });
-                out_content.push(Content::ToolCall { id, name, arguments });
+                out_content.push(Content::ToolCall { id, name, arguments, thought_signature: None });
             }
 
             let message = AssistantMessage {
@@ -2139,6 +2141,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "calc".into(),
                     arguments: serde_json::json!({"x": 1}),
+                    thought_signature: None,
                 },
             ],
             api: "chat".into(),
@@ -2338,6 +2341,7 @@ mod tests {
                     id: id.into(),
                     name: name.into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 }],
                 api: "openai-completions".into(),
                 provider: "kimi".into(),
@@ -2396,6 +2400,7 @@ mod tests {
                     id: id.into(),
                     name: name.into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 }],
                 api: "openai-completions".into(),
                 provider: "kimi".into(),
@@ -2889,11 +2894,13 @@ mod tests {
                         id: "call-read".into(),
                         name: "read_file".into(),
                         arguments: serde_json::json!({"path": "STATUS.md"}),
+                        thought_signature: None,
                     },
                     Content::ToolCall {
                         id: "call-git".into(),
                         name: "git_status".into(),
                         arguments: serde_json::json!({"short": true}),
+                        thought_signature: None,
                     },
                 ],
                 api: "openai-completions".into(),
