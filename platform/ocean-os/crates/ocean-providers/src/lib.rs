@@ -1472,7 +1472,18 @@ pub fn resolve_provider_config_from_env() -> Result<ProviderConfig, ProviderConf
 pub fn resolve_credential_from_env(
     provider: &ProviderId,
 ) -> Result<Option<ResolvedCredential>, ProviderConfigError> {
-    resolve_credential(&ProviderEnv::from_process(), provider)
+    resolve_credential_for_env(&ProviderEnv::from_process(), provider)
+}
+
+/// Resolve a single provider's credential against an explicit environment
+/// snapshot, through exactly the chain [`resolve_credential_from_env`] runs.
+/// For daemon features that already hold the daemon's provider environment
+/// (the login hub relay) so a pinned test environment resolves the same way.
+pub fn resolve_credential_for_env(
+    env: &ProviderEnv,
+    provider: &ProviderId,
+) -> Result<Option<ResolvedCredential>, ProviderConfigError> {
+    resolve_credential(env, provider)
 }
 
 /// Token-free, path-free origin of the credential currently selected by the

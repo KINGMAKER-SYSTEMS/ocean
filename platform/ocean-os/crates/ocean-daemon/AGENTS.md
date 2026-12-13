@@ -199,6 +199,15 @@ target.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
+  `hub_relay.rs` owns `POST /v1/hub/model-stream` (login hub part 2, #970): it
+  relays one `HubStreamRequest` through `ocean_protocol::stream_simple` with the
+  daemon's own credential (`resolve_credential_for_env` after the ordinary OAuth
+  refresh seam), never a caller-supplied key, and answers ndjson events;
+  401 for a missing/invalid operator bearer (503 when no operator key is
+  configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
+  `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
+  client disconnect cancels the upstream call; no request context or credential
+  is logged.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
   OAuth publication fence even when an HTTP future drops; revoke and settle it

@@ -733,6 +733,7 @@ POST   /v1/auth/providers/{provider}/login start a login: attempt id + authorize
 GET    /v1/auth/providers/{provider}/login/{attempt_id} poll login state
 DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
 POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block
+POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
 # Projects (named directory-bound workspaces)
 GET    /v1/projects                       list registered projects

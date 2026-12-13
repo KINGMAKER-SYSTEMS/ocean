@@ -133,6 +133,8 @@ mod history_search;
 /// FLOW rail host card: `GET /v1/host` reads this daemon box's /proc.
 mod host;
 mod host_guard;
+/// Login hub relay: `POST /v1/hub/model-stream` (issue #970).
+mod hub_relay;
 /// Rooms S0 — `GET /v1/identity`: who this daemon says its human is.
 mod identity;
 /// Model catalog, current-selection, and persisted-selection HTTP adapters.
@@ -883,6 +885,10 @@ fn app_router(
         .route("/v1/browser/input", post(browser_input))
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models", get(models_list))
+        // Login hub relay (issue #970): stream a provider model through this
+        // daemon's own credential. Operator-gated inside the handler, exactly
+        // like the login surface below.
+        .route("/v1/hub/model-stream", post(hub_relay::model_stream))
         // Operator-authenticated coding-plan login surface (web identity M3).
         .route("/v1/auth/providers", get(provider_auth::list))
         .route(
@@ -1945,6 +1951,7 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/agents",
         "GET /v1/agents/{name}",
         "GET /v1/auth/providers",
+        "POST /v1/hub/model-stream",
         "POST /v1/auth/providers/{provider}/login",
         "GET /v1/auth/providers/{provider}/login/{attempt_id}",
         "DELETE /v1/auth/providers/{provider}/login/{attempt_id}",
@@ -2115,6 +2122,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/agents",
             "GET /v1/agents/{name}",
             "GET /v1/auth/providers",
+            "POST /v1/hub/model-stream",
             "POST /v1/auth/providers/{provider}/login",
             "GET /v1/auth/providers/{provider}/login/{attempt_id}",
             "DELETE /v1/auth/providers/{provider}/login/{attempt_id}",
@@ -32189,10 +32197,10 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 153 -> 154: read-only trusted project command discovery (#725).
+        // 154 -> 155: login hub model-stream relay (#970).
         assert_eq!(
             banner.len(),
-            154,
+            155,
             "route baseline changed; review the manifest"
         );
 
