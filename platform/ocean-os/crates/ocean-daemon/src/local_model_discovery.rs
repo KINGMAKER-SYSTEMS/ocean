@@ -112,6 +112,18 @@ struct Listing {
 }
 
 impl Listing {
+    fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
+        DiscoveredLocalModels {
+            provider: source.provider.as_str().into(),
+            base_url: source.base_url.clone(),
+            models: self.models,
+            ollama_tags: self.ollama_tags,
+            local: self.local,
+            configured_contexts: self.configured_contexts,
+            reachable,
+        }
+    }
+
     fn with_ollama(mut self, tags: Vec<OllamaTag>, ps: Option<&Value>) -> Self {
         let served: HashSet<_> = self.models.iter().cloned().collect();
         let digests: HashSet<_> = tags
@@ -230,7 +242,8 @@ pub(super) struct MeshPeerHealth {
     pub(super) name: String,
     /// It answered its listing within [`OFFLINE_AFTER`], so its models route.
     pub(super) up: bool,
-    /// Tool-capable models in its last good listing.
+    /// Models its last good listing puts in the picker: tags serving the
+    /// same weights count once.
     pub(super) models: usize,
     /// Time since it last answered its listing; `None` if it never has.
     pub(super) since_answer: Option<Duration>,
@@ -342,15 +355,7 @@ impl LocalModelDiscovery {
             .iter()
             .filter_map(|source| {
                 let (listing, reachable) = self.usable(source)?;
-                Some(DiscoveredLocalModels {
-                    provider: source.provider.as_str().into(),
-                    base_url: source.base_url.clone(),
-                    models: listing.models,
-                    ollama_tags: listing.ollama_tags,
-                    local: listing.local,
-                    configured_contexts: listing.configured_contexts,
-                    reachable,
-                })
+                Some(listing.discovered(source, reachable))
             })
             .collect()
     }
@@ -381,20 +386,27 @@ impl LocalModelDiscovery {
         peers
             .iter()
             .map(|peer| {
-                let entry = entries.get(&key(&LocalModelSource {
+                let source = LocalModelSource {
                     provider: ProviderId::Mesh,
                     base_url: peer.base_url.clone(),
                     bearer: None,
-                }));
+                };
+                let entry = entries.get(&key(&source));
                 let since_answer = entry
                     .and_then(|entry| entry.last_answered)
                     .map(|at| at.elapsed());
                 MeshPeerHealth {
                     name: peer.name.clone(),
                     up: since_answer.is_some_and(|since| since <= self.offline_after),
-                    models: entry
-                        .and_then(|entry| entry.last_good.as_ref())
-                        .map_or(0, |(_, listing)| listing.models.len()),
+                    models: entry.and_then(|entry| entry.last_good.as_ref()).map_or(
+                        0,
+                        |(_, listing)| {
+                            listing
+                                .clone()
+                                .discovered(&source, true)
+                                .picker_model_count()
+                        },
+                    ),
                     since_answer,
                 }
             })
@@ -1412,6 +1424,30 @@ pub(super) mod tests {
         assert!(down
             .since_answer
             .is_some_and(|since| since >= Duration::from_millis(300)));
+    }
+
+    #[tokio::test]
+    async fn a_peer_counts_its_models_as_the_picker_shows_them() {
+        let studio = studio_endpoint().await;
+        let peers = [MeshPeer {
+            name: "studio".into(),
+            base_url: studio.base_url.clone(),
+        }];
+        let discovery = cache(Duration::ZERO);
+        let listed = discovery
+            .discovered(&[source(ProviderId::Mesh, &studio.base_url)])
+            .await;
+        assert_eq!(
+            listed[0].models.len(),
+            STUDIO_TAGS.len(),
+            "every tag is listed"
+        );
+        let distinct: HashSet<_> = STUDIO_TAGS.iter().map(|(_, digest)| digest).collect();
+        assert_eq!(
+            discovery.peer_health(&peers)[0].models,
+            distinct.len(),
+            "tags serving the same weights count once"
+        );
     }
 
     #[tokio::test]

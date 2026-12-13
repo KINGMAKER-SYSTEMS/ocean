@@ -560,6 +560,12 @@ pub struct DiscoveredLocalModels {
 }
 
 impl DiscoveredLocalModels {
+    /// How many entries the model picker shows for this source: tags that
+    /// serve the same weights (one Ollama digest and serving context) count once.
+    pub fn picker_model_count(&self) -> usize {
+        self.picker_models().count()
+    }
+
     /// Return (advertised id, label tag), in the order weights first appear.
     fn picker_models(&self) -> impl Iterator<Item = (&str, &str)> {
         let mut default_contexts = BTreeMap::new();
