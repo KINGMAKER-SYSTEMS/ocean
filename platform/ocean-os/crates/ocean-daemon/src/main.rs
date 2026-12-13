@@ -247,10 +247,10 @@ use model_roles::{load_model_roles, resolve_advisor_alias, resolve_turn_model};
 use persistent_rooms::{
     me_get, me_put, resolve_named_agent, room_create, room_create_invite, room_db_path,
     room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
-    room_patch_read_cursor, room_post_message, room_redeem_invite, room_register_agents,
-    room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
-    run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
-    RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
+    room_patch_read_cursor, room_post_message, room_post_message_route, room_redeem_invite,
+    room_register_agents, room_retry_outbox, room_snapshot, room_transcript, room_update,
+    rooms_list_persistent, run_federated_trigger_dispatcher, with_rooms, with_rooms_handle,
+    RoomAccessWakeBus, RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
 };
 use project_registry::{
     canonical_git_common_dir, discover_project_worktrees, project_create, project_delete,
@@ -3686,7 +3686,7 @@ fn room_routes() -> Router<AppState> {
         )
         .route(
             "/v1/rooms/persistent/{key}/messages",
-            post(room_post_message),
+            post(room_post_message_route),
         )
         .route(
             "/v1/rooms/persistent/{key}/invites",

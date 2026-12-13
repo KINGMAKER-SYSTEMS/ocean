@@ -130,6 +130,15 @@ target.
   `?archived=false` or `?archived=true`. Archive toggles only owner-local prefs.
   Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon room_archive`.
 
+- `POST /v1/rooms/persistent/{key}/messages` accepts an `agent` author only for
+  a federated room, with the Room operator header, the room's explicit
+  `agent_mention_convening` opt-in, and a current locally owned binding. The
+  federation mutation rechecks all authority under its serialized store guard
+  before allocating the agent-origin outbox row. Local agent claims and all
+  `system` claims retain the forgery refusal; human posts remain owner-authored.
+  Verify with the daemon filters `operator_agent_enqueue_requires_opt_in` and
+  `g3_local_post_enforces_author`.
+
 - For every named folder-agent turn through `/v1/agent/turns`, `resolve_turn_agent`
   reads `instructions.md` anew and `agent_turn` passes `resolved.instructions_layer`
   through `PromptControl::with_agent_instructions`, without prepending it to the

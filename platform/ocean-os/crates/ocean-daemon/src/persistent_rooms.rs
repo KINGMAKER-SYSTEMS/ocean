@@ -2712,7 +2712,7 @@ pub(super) async fn room_leave(
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoomMessageRequest {
     /// Author participant id. Ignored for `human` posts, which are always
@@ -2848,6 +2848,42 @@ fn thread_root_author(
 /// `room_trigger` notice onto the agent event bus AND queue a real agent turn for
 /// that agent (it reads the room context and posts its reply back into the
 /// transcript). See `spawn_room_agent_turn` for the turn path (OCEAN-111/225).
+pub(super) async fn room_post_message_route(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RoomMessageRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if matches!(req.author_kind, RoomParticipantKind::Agent) {
+        if let Err(error) = room_agent_authority::operator(&state, &headers) {
+            return error.response();
+        }
+        let key = RoomKey::new(key.trim());
+        // Keep the existing local-room anti-forgery contract. The authorized
+        // HTTP sender path is deliberately limited to shared rooms.
+        match with_rooms(&state, |store| store.room_credential(&key)) {
+            Ok(None) => return post_rejection_response(PostRejection::ForgedAuthorKind),
+            Err(ocean_store::RoomStoreError::UnknownRoom(_)) => {
+                return intent_error_response(IntentError::NotFound)
+            }
+            Err(_) => return intent_error_response(IntentError::Store),
+            Ok(Some(_)) => {}
+        }
+        return match state
+            .room_federation
+            .enqueue_operator_authorized_federated_agent_message(&key, &req.author_id, &req.body)
+            .await
+        {
+            Ok(access) => (
+                StatusCode::ACCEPTED,
+                Json(json!({ "ok": true, "access": access })),
+            ),
+            Err(error) => intent_error_response(error),
+        };
+    }
+    room_post_message(State(state), Path(key), Json(req)).await
+}
+
 pub(super) async fn room_post_message(
     State(state): State<AppState>,
     Path(key): Path<String>,
@@ -8425,6 +8461,50 @@ mod tests {
         let initial_len = with_rooms(&state, |store| store.transcript(&key, None))
             .unwrap()
             .len();
+        let request = RoomMessageRequest {
+            author_id: "helper".into(),
+            author_kind: RoomParticipantKind::Agent,
+            body: "must not persist".into(),
+            thread_parent_seq: None,
+        };
+        let (status, body) = room_post_message_route(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            HeaderMap::new(),
+            Json(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0["error"], "operator_credential_missing");
+        let mut invalid_headers = HeaderMap::new();
+        invalid_headers.insert(
+            crate::room_operator::OPERATOR_HEADER,
+            "wrong-key".parse().unwrap(),
+        );
+        let (status, body) = room_post_message_route(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            invalid_headers,
+            Json(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body.0["error"], "operator_credential_invalid");
+        let (status, body) = room_post_message_route(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            operator_headers(),
+            Json(request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body.0["error"], "forged_author_kind");
+        assert_eq!(
+            with_rooms(&state, |store| store.transcript(&key, None))
+                .unwrap()
+                .len(),
+            initial_len
+        );
         // Client-claimed human ids are ignored (P2: humans are the daemon
         // owner), so only daemon-only kinds and off-roster bots are refusable.
         for (author_id, author_kind, expected_error) in [

@@ -1231,6 +1231,104 @@ impl FederationSupervisor {
         Ok(projection)
     }
 
+    /// Enqueue an operator-authenticated HTTP post as a locally owned seated
+    /// agent. Unlike admitted-turn output this grants no turn authority; every
+    /// ownership, policy and binding fact is revalidated under the room's
+    /// serialized mutation and store guard immediately before allocation.
+    pub(super) async fn enqueue_operator_authorized_federated_agent_message(
+        &self,
+        key: &RoomKey,
+        agent_member_id: &str,
+        body: &str,
+    ) -> Result<RoomAccessProjection, IntentError> {
+        if body.len() > OUTBOUND_MESSAGE_BODY_LIMIT {
+            return Err(IntentError::Invalid);
+        }
+        let slot = self.slot_for(key).await;
+        let result = slot
+            .control
+            .mutate(|| {
+                with_rooms_handle(&self.inner.rooms, |store| {
+                    if !store.is_open(key)? {
+                        return Err(ocean_store::RoomStoreError::UnknownRoom(key.clone()));
+                    }
+                    let credential = store.room_credential(key)?.ok_or_else(|| {
+                        ocean_store::RoomStoreError::RoomNotFederated(key.clone())
+                    })?;
+                    let access = store.room_access(key)?;
+                    if access.state == RoomAccessState::Revoked {
+                        return Err(ocean_store::RoomStoreError::FederationCorruption(
+                            REVOKED_STORE_SENTINEL.into(),
+                        ));
+                    }
+                    if !store.room_agent_mention_convening(key)? {
+                        return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
+                            room: key.clone(),
+                            agent: agent_member_id.to_string(),
+                        });
+                    }
+                    let binding =
+                        store
+                            .room_agent_binding(key, agent_member_id)?
+                            .ok_or_else(|| ocean_store::RoomStoreError::UnknownAgentBinding {
+                                room: key.clone(),
+                                agent: agent_member_id.to_string(),
+                            })?;
+                    let current = crate::room_agent_authority::current_binding_on(
+                        store,
+                        key,
+                        agent_member_id,
+                        binding.generation,
+                    )?
+                    .filter(|binding| binding.owner_member_id == credential.local_human_member_id);
+                    if current.is_none()
+                        || !access.members.iter().any(|member| {
+                            member.member_id == agent_member_id
+                                && member.actor_type == FederatedActorType::Agent
+                                && member.owner_member_id.as_deref()
+                                    == Some(credential.local_human_member_id.as_str())
+                                && member.local_binding_available == Some(true)
+                        })
+                    {
+                        return Err(ocean_store::RoomStoreError::UnknownAgentBinding {
+                            room: key.clone(),
+                            agent: agent_member_id.to_string(),
+                        });
+                    }
+                    let mentions = resolve_federated_mentions(body, &access.members);
+                    let client_event_id = uuid::Uuid::new_v4().to_string();
+                    store.allocate_outbox_pending(
+                        key,
+                        agent_member_id,
+                        &client_event_id,
+                        "message",
+                        serde_json::json!({"body": body}),
+                        mentions,
+                    )?;
+                    store.room_access(key)
+                })
+            })
+            .await
+            .ok_or(IntentError::Forbidden)?;
+        let projection = result.map_err(|error| match error {
+            ocean_store::RoomStoreError::UnknownRoom(_) => IntentError::NotFound,
+            ocean_store::RoomStoreError::RoomNotFederated(_) => IntentError::Conflict,
+            ocean_store::RoomStoreError::UnknownAgentBinding { .. }
+            | ocean_store::RoomStoreError::AgentBindingStatusConflict { .. } => {
+                IntentError::Forbidden
+            }
+            ocean_store::RoomStoreError::FederationCorruption(ref message)
+                if message == REVOKED_STORE_SENTINEL =>
+            {
+                IntentError::Forbidden
+            }
+            _ => IntentError::Store,
+        })?;
+        publish_room_access_wake_on(&self.inner.access_wakes, key);
+        self.wake_sender(key).await;
+        Ok(projection)
+    }
+
     pub(super) async fn create_invite(
         &self,
         key: &RoomKey,
@@ -6956,6 +7054,120 @@ mod tests {
             derived_presence: Some(MemberPresence::Live),
             local_binding_available: (actor_type == FederatedActorType::Agent).then_some(true),
         }
+    }
+
+    #[tokio::test]
+    async fn operator_agent_enqueue_requires_opt_in_current_owned_binding_and_uses_agent_origin() {
+        let key = RoomKey::new("operator-agent-sender");
+        let human = "owner";
+        let agent = "foreman-smaths";
+        let mut store = ocean_store::SqliteRoomStore::open_in_memory().unwrap();
+        let now = chrono::Utc::now();
+        store.create(key.clone(), "Floor", None, now).unwrap();
+        store
+            .install_room_credential(&key, "bearer", human)
+            .unwrap();
+        store
+            .bind_room_agent(&key, agent, agent, "registration")
+            .unwrap();
+        store
+            .update_room_access_safe(
+                &key,
+                Some(RoomAccessState::Live),
+                Some(&[
+                    p2c_projected_member(human, FederatedActorType::User, None),
+                    p2c_projected_member(agent, FederatedActorType::Agent, Some(human)),
+                ]),
+                None,
+            )
+            .unwrap();
+        store
+            .authorize_room_agent(
+                &key,
+                ocean_store::AuthorizeAgentInput {
+                    agent_member_id: agent.into(),
+                    agent_package_id: agent.into(),
+                    agent_definition_digest: "digest".into(),
+                    agent_definition_revision: None,
+                    display_name: agent.into(),
+                    owner_member_id: human.into(),
+                    authorized_by: human.into(),
+                    activation_policy: Default::default(),
+                    context_policy: Default::default(),
+                    memory_scope: Default::default(),
+                    requested_capabilities: vec![],
+                    room_capability_grants: vec![],
+                    decision_id: "authorize".into(),
+                    request_digest: "authorize-digest".into(),
+                },
+                now,
+            )
+            .unwrap();
+        let rooms = Arc::new(StdMutex::new(store));
+        let supervisor = FederationSupervisor::test_disabled(
+            rooms.clone(),
+            RoomWakeBus::default(),
+            RoomAccessWakeBus::default(),
+            RoomReadCursorWakeBus::default(),
+            CancellationToken::new(),
+        );
+
+        assert_eq!(
+            supervisor
+                .enqueue_operator_authorized_federated_agent_message(&key, agent, "hello")
+                .await,
+            Err(IntentError::Forbidden)
+        );
+        assert!(with_rooms_handle(&rooms, |s| s.pending_outbox(&key))
+            .unwrap()
+            .is_empty());
+
+        with_rooms_handle(&rooms, |s| {
+            s.put_room_profile(
+                &key,
+                ocean_store::PutRoomProfileInput {
+                    repos: vec![],
+                    tools: vec![],
+                    credential_slots: vec![],
+                    default_resource_id: None,
+                    agent_defaults: Default::default(),
+                    agent_mention_convening: true,
+                    updated_by: human.into(),
+                    decision_id: "enable-sender".into(),
+                    request_digest: "enable-sender-digest".into(),
+                },
+                now,
+            )?;
+            Ok::<_, ocean_store::RoomStoreError>(())
+        })
+        .unwrap();
+        assert_eq!(
+            supervisor
+                .enqueue_operator_authorized_federated_agent_message(
+                    &key,
+                    "foreign-agent",
+                    "hello",
+                )
+                .await,
+            Err(IntentError::Forbidden)
+        );
+        assert!(with_rooms_handle(&rooms, |s| s.pending_outbox(&key))
+            .unwrap()
+            .is_empty());
+        let projection = supervisor
+            .enqueue_operator_authorized_federated_agent_message(&key, agent, "@remote hello")
+            .await
+            .unwrap();
+        assert_eq!(projection.outbox.len(), 1);
+        assert_eq!(projection.outbox[0].author_member_id, agent);
+        assert_eq!(
+            projection.outbox[0].payload,
+            json!({"body":"@remote hello"})
+        );
+        assert!(with_rooms_handle(&rooms, |s| s.transcript(&key, None))
+            .unwrap()
+            .iter()
+            .all(|row| row.author_kind != RoomParticipantKind::Agent));
     }
 
     #[tokio::test]
