@@ -697,6 +697,9 @@ target.
   profile's approved repository ID, environment slot, and profile revision.
   Profile revisions and binding resume require re-grant. Provision a repository-scoped,
   read-only fine-grained PAT. Verify with the fixture-only `github_read` daemon filter.
+  Module tests (#913) drive the reader against a loopback fake origin for the
+  no-grant, normal, oversized and error-status paths:
+  `cargo test -p ocean-daemon room_github_read`.
   `room_resources.rs` owns
   cwd/catalog selection plus scoped list/read authority and content-free audit
   callbacks. Return the stored canonical grant root unchanged to #24 descriptor
