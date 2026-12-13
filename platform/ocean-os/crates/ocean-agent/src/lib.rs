@@ -117,10 +117,10 @@ impl ProviderRefusalQuarantine {
     fn fallback_candidates(
         &self,
         env: &ProviderEnv,
-        exclude: &ProviderId,
+        failed: &ocean_providers::ModelSelection,
         now: Instant,
     ) -> Vec<ProviderConfig> {
-        ocean_providers::fallback_candidates(env, exclude)
+        ocean_providers::fallback_candidates_for(env, failed)
             .into_iter()
             .filter(|config| !self.is_quarantined(&config.selection.provider, now))
             .collect()
@@ -1005,7 +1005,7 @@ impl AgentRuntime {
     /// no credentials, only provider/model identifiers.
     /// Observed 401/403 refusals are filtered until expiry or successful service.
     pub fn fallback_providers(&self) -> Vec<String> {
-        let primary = self.snapshot().provider_config.selection.provider;
+        let primary = self.snapshot().provider_config.selection;
         let env = self.turn_env();
         self.provider_quarantine
             .fallback_candidates(&env, &primary, self.provider_now())
@@ -1564,7 +1564,7 @@ impl AgentRuntime {
         let primary = requested.provider_config.selection.provider.clone();
         let primary_model = requested.provider_config.selection.model.clone();
         let alternate = quarantine
-            .fallback_candidates(env, &primary, now)
+            .fallback_candidates(env, &requested.provider_config.selection, now)
             .into_iter()
             .next();
 
@@ -1677,7 +1677,7 @@ impl AgentRuntime {
                 // Pre-stream availability failure: try ONE ready alternate.
                 let alternate = self
                     .provider_quarantine
-                    .fallback_candidates(env, &attempted_provider, self.provider_now())
+                    .fallback_candidates(env, &state.provider_config.selection, self.provider_now())
                     .into_iter()
                     .next()
                     .and_then(|cfg| state_from_provider_config(cfg).ok());

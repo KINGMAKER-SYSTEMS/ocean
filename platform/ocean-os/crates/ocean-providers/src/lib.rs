@@ -1429,6 +1429,55 @@ pub fn fallback_candidates(
     out
 }
 
+/// Env var holding local routes a failed local route falls back to, in order,
+/// comma-separated: e.g. `mesh/qwen4:35b@studio,ollama/qwen4:35b`. A local or
+/// mesh turn never falls back to a hosted model (its history stays on the
+/// operator's machines), so without this a stuck local engine only fails.
+/// Entries that resolve to anything but Ollama, llama.cpp or a mesh peer are
+/// ignored, so a hosted route can never be named here by mistake.
+pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
+
+fn is_local_provider(provider: &ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
+    )
+}
+
+/// [`fallback_candidates`] for the route that failed. A local or mesh route
+/// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
+/// route, never a hosted model); every other route keeps the hosted policy.
+pub fn fallback_candidates_for(
+    env: &ProviderEnv,
+    failed: &ModelSelection,
+) -> Vec<ProviderConfig> {
+    if !is_local_provider(&failed.provider) {
+        return fallback_candidates(env, &failed.provider);
+    }
+    let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ProviderConfig> = Vec::new();
+    for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut alias_env = env.clone();
+        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env.vars.remove("OCEAN_PROVIDER");
+        let Ok(config) = resolve_provider_config(&alias_env) else {
+            continue;
+        };
+        let selection = &config.selection;
+        if !is_local_provider(&selection.provider)
+            || (selection.provider == failed.provider && selection.model == failed.model)
+            || !config.readiness().ok
+            || out.iter().any(|c| c.selection == *selection)
+        {
+            continue;
+        }
+        out.push(config);
+    }
+    out
+}
+
 /// Resolve the single best ready alternate provider for failover, or `None` when
 /// every configured fallback is unavailable.
 ///
@@ -4890,6 +4939,43 @@ mod tests {
             (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
         ]);
         assert!(fallback_candidates(&env, &ProviderId::Mesh).is_empty());
+    }
+
+    #[test]
+    fn a_stuck_mesh_peer_falls_back_only_to_other_local_routes() {
+        let env = env(&[
+            (
+                MESH_PEERS_ENV,
+                "studio-fast=http://100.64.0.7:8001/v1,studio=http://100.64.0.7:11434/v1",
+            ),
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (
+                ENV_LOCAL_FALLBACK,
+                "mesh/qwen:35b@studio-fast, deepseek-v4-pro, mesh/qwen:35b@studio, mesh/qwen:35b@studio",
+            ),
+        ]);
+        let failed = ModelSelection {
+            provider: ProviderId::Mesh,
+            model: "qwen:35b@studio-fast".into(),
+            base_url: "http://100.64.0.7:8001/v1".into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        let routes: Vec<_> = fallback_candidates_for(&env, &failed)
+            .into_iter()
+            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![(
+                ProviderId::Mesh,
+                "qwen:35b@studio".to_string(),
+                "http://100.64.0.7:11434/v1".to_string()
+            )],
+            "the same route, a hosted model and duplicates are all skipped"
+        );
+        let unset = mesh_env(&[("DEEPSEEK_API_KEY", "sk-test")]);
+        assert!(fallback_candidates_for(&unset, &failed).is_empty());
     }
 
     #[test]
