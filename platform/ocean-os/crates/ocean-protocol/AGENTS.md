@@ -55,6 +55,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   parameters. Google tool calls retain the opaque part-level thought signature
   from the streamed response and replay it on the same function call part.
   Unsigned calls omit the field. Verify with `cargo test --locked -p ocean-protocol --lib providers::google::tests`.
+- Gemini HTTP 429 responses with a structured daily request or input-token
+  quota violation return the original provider error for pre-stream handling.
+  This decision applies to the current request and model.
 - Keep provider-specific behavior isolated behind protocol abstractions.
 - Do not leak provider quirks into shared `ocean-core` types unless the shared contract intentionally changes.
 - Treat streaming event shape changes as compatibility-sensitive.

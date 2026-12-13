@@ -9,6 +9,7 @@
 //! server sends `data:` framed records.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_stream::stream;
 use async_trait::async_trait;
@@ -20,8 +21,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_response, parse_retry_after, provider_error_body, retry_config, with_retry_observed,
-    Attempt,
+    classify_response, parse_retry_after, retry_config, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -457,6 +457,44 @@ fn build_body(context: &Context, options: &StreamOptions) -> Value {
     body
 }
 
+fn has_daily_quota_violation(body: &str) -> bool {
+    let Ok(response) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &response["error"];
+    if error["code"].as_u64() != Some(429) || error["status"].as_str() != Some("RESOURCE_EXHAUSTED")
+    {
+        return false;
+    }
+    error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.QuotaFailure")
+        .filter_map(|detail| detail["violations"].as_array())
+        .flatten()
+        .any(|violation| {
+            matches!(
+                violation["quotaId"].as_str(),
+                Some(
+                    "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                        | "GenerateContentInputTokensPerModelPerDay-FreeTier"
+                )
+            )
+        })
+}
+
+fn failed_response<T>(status: u16, body: String, retry_after: Option<Duration>) -> Attempt<T> {
+    let retryable = !(status == 429 && has_daily_quota_violation(&body))
+        && classify_response(status, &body).is_some();
+    let error = Error::ProviderError { status, body };
+    if retryable {
+        Attempt::Retry { error, retry_after }
+    } else {
+        Attempt::Fatal(error)
+    }
+}
+
 pub struct GoogleProvider {
     client: reqwest::Client,
 }
@@ -546,18 +584,11 @@ impl Provider for GoogleProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let body_text = r.text().await.unwrap_or_default();
-                    let err = Error::ProviderError {
-                        status: status.as_u16(),
-                        body: body_text,
-                    };
-                    match classify_response(status.as_u16(), provider_error_body(&err)) {
-                        Some(_) => Attempt::Retry {
-                            error: err,
-                            retry_after,
-                        },
-                        None => Attempt::Fatal(err),
-                    }
+                    failed_response(
+                        status.as_u16(),
+                        r.text().await.unwrap_or_default(),
+                        retry_after,
+                    )
                 }
             },
         )
@@ -774,7 +805,130 @@ impl FunctionCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retry::{RetryConfig, RetryObserver};
     use crate::types::now_ms;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn structured_daily_quota_controls_retry_attempts() {
+        let requests_per_day = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        let tokens_per_day = "GenerateContentInputTokensPerModelPerDay-FreeTier";
+        let requests_per_minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+        let quota_failure = |detail_type: &str, ids: &[&str]| {
+            let violations: Vec<_> = ids.iter().map(|id| json!({"quotaId": id})).collect();
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{"@type": detail_type, "violations": violations}]
+                }
+            })
+        };
+        let quota_type = "type.googleapis.com/google.rpc.QuotaFailure";
+        let daily = quota_failure(quota_type, &[requests_per_day]);
+        let mut malformed = daily.clone();
+        malformed["error"]["details"][0]["violations"] = json!({"quotaId": requests_per_day});
+        let message_only = json!({"error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": requests_per_day
+        }});
+
+        let cases = [
+            ("daily requests", 429, daily.clone(), true),
+            (
+                "daily tokens",
+                429,
+                quota_failure(quota_type, &[tokens_per_day]),
+                true,
+            ),
+            (
+                "mixed",
+                429,
+                quota_failure(quota_type, &[requests_per_minute, requests_per_day]),
+                true,
+            ),
+            (
+                "minute only",
+                429,
+                quota_failure(quota_type, &[requests_per_minute]),
+                false,
+            ),
+            (
+                "unknown ID",
+                429,
+                quota_failure(quota_type, &["UnknownPerDay-FreeTier"]),
+                false,
+            ),
+            (
+                "wrong detail type",
+                429,
+                quota_failure("google.rpc.ErrorInfo", &[requests_per_day]),
+                false,
+            ),
+            ("message only", 429, message_only, false),
+            ("malformed violations", 429, malformed, false),
+            ("server error", 503, daily, false),
+        ];
+        let cases =
+            cases.map(|(label, status, body, daily)| (label, status, body.to_string(), daily));
+        let invalid_json = (
+            "malformed JSON",
+            429,
+            format!("{{{requests_per_day}"),
+            false,
+        );
+        for (label, status, body, daily) in cases.into_iter().chain([invalid_json]) {
+            let cfg = RetryConfig {
+                max_attempts: 2,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(20),
+            };
+            let delays = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&delays);
+            let observer = RetryObserver::new(move |notice| {
+                recorded.lock().unwrap().push(notice.delay_ms);
+            });
+            let mut attempts = 0;
+            let result = with_retry_observed::<(), _, _>(&cfg, None, Some(&observer), |_| {
+                attempts += 1;
+                let retry_after = Some(Duration::from_millis(5));
+                std::future::ready(failed_response(status, body.clone(), retry_after))
+            })
+            .await;
+
+            let error = result.unwrap_err();
+            let original = if daily {
+                assert_eq!(attempts, 1, "{label}");
+                assert!(delays.lock().unwrap().is_empty(), "{label}");
+                assert!(error.is_retryable_availability(), "{label}");
+                error
+            } else {
+                assert_eq!(attempts, 2, "{label}");
+                assert_eq!(*delays.lock().unwrap(), [5], "{label}");
+                let Error::RetryExhausted {
+                    attempts: 2,
+                    source,
+                } = error
+                else {
+                    panic!("{label}: expected retry exhaustion");
+                };
+                *source
+            };
+            let Error::ProviderError {
+                status: actual,
+                body: returned_body,
+            } = original
+            else {
+                panic!("{label}: expected provider error");
+            };
+            assert_eq!(actual, status, "{label}");
+            assert!(
+                returned_body == body,
+                "{label}: provider error body changed"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn function_call_thought_signatures_round_trip() {
