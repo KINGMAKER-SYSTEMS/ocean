@@ -126,6 +126,7 @@ fn tool_call(id: &str, name: &str, args: Value) -> Content {
         id: id.into(),
         name: name.into(),
         arguments: args,
+        thought_signature: None,
     }
 }
 

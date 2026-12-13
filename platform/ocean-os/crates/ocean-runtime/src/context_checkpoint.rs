@@ -226,6 +226,7 @@ fn tool_calls(assistant: &AssistantMessage) -> impl Iterator<Item = (&str, &str,
                 id,
                 name,
                 arguments,
+                ..
             } => Some((id.as_str(), name.as_str(), arguments)),
             _ => None,
         })
@@ -314,6 +315,7 @@ mod tests {
                 id: "call_1".into(),
                 name: name.into(),
                 arguments,
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),

@@ -1598,6 +1598,7 @@ fn tool_context_entries(message: &Message) -> Vec<SessionToolContext> {
                     id,
                     name,
                     arguments,
+                    ..
                 } => Some(SessionToolContext {
                     kind: "call".into(),
                     tool_call_id: id.clone(),

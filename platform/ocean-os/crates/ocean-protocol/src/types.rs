@@ -33,6 +33,9 @@ pub enum Content {
         name: String,
         #[serde(default)]
         arguments: Value,
+        /// Opaque Gemini metadata attached to this tool call on replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
 }
 
