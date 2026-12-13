@@ -476,4 +476,94 @@ mod tests {
         .await;
         assert_eq!(client.response(id).await, Err(Error::Malformed));
     }
+
+    #[test]
+    fn output_accumulates_and_truncates_at_the_exact_limit() {
+        let mut output = Output::default();
+        assert!(!output.truncated);
+        output.push(b"hello ");
+        output.push(b"debuggee");
+        assert_eq!(output.text(), "hello debuggee");
+        assert!(!output.truncated);
+        assert_eq!(output.bytes.len(), 14);
+
+        // Exactly OUTPUT_LIMIT bytes in pieces is not truncated.
+        output.push(&vec![b'a'; OUTPUT_LIMIT - 14]);
+        assert_eq!(output.bytes.len(), OUTPUT_LIMIT);
+        assert!(!output.truncated);
+        output.push(b"");
+        assert!(!output.truncated);
+
+        // One more byte sets the flag and the length stays OUTPUT_LIMIT.
+        output.push(b"x");
+        assert!(output.truncated);
+        assert_eq!(output.bytes.len(), OUTPUT_LIMIT);
+        assert_eq!(output.bytes[OUTPUT_LIMIT - 1], b'a');
+        assert_eq!(output.text().len(), OUTPUT_LIMIT);
+
+        // A single oversized push keeps the first OUTPUT_LIMIT bytes.
+        let mut oversized = Output::default();
+        let flood: Vec<u8> = (b'a'..=b'z').cycle().take(3 * OUTPUT_LIMIT + 5).collect();
+        oversized.push(&flood);
+        assert!(oversized.truncated);
+        assert_eq!(oversized.bytes, flood[..OUTPUT_LIMIT]);
+        assert_eq!(oversized.text().as_bytes(), &flood[..OUTPUT_LIMIT]);
+        // Later pushes after the cap add nothing and keep the flag set.
+        oversized.push(b"tail");
+        assert!(oversized.truncated);
+        assert_eq!(oversized.bytes, flood[..OUTPUT_LIMIT]);
+    }
+
+    #[test]
+    fn output_split_multibyte_char_at_the_limit_decodes_lossy() {
+        let mut output = Output::default();
+        // A 3-byte char straddling the cap boundary: E2 82 fit, AC is cut.
+        output.push(&vec![b'a'; OUTPUT_LIMIT - 2]);
+        output.push("€".as_bytes());
+        assert!(output.truncated);
+        assert_eq!(output.bytes.len(), OUTPUT_LIMIT);
+        assert_eq!(output.bytes[OUTPUT_LIMIT - 2], 0xe2);
+        assert_eq!(output.bytes[OUTPUT_LIMIT - 1], 0x82);
+
+        // Lossy decode replaces the cut char without panicking; U+FFFD is
+        // 3 bytes, so the decoded string grows by one byte past the cap.
+        let text = output.text();
+        assert_eq!(text.len(), OUTPUT_LIMIT + 1);
+        assert!(text.ends_with('\u{fffd}'));
+        assert_eq!(&text[..OUTPUT_LIMIT - 2], "a".repeat(OUTPUT_LIMIT - 2));
+
+        // Same when only the single lead byte fits before the cap.
+        let mut lead_only = Output::default();
+        lead_only.push(&vec![b'b'; OUTPUT_LIMIT - 1]);
+        lead_only.push("€".as_bytes());
+        assert!(lead_only.truncated);
+        assert_eq!(lead_only.bytes.len(), OUTPUT_LIMIT);
+        assert_eq!(lead_only.bytes[OUTPUT_LIMIT - 1], 0xe2);
+        let lead_text = lead_only.text();
+        assert_eq!(lead_text.len(), OUTPUT_LIMIT + 2);
+        assert!(lead_text.ends_with('\u{fffd}'));
+        assert_eq!(&lead_text[..OUTPUT_LIMIT - 1], "b".repeat(OUTPUT_LIMIT - 1));
+    }
+
+    #[test]
+    fn debug_output_caps_stdout_and_stderr_independently() {
+        let mut output = DebugOutput::default();
+        output.stdout.push(&vec![b'o'; OUTPUT_LIMIT + 1]);
+        assert!(output.stdout.truncated);
+        assert_eq!(output.stdout.text().len(), OUTPUT_LIMIT);
+        assert!(!output.stderr.truncated);
+        assert_eq!(output.stderr.text(), "");
+
+        output.stderr.push(b"warnings");
+        assert_eq!(output.stderr.text(), "warnings");
+        assert!(!output.stderr.truncated);
+        output.stderr.push(&vec![b'e'; OUTPUT_LIMIT - 8]);
+        assert_eq!(output.stderr.text().len(), OUTPUT_LIMIT);
+        assert!(!output.stderr.truncated);
+
+        output.stderr.push(b"!");
+        assert!(output.stderr.truncated);
+        assert_eq!(output.stderr.text().len(), OUTPUT_LIMIT);
+        assert_eq!(output.stdout.text(), "o".repeat(OUTPUT_LIMIT));
+    }
 }
