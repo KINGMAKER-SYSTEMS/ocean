@@ -1620,6 +1620,15 @@ fn fallback_order(env: &ProviderEnv) -> Vec<String> {
 /// Whether a failed primary may use a Claude subscription fallback, even if
 /// its renewable login is currently expired. Shares the normal fallback policy.
 pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
+    has_claude_fallback_matching(env, primary, |_| true)
+}
+
+/// Check for a renewable Claude fallback that the turn permits.
+pub fn has_claude_fallback_matching(
+    env: &ProviderEnv,
+    primary: &ProviderId,
+    permits: impl Fn(&ModelSelection) -> bool,
+) -> bool {
     if matches!(
         primary,
         ProviderId::ClaudeCode | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
@@ -1630,7 +1639,8 @@ pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
         let mut probe = env.clone();
         probe.vars.remove("OCEAN_PROVIDER");
         probe.vars.insert("OCEAN_MODEL".into(), alias.clone());
-        resolve_model_selection(&probe).is_ok_and(|c| c.provider == ProviderId::ClaudeCode)
+        resolve_model_selection(&probe)
+            .is_ok_and(|c| c.provider == ProviderId::ClaudeCode && permits(&c))
     })
 }
 
@@ -1652,6 +1662,14 @@ pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
 pub fn fallback_candidates(
     env: &ProviderEnv,
     exclude_provider: &ProviderId,
+) -> Vec<ProviderConfig> {
+    fallback_candidates_matching(env, exclude_provider, |_| true)
+}
+
+fn fallback_candidates_matching(
+    env: &ProviderEnv,
+    exclude_provider: &ProviderId,
+    permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
     // An unavailable local service must never send its session history to a hosted model.
     if matches!(
@@ -1678,7 +1696,7 @@ pub fn fallback_candidates(
             continue;
         };
         let provider = config.selection.provider.clone();
-        if &provider == exclude_provider {
+        if &provider == exclude_provider || !permits(&config.selection) {
             continue;
         }
         if !config.readiness_with_refusals(&refusals).ok {
@@ -1713,12 +1731,19 @@ fn is_local_provider(provider: &ProviderId) -> bool {
 /// [`fallback_candidates`] for the route that failed. A local or mesh route
 /// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
 /// route, never a hosted model); every other route keeps the hosted policy.
-pub fn fallback_candidates_for(
+pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
+    fallback_candidates_for_matching(env, failed, |_| true)
+}
+
+/// Filter routes before deduplication so an earlier disallowed model cannot
+/// hide an allowed model from the same alternate provider.
+pub fn fallback_candidates_for_matching(
     env: &ProviderEnv,
     failed: &ModelSelection,
+    permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
     if !is_local_provider(&failed.provider) {
-        return fallback_candidates(env, &failed.provider);
+        return fallback_candidates_matching(env, &failed.provider, permits);
     }
     let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
         return Vec::new();
@@ -1733,6 +1758,7 @@ pub fn fallback_candidates_for(
         };
         let selection = &config.selection;
         if !is_local_provider(&selection.provider)
+            || !permits(selection)
             || (selection.provider == failed.provider && selection.model == failed.model)
             || !config.readiness().ok
             || out.iter().any(|c| c.selection == *selection)
