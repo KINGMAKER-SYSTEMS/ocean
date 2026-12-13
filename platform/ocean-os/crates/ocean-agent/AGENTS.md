@@ -19,6 +19,9 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Real inference, one-shot summary, and compaction calls attach the canonical
+  provider identity and credential-scoped readiness observer.
+
 - Named project command catalogs are invocable only when every granted source
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but

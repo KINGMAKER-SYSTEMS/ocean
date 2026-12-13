@@ -230,6 +230,10 @@ pub struct StreamOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,
+    /// Canonical Ocean credential authority for real-turn readiness observations.
+    pub readiness_provider: Option<String>,
+    /// Optional persistence seam; standalone protocol users remain side-effect free.
+    pub readiness_observer: Option<crate::ReadinessObserver>,
     pub reasoning: Option<ThinkingLevel>,
     /// Stable identity for one agent session. Providers may use this for prompt
     /// cache routing and request correlation across multiple model rounds.

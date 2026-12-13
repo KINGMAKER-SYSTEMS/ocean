@@ -34,3 +34,6 @@ uuid.workspace = true
 [[test]]
 name = "types_smoke"
 path = "tests/types_smoke.rs"
+
+[dev-dependencies]
+ocean-providers = { path = "../ocean-providers" }
