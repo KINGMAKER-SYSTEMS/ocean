@@ -19,8 +19,14 @@ transcripts by session id.
 
 ## Local Contracts
 
-- `run_prompt` builds model identity from the effective provider attempt,
-  including retries after a reroute. The turn system prompt names the wire
+- Named project command catalogs are invocable only when every granted source
+  was completely enumerated. Missing optional source directories remain valid;
+  read, canonicalization, or bounded-enumeration failures retain diagnostics but
+  clear combined commands and bodies, so unknown cross-source duplicates cannot
+  reach daemon session admission. Native source precedence and workspace trust
+  remain enforced. Verify with `cargo test --locked -p ocean-agent project_command::tests`.
+- `run_prompt` derives model identity from the effective provider attempt, including
+  retries after a reroute. The turn system prompt names the wire
   model, provider route, and endpoint hostname or configured mesh peer when
   available. It excludes URL credentials, paths, queries, and fragments.
   Verify with `cargo test --locked -p ocean-agent --lib turn_model_context`.
@@ -447,6 +453,20 @@ transcripts by session id.
   against ambient providers. The daemon checks authority for each operation,
   and `without_tools()` suppresses the handle. Verify reservation with
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
+
+- `src/account_pool.rs` wraps a turn's HTTP provider route when
+  `ocean_providers::provider_accounts` returns more than one login. A request
+  refused with HTTP 429 moves to the next login with the same model and
+  context; nothing streamed, so this is safe at any round. Refused logins rest
+  in daemon-wide memory until the stated reset (bounded), and each request
+  tries logins in priority order, so the main login takes work back after it
+  resets. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
+  log line. When every login is refused the last refusal reaches the turn and
+  cross-provider failover applies as before. Native CLI routes and single
+  logins are untouched. Verify with
+  `cargo test --locked -p ocean-agent --lib account_pool`.
+- Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
+  expiry, single-flight, cooldown and compare-before-publish rules.
 
 ## Work Guidance
 

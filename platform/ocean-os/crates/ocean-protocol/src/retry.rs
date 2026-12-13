@@ -342,6 +342,24 @@ pub fn classify_status(status: u16) -> Option<ClassifiedStatus> {
     }
 }
 
+/// [`classify_status`] for a response whose body is known: a spent plan
+/// allowance is final for this account, so it is never retried in place. The
+/// caller can switch to another account for the same provider instead.
+pub fn classify_response(status: u16, body: &str) -> Option<ClassifiedStatus> {
+    if status == 429 && crate::error::quota_exhausted_body(body) {
+        return None;
+    }
+    classify_status(status)
+}
+
+/// The response body carried by a provider status error, or empty.
+pub fn provider_error_body(error: &crate::Error) -> &str {
+    match error {
+        crate::Error::ProviderError { body, .. } => body,
+        _ => "",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClassifiedStatus {
     RateLimited,

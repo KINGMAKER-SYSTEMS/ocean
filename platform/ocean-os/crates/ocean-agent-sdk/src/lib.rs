@@ -618,6 +618,22 @@ pub enum AgentTurnEvent {
         effective: String,
         reason: String,
     },
+    /// One login for the turn's provider hit its limit before the request
+    /// produced anything, and the request moved to the next login for the same
+    /// provider and model. `from` and `to` are account labels from the
+    /// operator's provider setup, never credentials. `resets_in_secs` is when
+    /// `from` is expected back, when the provider said. Surfaces should show
+    /// it, so a quietly spent plan is never hidden.
+    AccountSwitched {
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        provider: String,
+        from: String,
+        to: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_in_secs: Option<u64>,
+    },
     /// A provider call failed transiently and is being retried after `delay_ms`.
     ///
     /// Emitted *before* the backoff sleep so a surface can show "reconnecting
@@ -864,6 +880,7 @@ impl AgentTurnEvent {
         match self {
             AgentTurnEvent::TurnStarted { session_id, .. }
             | AgentTurnEvent::ModelRerouted { session_id, .. }
+            | AgentTurnEvent::AccountSwitched { session_id, .. }
             | AgentTurnEvent::ProviderRetrying { session_id, .. }
             | AgentTurnEvent::AssistantTextDelta { session_id, .. }
             | AgentTurnEvent::ThinkingDelta { session_id, .. }
@@ -1553,6 +1570,7 @@ mod tests {
             match ev {
                 AgentTurnEvent::TurnStarted { .. }
                 | AgentTurnEvent::ModelRerouted { .. }
+                | AgentTurnEvent::AccountSwitched { .. }
                 | AgentTurnEvent::ProviderRetrying { .. }
                 | AgentTurnEvent::AssistantTextDelta { .. }
                 | AgentTurnEvent::ThinkingDelta { .. }
