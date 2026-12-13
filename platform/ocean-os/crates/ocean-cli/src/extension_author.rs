@@ -149,3 +149,127 @@ fn validate_tool_component(field: &str, name: &str) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// `validate` also requires the built entry binary, so stand in for
+    /// `cargo build` by creating an executable at the scaffolded entry path.
+    fn touch_entry(path: &Path) {
+        let manifest = PluginManifest::from_path(&path.join("plugin.toml")).unwrap();
+        let entry = path.join(&manifest.entry);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        make_executable(&entry);
+    }
+
+    #[test]
+    fn init_scaffolds_expected_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("demo");
+        init("demo", Some(root.clone())).unwrap();
+
+        for file in ["Cargo.toml", "src/main.rs", ".gitignore", "plugin.toml"] {
+            assert!(
+                root.join(file).is_file(),
+                "missing scaffolded file `{file}`"
+            );
+        }
+        let manifest = fs::read_to_string(root.join("plugin.toml")).unwrap();
+        assert!(manifest.contains("name = \"demo\""));
+        assert!(manifest.contains("ocean-plugin-demo"));
+        // The Cargo package name comes from a separate `@PACKAGE@` substitution.
+        let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(
+            cargo.contains("name = \"ocean-plugin-demo\""),
+            "Cargo.toml must name the package `ocean-plugin-demo`: {cargo}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_fresh_scaffold_with_built_entry() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("demo");
+        init("demo", Some(root.clone())).unwrap();
+        touch_entry(&root);
+        validate(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_missing_manifest() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("demo");
+        init("demo", Some(root.clone())).unwrap();
+        touch_entry(&root);
+        fs::remove_file(root.join("plugin.toml")).unwrap();
+        let error = validate(&root).unwrap_err();
+        assert!(
+            error.to_string().contains("plugin.toml"),
+            "error must identify the missing manifest, not the entry: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_corrupt_manifest() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("demo");
+        init("demo", Some(root.clone())).unwrap();
+        touch_entry(&root);
+        fs::write(root.join("plugin.toml"), b"not [valid toml").unwrap();
+        assert!(validate(&root).is_err());
+
+        // A well-formed manifest with no tools is also rejected. Keep the
+        // scaffolded entry path (including the platform exe suffix) so the
+        // entry check still passes and the failure is the missing `[[tool]]`.
+        let entry = format!(
+            "target/debug/ocean-plugin-demo{}",
+            std::env::consts::EXE_SUFFIX
+        );
+        fs::write(
+            root.join("plugin.toml"),
+            format!("name = \"demo\"\nversion = \"0.1.0\"\nentry = \"{entry}\"\n"),
+        )
+        .unwrap();
+        assert!(validate(&root).is_err());
+    }
+
+    #[test]
+    fn init_refuses_existing_nonempty_directory() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("demo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("occupied.txt"), b"keep").unwrap();
+        assert!(init("demo", Some(root)).is_err());
+    }
+
+    #[test]
+    fn init_rejects_invalid_names() {
+        let dir = TempDir::new().unwrap();
+        for name in ["", "Demo", "1demo", "demo_x", "has space"] {
+            // Fresh destination per case: if init created the directory before
+            // rejecting, an existing-directory error could mask an accepted name.
+            let destination = dir.path().join(format!("target-{name}"));
+            let error = init(name, Some(destination.clone())).unwrap_err();
+            assert!(
+                error.to_string().contains("plugin name"),
+                "`{name}` must fail name validation: {error}"
+            );
+            assert!(
+                !destination.exists(),
+                "init must not create `{}` for invalid name `{name}`",
+                destination.display()
+            );
+        }
+    }
+}
