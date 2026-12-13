@@ -18,7 +18,7 @@ pub mod types;
 
 pub use error::{Error, Result};
 pub use providers::{
-    anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider,
+    anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
     openai::OpenAiProvider, Provider,
 };
 pub use readiness::{ReadinessObservation, ReadinessObserver, ReadinessReason};
@@ -52,7 +52,10 @@ pub async fn stream_simple(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<AssistantMessageEventStream> {
-    if !context.dynamic_tool_declarations.is_empty() && !model.supports_dynamic_tools() {
+    if !context.dynamic_tool_declarations.is_empty()
+        && !model.supports_dynamic_tools()
+        && !model.supports_dynamic_tools_via_hub()
+    {
         return Err(Error::UnsupportedProvider(format!(
             "dynamic tool declarations require exact kimi-k3 route, got {}/{}",
             model.provider, model.id
@@ -70,6 +73,7 @@ pub async fn stream_simple(
             CodexProvider::new().stream(model, context, options).await
         }
         "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
+        "ocean-hub" => HubProvider::new().stream(model, context, options).await,
         other => Err(Error::UnsupportedProvider(other.into())),
     };
     readiness::observe(model, options, result).await
