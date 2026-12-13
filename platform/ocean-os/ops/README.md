@@ -267,7 +267,8 @@ Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
 in every case; with none of the three it exits 69 before doing anything.
 Unavailable or malformed observations block promotion. The monotonic
-`OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 1800 seconds) includes HTTP
+`OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 900 seconds, the AgentsWorld
+floor's 15-minute ceiling on an Ocean drain) includes HTTP
 observations and the final recheck under the shared installer lock. Busy or
 unverified activity leaves the current daemon running and does not reject
 the candidate: the next scheduled run can retry. These two endpoint snapshots
