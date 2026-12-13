@@ -3779,7 +3779,7 @@ impl App {
                     }
                 }
             }
-            // `/login [claude|codex|chatgpt]`: run the OAuth flow off-thread
+            // `/login [claude|codex|chatgpt] [label]`: run OAuth off-thread
             // (begin → browser → token exchange → persist) so the TUI never
             // blocks on the callback server or browser/OS integration. A second
             // `/login` while one is already running is rejected with a busy
@@ -3790,10 +3790,14 @@ impl App {
                 } else {
                     self.login_in_flight = true;
                     let tx = self.actions_tx.clone();
-                    let provider = match *target {
-                        LoginTarget::Claude => ocean_oauth::OAuthProvider::Claude,
-                        LoginTarget::Codex => ocean_oauth::OAuthProvider::Codex,
-                        LoginTarget::ChatGptPlan => ocean_oauth::OAuthProvider::ChatGptPlan,
+                    let (provider, account) = match target {
+                        LoginTarget::Claude(account) => {
+                            (ocean_oauth::OAuthProvider::Claude, account.clone())
+                        }
+                        LoginTarget::Codex(account) => {
+                            (ocean_oauth::OAuthProvider::Codex, account.clone())
+                        }
+                        LoginTarget::ChatGptPlan => (ocean_oauth::OAuthProvider::ChatGptPlan, None),
                     };
                     tokio::spawn(async move {
                         let label = provider.label();
@@ -3804,6 +3808,18 @@ impl App {
                                     .send(Action::LoginDone(format!("{label} login failed: {e}")));
                                 return;
                             }
+                        };
+                        let session = match account.as_deref() {
+                            Some(account) => match session.as_backup_account(account) {
+                                Ok(session) => session,
+                                Err(e) => {
+                                    let _ = tx.send(Action::LoginDone(format!(
+                                        "{label} login failed: {e}"
+                                    )));
+                                    return;
+                                }
+                            },
+                            None => session,
                         };
                         let _ = tx.send(Action::Status(format!(
                             "{label} login: complete auth in your browser (or open {})",
@@ -3823,9 +3839,11 @@ impl App {
                                 // counted as still-valid time.
                                 let now_ms = chrono::Utc::now().timestamp_millis();
                                 let h = ((outcome.expires_ms - now_ms) / 3_600_000).max(0);
-                                format!(
-                                    "{label} login complete — credential saved (expires in ~{h}h); providers refresh automatically"
-                                )
+                                let saved = account
+                                    .as_deref()
+                                    .map(|account| format!("backup account {account}"))
+                                    .unwrap_or_else(|| "main account".into());
+                                format!("{label} login complete — {saved} saved (expires in ~{h}h); providers refresh automatically")
                             }
                             Err(e) => format!("{label} login failed: {e}"),
                         };
@@ -5948,9 +5966,9 @@ impl App {
                             // popup so the in-flight guard + status wiring runs
                             // exactly as a `/login <target>` would.
                             let target = match row.block_key {
-                                "claude-code" => LoginTarget::Claude,
+                                "claude-code" => LoginTarget::Claude(None),
                                 "openai-chatgpt" => LoginTarget::ChatGptPlan,
-                                _ => LoginTarget::Codex,
+                                _ => LoginTarget::Codex(None),
                             };
                             self.providers_open = false;
                             self.dispatch(Action::Login(target));
@@ -10107,7 +10125,7 @@ mod tests {
         // Drain anything `App::new` may have queued before the assertion.
         while app.actions_rx.try_recv().is_ok() {}
 
-        app.dispatch(Action::Login(LoginTarget::Claude));
+        app.dispatch(Action::Login(LoginTarget::Claude(None)));
 
         assert_eq!(app.status, "login already in progress");
         assert!(

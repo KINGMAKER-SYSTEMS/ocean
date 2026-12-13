@@ -2676,16 +2676,22 @@ impl ChatComponent {
     }
 
     fn login_target(args: &str) -> Result<LoginTarget, String> {
-        let target = args.trim();
-        if target.is_empty() {
-            return Ok(LoginTarget::Claude);
+        const USAGE: &str = "usage: /login [claude|codex|chatgpt] [label]";
+        let mut parts = args.split_whitespace();
+        let provider = parts.next().unwrap_or("claude").to_ascii_lowercase();
+        let account = parts.next().map(str::to_string);
+        if parts.next().is_some()
+            || account
+                .as_deref()
+                .is_some_and(|label| !ocean_oauth::valid_account_label(label))
+        {
+            return Err(USAGE.into());
         }
-        match target.to_ascii_lowercase().as_str() {
-            "claude" | "claude-code" | "anthropic" => Ok(LoginTarget::Claude),
-            "codex" | "openai-codex" => Ok(LoginTarget::Codex),
-            "chatgpt" | "openai-chatgpt" => Ok(LoginTarget::ChatGptPlan),
-            "openai" => Ok(LoginTarget::Codex),
-            _ => Err("usage: /login [claude|codex|chatgpt]".into()),
+        match provider.as_str() {
+            "claude" | "claude-code" | "anthropic" => Ok(LoginTarget::Claude(account)),
+            "codex" | "openai-codex" | "openai" => Ok(LoginTarget::Codex(account)),
+            "chatgpt" | "openai-chatgpt" if account.is_none() => Ok(LoginTarget::ChatGptPlan),
+            _ => Err(USAGE.into()),
         }
     }
 
@@ -2871,7 +2877,7 @@ impl ChatComponent {
             }
             "/login" => {
                 // Bare `/login` opens the provider popup (OAuth + API keys);
-                // `/login claude|codex` keeps the direct browser flow.
+                // `/login claude|codex [label]` keeps the direct browser flow.
                 if args.trim().is_empty() {
                     Some(Action::OpenProviders)
                 } else {
@@ -6434,11 +6440,52 @@ mod tests {
 
         let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(matches!(act, Some(Action::Login(LoginTarget::Codex))));
+        assert!(matches!(act, Some(Action::Login(LoginTarget::Codex(None)))));
         assert!(
             chat.turns.is_empty(),
             "command line must not become a User turn"
         );
+    }
+
+    #[test]
+    fn typed_login_provider_with_label_routes_backup_login() {
+        let mut codex = chat_with("/login codex 2");
+        let codex_action = codex.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            codex_action,
+            Some(Action::Login(LoginTarget::Codex(Some(label)))) if label == "2"
+        ));
+
+        let mut claude = chat_with("/login claude work");
+        let claude_action = claude.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            claude_action,
+            Some(Action::Login(LoginTarget::Claude(Some(label)))) if label == "work"
+        ));
+    }
+
+    #[test]
+    fn typed_login_rejects_invalid_backup_labels() {
+        for label in ["main", "has.dot", "123456789012345678901234567890123"] {
+            let mut chat = chat_with(&format!("/login codex {label}"));
+            let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(
+                act,
+                Some(Action::Status(message))
+                    if message == "usage: /login [claude|codex|chatgpt] [label]"
+            ));
+        }
+    }
+
+    #[test]
+    fn typed_login_rejects_chatgpt_backup_label() {
+        let mut chat = chat_with("/login chatgpt work");
+        let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            act,
+            Some(Action::Status(message))
+                if message == "usage: /login [claude|codex|chatgpt] [label]"
+        ));
     }
 
     #[test]

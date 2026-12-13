@@ -52,6 +52,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   in the status row.
 - Slash command names are case-insensitive. The palette claims Tab only while
   a command matches the query; with no match Tab cycles focus as usual.
+- `/login <provider> [label]` keeps an omitted label on the provider's primary
+  credential and stores a valid optional label as a backup account. ChatGPT
+  plan OAuth does not accept backup labels; reject invalid requests before
+  starting the browser flow.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed

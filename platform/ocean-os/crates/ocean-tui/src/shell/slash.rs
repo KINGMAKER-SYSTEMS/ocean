@@ -107,7 +107,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/login",
-        desc: "provider logins (popup) or /login [claude|codex|chatgpt] browser flow",
+        desc: "provider logins (popup) or /login [claude|codex|chatgpt] [label] browser flow",
         group: "session",
         soon: false,
     },
