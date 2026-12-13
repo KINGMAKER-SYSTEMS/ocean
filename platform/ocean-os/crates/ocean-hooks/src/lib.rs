@@ -292,6 +292,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hook_event_names_match_config_keys() {
+        assert_eq!(HookEvent::Stop.as_str(), "Stop");
+    }
+
+    #[test]
+    fn commands_and_counts_are_scoped_to_event() {
+        let hook = HookCommand {
+            command: "node".into(),
+            args: vec![],
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            enabled: true,
+        };
+        let config = HooksConfig {
+            stop: vec![hook.clone()],
+        };
+        assert_eq!(config.count_for(HookEvent::Stop), 1);
+        assert_eq!(config.commands_for(HookEvent::Stop), &[hook]);
+        assert_eq!(HooksConfig::default().count_for(HookEvent::Stop), 0);
+        assert!(HooksConfig::default()
+            .commands_for(HookEvent::Stop)
+            .is_empty());
+    }
+
+    #[test]
+    fn validates_good_config_and_rejects_empty_command_with_event_name() {
+        let valid = HooksConfig {
+            stop: vec![HookCommand {
+                command: "node".into(),
+                args: vec![],
+                timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+                enabled: true,
+            }],
+        };
+        assert!(valid.validate().is_ok());
+        let invalid = HooksConfig {
+            stop: vec![HookCommand {
+                command: "  ".into(),
+                args: vec![],
+                timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+                enabled: true,
+            }],
+        };
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("Stop"), "{error}");
+        assert!(error.contains("command cannot be empty"), "{error}");
+        let error = HookCommand {
+            command: "".into(),
+            args: vec![],
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            enabled: true,
+        }
+        .validate(HookEvent::Stop)
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Stop"), "{error}");
+    }
+
+    #[test]
     fn parses_stop_hook_config() {
         #[derive(Deserialize)]
         struct Wrapper {
