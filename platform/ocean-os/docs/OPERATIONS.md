@@ -99,6 +99,13 @@ past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
 not the route that failed. Entries that resolve to anything but Ollama,
 llama.cpp or a mesh peer are ignored.
 
+A mesh peer gets one request per model at a time, so a second turn on the same
+model waits on this daemon until the first request ends. A batching server
+(oMLX, vLLM) can take more: set `OCEAN_MESH_PARALLEL` to comma-separated
+`peer=n` entries, by name from `OCEAN_MESH_PEERS`, by base URL, or `*` for every
+peer, for example `OCEAN_MESH_PARALLEL=studio-fast=8`. Without it, a chat waits
+behind every long agent turn already using that model. Leave Ollama peers at 1.
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
