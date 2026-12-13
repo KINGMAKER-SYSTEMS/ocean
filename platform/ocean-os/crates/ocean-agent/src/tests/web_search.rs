@@ -231,6 +231,7 @@ impl ocean_protocol::Provider for SearchModel {
                 id: "search-call".into(),
                 name: SEARCH.into(),
                 arguments: self.args.clone(),
+                thought_signature: None,
             }];
         }
         contexts.push(ctx.clone());

@@ -2225,6 +2225,9 @@ pub struct Daemon {
     pub default_model: RwSignal<Option<String>>,
     /// The catalogue of selectable models from GET /v1/models.
     pub models: RwSignal<Vec<ModelInfo>>,
+    /// Every route the daemon knows, including ones the picker hides, so a
+    /// saved override keeps its real effort levels.
+    pub model_catalog: RwSignal<Vec<ModelInfo>>,
     model_fetch_generation: RwSignal<u64>,
     /// The selected project id, sent as `project_id` on every turn so the daemon
     /// binds to that project's directory. Persisted in localStorage so the
@@ -2413,6 +2416,17 @@ pub struct ModelInfo {
     pub ready: Option<bool>,
     #[serde(default)]
     pub effort_levels: Option<Vec<String>>,
+    /// Picker heading from the daemon's `picker` (`Claude`, `Local`, ...);
+    /// empty for entries read from `routes`/`models`.
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Deserialize)]
+struct PickerGroup {
+    group: String,
+    #[serde(default)]
+    models: Vec<ModelInfo>,
 }
 
 #[derive(Deserialize)]
@@ -2429,6 +2443,9 @@ struct ModelsResponse {
     models: Vec<ModelInfo>,
     #[serde(default)]
     routes: Option<Vec<ModelInfo>>,
+    /// Daemon-built picker: only models that can run, grouped by provider.
+    #[serde(default)]
+    picker: Option<Vec<PickerGroup>>,
     #[serde(default)]
     current: Option<CurrentModel>,
 }
@@ -2780,6 +2797,7 @@ impl Daemon {
             model: RwSignal::new(None),
             default_model: RwSignal::new(None),
             models: RwSignal::new(Vec::new()),
+            model_catalog: RwSignal::new(Vec::new()),
             model_fetch_generation: RwSignal::new(0),
             // Restore the last-selected project from localStorage so the choice
             // survives a reload.
@@ -2881,6 +2899,7 @@ impl Daemon {
             model: RwSignal::new(None),
             default_model: RwSignal::new(None),
             models: RwSignal::new(Vec::new()),
+            model_catalog: RwSignal::new(Vec::new()),
             model_fetch_generation: RwSignal::new(0),
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
@@ -4922,7 +4941,24 @@ impl Daemon {
                 self.model.set(Some(current.model));
             }
         }
-        self.models.set(response.routes.unwrap_or(response.models));
+        let catalog = response.routes.unwrap_or(response.models);
+        // A present picker is authoritative even when empty (everything hidden);
+        // only an older daemon that omits it falls back to the full catalog.
+        let choices = match response.picker {
+            Some(groups) => groups
+                .into_iter()
+                .flat_map(|group| {
+                    let name = group.group;
+                    group.models.into_iter().map(move |mut model| {
+                        model.group = name.clone();
+                        model
+                    })
+                })
+                .collect(),
+            None => catalog.clone(),
+        };
+        self.models.set(choices);
+        self.model_catalog.set(catalog);
         true
     }
 
@@ -9319,6 +9355,43 @@ mod tests {
             daemon.queued_prompts.get_untracked()[0].prompt,
             "unsent draft"
         );
+    }
+
+    #[test]
+    fn picker_limits_choices_but_the_full_catalog_keeps_effort_metadata() {
+        let daemon = Daemon::dummy();
+        daemon.endpoint_ready.set(true);
+        let response = |picker: serde_json::Value| -> ModelsResponse {
+            serde_json::from_value(json!({
+                "routes": [
+                    {"id": "openai-codex/gpt-6.2-sol", "provider": "openai-codex", "ready": true},
+                    {"id": "openai-codex/gpt-6.1-sol", "provider": "openai-codex", "ready": true,
+                     "effort_levels": ["low", "high", "max"]}
+                ],
+                "current": {"model": "gpt-6.2-sol", "route": "openai-codex/gpt-6.2-sol"},
+                "picker": picker
+            }))
+            .unwrap()
+        };
+        let (url, read) = daemon.begin_model_fetch().unwrap();
+        assert!(daemon.apply_models_response(&url, read, response(json!([
+            {"group": "Codex", "models": [{"id": "openai-codex/gpt-6.2-sol", "provider": "openai-codex", "ready": true}]}
+        ]))));
+        assert_eq!(daemon.models.get_untracked().len(), 1);
+        let catalog = daemon.model_catalog.get_untracked();
+        let hidden = catalog
+            .iter()
+            .find(|m| m.id == "openai-codex/gpt-6.1-sol")
+            .unwrap();
+        assert!(hidden
+            .effort_levels
+            .as_ref()
+            .unwrap()
+            .contains(&"max".into()));
+        let (url, read) = daemon.begin_model_fetch().unwrap();
+        assert!(daemon.apply_models_response(&url, read, response(json!([]))));
+        assert!(daemon.models.get_untracked().is_empty());
+        assert_eq!(daemon.model_catalog.get_untracked().len(), 2);
     }
 
     #[test]

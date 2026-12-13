@@ -808,6 +808,7 @@ fn bash_call(id: &str, args: Value) -> AssistantMessageEvent {
             id: id.into(),
             name: "bash".into(),
             arguments: args,
+            thought_signature: None,
         }],
         StopReason::ToolUse,
     )

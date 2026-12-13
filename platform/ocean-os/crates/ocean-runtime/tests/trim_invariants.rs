@@ -56,6 +56,7 @@ fn assistant_tool_call(id: &str, len: usize) -> Message {
             id: id.into(),
             name: "bash".into(),
             arguments: serde_json::json!({ "cmd": "x".repeat(len) }),
+            thought_signature: None,
         }],
         api: "test".into(),
         provider: "test".into(),

@@ -33,6 +33,9 @@ pub enum Content {
         name: String,
         #[serde(default)]
         arguments: Value,
+        /// Opaque Gemini metadata attached to this tool call on replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
     },
 }
 
@@ -669,4 +672,280 @@ pub enum AssistantMessageEvent {
         reason: StopReason,
         error: AssistantMessage,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+    use serde_json::{json, Value};
+
+    fn assert_round_trip<T: Serialize + DeserializeOwned>(value: T, expected: Value) {
+        let encoded = serde_json::to_value(&value).expect("serialize");
+        assert_eq!(encoded, expected);
+        let decoded = serde_json::from_value::<T>(encoded).expect("deserialize");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("reserialize"),
+            expected
+        );
+    }
+
+    #[test]
+    fn enum_and_content_wire_shapes() {
+        assert_round_trip(ThinkingLevel::Xhigh, json!("xhigh"));
+        assert_round_trip(ThinkingLevel::Max, json!("max"));
+        assert_round_trip(AuthMethod::Bearer, json!("bearer"));
+        assert_round_trip(
+            Content::text("hello"),
+            json!({"type":"text","text":"hello"}),
+        );
+        assert_round_trip(
+            Content::Thinking {
+                thinking: "hmm".into(),
+                thinking_signature: Some("sig".into()),
+            },
+            json!({"type":"thinking","thinking":"hmm","thinking_signature":"sig"}),
+        );
+        assert_round_trip(
+            Content::Image {
+                data: "abc".into(),
+                mime_type: "image/png".into(),
+            },
+            json!({"type":"image","data":"abc","mime_type":"image/png"}),
+        );
+        assert_round_trip(
+            Tool {
+                name: "search".into(),
+                description: "Find pages".into(),
+                parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+            },
+            json!({"name":"search","description":"Find pages","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}),
+        );
+        assert_round_trip(
+            Content::ToolCall {
+                id: "c1".into(),
+                name: "run".into(),
+                arguments: json!({"x":1}),
+            },
+            json!({"type":"toolCall","id":"c1","name":"run","arguments":{"x":1}}),
+        );
+        assert_eq!(Content::text("hello").as_text(), Some("hello"));
+        assert_eq!(
+            Content::Image {
+                data: "x".into(),
+                mime_type: "image/png".into()
+            }
+            .as_text(),
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<Content>(json!({"type":"thinking","thinking":"hmm"})).unwrap(),
+            Content::Thinking {
+                thinking: "hmm".into(),
+                thinking_signature: None
+            }
+        );
+    }
+
+    #[test]
+    fn usage_stop_reason_and_message_wire_shapes() {
+        assert_round_trip(
+            Usage {
+                input: 1,
+                output: 2,
+                cache_read: 3,
+                cache_write: 4,
+                reasoning: 5,
+                total_tokens: 6,
+            },
+            json!({"input":1,"output":2,"cache_read":3,"cache_write":4,"reasoning":5,"total_tokens":6}),
+        );
+        assert_round_trip(StopReason::ToolUse, json!("toolUse"));
+        assert_round_trip(
+            Message::User {
+                content: vec![Content::text("hi")],
+                timestamp: 7,
+            },
+            json!({"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":7}),
+        );
+        let assistant = AssistantMessage {
+            content: vec![Content::text("ok")],
+            api: "a".into(),
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: 8,
+        };
+        assert_round_trip(
+            Message::Assistant(assistant),
+            json!({"role":"assistant","content":[{"type":"text","text":"ok"}],"api":"a","provider":"p","model":"m","usage":{"input":0,"output":0,"cache_read":0,"cache_write":0,"reasoning":0,"total_tokens":0},"stop_reason":"stop","timestamp":8}),
+        );
+        let result = ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "run".into(),
+            content: vec![],
+            is_error: false,
+            timestamp: 9,
+        };
+        assert_round_trip(
+            Message::ToolResult(result),
+            json!({"role":"toolResult","tool_call_id":"c1","tool_name":"run","content":[],"is_error":false,"timestamp":9}),
+        );
+    }
+
+    #[test]
+    fn documented_helpers() {
+        assert_eq!(ToolChoice::Auto.as_str(), "auto");
+        assert_eq!(ToolChoice::None.as_str(), "none");
+        assert_eq!(ThinkingLevel::default(), ThinkingLevel::Off);
+        assert_eq!(AuthMethod::default(), AuthMethod::ApiKey);
+        assert!(now_ms() > 0);
+        let kimi_coding = Model::kimi_coding_k3("https://example.com/coding", 123, 45);
+        assert_eq!(
+            (
+                kimi_coding.id.as_str(),
+                kimi_coding.provider.as_str(),
+                kimi_coding.api.as_str(),
+                kimi_coding.base_url.as_str(),
+                kimi_coding.context_window,
+                kimi_coding.max_tokens,
+            ),
+            (
+                "k3",
+                "kimi-coding",
+                "anthropic-messages",
+                "https://example.com/coding",
+                123,
+                45
+            )
+        );
+        let kimi = Model::openai_compat("kimi", "kimi-k3", "https://api.moonshot.ai/v1", 1, 1);
+        assert!(kimi.supports_dynamic_tools());
+        for (mut model, field, value) in [
+            (kimi.clone(), "base_url", "https://example.com/v1"),
+            (kimi.clone(), "api", "other-api"),
+            (kimi.clone(), "provider", "other-provider"),
+        ] {
+            match field {
+                "base_url" => model.base_url = value.into(),
+                "api" => model.api = value.into(),
+                "provider" => model.provider = value.into(),
+                _ => unreachable!(),
+            }
+            assert!(!model.supports_dynamic_tools(), "{field}");
+        }
+        assert!(!Model {
+            id: "kimi-k2".into(),
+            ..kimi.clone()
+        }
+        .supports_dynamic_tools());
+        let gemini = Model::gemini("gem-custom", 123, 45);
+        assert_eq!(
+            (
+                gemini.api.as_str(),
+                gemini.provider.as_str(),
+                gemini.id.as_str(),
+                gemini.context_window,
+                gemini.max_tokens
+            ),
+            ("google-generative-ai", "google", "gem-custom", 123, 45)
+        );
+        let codex = Model::codex("codex-custom", 456, 78);
+        assert_eq!(
+            (
+                codex.api.as_str(),
+                codex.provider.as_str(),
+                codex.id.as_str(),
+                codex.context_window,
+                codex.max_tokens
+            ),
+            ("codex-responses", "openai-codex", "codex-custom", 456, 78)
+        );
+        let compat = Model::openai_compat("vendor", "model-x", "https://example.com/v1", 789, 12);
+        assert_eq!(
+            (
+                compat.api.as_str(),
+                compat.provider.as_str(),
+                compat.id.as_str(),
+                compat.base_url.as_str(),
+                compat.context_window,
+                compat.max_tokens
+            ),
+            (
+                "openai-completions",
+                "vendor",
+                "model-x",
+                "https://example.com/v1",
+                789,
+                12
+            )
+        );
+        let gemini_flash = Model::gemini_2_0_flash();
+        assert_eq!(
+            (
+                gemini_flash.id.as_str(),
+                gemini_flash.api.as_str(),
+                gemini_flash.provider.as_str()
+            ),
+            ("gemini-2.0-flash", "google-generative-ai", "google")
+        );
+        assert_eq!(Model::openai_gpt_4o().api, "openai-completions");
+        assert_eq!(Model::openai_gpt_4o_mini().api, "openai-completions");
+        let responses =
+            Model::openai_responses("resp-custom", "https://api.openai.com/v1", 321, 54);
+        assert_eq!(
+            (
+                responses.api.as_str(),
+                responses.provider.as_str(),
+                responses.id.as_str(),
+                responses.base_url.as_str(),
+                responses.context_window,
+                responses.max_tokens
+            ),
+            (
+                "openai-responses",
+                "openai",
+                "resp-custom",
+                "https://api.openai.com/v1",
+                321,
+                54
+            )
+        );
+        assert_eq!(Model::anthropic_claude_sonnet_5().api, "anthropic-messages");
+        assert_eq!(Model::anthropic_claude_opus_5_5().api, "anthropic-messages");
+        assert_eq!(
+            Model::anthropic_claude_sonnet_5_5().api,
+            "anthropic-messages"
+        );
+        assert_eq!(Model::anthropic_claude_opus_5().api, "anthropic-messages");
+        assert_eq!(Model::anthropic_claude_opus_4_8().api, "anthropic-messages");
+        assert_eq!(
+            Model::anthropic_claude_haiku_4_5().api,
+            "anthropic-messages"
+        );
+        assert_eq!(
+            Model::anthropic_claude_fable_5_2().api,
+            "anthropic-messages"
+        );
+        assert_eq!(
+            Model::anthropic_claude_haiku_5_5().api,
+            "anthropic-messages"
+        );
+        assert_eq!(
+            Model::anthropic_claude_fable_5_1().api,
+            "anthropic-messages"
+        );
+        assert_eq!(Model::anthropic_claude_fable_5().api, "anthropic-messages");
+        assert_eq!(
+            Model::anthropic_claude_sonnet_4_6().api,
+            "anthropic-messages"
+        );
+        assert_eq!(Model::anthropic_claude_opus_4_7().api, "anthropic-messages");
+        assert!(
+            matches!(Message::user_text("hello"), Message::User { content, .. } if content == vec![Content::text("hello")])
+        );
+    }
 }

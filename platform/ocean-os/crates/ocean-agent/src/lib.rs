@@ -3444,6 +3444,7 @@ impl AgentRuntime {
             req.client_type.as_deref(),
             &self.config_dir,
             prompt_memory,
+            snapshot,
         );
         let selection = &snapshot.provider_config.selection;
         system_prompt::append_turn_model_context(&mut system_prompt, &snapshot.model, selection);
@@ -6401,6 +6402,7 @@ mod tests {
                             id: query.into(),
                             name: "search_tools".into(),
                             arguments: serde_json::json!({"query": query}),
+                            thought_signature: None,
                         })
                         .to_vec();
                     message.stop_reason = ocean_protocol::StopReason::ToolUse;
@@ -6482,6 +6484,62 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
         assert_eq!(results[1]["matches"], serde_json::json!([]));
+        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serving_route_system_prompt_follows_fallback_and_session_switch() {
+        let mut runtime = provider_refusal_runtime(
+            "serving-route-fallback",
+            provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-tool")]),
+        );
+        runtime
+            .test_dispatch_status
+            .insert(ProviderId::Google.as_str(), 503);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let response = runtime
+            .prompt(
+                provider_refusal_prompt(&runtime),
+                PromptControl::yolo(false).without_tools(),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+        let session_id = response.session_id.expect("session id");
+        runtime
+            .set_session_model(session_id, "fake-surface".into(), "fake".into())
+            .await
+            .unwrap()
+            .expect("session model updated");
+        let mut next = provider_refusal_prompt(&runtime);
+        next.session_id = Some(session_id);
+        next.create_if_missing = false;
+        let config = runtime
+            .session_model_config_optional(session_id)
+            .unwrap()
+            .expect("session model config");
+        let response = runtime
+            .prompt(
+                next,
+                PromptControl::yolo(false)
+                    .without_tools()
+                    .with_model_id(Some(config.model_spec())),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0]
+            .0
+            .contains("You are running on fake-tool (provider fake)."));
+        assert!(!seen[0].0.contains("(provider google)"));
+        assert!(seen[1]
+            .0
+            .contains("You are running on fake-surface (provider fake)."));
+        assert!(!seen[1].0.contains("fake-tool"));
         std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }
 
@@ -7446,6 +7504,7 @@ mod tests {
                 id: id.into(),
                 name: "read".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),
@@ -8160,6 +8219,7 @@ mod tests {
             id: "call-1".into(),
             name: "ls".into(),
             arguments: serde_json::json!({ "path": "." }),
+            thought_signature: None,
         }];
         tool_round.stop_reason = ocean_protocol::StopReason::ToolUse;
         tool_round.usage = ocean_protocol::Usage {
@@ -8350,6 +8410,7 @@ mod tests {
                     id: "call-1".into(),
                     name: "ls".into(),
                     arguments: serde_json::json!({ "path": "." }),
+                    thought_signature: None,
                 },
             ],
             api: "test".into(),
@@ -8524,6 +8585,7 @@ mod tests {
                             id: "call-1".into(),
                             name: "ls".into(),
                             arguments: serde_json::json!({ "path": "." }),
+                            thought_signature: None,
                         }],
                         ocean_protocol::StopReason::ToolUse,
                         95_000,
@@ -8721,6 +8783,7 @@ mod tests {
                 id: "c1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({ "pad": "y".repeat(600) }),
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),
@@ -8981,6 +9044,7 @@ mod tests {
             id: "previous-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         }];
         stored.messages = vec![
             Message::user_text("read fixture"),
@@ -9102,6 +9166,7 @@ mod tests {
             id: "oversized-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"pad": "x".repeat(40_000)}),
+            thought_signature: None,
         }];
         let mut original = vec![
             Message::Assistant(call),
@@ -9132,6 +9197,7 @@ mod tests {
             id: "oversized-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"pad": "x".repeat(400)}),
+            thought_signature: None,
         }];
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
             tool_call_id: "oversized-call".into(),
@@ -14057,6 +14123,7 @@ done
                         id: tool_call_id.clone(),
                         name: "read".into(),
                         arguments: serde_json::json!({"path": "README.md"}),
+                        thought_signature: None,
                     },
                 ],
                 api: model.api.clone(),
@@ -14130,6 +14197,7 @@ done
                     id: format!("call-{index}"),
                     name: "read".into(),
                     arguments: serde_json::json!({"path": "README.md"}),
+                    thought_signature: None,
                 }],
                 api: model.api.clone(),
                 provider: model.provider.clone(),
