@@ -10,6 +10,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Scope: `crates/ocean-providers/`; parent: `../AGENTS.md`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
+- `src/refusals.rs` owns credential-scoped storage in `provider-refusals.json`.
+  It fingerprints credentials with SHA-256 and uses auth-file custody for
+  atomic writes. Refusals expire at the supplied reset or after six hours,
+  whichever comes first. Verify with `cargo test -p ocean-providers refusals`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
