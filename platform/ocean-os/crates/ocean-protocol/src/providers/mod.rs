@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod codex;
 pub mod google;
+pub mod hub;
 pub mod native_cli;
 pub mod openai;
 

@@ -159,7 +159,7 @@ pub struct Tool {
 /// Groups remain separate because Kimi visibility begins at the declaration's
 /// position. Merging later discoveries into an earlier declaration would mutate
 /// the cached prefix and falsely make tools visible before they were loaded.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicToolDeclaration {
     pub tools: Vec<Tool>,
     /// Transcript-message index before which this content-less system message
@@ -168,7 +168,8 @@ pub struct DynamicToolDeclaration {
 }
 
 /// Provider request policy for model-authored tool calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ToolChoice {
     /// Preserve provider default selection behavior.
     #[default]
@@ -277,6 +278,11 @@ pub struct Model {
 }
 
 impl Model {
+    /// Whether this is the Kimi K3 route delegated through the Ocean hub.
+    pub fn supports_dynamic_tools_via_hub(&self) -> bool {
+        self.api == "ocean-hub" && self.provider == "kimi" && self.id == "kimi-k3"
+    }
+
     /// Whether this exact route supports request-scoped dynamic tool
     /// declarations. Moonshot currently exposes the message shape only on K3;
     /// K2.x rejects it during tokenization.
@@ -613,7 +619,8 @@ impl Model {
 }
 
 /// Events emitted by streaming completions, matching `AssistantMessageEvent` in ocean-protocol.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantMessageEvent {
     /// Native stdout activity; usage is the latest cumulative turn snapshot.
     NativeProgress {

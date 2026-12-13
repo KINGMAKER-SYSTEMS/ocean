@@ -12,6 +12,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 ## Local Contracts
 
+- `providers/hub.rs` owns only the credential-free hub relay wire DTOs and constants; provider routing and streaming remain outside this module.
+
 - `readiness.rs` classifies only observed real-turn failures and completed
   success through the optional `StreamOptions` observer; it never probes or
   owns provider persistence.
