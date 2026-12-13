@@ -17392,6 +17392,67 @@ mod tests {
         true
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_catalog_renews_expired_borrowed_claude_login() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_renews_expired_borrowed_claude_login",
+        ) {
+            return;
+        }
+
+        let claude_dir =
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude");
+        std::fs::create_dir(&claude_dir).unwrap();
+        let credentials = claude_dir.join(".credentials.json");
+        std::fs::write(
+            &credentials,
+            r#"{"claudeAiOauth":{"accessToken":"expired","refreshToken":"valid-refresh","expiresAt":1,"scopes":["user:inference"]}}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var(
+            "OCEAN_OAUTH_ANTHROPIC_TOKEN_URL",
+            format!("http://{}/oauth/token", listener.local_addr().unwrap()),
+        );
+        let mock = Router::new().route(
+            "/oauth/token",
+            post(|Json(grant): Json<serde_json::Value>| async move {
+                assert_eq!(grant["grant_type"], "refresh_token");
+                assert_eq!(grant["refresh_token"], "valid-refresh");
+                Json(json!({
+                    "access_token": "renewed",
+                    "refresh_token": "rotated",
+                    "expires_in": 3600,
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .with_state(permission_test_state());
+        let (status, _, body) =
+            persistent_room_http_request(app, axum::http::Method::GET, "/v1/models", None, false)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for collection in ["models", "routes"] {
+            let claude: Vec<_> = body[collection]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["provider"] == "claude-code")
+                .collect();
+            assert!(!claude.is_empty(), "missing Claude entries in {collection}");
+            assert!(claude.iter().all(|entry| entry["ready"] == true));
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(credentials).unwrap()).unwrap();
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "rotated");
+        server.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn model_catalog_discovers_antigravity_models_only_when_signed_in() {
