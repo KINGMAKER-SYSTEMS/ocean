@@ -118,6 +118,11 @@ target.
 
 ## Local Contracts
 
+- Local model discovery fixtures model both native Ollama/oMLX metadata and
+  OpenAI-only relays. Keep the Qwen4 Studio fixtures pinned to the reported
+  `oQ4e` quantization and 1M serving context; validate them with the focused
+  `local_model_discovery` and model-catalog tests.
+
 - `AgentEvent::NativeUsage` is internal accounting, intentionally filtered from
   SSE; Agent includes the latest CLI snapshot in failed-turn token figures.
 

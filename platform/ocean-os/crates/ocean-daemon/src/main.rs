@@ -17572,7 +17572,7 @@ esac
             ),
             (
                 "qwen4-uncensored:35b-a3b-q4km",
-                "Qwen4 35B A3B Uncensored · Q4_K_M",
+                "Qwen4 Uncensored 35B A3B · oQ4e",
             ),
             ("qwen38-oblit:27b-q4km", "Qwen3.8 27B OBLITERATED · Q4_K_M"),
             ("qwen3.8:27b-nvfp4", "Qwen3.8 27B · NVFP4"),
@@ -17587,13 +17587,26 @@ esac
             assert_eq!(route["id"], format!("mesh/{id}@studio"));
             assert_eq!(route["model_id"], format!("{id}@studio"));
             let running = id == "mimo-v2.6:9b-nvfp4";
-            let context = if running { " · 32K ctx" } else { "" };
+            let qwen4 = id == "qwen4-uncensored:35b-a3b-q4km";
+            let context = if running {
+                " · 32K ctx"
+            } else if qwen4 {
+                " · 1M ctx"
+            } else {
+                ""
+            };
             assert_eq!(route["label"], format!("{label} · Studio{context}"));
             assert_eq!(route["local"]["loaded"], running);
             assert_eq!(route["local"]["size_bytes"], 36_000_000_000_u64);
             assert_eq!(
                 route["local"]["context_window"],
-                if running { json!(32768) } else { Value::Null }
+                if running {
+                    json!(32768)
+                } else if qwen4 {
+                    json!(1_048_576)
+                } else {
+                    Value::Null
+                }
             );
             assert_eq!(route["ready"], true);
         }

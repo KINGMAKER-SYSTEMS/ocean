@@ -1052,11 +1052,68 @@ pub(super) mod tests {
         unreachable: &[&str],
         tags: Option<&[(&str, &str)]>,
     ) -> StubEndpoint {
+        let capabilities = capabilities.map(|capabilities| {
+            capabilities
+                .iter()
+                .map(|(model, capabilities)| (*model, *capabilities, None))
+                .collect::<Vec<_>>()
+        });
+        stub_endpoint_with_details_on(
+            address,
+            models,
+            capabilities.as_deref(),
+            quants,
+            model_info_quants,
+            unreachable,
+            tags,
+        )
+        .await
+    }
+
+    /// A stub whose `/api/show` bodies may carry extra per-model fields.
+    pub(crate) async fn stub_endpoint_with_details_on(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+    ) -> StubEndpoint {
+        stub_endpoint_with_details_inner(
+            address,
+            models,
+            capabilities,
+            quants,
+            model_info_quants,
+            unreachable,
+            tags,
+            false,
+        )
+        .await
+    }
+
+    async fn stub_endpoint_with_details_inner(
+        address: &str,
+        models: &[&str],
+        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+        relay_listing: bool,
+    ) -> StubEndpoint {
         let list_requests = Arc::new(AtomicUsize::new(0));
         let show_requests = Arc::new(AtomicUsize::new(0));
         let listing = json!({
             "object": "list",
-            "data": models.iter().map(|id| json!({"id": id, "object": "model"})).collect::<Vec<_>>(),
+            "data": models.iter().map(|id| {
+                if relay_listing {
+                    json!({"id": id, "object": "model", "max_model_len": 1_048_576})
+                } else {
+                    json!({"id": id, "object": "model"})
+                }
+            }).collect::<Vec<_>>(),
         });
         let listing_delay_ms = Arc::new(AtomicU64::new(0));
         let counter = list_requests.clone();
@@ -1074,15 +1131,19 @@ pub(super) mod tests {
             }),
         );
         if let Some(capabilities) = capabilities {
-            let capabilities: HashMap<String, Vec<String>> = capabilities
-                .iter()
-                .map(|(id, caps)| {
-                    (
-                        (*id).to_string(),
-                        caps.iter().map(|cap| (*cap).to_string()).collect(),
-                    )
-                })
-                .collect();
+            let capabilities: HashMap<String, (Vec<String>, Option<serde_json::Value>)> =
+                capabilities
+                    .iter()
+                    .map(|(id, caps, details)| {
+                        (
+                            (*id).to_string(),
+                            (
+                                caps.iter().map(|cap| (*cap).to_string()).collect(),
+                                details.cloned(),
+                            ),
+                        )
+                    })
+                    .collect();
             let quants: HashMap<String, String> = quants
                 .iter()
                 .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
@@ -1107,15 +1168,21 @@ pub(super) mod tests {
                             std::future::pending::<()>().await;
                         }
                         match found {
-                            Some(capabilities) => {
-                                Ok(Json(json!({
+                            Some((capabilities, details)) => {
+                                let mut info = json!({
                                     "capabilities": capabilities,
                                     "details": {"quantization_level": quant},
                                     "model_info": model_info_quant.map(|quant| json!({
                                         "general.quantization_level": quant
                                     })).unwrap_or_default(),
                                     "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
-                                })))
+                                });
+                                if let Some(details) = details.and_then(|value| value.as_object().cloned()) {
+                                    for (key, value) in details {
+                                        info[key] = value;
+                                    }
+                                }
+                                Ok(Json(info))
                             }
                             None => Err(axum::http::StatusCode::NOT_FOUND),
                         }
@@ -1239,6 +1306,23 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", "mimo"),
     ];
 
+    pub(crate) fn mlx_show_details(model: &str) -> Option<serde_json::Value> {
+        match model {
+            "qwen4-uncensored:35b-a3b-q4km"
+            | "qwen4-uncensored:35b-a3b-oq4e"
+            | "qwen4-uncensored:long-context"
+            | "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M" => Some(json!({
+                "model_info": {
+                    "general.architecture": "qwen4moe",
+                    "general.quantization_level": "oQ4e-MTP",
+                    "qwen4moe.context_length": 1_048_576
+                },
+                "parameters": "num_ctx 1048576"
+            })),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn studio_endpoint() -> StubEndpoint {
         let mut models = STUDIO_TAGS.map(|(tag, _)| tag).to_vec();
         let mut capabilities: Vec<_> = models
@@ -1247,7 +1331,15 @@ pub(super) mod tests {
             .collect();
         models.push("embeddinggemma-2:740m");
         capabilities.push(("embeddinggemma-2:740m", &["embedding"]));
-        stub_endpoint_on(
+        let details = capabilities
+            .iter()
+            .map(|(model, capabilities)| (*model, *capabilities, mlx_show_details(model)))
+            .collect::<Vec<_>>();
+        let capabilities = details
+            .iter()
+            .map(|(model, capabilities, details)| (*model, *capabilities, details.as_ref()))
+            .collect::<Vec<_>>();
+        stub_endpoint_with_details_on(
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
@@ -1257,6 +1349,58 @@ pub(super) mod tests {
             Some(&STUDIO_TAGS),
         )
         .await
+    }
+
+    pub(crate) async fn relay_endpoint() -> StubEndpoint {
+        let models = [
+            "qwen4-uncensored:35b-a3b-q4km",
+            "qwen4-uncensored:35b-a3b-oq4e",
+        ];
+        let details = models.map(|model| mlx_show_details(model).unwrap());
+        let capabilities = models
+            .iter()
+            .zip(&details)
+            .map(|(model, details)| (*model, &["completion", "tools"][..], Some(details)))
+            .collect::<Vec<_>>();
+        stub_endpoint_with_details_inner(
+            "127.0.0.1:0",
+            &models,
+            Some(&capabilities),
+            &[],
+            &[],
+            &[],
+            None,
+            true,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_relay_without_ollama_endpoints_reports_serving_metadata() {
+        let stub = relay_endpoint().await;
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        let warm = &found[0];
+        assert_eq!(warm.models.len(), 2);
+        assert!(warm.ollama_tags.is_empty());
+        assert!(warm
+            .local
+            .values()
+            .all(|state| state.context_window == Some(1_048_576)));
+
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert(
+            "OCEAN_MESH_PEERS".into(),
+            format!("studio={}", stub.base_url),
+        );
+        let routes = ocean_providers::discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].id, "mesh/qwen4-uncensored:35b-a3b-q4km@studio");
+        assert_eq!(
+            routes[0].label,
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 1M ctx"
+        );
     }
 
     #[tokio::test]
@@ -1272,6 +1416,14 @@ pub(super) mod tests {
         assert_eq!(routes[0].id, "ollama/ui-tars-1.5:7b-q8");
         assert_eq!(routes[0].label, "UI TARS 1.5 7B · Q8_0 · Local");
         assert_eq!(found[0].models.len(), STUDIO_TAGS.len());
+        let qwen4 = routes
+            .iter()
+            .find(|route| route.id.contains("qwen4-uncensored"))
+            .unwrap();
+        assert_eq!(
+            qwen4.label,
+            "Qwen4 Uncensored 35B A3B · oQ4e · Local · 1M ctx"
+        );
     }
 
     #[tokio::test]
@@ -1282,8 +1434,13 @@ pub(super) mod tests {
             ("mimo-v2.6:9b-nvfp4", "third"),
         ];
         let models = tags.map(|(id, _)| id);
-        let capabilities = models.map(|id| (id, &["tools"][..]));
-        let stub = stub_endpoint_on(
+        let details = models.map(mlx_show_details);
+        let capabilities = models
+            .iter()
+            .zip(&details)
+            .map(|(model, details)| (*model, &["tools"][..], details.as_ref()))
+            .collect::<Vec<_>>();
+        let stub = stub_endpoint_with_details_on(
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
@@ -1325,7 +1482,7 @@ pub(super) mod tests {
         let routes = ocean_providers::discovered_model_routes(&env, std::slice::from_ref(&warm));
         assert_eq!(
             routes[0].label,
-            "Qwen4 Uncensored 35B A3B · Q4_K_M · Studio · 32K ctx"
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
         );
         assert!(routes[1].label.ends_with(" · 1M ctx"));
 
