@@ -17139,8 +17139,8 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            7,
-            "legacy keys plus auth routes, picker, native status and native sandbox"
+            8,
+            "legacy keys plus auth routes, picker, account status, native status and native sandbox"
         );
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
@@ -17247,6 +17247,35 @@ mod tests {
                 5 + usize::from(entry.contains_key("credential_source")) + refusal_fields,
                 "unexpected picker fields: {entry:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_catalog_lists_provider_logins_without_credentials() {
+        let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            r#"{"openai-codex":{"type":"oauth","access":"main-secret","accountId":"acct-main"},
+                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"}}"#,
+        )
+        .unwrap();
+        let mut state = permission_test_state();
+        state.provider_logins = Arc::new(provider_auth::ProviderLogins::with_auth_file(auth_file));
+
+        let Json(body) = models_list(State(state)).await;
+
+        assert_eq!(
+            body["provider_accounts"]["openai-codex"],
+            json!([
+                {"account":"main", "status":"ready", "resets_in_secs":null},
+                {"account":"2", "status":"ready", "resets_in_secs":null}
+            ])
+        );
+        let serialized = body.to_string();
+        for secret in ["main-secret", "backup-secret", "acct-main", "acct-two"] {
+            assert!(!serialized.contains(secret));
         }
     }
 
@@ -17800,10 +17829,25 @@ esac
         let expected_static = expected_static.as_array().unwrap();
         let models = body["models"].as_array().expect("models array");
         assert_eq!(&models[..expected_static.len()], &expected_static[..]);
+        let mut response_keys: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        response_keys.sort_unstable();
         assert_eq!(
-            body.as_object().unwrap().len(),
-            7,
-            "response keys: legacy keys plus auth routes, picker, native status and native sandbox"
+            response_keys,
+            [
+                "current",
+                "models",
+                "native_cli_sandbox",
+                "native_cli_status",
+                "ok",
+                "picker",
+                "provider_accounts",
+                "routes",
+            ]
         );
 
         // Tool-capable models are listed; the embedder and the model without
