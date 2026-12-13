@@ -60,6 +60,7 @@ pub use memory_tools::{
 };
 pub use ocean_memory::RoomMemoryAdmission;
 mod oauth_refresh;
+pub use oauth_refresh::ensure_native_claude_fresh;
 /// Refresh an expiring provider OAuth block before a provider-specific
 /// operation that does not run through the normal turn lifecycle.
 pub async fn ensure_oauth_provider_fresh(auth_file: &Path, provider_block: &str) {
