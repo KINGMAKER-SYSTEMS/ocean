@@ -1990,14 +1990,27 @@ fn intern_efforts(levels: Vec<&'static str>) -> &'static [&'static str] {
     leaked
 }
 
-/// The Codex CLI catalog, parsed again only when the file changes (its path,
-/// size or modification time). Catalog lookups ask for it once per known model
-/// (`model_routes` → `model_effort_levels`), and `models_cache.json` runs to
-/// hundreds of kilobytes: parsed per call, one `GET /v1/models` parsed it
-/// thousands of times and took over 20 seconds of CPU.
+/// How long one parse of the Codex catalog is trusted while the file's size
+/// and modification time stay the same. A rewrite to the same size within one
+/// coarse timestamp tick looks unchanged; this bounds how long it can go unseen.
+const CODEX_CATALOG_REUSE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The Codex CLI catalog, parsed again when the file changes (its path, size
+/// or modification time) or the last parse is older than
+/// [`CODEX_CATALOG_REUSE_FOR`]. Catalog lookups ask for it once per known
+/// model (`model_routes` → `model_effort_levels`), and `models_cache.json`
+/// runs to hundreds of kilobytes: parsed per call, one `GET /v1/models` parsed
+/// it thousands of times and took over 20 seconds of CPU.
 fn discovered_codex_models() -> std::sync::Arc<Vec<DiscoveredCodexModel>> {
     type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
-    type Parsed = BTreeMap<PathBuf, (Stamp, std::sync::Arc<Vec<DiscoveredCodexModel>>)>;
+    type Parsed = BTreeMap<
+        PathBuf,
+        (
+            Stamp,
+            std::time::Instant,
+            std::sync::Arc<Vec<DiscoveredCodexModel>>,
+        ),
+    >;
     static PARSED: std::sync::Mutex<Parsed> = std::sync::Mutex::new(BTreeMap::new());
     let Some(path) = codex_models_cache_path() else {
         return std::sync::Arc::default();
@@ -2008,13 +2021,13 @@ fn discovered_codex_models() -> std::sync::Arc<Vec<DiscoveredCodexModel>> {
     let mut parsed = PARSED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((parsed_stamp, models)) = parsed.get(&path) {
-        if *parsed_stamp == stamp {
+    if let Some((parsed_stamp, parsed_at, models)) = parsed.get(&path) {
+        if *parsed_stamp == stamp && parsed_at.elapsed() < CODEX_CATALOG_REUSE_FOR {
             return models.clone();
         }
     }
     let models = std::sync::Arc::new(parse_codex_models(&path));
-    parsed.insert(path, (stamp, models.clone()));
+    parsed.insert(path, (stamp, std::time::Instant::now(), models.clone()));
     models
 }
 
