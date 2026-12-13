@@ -156,22 +156,18 @@ target.
   together with admitted package skills and room settings. Keep Agent's
   `strip_folder_agent_block` for legacy transcript display. The shared delivery
   regression is `cargo test --locked -p ocean-agent --lib folder_agent_instructions_are_system_context_not_user_text`.
-- Restart continuation (#635, issue 943): `turn_continuation.rs` consumes the
-  `PendingContinuation` records the startup sweep persists. Once `AppState`
-  exists, `main` spawns `continue_after_restart` detached (readiness never waits).
-  Each owed session queues on `turn_limiter`, then rechecks under its session
-  operation lease: status still `interrupted`, settled marker with the same
-  request id, a non-strict named agent still resolves, and the effective model
-  still routes. It submits ONE plain `AgentTurnRequest` through
-  `agent_turn_admission` (session, marker cwd, agent, `require_named_agent =
-  agent_strict`, client `ocean-daemon-restart`, no model/role/guidance/token
-  overrides), which stamps `TURN_ORIGIN_CONTINUATION` so an interrupted
-  continuation is never continued again. The prompt starts with
-  `[turn continuation after daemon restart]` and quotes the request as fenced
-  context only. Success emits session-scoped `ocean.turn_continued`; a refusal
-  is logged, clears the owed record and leaves the visible interrupted outcome,
-  never retried. Room work cards are not continued. Verify with
-  `cargo test --locked -p ocean-daemon --bin ocean-daemon interrupted_turn`.
+- Restart continuation (#943, #987): after building `AppState`, startup
+  schedules `continue_after_restart` in the background. Each owed session
+  queues on `turn_limiter` and holds the session operation lease from the
+  interrupted-marker and owed-record recheck through durable admission.
+  Admission uses the marker cwd and the current model, permission and named-agent
+  policy. An unavailable named agent or model refuses admission. Admission
+  stamps `TURN_ORIGIN_CONTINUATION` so an interrupted continuation is settled
+  without scheduling another. Room work cards are excluded. The continuation
+  quotes the original request as fenced context. Refusals clear the matching
+  owed record. Only admitted continuations emit session-scoped
+  `ocean.turn_continued`. Verify with the daemon binary's `turn_continuation`
+  and `interrupted_turn` test filters.
 - Startup holds the primary listener before runtime/store initialization or any
   restart sweep. Exclusive file custody inside the resolved session store lasts
   until process exit (including runtime teardown), so distinct config roots or
