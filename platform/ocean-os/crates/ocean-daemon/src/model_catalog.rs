@@ -17,14 +17,16 @@ pub(super) async fn model_get(State(state): State<AppState>) -> Json<serde_json:
 /// each credentialed provider's non-secret login readiness in `provider_accounts`.
 pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (provider, model) = state.runtime.current_model();
+    let env = state.provider_logins.models_provider_env();
+    // A client may require readiness before sending the turn that would renew
+    // an expired borrowed login. Refresh before resolving the catalog rows.
+    ocean_agent::ensure_native_claude_fresh(env.clone()).await;
     // Per-model readiness (credential visible to THIS daemon process) so a
     // picker can tell the menu apart from what's actually selectable. Additive:
     // entries keep id/provider/label top-level and gain ready/credential_source.
     // Auth-file reads are blocking I/O, so they ride spawn_blocking.
-    let provider_env = state.provider_logins.models_provider_env();
     let (mut models, mut routes, auth_file, native_status, provider_accounts) =
         tokio::task::spawn_blocking(move || {
-            let env = provider_env;
             let native_status = [
                 ocean_providers::ProviderId::Grok,
                 ocean_providers::ProviderId::Cursor,

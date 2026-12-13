@@ -239,8 +239,8 @@ async fn ensure_fresh_blocks(auth_file: &Path, provider_block: Option<&str>) {
     }
 }
 
-/// Renew the borrowed Claude CLI file login before selection. Unlike the Ocean
-/// block pass, wait for another turn's renewal so it cannot cause a reroute.
+/// Renew the borrowed Claude CLI file login before resolving readiness or
+/// selecting a turn route. Wait for any in-flight renewal of the same login.
 pub async fn ensure_native_claude_fresh(env: ocean_providers::ProviderEnv) {
     use futures::FutureExt;
     type Flight = futures::future::Shared<futures::future::BoxFuture<'static, Option<Instant>>>;

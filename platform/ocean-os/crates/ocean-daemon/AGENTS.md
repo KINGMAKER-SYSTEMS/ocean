@@ -255,6 +255,9 @@ target.
   selections. Session creation/config accept both legacy ids and qualified
   catalog routes, persist the wire model/provider pair, and reconstruct the
   qualified route for resumed turns through `SessionModelConfig::model_spec`.
+- `GET /v1/models` awaits borrowed Claude CLI file renewal before computing
+  model, route, and provider account readiness using the same provider environment. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_renews_expired_borrowed_claude_login -- --exact`.
 - `model_catalog.rs` projects remembered refusals after merging discovery and
   account catalogs, before building the picker.
 - `local_model_discovery.rs` adds the models a configured local or

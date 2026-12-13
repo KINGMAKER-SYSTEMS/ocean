@@ -125,7 +125,8 @@ transcripts by session id.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
-  only for a resolved Claude primary or eligible fallback after primary failure.
+  for the daemon model catalog and for turns with a resolved Claude primary
+  or eligible fallback after primary failure.
   Bounded exchange/publication tasks survive cancelled waiters; singleflight and
   60s failure cooldowns are scoped to the resolved credential file. Publish via
   compare-before-write snapshots off async workers, leaving Ocean auth.json and
@@ -472,9 +473,11 @@ transcripts by session id.
   `ocean_providers::provider_accounts` returns more than one login. A request
   refused with HTTP 429 moves to the next login with the same model and
   context; nothing streamed, so this is safe at any round. Refused logins rest
-  in daemon-wide memory until the stated reset (bounded), and each request
-  tries logins in priority order, so the main login takes work back after it
-  resets. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
+  in daemon-wide memory until the stated reset (bounded). By default each turn
+  starts in priority order, so the main login takes work back after it resets.
+  `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
+  ready logins, daemon-wide per provider; later rounds retain that start unless
+  it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
   log line. When every login is refused the last refusal reaches the turn and
   cross-provider failover applies as before. Native CLI routes and single
   logins are untouched. Verify with
