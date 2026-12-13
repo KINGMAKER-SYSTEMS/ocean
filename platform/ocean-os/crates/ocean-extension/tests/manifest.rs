@@ -1,6 +1,6 @@
 use ocean_extension::{
-    ExtensionManifestError, ExternalKind, RawOceanExtensionManifest, RestartPolicy,
-    ServiceHealthKind,
+    validate_extension_id, ExtensionManifestError, ExternalKind, RawOceanExtensionManifest,
+    RestartPolicy, ServiceHealthKind,
 };
 use semver::Version;
 use std::fs;
@@ -420,6 +420,72 @@ fn metadata_validation_is_filesystem_independent_but_keeps_schema_checks() {
     assert!(matches!(
         package.validate(&input, "1.0.0"),
         Err(ExtensionManifestError::InvalidResourcePath { .. })
+    ));
+}
+
+#[test]
+fn validate_extension_id_accepts_valid_reverse_domain_ids() {
+    for id in ["example.valid", "a.b", "com.example.my-extension-2"] {
+        validate_extension_id(id).expect("accepted valid id");
+    }
+}
+
+#[test]
+fn validate_extension_id_rejects_invalid_ids() {
+    for id in [
+        "",
+        "example.valid.",
+        ".example.valid",
+        "example..valid",
+        "Example.valid",
+        " example.valid",
+        "example.valid ",
+        "example.va/lid",
+        "example.va\\lid",
+        "a.b-c/d",
+        "..",
+        "example.vàlid",
+        "example.va lid",
+    ] {
+        assert!(
+            matches!(
+                validate_extension_id(id),
+                Err(ExtensionManifestError::InvalidExtensionId { .. })
+            ),
+            "accepted invalid id {id:?}"
+        );
+    }
+}
+
+#[test]
+fn from_path_loads_a_manifest_from_disk() {
+    let package = Package::new("from-path");
+    let path = package.0.join("ocean-extension.toml");
+    fs::write(&path, MINIMAL).expect("write manifest fixture");
+    let manifest = RawOceanExtensionManifest::from_path(&path).expect("load manifest from path");
+    assert_eq!(manifest.schema_version, 1);
+    assert_eq!(manifest.id, "example.valid");
+    assert_eq!(manifest.name, "Valid");
+}
+
+#[test]
+fn from_path_fails_for_missing_file() {
+    let package = Package::new("from-path-missing");
+    assert!(matches!(
+        RawOceanExtensionManifest::from_path(package.0.join("absent.toml")),
+        Err(ExtensionManifestError::Read { .. })
+    ));
+}
+
+#[test]
+fn from_path_rejects_invalid_content() {
+    let package = Package::new("from-path-invalid");
+    let path = package.0.join("ocean-extension.toml");
+    fs::write(&path, format!("{MINIMAL}\nno_such_field = true\n"))
+        .expect("write invalid manifest fixture");
+    assert!(matches!(
+        RawOceanExtensionManifest::from_path(&path),
+        Err(ExtensionManifestError::Parse { .. })
     ));
 }
 
