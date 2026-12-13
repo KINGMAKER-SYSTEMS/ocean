@@ -11,6 +11,7 @@ pub mod local_context;
 pub mod oauth;
 pub mod prompt_capture;
 pub mod providers;
+mod readiness;
 pub mod retry;
 pub mod stream;
 pub mod types;
@@ -20,6 +21,7 @@ pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider,
     openai::OpenAiProvider, Provider,
 };
+pub use readiness::ReadinessObserver;
 pub use stream::AssistantMessageEventStream;
 pub use types::{
     now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
@@ -56,7 +58,7 @@ pub async fn stream_simple(
             model.provider, model.id
         )));
     }
-    match model.api.as_str() {
+    let result = match model.api.as_str() {
         "native-cli" => providers::native_cli::stream(model, context, options).await,
         "anthropic-messages" => {
             AnthropicProvider::new()
@@ -69,5 +71,6 @@ pub async fn stream_simple(
         }
         "google-generative-ai" => GoogleProvider::new().stream(model, context, options).await,
         other => Err(Error::UnsupportedProvider(other.into())),
-    }
+    };
+    readiness::observe(model, options, result).await
 }

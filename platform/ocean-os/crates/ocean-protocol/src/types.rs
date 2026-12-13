@@ -230,6 +230,10 @@ pub struct StreamOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub api_key: Option<String>,
+    /// Canonical Ocean auth route for durable real-turn readiness observations.
+    /// None keeps standalone protocol calls free of readiness-store side effects.
+    pub readiness_provider: Option<String>,
+    pub readiness_observer: Option<crate::ReadinessObserver>,
     pub reasoning: Option<ThinkingLevel>,
     /// Stable identity for one agent session. Providers may use this for prompt
     /// cache routing and request correlation across multiple model rounds.
@@ -727,6 +731,7 @@ mod tests {
                 id: "c1".into(),
                 name: "run".into(),
                 arguments: json!({"x":1}),
+                thought_signature: None,
             },
             json!({"type":"toolCall","id":"c1","name":"run","arguments":{"x":1}}),
         );

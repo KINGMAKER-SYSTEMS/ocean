@@ -118,6 +118,8 @@ target.
 
 ## Local Contracts
 
+- `/v1/models` builds baseline readiness through discovery, then applies one remembered account/model refusal snapshot after account catalog discovery, before picker construction, with `unready_reason` and optional Unix-second `ready_again_at`; ready rows retain their existing wire shape.
+
 - `AgentEvent::NativeUsage` is internal accounting, intentionally filtered from
   SSE; Agent includes the latest CLI snapshot in failed-turn token figures.
 

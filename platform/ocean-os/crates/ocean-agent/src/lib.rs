@@ -117,10 +117,10 @@ impl ProviderRefusalQuarantine {
     fn fallback_candidates(
         &self,
         env: &ProviderEnv,
-        exclude: &ProviderId,
+        failed: &ocean_providers::ModelSelection,
         now: Instant,
     ) -> Vec<ProviderConfig> {
-        ocean_providers::fallback_candidates(env, exclude)
+        ocean_providers::fallback_candidates_for(env, failed)
             .into_iter()
             .filter(|config| !self.is_quarantined(&config.selection.provider, now))
             .collect()
@@ -1005,7 +1005,7 @@ impl AgentRuntime {
     /// no credentials, only provider/model identifiers.
     /// Observed 401/403 refusals are filtered until expiry or successful service.
     pub fn fallback_providers(&self) -> Vec<String> {
-        let primary = self.snapshot().provider_config.selection.provider;
+        let primary = self.snapshot().provider_config.selection;
         let env = self.turn_env();
         self.provider_quarantine
             .fallback_candidates(&env, &primary, self.provider_now())
@@ -1129,6 +1129,8 @@ impl AgentRuntime {
 
         let mut options = ocean_protocol::StreamOptions {
             api_key: state.api_key.clone(),
+            readiness_provider: Some(state.provider_config.selection.provider.as_str().into()),
+            readiness_observer: Some(ocean_providers::refusals::observe),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             auth: auth_method_for(&state.provider_config),
             ..Default::default()
@@ -1564,7 +1566,7 @@ impl AgentRuntime {
         let primary = requested.provider_config.selection.provider.clone();
         let primary_model = requested.provider_config.selection.model.clone();
         let alternate = quarantine
-            .fallback_candidates(env, &primary, now)
+            .fallback_candidates(env, &requested.provider_config.selection, now)
             .into_iter()
             .next();
 
@@ -1677,7 +1679,7 @@ impl AgentRuntime {
                 // Pre-stream availability failure: try ONE ready alternate.
                 let alternate = self
                     .provider_quarantine
-                    .fallback_candidates(env, &attempted_provider, self.provider_now())
+                    .fallback_candidates(env, &state.provider_config.selection, self.provider_now())
                     .into_iter()
                     .next()
                     .and_then(|cfg| state_from_provider_config(cfg).ok());
@@ -2620,6 +2622,8 @@ impl AgentRuntime {
         let mut options = StreamOptions {
             max_tokens: Some(summary_max_tokens),
             api_key: snapshot.api_key.clone(),
+            readiness_provider: Some(snapshot.provider_config.selection.provider.as_str().into()),
+            readiness_observer: Some(ocean_providers::refusals::observe),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
             auth: auth_method_for(&snapshot.provider_config),
             session_id: Some(id.to_string()),
@@ -3500,6 +3504,9 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_authorized = true;
         }
         cfg.stream_options.api_key = snapshot.api_key.clone();
+        cfg.stream_options.readiness_observer = Some(ocean_providers::refusals::observe);
+        cfg.stream_options.readiness_provider =
+            Some(snapshot.provider_config.selection.provider.as_str().into());
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.auth = auth_method_for(&snapshot.provider_config);
         cfg.stream_options.cancel = cancel;

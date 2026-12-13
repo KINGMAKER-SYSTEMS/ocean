@@ -7,6 +7,7 @@
 mod auth_file;
 mod native_claude;
 mod native_cli;
+pub mod refusals;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
@@ -253,6 +254,7 @@ fn local_model_routes(env: &ProviderEnv) -> Vec<ModelRoute> {
                     provider: provider.as_str().into(),
                     label: format!("{name} ({})", provider.as_str()),
                     ready: false,
+                    availability: Default::default(),
                     effort_levels: Vec::new(),
                     aliases: Vec::new(),
                 });
@@ -667,6 +669,7 @@ pub fn discovered_model_routes(
                 provider: source.provider.clone(),
                 label,
                 ready,
+                availability: Default::default(),
                 effort_levels: Vec::new(),
                 aliases: Vec::new(),
             });
@@ -716,6 +719,7 @@ pub fn discovered_ready_models(
                     label,
                 },
                 ready,
+                availability: Default::default(),
                 effort_levels: Vec::new(),
                 credential_source,
             });
@@ -1415,13 +1419,61 @@ pub fn fallback_candidates(
         if &provider == exclude_provider {
             continue;
         }
-        if !config.readiness().ok {
+        if !config.readiness().ok || refusals::refused(&config) {
             // Not ready (e.g. its own credential is missing) — not a usable
             // failover target right now. Skip silently; this is the common,
             // expected case for providers the operator hasn't configured.
             continue;
         }
         if out.iter().any(|c| c.selection.provider == provider) {
+            continue;
+        }
+        out.push(config);
+    }
+    out
+}
+
+/// Env var holding local routes a failed local route falls back to, in order,
+/// comma-separated: e.g. `mesh/qwen4:35b@studio,ollama/qwen4:35b`. A local or
+/// mesh turn never falls back to a hosted model (its history stays on the
+/// operator's machines), so without this a stuck local engine only fails.
+/// Entries that resolve to anything but Ollama, llama.cpp or a mesh peer are
+/// ignored, so a hosted route can never be named here by mistake.
+pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
+
+fn is_local_provider(provider: &ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
+    )
+}
+
+/// [`fallback_candidates`] for the route that failed. A local or mesh route
+/// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
+/// route, never a hosted model); every other route keeps the hosted policy.
+pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
+    if !is_local_provider(&failed.provider) {
+        return fallback_candidates(env, &failed.provider);
+    }
+    let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ProviderConfig> = Vec::new();
+    for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut alias_env = env.clone();
+        alias_env
+            .vars
+            .insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env.vars.remove("OCEAN_PROVIDER");
+        let Ok(config) = resolve_provider_config(&alias_env) else {
+            continue;
+        };
+        let selection = &config.selection;
+        if !is_local_provider(&selection.provider)
+            || (selection.provider == failed.provider && selection.model == failed.model)
+            || !config.readiness().ok
+            || out.iter().any(|c| c.selection == *selection)
+        {
             continue;
         }
         out.push(config);
@@ -2142,6 +2194,8 @@ pub struct ReadyModel {
     #[serde(flatten)]
     pub model: KnownModel,
     pub ready: bool,
+    #[serde(flatten)]
+    pub availability: refusals::Availability,
     #[serde(default)]
     pub effort_levels: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2236,10 +2290,16 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
 /// A resolver error (unreadable auth file, unroutable alias) marks the
 /// provider not-ready rather than failing the listing.
 ///
-/// Readiness is CONFIGURATION truth, not a liveness probe: a ready provider
+/// Readiness includes remembered refusals, but is not a liveness probe: a ready provider
 /// can still 429/5xx at call time. It answers "could a turn select this model
 /// right now", which is what a model picker needs.
 pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
+    let mut rows = known_models_with_readiness_baseline(env);
+    refusals::apply_catalog_readiness(env, &mut rows, &mut []);
+    rows
+}
+/// Baseline only; project remembered refusals after catalog discovery.
+pub fn known_models_with_readiness_baseline(env: &ProviderEnv) -> Vec<ReadyModel> {
     let mut by_provider: BTreeMap<String, (bool, Option<CredentialSource>)> = BTreeMap::new();
     known_models()
         .into_iter()
@@ -2293,6 +2353,7 @@ pub fn known_models_with_readiness(env: &ProviderEnv) -> Vec<ReadyModel> {
                     .collect(),
                 model: m,
                 ready,
+                availability: Default::default(),
                 credential_source,
             }
         })
@@ -2308,6 +2369,8 @@ pub struct ModelRoute {
     pub provider: String,
     pub label: String,
     pub ready: bool,
+    #[serde(flatten)]
+    pub availability: refusals::Availability,
     pub effort_levels: Vec<String>,
     pub aliases: Vec<String>,
 }
@@ -2328,6 +2391,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: model.provider.clone(),
             label,
             ready: false,
+            availability: Default::default(),
             effort_levels: model_effort_levels(&model.id)
                 .iter()
                 .map(|s| (*s).into())
@@ -2381,6 +2445,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: api_provider.into(),
             label,
             ready: false,
+            availability: Default::default(),
             aliases: Vec::new(),
         });
     }
@@ -2396,6 +2461,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: "xai".into(),
             label: label.into(),
             ready: false,
+            availability: Default::default(),
             aliases: Vec::new(),
         });
     }
@@ -2415,6 +2481,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
             provider: "openai-chatgpt".into(),
             label: label.into(),
             ready: false,
+            availability: Default::default(),
             effort_levels: model_effort_levels(model_id)
                 .iter()
                 .map(|level| (*level).into())
@@ -2501,6 +2568,12 @@ fn chatgpt_account_model(spec: &str) -> Option<KnownModel> {
 }
 
 pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
+    let mut rows = model_routes_with_readiness_baseline(env);
+    refusals::apply_catalog_readiness(env, &mut [], &mut rows);
+    rows
+}
+/// Baseline only; project remembered refusals after catalog discovery.
+pub fn model_routes_with_readiness_baseline(env: &ProviderEnv) -> Vec<ModelRoute> {
     let mut readiness = BTreeMap::new();
     model_routes()
         .into_iter()
@@ -4890,6 +4963,49 @@ mod tests {
             (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
         ]);
         assert!(fallback_candidates(&env, &ProviderId::Mesh).is_empty());
+    }
+
+    #[test]
+    fn a_stuck_mesh_peer_falls_back_only_to_other_local_routes() {
+        let env = env(&[
+            (
+                MESH_PEERS_ENV,
+                "studio-fast=http://100.64.0.7:8001/v1,studio=http://100.64.0.7:11434/v1",
+            ),
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (
+                ENV_LOCAL_FALLBACK,
+                "mesh/qwen:35b@studio-fast, deepseek-v4-pro, mesh/qwen:35b@studio, mesh/qwen:35b@studio",
+            ),
+        ]);
+        let failed = ModelSelection {
+            provider: ProviderId::Mesh,
+            model: "qwen:35b@studio-fast".into(),
+            base_url: "http://100.64.0.7:8001/v1".into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        let routes: Vec<_> = fallback_candidates_for(&env, &failed)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![(
+                ProviderId::Mesh,
+                "qwen:35b@studio".to_string(),
+                "http://100.64.0.7:11434/v1".to_string()
+            )],
+            "the same route, a hosted model and duplicates are all skipped"
+        );
+        let unset = mesh_env(&[("DEEPSEEK_API_KEY", "sk-test")]);
+        assert!(fallback_candidates_for(&unset, &failed).is_empty());
     }
 
     #[test]

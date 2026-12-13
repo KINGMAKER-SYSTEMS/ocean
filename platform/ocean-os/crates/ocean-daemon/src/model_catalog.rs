@@ -42,8 +42,8 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-        let mut models = ocean_agent::known_models_with_readiness(&env);
-        let mut routes = ocean_providers::model_routes_with_readiness(&env);
+        let mut models = ocean_providers::known_models_with_readiness_baseline(&env);
+        let mut routes = ocean_providers::model_routes_with_readiness_baseline(&env);
         let antigravity = antigravity_routes(&env.vars);
         models.extend(antigravity.iter().map(|route| ocean_providers::ReadyModel {
             model: ocean_providers::KnownModel {
@@ -52,6 +52,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
                 label: route.label.clone(),
             },
             ready: route.ready,
+            availability: Default::default(),
             effort_levels: Vec::new(),
             credential_source: None,
         }));
@@ -143,6 +144,15 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     {
         route.ready = listed_ids.contains(&route.model_id);
     }
+    // Preserve baseline readiness through discovery; apply one refusal snapshot
+    // to the finished catalog before building the picker.
+    let (models, routes) = tokio::task::spawn_blocking(move || {
+        ocean_providers::refusals::apply_catalog_readiness(&picker_env, &mut models, &mut routes);
+        (models, routes)
+    })
+    .await
+    .unwrap_or_default();
+    let picker_env = ocean_agent::ProviderEnv::from_process();
     // A configured local route whose endpoint answered without it would fail
     // when picked (a tag the server never pulled, a model since deleted), so
     // the picker does not offer it. The route stays selectable by id.
@@ -317,6 +327,7 @@ fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_prov
                 provider: "antigravity".into(),
                 label: format!("{label} (Antigravity)"),
                 ready: true,
+                availability: Default::default(),
                 effort_levels: efforts.into_iter().map(str::to_owned).collect(),
                 aliases: Vec::new(),
             })
@@ -461,6 +472,7 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
                 .unwrap_or(&model.slug)
                 .to_string(),
             ready: true,
+            availability: Default::default(),
             effort_levels: ocean_providers::model_effort_levels(&model.slug)
                 .iter()
                 .map(|level| (*level).into())

@@ -90,6 +90,15 @@ limit), and every later request tries the main login first again, so work
 returns to it on its own. Only when every login is refused does the turn fall
 through to cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
 
+A local or mesh turn never fails over to a hosted model. To keep local chats
+answering when one engine is stuck, list other local routes in
+`OCEAN_LOCAL_FALLBACK`, in order, for example
+`OCEAN_LOCAL_FALLBACK=mesh/qwen4-uncensored:35b-a3b-q4km@studio`. A local turn
+that fails before producing any output (connection refused, dropped, or silent
+past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
+not the route that failed. Entries that resolve to anything but Ollama,
+llama.cpp or a mesh peer are ignored.
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:

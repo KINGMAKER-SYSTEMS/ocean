@@ -19,6 +19,8 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Every real inference path passes the canonical auth route in `readiness_provider`; wire identity (notably Anthropic for Claude Code) is not credential authority.
+
 - Named project command catalogs are invocable only when every granted source
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but

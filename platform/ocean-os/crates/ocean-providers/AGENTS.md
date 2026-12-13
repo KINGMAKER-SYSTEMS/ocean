@@ -16,6 +16,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Local Contracts
 
+- `refusals.rs` persists only credential digests, fixed reasons and expiry under config-dir `provider-refusals.json`; real-turn refusals affect catalogs and automatic fallback, never explicit retry preflight or inference probes. Catalog baseline builders defer projection until discovery finishes; discovered builders return baseline readiness. Successful observations publish only when clearing an applicable refusal. Verify with `cargo test --locked -p ocean-providers --lib refusals::tests`.
+
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named
   `<account_block>#<label>` (numeric labels first), then for Codex the
