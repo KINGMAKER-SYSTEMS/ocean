@@ -7,8 +7,8 @@
 - type: test
 - area: platform/ocean-os (ocean-hashline guard.rs)
 
-`guard.rs` had no test coverage for the no-op loop guard. Added a
-`#[cfg(test)] mod tests` that exercises `NoopLoopGuard::observe_noop` with
+`guard.rs` had no test coverage for the no-op loop guard before this run.
+This branch's commit adds a `#[cfg(test)] mod tests` that exercises `NoopLoopGuard::observe_noop` with
 hand-built guards (no filesystem, no hashline parsing): the `max_repeats` clamp
 to 1 on a zero argument, tripping after exactly `max_repeats` identical no-op
 edits, a different patch resetting the per-path counter, per-path
