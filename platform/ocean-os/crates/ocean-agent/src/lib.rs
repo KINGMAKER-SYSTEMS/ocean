@@ -8,9 +8,10 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
-    ImageMeta, PermissionMode, Project, ProjectId, PromptImage, PromptRequest, PromptResponse,
-    RequestId, SessionDetail, SessionId, SessionRunState, SessionSummary, SessionToolContext,
-    SessionTranscriptEntry, TokenUsage,
+    ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
+    PromptResponse, RequestId, SessionDetail, SessionId, SessionRunState, SessionSummary,
+    SessionToolContext, SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION,
+    TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
@@ -30,6 +31,10 @@ use ocean_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+/// The stored session record, re-exported so callers of
+/// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
+/// dependency on the private `session` module.
+pub use session::Session as StoredSession;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -2379,9 +2384,53 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
+        self.record_provenanced_turn_started_with_lease(lease, request_id, prompt, None, None, None)
+    }
+
+    /// [`Self::record_turn_started_with_lease`] with the admission's durable
+    /// provenance: the resolved working directory, the folder-as-agent name
+    /// (when the turn was admitted under one) and the marker origin
+    /// ([`ocean_core::TURN_ORIGIN_ROOM`] /
+    /// [`ocean_core::TURN_ORIGIN_CONTINUATION`]). Restart continuation reads
+    /// all three back from the marker; see `turn_continuation.rs`.
+    pub fn record_provenanced_turn_started_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        request_id: RequestId,
+        prompt: &str,
+        cwd: Option<String>,
+        agent: Option<String>,
+        origin: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.record_strict_provenanced_turn_started_with_lease(
+            lease, request_id, prompt, cwd, agent, false, origin,
+        )
+    }
+
+    /// [`Self::record_provenanced_turn_started_with_lease`] for a turn admitted
+    /// under the strict named-agent contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_strict_provenanced_turn_started_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        request_id: RequestId,
+        prompt: &str,
+        cwd: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
+        origin: Option<String>,
+    ) -> anyhow::Result<()> {
         let session =
             session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
-        self.admit_turn(session, request_id, prompt)?;
+        self.admit_provenanced_turn(
+            session,
+            request_id,
+            prompt,
+            cwd,
+            agent,
+            agent_strict,
+            origin,
+        )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
     }
@@ -2396,6 +2445,26 @@ impl AgentRuntime {
         cwd: &str,
         client_type: Option<String>,
     ) -> anyhow::Result<()> {
+        self.record_new_provenanced_turn_started_with_lease(
+            lease,
+            request_id,
+            prompt,
+            cwd,
+            client_type,
+            None,
+        )
+    }
+
+    /// [`Self::record_new_turn_started_with_lease`] carrying the marker origin.
+    pub fn record_new_provenanced_turn_started_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        request_id: RequestId,
+        prompt: &str,
+        cwd: &str,
+        client_type: Option<String>,
+        origin: Option<String>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.session_exists_with_lease(lease)?,
             "session already exists"
@@ -2403,33 +2472,77 @@ impl AgentRuntime {
         let mut session = session::Session::new_with_route(lease.id, String::new(), String::new());
         session.bind_workspace(Path::new(cwd));
         session.client_type = client_type;
-        self.admit_turn(session, request_id, prompt)?;
+        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, origin)?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
     }
 
     fn admit_turn(
         &self,
-        mut session: session::Session,
+        session: session::Session,
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
+        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None)
+    }
+
+    fn admit_provenanced_turn(
+        &self,
+        mut session: session::Session,
+        request_id: RequestId,
+        prompt: &str,
+        cwd: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
+        origin: Option<String>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            session
-                .durable_turn
-                .as_ref()
-                .is_none_or(|turn| turn.request_id != request_id
+            session.durable_turn.as_ref().is_none_or(|turn| {
+                // A settled marker admits only a NEW request id: its turn is
+                // over and is never re-admitted as itself. That is what lets
+                // a restart continuation succeed it. An OPEN marker may be
+                // re-admitted only as the very same turn (same request id,
+                // not yet accepted, same prompt).
+                turn.request_id != request_id
                     || (turn.finished_ms.is_none()
                         && turn.accepted_user_boundary.is_none()
-                        && turn.prompt == prompt)),
+                        && turn.prompt == prompt)
+            }),
             "turn identity conflicts with admission"
         );
-        Self::mark_turn_started(&mut session, request_id, prompt);
+        let superseded = session
+            .durable_turn
+            .as_ref()
+            .is_some_and(|turn| turn.request_id != request_id);
+        Self::mark_turn_started(
+            &mut session,
+            request_id,
+            prompt,
+            cwd,
+            agent,
+            agent_strict,
+            origin,
+        );
+        if superseded {
+            // Any successor turn — the user's own, or the daemon's
+            // continuation — consumes the restart continuation the startup
+            // sweep owed the interrupted one.
+            session.pending_continuation = None;
+        }
         session::save(&self.config_dir, &session)?;
         Ok(())
     }
 
-    fn mark_turn_started(session: &mut session::Session, request_id: RequestId, prompt: &str) {
+    #[allow(clippy::too_many_arguments)]
+    fn mark_turn_started(
+        session: &mut session::Session,
+        request_id: RequestId,
+        prompt: &str,
+        cwd: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
+        origin: Option<String>,
+    ) {
         if session
             .durable_turn
             .as_ref()
@@ -2444,10 +2557,25 @@ impl AgentRuntime {
             finished_ms: None,
             prompt: prompt.to_owned(),
             accepted_user_boundary: None,
+            origin,
+            cwd,
+            agent,
+            agent_strict,
         });
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
         session.last_turn_error = None;
+    }
+
+    /// Startup only, read-only: the unfinished-turn candidates
+    /// [`Self::interrupt_unfinished_turns`] is about to settle, read before it
+    /// rewrites them. A caller that continues an interrupted turn takes its
+    /// persisted identity from here, then still runs the sweep. An unreadable
+    /// store yields nothing here and is reported by the sweep.
+    pub fn interrupted_turn_sessions(&self) -> Vec<session::Session> {
+        session::recovery_candidates(&self.config_dir)
+            .map(|(sessions, _)| sessions)
+            .unwrap_or_default()
     }
 
     /// Startup only: reconcile abandoned marked turns before accepting work.
@@ -2466,11 +2594,113 @@ impl AgentRuntime {
             session.updated_ms = now;
             session.last_turn_status = Some("interrupted".into());
             session.last_turn_error = Some("daemon_restarted".into());
+            // #635: an interrupted ordinary turn is owed one continuation,
+            // decided and persisted here so a daemon that exits before
+            // admitting it still finds the decision on the next boot. Room
+            // work cards and already-spent continuations are not owed one.
+            session.pending_continuation = Self::pending_continuation_for(&session);
             if let Err(error) = session::save(&self.config_dir, &session) {
                 errors.push(error.context(format!("recovering session {}", session.id)));
             }
         }
         errors
+    }
+
+    /// The continuation the sweep owes a just-settled session, if any. A Room
+    /// work card needs live Room authority this path cannot revalidate, and an
+    /// interrupted continuation has already had its one retry, so neither is
+    /// owed another.
+    fn pending_continuation_for(session: &session::Session) -> Option<PendingContinuation> {
+        let turn = session.durable_turn.as_ref()?;
+        if matches!(
+            turn.origin.as_deref(),
+            Some(TURN_ORIGIN_ROOM | TURN_ORIGIN_CONTINUATION)
+        ) {
+            return None;
+        }
+        let cwd = turn
+            .cwd
+            .clone()
+            .or_else(|| session.cwd.clone())
+            .or_else(|| session.workspace_root.clone())?;
+        let (context, full_request) = match turn.accepted_user_boundary {
+            None => (turn.prompt.clone(), true),
+            Some(_) => (Self::excerpt(&turn.prompt), false),
+        };
+        Some(PendingContinuation {
+            request_id: turn.request_id,
+            cwd,
+            agent: turn.agent.clone(),
+            agent_strict: turn.agent_strict,
+            context,
+            full_request,
+        })
+    }
+
+    /// First line of a request, trimmed to a short excerpt for the
+    /// continuation prompt.
+    fn excerpt(prompt: &str) -> String {
+        const EXCERPT_CHARS: usize = 280;
+        let single = prompt.lines().next().unwrap_or("").trim();
+        match single.char_indices().nth(EXCERPT_CHARS) {
+            Some((cut, _)) => single[..cut].to_string(),
+            None => single.to_string(),
+        }
+    }
+
+    /// Test seam: load a session's authoritative copy for direct mutation,
+    /// to be written back with [`Self::save_session_for_test`].
+    #[doc(hidden)]
+    pub fn session_write_for_test(&self, id: SessionId) -> StoredSession {
+        session::load_resumable(&self.config_dir, id)
+            .expect("session store")
+            .expect("session")
+    }
+
+    /// Test seam: write back a session mutated through
+    /// [`Self::session_write_for_test`].
+    #[doc(hidden)]
+    pub fn save_session_for_test(&self, session: StoredSession) {
+        session::save(&self.config_dir, &session).expect("session save");
+    }
+
+    /// Startup only, read-only: every authoritative session copy the last
+    /// sweep left owing a restart continuation.
+    pub fn pending_continuations(&self) -> Vec<(SessionId, PendingContinuation)> {
+        session::pending_continuations(&self.config_dir)
+            .map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter_map(|session| {
+                        session
+                            .pending_continuation
+                            .map(|pending| (session.id, pending))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Clear the restart continuation owed to a session once it has been
+    /// admitted (the successor's own marker replaces the settled one) or
+    /// refused. Under the session's operation lease, like every other write.
+    pub fn clear_pending_continuation_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        request_id: RequestId,
+    ) -> anyhow::Result<()> {
+        let mut session =
+            session::load_resumable(&self.config_dir, lease.id)?.context("session not found")?;
+        if session
+            .pending_continuation
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id)
+        {
+            session.pending_continuation = None;
+            session.updated_ms = ocean_protocol::now_ms();
+            session::save(&self.config_dir, &session)?;
+        }
+        Ok(())
     }
 
     /// Save terminal status using the same lease as the turn transcript.
@@ -2963,8 +3193,19 @@ impl AgentRuntime {
             None => anyhow::bail!("session not found: {session_id}"),
         };
         Self::initialize_admitted_route(&mut session, &control, snapshot);
+        // The daemon's DurableTurnGuard already wrote this marker under the
+        // session lease. This in-runtime re-mark only fills a markerless
+        // legacy session (or a plain direct call) with no provenance.
         if let Some(request_id) = req.request_id {
-            Self::mark_turn_started(&mut session, request_id, &req.prompt);
+            Self::mark_turn_started(
+                &mut session,
+                request_id,
+                &req.prompt,
+                Some(req.cwd.clone()),
+                None,
+                false,
+                None,
+            );
         }
         session.bind_workspace(Path::new(&req.cwd));
 
@@ -3150,8 +3391,19 @@ impl AgentRuntime {
             ),
         };
         Self::initialize_admitted_route(&mut session, &control, snapshot);
+        // The daemon's DurableTurnGuard already wrote this marker under the
+        // session lease. This in-runtime re-mark only fills a markerless
+        // legacy session (or a plain direct call) with no provenance.
         if let Some(request_id) = req.request_id {
-            Self::mark_turn_started(&mut session, request_id, &req.prompt);
+            Self::mark_turn_started(
+                &mut session,
+                request_id,
+                &req.prompt,
+                Some(req.cwd.clone()),
+                None,
+                false,
+                None,
+            );
         }
         session.bind_workspace(Path::new(&req.cwd));
 
@@ -8189,7 +8441,15 @@ mod tests {
                 "fake".into(),
             );
             stored.replace_messages(vec![Message::user_text("preserve transcript")]);
-            AgentRuntime::mark_turn_started(&mut stored, RequestId::new_v4(), "prompt");
+            AgentRuntime::mark_turn_started(
+                &mut stored,
+                RequestId::new_v4(),
+                "prompt",
+                None,
+                None,
+                false,
+                None,
+            );
             if status == "completed" {
                 stored.last_turn_status = Some(status.into());
                 stored.durable_turn.as_mut().unwrap().finished_ms = Some(42);
@@ -9005,7 +9265,15 @@ mod tests {
         assert!(expected_split > 0, "fixture must actually need compaction");
         let (id, _path) = seeded_session(&rt, original.clone());
         let mut marked = session::load(&rt.config_dir, id).unwrap();
-        AgentRuntime::mark_turn_started(&mut marked, RequestId::new_v4(), "latest ask");
+        AgentRuntime::mark_turn_started(
+            &mut marked,
+            RequestId::new_v4(),
+            "latest ask",
+            None,
+            None,
+            false,
+            None,
+        );
         marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(original.len());
         session::save(&rt.config_dir, &marked).unwrap();
 
@@ -10162,7 +10430,15 @@ done
             .collect();
         let (id, _) = seeded_session(&rt, messages.clone());
         let mut stored = session::load(&rt.config_dir, id).unwrap();
-        AgentRuntime::mark_turn_started(&mut stored, RequestId::new_v4(), "latest ask");
+        AgentRuntime::mark_turn_started(
+            &mut stored,
+            RequestId::new_v4(),
+            "latest ask",
+            None,
+            None,
+            false,
+            None,
+        );
         let boundary = Some(messages.len());
         for extra in 1..=MAX_SESSION_MESSAGES {
             messages.push(Message::Assistant(scripted_assistant("reply")));
