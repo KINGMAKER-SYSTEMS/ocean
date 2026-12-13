@@ -623,6 +623,29 @@ fn registry_tag(tag: &str) -> bool {
         .is_some_and(|(host, _)| host.contains(['.', ':']) || host == "localhost")
 }
 
+/// The model a tag names without its quantization: `qwen3:8b-q4_K_M`,
+/// `qwen3-8b:q4km` and `qwen3-8b-q4_k_m` all name `qwen3-8b`. Case does not
+/// distinguish models, and a revision that is not a quantization is kept.
+fn tag_name(tag: &str) -> String {
+    let (name, variant) = tag.rsplit_once(':').unwrap_or(("", tag));
+    let parts: Vec<&str> = variant.split('-').collect();
+    for start in 0..parts.len() {
+        if quant_parts(&parts[start..]) == 0 {
+            continue;
+        }
+        let model = parts[..start].join("-");
+        return if name.is_empty() {
+            model
+        } else if model.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}:{model}")
+        }
+        .to_ascii_lowercase();
+    }
+    tag.to_ascii_lowercase()
+}
+
 /// One endpoint whose served models the daemon may discover for the picker.
 /// `Debug` never prints the bearer secret.
 #[derive(Debug, Clone)]
@@ -705,7 +728,9 @@ pub struct DiscoveredLocalModels {
 
 impl DiscoveredLocalModels {
     /// How many entries the model picker shows for this source: tags that
-    /// serve the same weights (one Ollama digest and serving context) count once.
+    /// serve the same weights (one Ollama digest and serving context) count
+    /// once. A backend that reports only quantizations keeps one entry per
+    /// model name: a quantization is a weight format, not model identity.
     pub fn picker_model_count(&self) -> usize {
         self.picker_models().count()
     }
@@ -718,9 +743,11 @@ impl DiscoveredLocalModels {
                 default_contexts.entry(digest).or_insert(context);
             }
         }
-        // Weights group by their /api/tags digest and serving context; aliases
-        // without a digest share an entry when they report the same
-        // quantization, keyed by the listing position that reported it first.
+        // Weights group by their /api/tags digest and serving context. A tag
+        // without a digest joins the siblings that name the same model at the
+        // same reported quantization: that is evidence the backend serves one
+        // model under two ids. A quantization alone is a weight format, not
+        // model identity, so differently named models never share an entry.
         let group = move |tag: &String| -> Option<(String, Option<u32>)> {
             if let Some(digest) = self.ollama_tags.get(tag) {
                 let context = self
@@ -730,12 +757,22 @@ impl DiscoveredLocalModels {
                 return Some(((*digest).to_owned(), context.copied()));
             }
             let quant = self.served_quants.get(tag)?;
-            let position = self
+            let name = tag_name(tag);
+            let same = |model: &str| {
+                self.served_quants.get(model) == Some(quant) && tag_name(model) == name
+            };
+            let digest = self
                 .models
                 .iter()
-                .position(|model| self.served_quants.get(model) == Some(quant))
-                .map(|index| index + 1)?;
-            Some((format!("quant:{quant}@{position}"), None))
+                .filter(|model| same(model))
+                .find_map(|model| self.ollama_tags.get(model.as_str()));
+            let context = self.configured_contexts.get(tag).copied().or_else(|| {
+                digest.and_then(|digest| default_contexts.get(digest).map(|context| **context))
+            });
+            Some((
+                digest.map_or_else(|| format!("{name}@{quant}"), |digest| (*digest).to_owned()),
+                context,
+            ))
         };
         let mut groups = BTreeMap::new();
         for tag in &self.models {
@@ -5107,46 +5144,97 @@ mod tests {
     }
 
     #[test]
-    fn aliases_served_without_digests_group_by_their_served_quant() {
+    fn a_served_quant_alone_never_merges_different_models() {
         let env = mesh_env(&[]);
+        // The daemon fills served_quants from /api/show on a peer that
+        // answers it but publishes no /api/tags digests.
+        let qwen = "qwen:7b-q4_K_M";
+        let llama = "llama:8b-q4_K_M";
         let found = vec![DiscoveredLocalModels {
             provider: "mesh".into(),
             base_url: STUDIO_PEER.into(),
-            models: vec!["weight-a:q4km".into(), "weight-b:q4km".into()],
+            models: vec![qwen.into(), llama.into()],
             ollama_tags: BTreeMap::new(),
             served_quants: BTreeMap::from([
-                ("weight-a:q4km".to_string(), "Q4_K_M".to_string()),
-                ("weight-b:q4km".to_string(), "Q4_K_M".to_string()),
+                (qwen.to_string(), "Q4_K_M".to_string()),
+                (llama.to_string(), "Q4_K_M".to_string()),
             ]),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable: true,
         }];
         let routes = discovered_model_routes(&env, &found);
-        assert_eq!(routes.len(), 1, "one quant report is one picker entry");
-        assert_eq!(routes[0].id, "mesh/weight-a:q4km@studio");
-        assert_eq!(routes[0].label, "Weight A · Q4_K_M · Studio");
-
-        let found = vec![DiscoveredLocalModels {
-            provider: "mesh".into(),
-            base_url: STUDIO_PEER.into(),
-            models: vec!["weight-a:q4km".into(), "weight-b:q8".into()],
-            ollama_tags: BTreeMap::new(),
-            served_quants: BTreeMap::from([
-                ("weight-a:q4km".to_string(), "Q4_K_M".to_string()),
-                ("weight-b:q8".to_string(), "Q8_0".to_string()),
-            ]),
-            local: BTreeMap::new(),
-            configured_contexts: BTreeMap::new(),
-            reachable: true,
-        }];
-        let routes = discovered_model_routes(&env, &found);
-        assert_eq!(routes.len(), 2, "different quants are different weights");
+        assert_eq!(
+            routes.len(),
+            2,
+            "the same quantization on two models is still two entries"
+        );
+        assert_eq!(found[0].picker_model_count(), 2);
         let ids: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["mesh/weight-a:q4km@studio", "mesh/weight-b:q8@studio"]
+            ["mesh/qwen:7b-q4_K_M@studio", "mesh/llama:8b-q4_K_M@studio"]
         );
+        assert_eq!(routes[0].label, "Qwen 7B · Q4_K_M · Studio");
+        assert_eq!(routes[1].label, "Llama 8B · Q4_K_M · Studio");
+    }
+
+    #[test]
+    fn an_alias_without_a_digest_joins_its_same_named_digest_group() {
+        let env = mesh_env(&[]);
+        // The daemon reaches /api/show on the registry id only, so only that
+        // id carries a /api/tags digest and a reported quantization.
+        let tagged = "qwen3-8b:Q4_K_M";
+        let alias = "qwen3-8b:q4km";
+        let found = DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec![alias.into(), tagged.into()],
+            ollama_tags: BTreeMap::from([(tagged.to_string(), "sha256:abc".to_string())]),
+            served_quants: BTreeMap::from([(tagged.to_string(), "Q4_K_M".to_string())]),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        };
+        assert_eq!(
+            found.picker_model_count(),
+            2,
+            "an unreported quantization is no evidence of the same weights"
+        );
+
+        let found = DiscoveredLocalModels {
+            served_quants: BTreeMap::from([
+                (alias.to_string(), "Q4_K_M".to_string()),
+                (tagged.to_string(), "Q4_K_M".to_string()),
+            ]),
+            ..found
+        };
+        assert_eq!(
+            found.picker_model_count(),
+            1,
+            "same model name and quantization share the known digest group"
+        );
+        let routes = discovered_model_routes(&env, std::slice::from_ref(&found));
+        let ids: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
+        assert_eq!(ids, [format!("mesh/{alias}@studio")]);
+        assert_eq!(routes[0].label, "Qwen3 8b · Q4_K_M · Studio");
+
+        // A different model name is a different model, whatever its quant.
+        let mut other = found.clone();
+        other.models.push("mimo:7b-q4km".into());
+        other
+            .served_quants
+            .insert("mimo:7b-q4km".into(), "Q4_K_M".into());
+        assert_eq!(
+            other.picker_model_count(),
+            2,
+            "an unrelated model stays listed"
+        );
+        let routes = discovered_model_routes(&env, std::slice::from_ref(&other));
+        assert_eq!(routes.len(), 2);
+        assert!(routes
+            .iter()
+            .any(|route| route.id == "mesh/mimo:7b-q4km@studio"));
     }
 
     #[test]
