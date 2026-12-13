@@ -4,8 +4,8 @@
 //! turn the previous daemon left running as `interrupted` and, for an ordinary
 //! operator turn, persists a [`PendingContinuation`] in the same save. This
 //! module consumes those records exactly once: for each session it queues on
-//! the turn limiter, rechecks the record under the session operation lease, and
-//! submits ONE plain [`AgentTurnRequest`] through the normal
+//! the turn limiter and holds the session operation lease from recheck through
+//! durable admission. It submits one [`AgentTurnRequest`] through the normal
 //! [`agent_turn_admission`] path, so the current model, permission and
 //! named-agent gates apply exactly as for an operator turn.
 //!
@@ -24,15 +24,13 @@ use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnId, AgentTurnRequ
 use ocean_core::{PendingContinuation, SessionId};
 use serde_json::json;
 
-use super::{agent_turn_admission, model_roles, resolve_turn_agent, AppState};
+use super::{agent_turn_admission, AppState};
 
 /// First line of every continuation prompt, so the transcript shows plainly
 /// that the daemon (not the operator) submitted the turn.
 pub(crate) const CONTINUATION_MARKER: &str = "[turn continuation after daemon restart]";
 
-/// `client_type` of a daemon-submitted continuation. Admission stamps
-/// [`ocean_core::TURN_ORIGIN_CONTINUATION`] on turns carrying it, so an
-/// interrupted continuation is settled without scheduling another.
+/// `client_type` of a daemon-submitted continuation.
 pub(crate) const CONTINUATION_CLIENT: &str = "ocean-daemon-restart";
 
 /// Extension event emitted (session-scoped) when a continuation is admitted.
@@ -111,7 +109,10 @@ async fn continue_one(
     // Queue like any turn: wait for capacity instead of failing at the cap.
     let permit = match state.turn_limiter.clone().acquire_owned().await {
         Ok(permit) => permit,
-        Err(_) => return ContinuationOutcome::Refused("turn_limiter_closed".into()),
+        Err(_) => {
+            clear_refused(state, session_id, owed).await;
+            return ContinuationOutcome::Refused("turn_limiter_closed".into());
+        }
     };
 
     let lease = state.runtime.session_operation(session_id).await;
@@ -120,7 +121,7 @@ async fn continue_one(
         let owed = owed.clone();
         // The lease moves into the blocking recheck and comes back with it.
         tokio::task::spawn_blocking(move || {
-            let verdict = recheck_owed(&state, session_id, &lease, &owed);
+            let verdict = recheck_owed(&state, &lease, &owed);
             if verdict.is_err() {
                 clear_owed(&state, &lease, &owed);
             }
@@ -131,14 +132,12 @@ async fn continue_one(
     let lease = match recheck {
         Ok((lease, Ok(()))) => lease,
         Ok((_, Err(reason))) => return ContinuationOutcome::Refused(reason.into()),
-        Err(_) => return ContinuationOutcome::Refused("recheck_failed".into()),
+        Err(_) => {
+            clear_refused(state, session_id, owed).await;
+            return ContinuationOutcome::Refused("recheck_failed".into());
+        }
     };
-    // Admission takes its own lease. Releasing ours here leaves a gap in which
-    // an operator turn may be admitted first; that turn supersedes the settled
-    // marker and consumes the owed record, and the continuation below is then
-    // refused as busy or stacked behind the operator's own turn.
-    drop(lease);
-
+    // Keep the same lease through durable admission so newer work cannot slip in.
     let request = AgentTurnRequest {
         project_command: None,
         session_id: Some(AgentSessionId(session_id)),
@@ -157,7 +156,8 @@ async fn continue_one(
         client_context: None,
         advisor: None,
     };
-    let (status, axum::Json(ack)) = agent_turn_admission(state.clone(), request, permit).await;
+    let (status, axum::Json(ack)) =
+        agent_turn_admission(state.clone(), request, permit, Some(lease)).await;
     if status == StatusCode::ACCEPTED && ack.ok {
         state.agent_events.emit(AgentTurnEvent::Extension {
             extension: TURN_CONTINUED_EXTENSION.into(),
@@ -171,28 +171,26 @@ async fn continue_one(
         return ContinuationOutcome::Continued(ack.turn_id);
     }
 
-    // Admission refused (strict agent gone, workspace gone, busy...). Settle
-    // the owed record so no later boot retries it. A busy lease means another
-    // turn holds the session; its admission already consumed the record.
-    if let Ok(lease) = state.runtime.try_session_operation(session_id) {
-        let state = state.clone();
-        let owed = owed.clone();
-        let _ = tokio::task::spawn_blocking(move || clear_owed(&state, &lease, &owed)).await;
-    }
+    clear_refused(state, session_id, owed).await;
     let reason = ack
         .error
         .unwrap_or_else(|| format!("admission_status_{}", status.as_u16()));
     ContinuationOutcome::Refused(reason)
 }
 
-/// Under the session lease: the record must still be exactly the interrupted
-/// turn the sweep settled, and the turn it would run must still be runnable.
+async fn clear_refused(state: &AppState, session_id: SessionId, owed: PendingContinuation) {
+    let lease = state.runtime.session_operation(session_id).await;
+    let state = state.clone();
+    let _ = tokio::task::spawn_blocking(move || clear_owed(&state, &lease, &owed)).await;
+}
+
+/// Validate the settled marker and the outstanding record under the lease.
 fn recheck_owed(
     state: &AppState,
-    session_id: SessionId,
-    _lease: &SessionOperationLease,
+    lease: &SessionOperationLease,
     owed: &PendingContinuation,
 ) -> Result<(), &'static str> {
+    let session_id = lease.session_id();
     let detail = match state.runtime.session_detail_optional(session_id) {
         Ok(Some(detail)) => detail,
         Ok(None) => return Err("session_missing"),
@@ -205,40 +203,13 @@ fn recheck_owed(
         Some(turn) if turn.request_id == owed.request_id && turn.finished_ms.is_some() => {}
         _ => return Err("newer_turn_admitted"),
     }
-
-    // Strict agents fail closed in admission itself; a non-strict agent would
-    // silently fall back to the surface profile there, which is a wider
-    // ceiling than the interrupted turn ran under, so refuse it here.
-    let agent_model = match owed.agent.as_deref() {
-        Some(name) if !owed.agent_strict => match resolve_turn_agent(Some(name), false) {
-            Ok(Some(resolved)) => resolved.model,
-            _ => return Err("named_agent_unavailable"),
-        },
-        Some(name) => resolve_turn_agent(Some(name), true)
-            .ok()
-            .flatten()
-            .and_then(|resolved| resolved.model),
-        None => None,
-    };
-
-    let (_provider, global_model) = state.runtime.current_model();
-    let session_model = state
+    if !state
         .runtime
-        .session_model_config_optional(session_id)
-        .ok()
-        .flatten()
-        .filter(|config| config.is_session_pinned(&global_model))
-        .map(|config| config.model_spec());
-    let resolution = model_roles::resolve_turn_model(
-        None,
-        None,
-        &state.roles,
-        agent_model.as_deref(),
-        session_model.as_deref(),
-        &global_model,
-    );
-    if !state.runtime.model_is_routable(&resolution.announced_model) {
-        return Err("model_unavailable");
+        .pending_continuations()
+        .iter()
+        .any(|(id, pending)| *id == session_id && pending == owed)
+    {
+        return Err("continuation_no_longer_owed");
     }
     Ok(())
 }

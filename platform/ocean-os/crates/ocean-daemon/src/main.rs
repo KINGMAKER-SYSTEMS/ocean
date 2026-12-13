@@ -7214,7 +7214,7 @@ async fn agent_turn(
     };
 
     let session_id = req.session_id;
-    match tokio::spawn(agent_turn_admission(state, req, turn_permit)).await {
+    match tokio::spawn(agent_turn_admission(state, req, turn_permit, None)).await {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(%error, "turn admission task failed");
@@ -7243,6 +7243,7 @@ pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
     _turn_permit: tokio::sync::OwnedSemaphorePermit,
+    continuation_lease: Option<ocean_agent::SessionOperationLease>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
     let AgentTurnRequest {
         project_command,
@@ -7434,7 +7435,15 @@ pub(crate) async fn agent_turn_admission(
     // Resolve once before session lease/lifecycle/registration. The owned
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
-    let resolved_agent = match resolve_turn_agent(agent.as_deref(), require_named_agent) {
+    let is_continuation = continuation_lease.is_some();
+    let agent_resolution =
+        resolve_turn_agent(agent.as_deref(), require_named_agent).and_then(|resolved| {
+            if is_continuation && agent.is_some() && resolved.is_none() {
+                return Err("named_agent_unavailable");
+            }
+            Ok(resolved)
+        });
+    let resolved_agent = match agent_resolution {
         Ok(resolved) => resolved,
         Err(code) => {
             return (
@@ -7499,7 +7508,10 @@ pub(crate) async fn agent_turn_admission(
     // Admission owns the session mutation lane before any TurnStarted or
     // request-registry claim. This makes lifecycle truth match execution and
     // lets compact reject an already-admitted turn without a check/lock race.
-    let session_lease = match state.runtime.try_session_operation(core_sid(session_id)) {
+    let session_lease = match continuation_lease
+        .map(Ok)
+        .unwrap_or_else(|| state.runtime.try_session_operation(core_sid(session_id)))
+    {
         Ok(lease) => lease,
         Err(_) => {
             return (
@@ -7523,7 +7535,13 @@ pub(crate) async fn agent_turn_admission(
     };
     let admission_state = state.clone();
     let workspace = cwd.clone();
+    let continuation_model = is_continuation.then(|| model_resolution.announced_model.clone());
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
+        if continuation_model
+            .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
+        {
+            return Err("model_unavailable".into());
+        }
         resolved_lifecycle_project_id(&admission_state, project_id, &workspace)
     })
     .await
@@ -7557,10 +7575,8 @@ pub(crate) async fn agent_turn_admission(
         Some(request_id),
         None,
     );
-    // #635: a daemon-submitted restart continuation is stamped on its marker,
-    // so if it is itself interrupted the sweep settles it without owing another.
-    let turn_origin = (client_type.as_deref() == Some(turn_continuation::CONTINUATION_CLIENT))
-        .then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
+    // Stamp guarded admissions so recovery never continues an interrupted continuation.
+    let turn_origin = is_continuation.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
         images,
@@ -14766,7 +14782,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = canonical_test_workspace(tmp.path());
         let first = restart_fixture_state(&tmp);
-        let (id, _) = seed_running_turn(&first, &cwd, &cwd, "queued work", None, None);
+        let (id, interrupted_request_id) =
+            seed_running_turn(&first, &cwd, &cwd, "queued work", None, None);
         drop(first);
         let (state, owed) = restart(&tmp);
         let held = state
@@ -14794,13 +14811,26 @@ mod tests {
         );
         drop(held);
         let outcomes = task.await.unwrap();
-        assert!(matches!(
-            outcomes[0].1,
-            turn_continuation::ContinuationOutcome::Continued(_)
-        ));
+        let turn_continuation::ContinuationOutcome::Continued(turn_id) = outcomes[0].1 else {
+            panic!("queued continuation was refused");
+        };
+        let detail = settled_detail(&state, id).await;
+        assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
         assert_eq!(
-            settled_detail(&state, id).await.last_turn_status.as_deref(),
-            Some("completed")
+            detail.durable_turn.unwrap().origin.as_deref(),
+            Some(ocean_core::TURN_ORIGIN_CONTINUATION)
+        );
+        let (events, _) = state.agent_events.subscribe_with_full_replay();
+        assert_eq!(
+            events.iter().filter(|envelope| matches!(
+                &envelope.event,
+                AgentTurnEvent::Extension { extension, payload, scope }
+                    if extension == turn_continuation::TURN_CONTINUED_EXTENSION
+                        && *scope == Some(AgentSessionId(id))
+                        && payload["turn_id"] == serde_json::json!(turn_id)
+                        && payload["interrupted_request_id"] == serde_json::json!(interrupted_request_id)
+            )).count(),
+            1
         );
     }
 
@@ -14861,9 +14891,10 @@ mod tests {
         let (cancelled, _) = seed_running_turn(&first, &cwd, &cwd, "a", None, None);
         let (completed, _) = seed_running_turn(&first, &cwd, &cwd, "b", None, None);
         let (unroutable, _) = seed_running_turn(&first, &cwd, &cwd, "c", None, None);
+        let (cleared, cleared_request) = seed_running_turn(&first, &cwd, &cwd, "d", None, None);
         drop(first);
         let (state, owed) = restart(&tmp);
-        assert_eq!(owed.len(), 3);
+        assert_eq!(owed.len(), 4);
         for (sid, status) in [(cancelled, "cancelled"), (completed, "completed")] {
             let mut stored = state.runtime.session_write_for_test(sid);
             stored.last_turn_status = Some(status.into());
@@ -14880,12 +14911,20 @@ mod tests {
                 )
                 .unwrap();
         }
+        {
+            let lease = state.runtime.session_operation(cleared).await;
+            state
+                .runtime
+                .clear_pending_continuation_with_lease(&lease, cleared_request)
+                .unwrap();
+        }
         let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
         let outcome = |sid| outcomes.iter().find(|(s, _)| *s == sid).unwrap().1.clone();
         let refused = |code: &str| turn_continuation::ContinuationOutcome::Refused(code.into());
         assert_eq!(outcome(cancelled), refused("session_not_interrupted"));
         assert_eq!(outcome(completed), refused("session_not_interrupted"));
         assert_eq!(outcome(unroutable), refused("model_unavailable"));
+        assert_eq!(outcome(cleared), refused("continuation_no_longer_owed"));
         assert!(state.requests.read().await.is_empty(), "nothing admitted");
         drop(state);
         assert!(restart(&tmp).1.is_empty());
@@ -18860,7 +18899,7 @@ esac
         turn.cwd = cwd.clone();
         turn.guidance = Some(vec!["Be brief.".into()]);
         let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
-        let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit).await;
+        let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit, None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let session = core_sid(ack.session_id);
         let marker = state
@@ -30385,10 +30424,10 @@ esac
         let agent_bound_cwd = agent.find("let cwd = match resolve_bound_cwd(").unwrap();
         let turn_started = agent.find("AgentTurnEvent::TurnStarted {").unwrap();
         let named_agent_end = agent
-            .find("            None => (None, None, None, None),\n        };")
+            .find("            None => (None, None, None, None, None),\n        };")
             .unwrap();
         let agent_lease = agent
-            .find("let session_lease = match state.runtime.try_session_operation(")
+            .find("let session_lease = match continuation_lease")
             .unwrap();
         let agent_scope = agent.find("let lifecycle_scope =").unwrap();
         let agent_prep = agent.find(prep_call).unwrap();
