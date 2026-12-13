@@ -778,6 +778,12 @@ fn launchd_plist(
     stdout: &str,
     stderr: &str,
 ) -> String {
+    let label = xml_escape(label);
+    let bin = xml_escape(&bin.display().to_string());
+    let config = xml_escape(&config.display().to_string());
+    let daemon_url = xml_escape(daemon_url);
+    let stdout = xml_escape(stdout);
+    let stderr = xml_escape(stderr);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -797,14 +803,17 @@ fn launchd_plist(
   <key>StandardErrorPath</key><string>{}</string>
 </dict>
 </plist>"#,
-        label,
-        bin.display(),
-        daemon_url,
-        config.display(),
-        every,
-        stdout,
-        stderr
+        label, bin, daemon_url, config, every, stdout, stderr
     )
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 #[cfg(test)]
@@ -908,6 +917,30 @@ mod tests {
         assert_eq!(config.timeout_seconds, default_timeout_seconds());
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn launchd_plist_escapes_xml_values() {
+        let plist = launchd_plist(
+            "dev.ocean.r&d<heartbeat>",
+            Path::new("/opt/R&D/<ocean>/\"heartbeat\"'bin"),
+            Path::new("/tmp/R&D/<heartbeat>.toml"),
+            60,
+            "http://localhost:4780/?left=1&right=<two>",
+            "/tmp/R&D/<heartbeat>.out",
+            "/tmp/R&D/\"heartbeat\"'err",
+        );
+
+        assert!(plist.contains("dev.ocean.r&amp;d&lt;heartbeat&gt;"));
+        assert!(plist.contains("/tmp/R&amp;D/&lt;heartbeat&gt;.toml"));
+        assert!(plist.contains("&quot;heartbeat&quot;&apos;bin"));
+        assert!(plist.contains("?left=1&amp;right=&lt;two&gt;"));
+        assert!(plist.contains("&quot;heartbeat&quot;&apos;err"));
+
+        let without_entities = ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"]
+            .into_iter()
+            .fold(plist, |xml, entity| xml.replace(entity, ""));
+        assert!(!without_entities.contains('&'));
     }
 
     #[test]
