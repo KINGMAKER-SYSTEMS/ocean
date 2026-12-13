@@ -7,11 +7,16 @@
 mod auth_file;
 mod native_claude;
 mod native_cli;
+mod refusals;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
+};
+
+pub use refusals::{
+    account_key, RefusalAccount, RefusalObservation, RefusalStore, UnreadyReason, MAX_REFUSAL_TTL,
 };
 
 use std::{
