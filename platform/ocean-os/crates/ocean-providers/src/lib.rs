@@ -379,48 +379,79 @@ fn discovered_names(
     name: &str,
     label_tag: &str,
 ) -> Option<(String, String)> {
+    let count = |window: u32| {
+        if window.is_multiple_of(1_048_576) {
+            format!("{}M", window / 1_048_576)
+        } else if window.is_multiple_of(1024) {
+            format!("{}K", window / 1024)
+        } else {
+            window.to_string()
+        }
+    };
+    // The selected alias may not be the tag the backend reported on: a
+    // sibling of the same weights describes the same serving context.
+    let context_window = source
+        .local
+        .get(name)
+        .and_then(|state| state.context_window)
+        .or_else(|| {
+            let digest = source.ollama_tags.get(name)?;
+            source
+                .local
+                .iter()
+                .filter(|(tag, state)| {
+                    state.context_window.is_some()
+                        && source.ollama_tags.get(tag.as_str()) == Some(digest)
+                })
+                .max_by_key(|(_, state)| (state.loaded == Some(true), state.context_window))
+                .and_then(|(_, state)| state.context_window)
+        });
+    let served_quant = source
+        .served_quants
+        .get(name)
+        .map(String::as_str)
+        .or_else(|| {
+            let digest = source.ollama_tags.get(name)?;
+            source
+                .served_quants
+                .iter()
+                .find(|(tag, _)| source.ollama_tags.get(tag.as_str()) == Some(digest))
+                .map(|(_, quant)| quant.as_str())
+        });
     let with_context = |mut label: String| {
-        if let Some(window) = source
-            .local
-            .get(name)
-            .and_then(|state| state.context_window)
-        {
-            let count = if window % 1_048_576 == 0 {
-                format!("{}M", window / 1_048_576)
-            } else if window % 1024 == 0 {
-                format!("{}K", window / 1024)
-            } else {
-                window.to_string()
-            };
-            label.push_str(&format!(" · {count} ctx"));
+        if let Some(window) = context_window {
+            label.push_str(&format!(" · {} ctx", count(window)));
         }
         label
     };
     if source.provider != ProviderId::Mesh.as_str() {
-        let label = if source.provider == ProviderId::Ollama.as_str()
-            || source.ollama_tags.contains_key(name)
-        {
-            local_model_label_with_quant(
-                label_tag,
+        let label = match served_quant {
+            Some(quant) => local_model_label_with_quant(
+                &replace_tag_quant(label_tag, quant),
                 "Local",
-                source.served_quants.get(name).map(String::as_str),
-            )
-        } else {
-            format!("{name} ({})", source.provider)
+                Some(quant),
+            ),
+            None if source.provider == ProviderId::Ollama.as_str()
+                || source.ollama_tags.contains_key(name) =>
+            {
+                local_model_label(label_tag, "Local")
+            }
+            None => format!("{name} ({})", source.provider),
         };
         return Some((name.to_string(), with_context(label)));
     }
     let peer = mesh_peers(env)
         .into_iter()
         .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
-    Some((
-        format!("{name}@{}", peer.name),
-        with_context(local_model_label_with_quant(
-            label_tag,
+    let label = match served_quant {
+        Some(quant) => local_model_label_with_quant(
+            &replace_tag_quant(label_tag, quant),
             &peer.name,
-            source.served_quants.get(name).map(String::as_str),
-        )),
-    ))
+            Some(quant),
+        ),
+        None => local_model_label(label_tag, &peer.name),
+    };
+    Some((format!("{name}@{}", peer.name), with_context(label)))
 }
 
 fn hugging_face_repo(tag: &str) -> Option<&str> {
@@ -592,6 +623,29 @@ fn registry_tag(tag: &str) -> bool {
         .is_some_and(|(host, _)| host.contains(['.', ':']) || host == "localhost")
 }
 
+/// The model a tag names without its quantization: `qwen3:8b-q4_K_M`,
+/// `qwen3-8b:q4km` and `qwen3-8b-q4_k_m` all name `qwen3-8b`. Case does not
+/// distinguish models, and a revision that is not a quantization is kept.
+fn tag_name(tag: &str) -> String {
+    let (name, variant) = tag.rsplit_once(':').unwrap_or(("", tag));
+    let parts: Vec<&str> = variant.split('-').collect();
+    for start in 0..parts.len() {
+        if quant_parts(&parts[start..]) == 0 {
+            continue;
+        }
+        let model = parts[..start].join("-");
+        return if name.is_empty() {
+            model
+        } else if model.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}:{model}")
+        }
+        .to_ascii_lowercase();
+    }
+    tag.to_ascii_lowercase()
+}
+
 /// One endpoint whose served models the daemon may discover for the picker.
 /// `Debug` never prints the bearer secret.
 #[derive(Debug, Clone)]
@@ -687,13 +741,36 @@ impl DiscoveredLocalModels {
                 default_contexts.entry(digest).or_insert(context);
             }
         }
-        let group = move |tag: &String| {
-            let digest = self.ollama_tags.get(tag)?;
-            let context = self
-                .configured_contexts
-                .get(tag)
-                .or_else(|| default_contexts.get(digest).copied());
-            Some((digest, context))
+        // Weights group by their /api/tags digest and serving context. A tag
+        // without a digest joins the siblings that name the same model at the
+        // same reported quantization: that is evidence the backend serves one
+        // model under two ids. A quantization alone is a weight format, not
+        // model identity, so differently named models never share an entry.
+        let group = move |tag: &String| -> Option<(String, Option<u32>)> {
+            if let Some(digest) = self.ollama_tags.get(tag) {
+                let context = self
+                    .configured_contexts
+                    .get(tag)
+                    .or_else(|| default_contexts.get(digest).copied());
+                return Some(((*digest).to_owned(), context.copied()));
+            }
+            let quant = self.served_quants.get(tag)?;
+            let name = tag_name(tag);
+            let same = |model: &str| {
+                self.served_quants.get(model) == Some(quant) && tag_name(model) == name
+            };
+            let digest = self
+                .models
+                .iter()
+                .filter(|model| same(model))
+                .find_map(|model| self.ollama_tags.get(model.as_str()));
+            let context = self.configured_contexts.get(tag).copied().or_else(|| {
+                digest.and_then(|digest| default_contexts.get(digest).map(|context| **context))
+            });
+            Some((
+                digest.map_or_else(|| format!("{name}@{quant}"), |digest| (*digest).to_owned()),
+                context,
+            ))
         };
         let mut groups = BTreeMap::new();
         for tag in &self.models {
@@ -705,6 +782,23 @@ impl DiscoveredLocalModels {
                 if hugging_face_repo(label_tag).is_none() && hugging_face_repo(tag).is_some() {
                     *label_tag = tag;
                 }
+            }
+        }
+        // A group carrying a served quant labels from its native tag instead
+        // of the Hugging Face alias: the quant rewrites onto a served id.
+        for tag in &self.models {
+            let Some(key) = group(tag) else { continue };
+            let Some((_, label_tag)) = groups.get_mut(&key) else {
+                continue;
+            };
+            if hugging_face_repo(label_tag).is_some()
+                && hugging_face_repo(tag).is_none()
+                && self.models.iter().any(|model| {
+                    self.served_quants.contains_key(model.as_str())
+                        && group(model).as_ref() == Some(&key)
+                })
+            {
+                *label_tag = tag;
             }
         }
         self.models.iter().filter_map(move |tag| {
@@ -4791,6 +4885,141 @@ mod tests {
             configured_contexts: BTreeMap::new(),
             reachable,
         }]
+    }
+
+    /// A mesh source whose relay alias and HF tag share digest `sha256:abc`
+    /// while only the HF tag reported `oQ4e` at 32K context.
+    fn shared_digest_mesh_found(relay: &str, hf: &str) -> Vec<DiscoveredLocalModels> {
+        vec![DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec![relay.into(), hf.into()],
+            ollama_tags: BTreeMap::from([
+                (relay.to_string(), "sha256:abc".to_string()),
+                (hf.to_string(), "sha256:abc".to_string()),
+            ]),
+            served_quants: BTreeMap::from([(hf.to_string(), "oQ4e".to_string())]),
+            local: BTreeMap::from([(
+                hf.to_string(),
+                LocalModelState {
+                    loaded: Some(true),
+                    size_bytes: None,
+                    context_window: Some(32_768),
+                    expires_at: None,
+                },
+            )]),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        }]
+    }
+
+    #[test]
+    fn served_quant_is_carried_across_grouped_aliases() {
+        let env = mesh_env(&[]);
+        let relay = "qwen4-uncensored:35b-a3b-q4km";
+        let hf = "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M";
+        let found = shared_digest_mesh_found(relay, hf);
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1, "one digest group is one picker entry");
+        assert_eq!(routes[0].id, format!("mesh/{relay}@studio"));
+        assert_eq!(
+            routes[0].label,
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
+        );
+    }
+
+    #[test]
+    fn a_served_quant_alone_never_merges_different_models() {
+        let env = mesh_env(&[]);
+        // The daemon fills served_quants from /api/show on a peer that
+        // answers it but publishes no /api/tags digests.
+        let qwen = "qwen:7b-q4_K_M";
+        let llama = "llama:8b-q4_K_M";
+        let found = vec![DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec![qwen.into(), llama.into()],
+            ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::from([
+                (qwen.to_string(), "Q4_K_M".to_string()),
+                (llama.to_string(), "Q4_K_M".to_string()),
+            ]),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        }];
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(
+            routes.len(),
+            2,
+            "the same quantization on two models is still two entries"
+        );
+        assert_eq!(found[0].picker_model_count(), 2);
+        let ids: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["mesh/qwen:7b-q4_K_M@studio", "mesh/llama:8b-q4_K_M@studio"]
+        );
+        assert_eq!(routes[0].label, "Qwen 7B · Q4_K_M · Studio");
+        assert_eq!(routes[1].label, "Llama 8B · Q4_K_M · Studio");
+    }
+
+    #[test]
+    fn an_alias_without_a_digest_joins_its_same_named_digest_group() {
+        let env = mesh_env(&[]);
+        // The daemon reaches /api/show on the registry id only, so only that
+        // id carries a /api/tags digest and a reported quantization.
+        let tagged = "qwen3-8b:Q4_K_M";
+        let alias = "qwen3-8b:q4km";
+        let found = DiscoveredLocalModels {
+            provider: "mesh".into(),
+            base_url: STUDIO_PEER.into(),
+            models: vec![alias.into(), tagged.into()],
+            ollama_tags: BTreeMap::from([(tagged.to_string(), "sha256:abc".to_string())]),
+            served_quants: BTreeMap::from([(tagged.to_string(), "Q4_K_M".to_string())]),
+            local: BTreeMap::new(),
+            configured_contexts: BTreeMap::new(),
+            reachable: true,
+        };
+        assert_eq!(
+            found.picker_model_count(),
+            2,
+            "an unreported quantization is no evidence of the same weights"
+        );
+
+        let found = DiscoveredLocalModels {
+            served_quants: BTreeMap::from([
+                (alias.to_string(), "Q4_K_M".to_string()),
+                (tagged.to_string(), "Q4_K_M".to_string()),
+            ]),
+            ..found
+        };
+        assert_eq!(
+            found.picker_model_count(),
+            1,
+            "same model name and quantization share the known digest group"
+        );
+        let routes = discovered_model_routes(&env, std::slice::from_ref(&found));
+        let ids: Vec<_> = routes.iter().map(|route| route.id.as_str()).collect();
+        assert_eq!(ids, [format!("mesh/{alias}@studio")]);
+        assert_eq!(routes[0].label, "Qwen3 8b · Q4_K_M · Studio");
+
+        // A different model name is a different model, whatever its quant.
+        let mut other = found.clone();
+        other.models.push("mimo:7b-q4km".into());
+        other
+            .served_quants
+            .insert("mimo:7b-q4km".into(), "Q4_K_M".into());
+        assert_eq!(
+            other.picker_model_count(),
+            2,
+            "an unrelated model stays listed"
+        );
+        let routes = discovered_model_routes(&env, std::slice::from_ref(&other));
+        assert_eq!(routes.len(), 2);
+        assert!(routes
+            .iter()
+            .any(|route| route.id == "mesh/mimo:7b-q4km@studio"));
     }
 
     #[test]
