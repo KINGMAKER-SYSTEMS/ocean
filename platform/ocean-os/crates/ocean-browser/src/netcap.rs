@@ -124,3 +124,34 @@ impl BrowserHandle {
         Ok(body.result.body.clone())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(id: usize) -> CapturedResponse {
+        CapturedResponse {
+            request_id: id.to_string(),
+            url: format!("https://example.com/{id}"),
+            status: 200,
+            mime_type: "text/plain".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn push_evicts_oldest_response_at_capacity() {
+        let capture = NetCapture::new(3);
+        for id in 1..=5 {
+            capture.push(response(id)).await;
+        }
+
+        let request_ids: Vec<_> = capture
+            .snapshot()
+            .await
+            .into_iter()
+            .map(|response| response.request_id)
+            .collect();
+
+        assert_eq!(request_ids, ["3", "4", "5"]);
+    }
+}

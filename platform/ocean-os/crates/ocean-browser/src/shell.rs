@@ -133,3 +133,60 @@ impl BrowserHandle {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(id: &str, url: &str, is_chrome_internal: bool) -> TabInfo {
+        TabInfo {
+            id: TabId(id.to_owned()),
+            url: url.to_owned(),
+            title: id.to_owned(),
+            active: false,
+            is_chrome_internal,
+        }
+    }
+
+    #[test]
+    fn chrome_internal_url_schemes_are_classified_exactly() {
+        for url in [
+            "chrome://settings",
+            "chrome-extension://extension-id/panel.html",
+            "devtools://devtools/bundled/inspector.html",
+            "chrome-untrusted://new-tab-page/",
+        ] {
+            assert!(is_chrome_internal(url), "expected {url} to be internal");
+        }
+
+        for url in [
+            "http://example.com",
+            "https://example.com",
+            "file:///tmp/page.html",
+            "about:blank",
+            "https://chrome.example",
+        ] {
+            assert!(!is_chrome_internal(url), "expected {url} to be browsable");
+        }
+    }
+
+    #[test]
+    fn browsing_tabs_filters_internal_tabs_and_preserves_order() {
+        let context = BrowserContext {
+            tabs: vec![
+                tab("first", "https://first.example", false),
+                tab("settings", "chrome://settings", true),
+                tab("second", "about:blank", false),
+                tab("devtools", "devtools://devtools/", true),
+            ],
+            active_tab: None,
+        };
+
+        let ids: Vec<_> = context
+            .browsing_tabs()
+            .map(|tab| tab.id.0.as_str())
+            .collect();
+
+        assert_eq!(ids, ["first", "second"]);
+    }
+}
