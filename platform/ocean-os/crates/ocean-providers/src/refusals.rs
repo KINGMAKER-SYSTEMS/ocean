@@ -91,6 +91,7 @@ impl RefusalStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error.into()),
         };
+        prune_expired(&mut refusals, now);
         let scopes = refusals.entry(account.0.clone()).or_default();
         if let Some(observation) = refusal {
             let cap = now.saturating_add(MAX_REFUSAL_TTL);
@@ -135,6 +136,24 @@ impl RefusalStore {
             .find(|refusal| now < refusal.ready_again_at)
             .map(|refusal| refusal.reason)
     }
+}
+
+/// Drop expired provider and model entries and the accounts they empty, so
+/// rotated-out credential scopes and retired models do not accumulate.
+fn prune_expired(refusals: &mut Refusals, now: i64) {
+    refusals.retain(|_, scopes| {
+        if scopes
+            .provider_wide
+            .as_ref()
+            .is_some_and(|refusal| refusal.ready_again_at <= now)
+        {
+            scopes.provider_wide = None;
+        }
+        scopes
+            .models
+            .retain(|_, refusal| refusal.ready_again_at > now);
+        scopes.provider_wide.is_some() || !scopes.models.is_empty()
+    });
 }
 
 #[cfg(test)]
@@ -368,6 +387,55 @@ mod tests {
             );
             assert_eq!(store.availability(&account, MODEL, expiry), None);
         }
+    }
+
+    #[test]
+    fn publishing_prunes_expired_entries_and_empty_accounts() {
+        let (_dir, store, _fixture) = new_store();
+        let stale = account_key(&ProviderId::OpenAi, Some(&credential("rotated-away")));
+        let live = account_key(&ProviderId::OpenAi, Some(&credential("current-token")));
+        write(
+            &store,
+            &stale,
+            Some("old-model"),
+            refused(UnreadyReason::QuotaExhausted, Some(NOW + 600)),
+        );
+        write(
+            &store,
+            &stale,
+            None,
+            refused(UnreadyReason::NoBalance, Some(NOW + 600)),
+        );
+        write(
+            &store,
+            &live,
+            Some("stay"),
+            refused(UnreadyReason::NoBalance, Some(NOW + 10_000)),
+        );
+        write(
+            &store,
+            &live,
+            Some("expires"),
+            refused(UnreadyReason::NoBalance, Some(NOW + 600)),
+        );
+
+        store
+            .record(
+                &live,
+                Some("fresh"),
+                refused(UnreadyReason::QuotaExhausted, Some(NOW + 1_200)),
+                NOW + 600,
+            )
+            .unwrap();
+
+        let file = read_file(&store);
+        let stale_key = &stale.0;
+        let live_key = &live.0;
+        assert!(file.get(stale_key).is_none());
+        assert!(file[live_key]["models"].get("stay").is_some());
+        assert!(file[live_key]["models"].get("fresh").is_some());
+        assert!(file[live_key]["models"].get("expires").is_none());
+        assert!(file[live_key]["provider_wide"].is_null());
     }
 
     #[test]
