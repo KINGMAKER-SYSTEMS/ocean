@@ -22,7 +22,7 @@ reads `agent.toml` + `instructions.md`.
 ```text
 agents/
   <name>/
-    agent.toml        runtime config: model, description, tools, capabilities, yolo
+    agent.toml        runtime config: model, fallback, description, tools, capabilities, yolo
     instructions.md   base system prompt (the only required slot)
     skills/*.md       on-demand procedures, discovered by filename
     tools/*           tool allowlist entries, discovered by filename stem
@@ -111,9 +111,21 @@ daemon.
   `tool_allowlist` channel on `PromptControl`.
 
 - Model-honoring: a named agent's `agent.toml` `model` drives the turn when the
-  request didn't pin a `model_id`. Fail-soft — an unresolvable model falls back
-  to the global one + a warn (vs explicit `model_id` which fails hard). Uses
-  Ocean's bare model aliases (`claude-opus-4-7`, see `GET /v1/models`).
+  request didn't pin a `model_id`. An unresolvable package model falls back
+  to the global model with a warning when `fallback` is omitted. A package
+  with a declared fallback policy fails the turn if its selected model cannot
+  resolve. Model selection accepts Ocean's aliases and qualified picker IDs
+  (see `GET /v1/models`).
+- Model fallback: omit `fallback` to use the daemon's normal fallback order.
+  Set `fallback = "none"` to forbid stand-ins, or set a list such as
+  `fallback = ["claude-opus-5-5", "ollama/qwen4:35b"]` to allow only matching
+  candidates from that order. A bare model ID matches any provider. A
+  qualified ID matches one route. Matches are exact, including the peer suffix
+  for mesh models. An empty list allows no stand-ins. The same rule applies
+  before dispatch and after a provider failure before streaming, including
+  local/mesh fallback. Explicit per-turn model selection and retries with
+  another login on the selected route still work normally. If no allowed
+  stand-in is ready, the turn reports the requested model and why it failed.
 
 - Capability binding — **tier 1 (subprocess), shipped (A2):** an agent folder's
   declared `[[subprocess_capability]]` entries are launched per-turn as
