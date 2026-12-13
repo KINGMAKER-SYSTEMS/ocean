@@ -837,6 +837,7 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
             .or_else(|| info["meta"]["size"].as_u64()),
         context_window: token_count(&info["context_window"])
             .or_else(|| token_count(&info["context_length"]))
+            .or_else(|| token_count(&info["max_model_len"]))
             .or_else(|| token_count(&info["num_ctx"])),
         expires_at: (loaded == Some(true))
             .then(|| info["expires_at"].as_str().map(str::to_owned))
@@ -1112,6 +1113,28 @@ pub(super) mod tests {
                 .trim_end_matches("/v1")
                 .to_string()
         }
+
+        /// A stub serving only `/v1/models`, whose entries carry the given
+        /// metadata. `/api/show` never answers, so the listing is the sole
+        /// source of what these models report.
+        pub(crate) async fn listing_stub(listing: serde_json::Value) -> StubEndpoint {
+            let app = Router::new().route("/v1/models", get(move || async move { Json(listing) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stub endpoint");
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            StubEndpoint {
+                base_url,
+                list_requests: Arc::new(AtomicUsize::new(0)),
+                show_requests: Arc::new(AtomicUsize::new(0)),
+                listing_delay_ms: Arc::new(AtomicU64::new(0)),
+                running: Arc::new(Mutex::new(None)),
+                server,
+            }
+        }
     }
 
     /// The Studio's Ollama shape: tool models, one without tools, one embedder.
@@ -1272,6 +1295,28 @@ pub(super) mod tests {
         assert_eq!(listing.local["gemma"].context_window, None);
         assert_eq!(listing.local["gemma"].size_bytes, Some(123));
         assert_eq!(listing.local["cold"].loaded, None);
+    }
+
+    /// A relay that only serves `/v1/models` still reports context: the
+    /// metadata on each listed entry is what a OpenAI-only relay knows.
+    #[tokio::test]
+    async fn listed_model_metadata_reports_max_model_len() {
+        let stub = StubEndpoint::listing_stub(json!({
+            "object": "list",
+            "data": [
+                {"id": "seatC", "object": "model", "max_model_len": 131072},
+                {"id": "other", "object": "model", "context_length": 8192},
+                {"id": "bare", "object": "model"}
+            ]
+        }))
+        .await;
+        let compatible = [source(ProviderId::OpenAiCompatible, &stub.base_url)];
+        let found = cache(Duration::from_secs(60)).discovered(&compatible).await;
+        assert_eq!(found[0].models, ["seatC", "other", "bare"]);
+        assert_eq!(found[0].local["seatC"].context_window, Some(131_072));
+        assert_eq!(found[0].local["other"].context_window, Some(8_192));
+        // A model with no context metadata reports nothing rather than a guess.
+        assert!(!found[0].local.contains_key("bare"));
     }
 
     fn source(provider: ProviderId, base_url: &str) -> LocalModelSource {
