@@ -8,8 +8,10 @@
 //! the switch is safe at every round of a turn, not only the first.
 //!
 //! A refused login cools down until the reset the provider gave (or a short
-//! default), and every later request tries the logins in priority order again,
-//! so work goes back to the main login on its own once its limit resets.
+//! default). By default every later turn tries the logins in priority order
+//! again. With `OCEAN_ACCOUNT_SPREAD=1`, each turn instead reserves the next
+//! ready login in a daemon-wide per-provider rotation and keeps that starting
+//! login for all of its rounds.
 //! Every switch is announced on the turn's event stream as
 //! [`AgentEvent::AccountSwitched`] and logged, so a spent plan never hides.
 
@@ -41,6 +43,7 @@ const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
 #[derive(Debug, Default)]
 pub(crate) struct AccountCooldowns {
     until: Mutex<HashMap<(String, String), Instant>>,
+    next_start: Mutex<HashMap<String, usize>>,
 }
 
 /// The daemon-wide cooldown memory shared by every turn.
@@ -100,6 +103,23 @@ impl AccountCooldowns {
             .remove(&(provider.to_string(), account.to_string()));
     }
 
+    fn reserve_start(&self, provider: &str, accounts: &[PoolAccount], now: Instant) -> usize {
+        let mut next_starts = self
+            .next_start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cursor = next_starts.get(provider).copied().unwrap_or(0) % accounts.len();
+        let selected = (0..accounts.len())
+            .map(|offset| (cursor + offset) % accounts.len())
+            .find(|&index| {
+                self.cooling_for(provider, &accounts[index].label, now)
+                    .is_none()
+            })
+            .unwrap_or(0);
+        next_starts.insert(provider.to_string(), (selected + 1) % accounts.len());
+        selected
+    }
+
     /// Logins still cooling at `now`, soonest back first.
     pub(crate) fn cooling(&self, now: Instant) -> Vec<CoolingAccount> {
         let mut out: Vec<CoolingAccount> = self
@@ -127,16 +147,17 @@ struct PoolAccount {
     account_id: Option<String>,
 }
 
-/// Provider wrapper for one turn: every request walks the logins in priority
-/// order, skipping cooling ones, and moves on only on HTTP 429.
+/// Provider wrapper for one turn: every request walks the logins from the
+/// turn's fixed start, skipping cooling ones, and moves on only on HTTP 429.
 pub(crate) struct AccountPoolProvider {
     provider: String,
     accounts: Vec<PoolAccount>,
     cooldowns: std::sync::Arc<AccountCooldowns>,
     events: Option<WeakUnboundedSender<AgentEvent>>,
     session_id: Option<String>,
-    /// The "main is still resting" notice is said once per turn, not per round.
+    /// The "preferred login is still resting" notice is said once per turn.
     announced_skip: AtomicBool,
+    start_index: usize,
     now: fn() -> Instant,
 }
 
@@ -150,27 +171,52 @@ impl AccountPoolProvider {
         events: Option<WeakUnboundedSender<AgentEvent>>,
         session_id: Option<String>,
     ) -> Option<Self> {
+        Self::for_turn_with_spread(
+            provider,
+            accounts,
+            cooldowns,
+            events,
+            session_id,
+            std::env::var("OCEAN_ACCOUNT_SPREAD").as_deref() == Ok("1"),
+        )
+    }
+
+    fn for_turn_with_spread(
+        provider: &str,
+        accounts: Vec<ProviderAccount>,
+        cooldowns: std::sync::Arc<AccountCooldowns>,
+        events: Option<WeakUnboundedSender<AgentEvent>>,
+        session_id: Option<String>,
+        spread: bool,
+    ) -> Option<Self> {
         if accounts.len() < 2 {
             return None;
         }
+        let accounts: Vec<PoolAccount> = accounts
+            .into_iter()
+            .map(|account| PoolAccount {
+                label: account.label,
+                secret: account.credential.secret.expose().to_owned(),
+                auth: match account.credential.kind {
+                    CredentialKind::OAuthBearer => AuthMethod::Bearer,
+                    CredentialKind::ApiKey => AuthMethod::ApiKey,
+                },
+                account_id: account.account_id,
+            })
+            .collect();
+        let start_index = if spread {
+            cooldowns.reserve_start(provider, &accounts, Instant::now())
+        } else {
+            0
+        };
         Some(Self {
             provider: provider.to_string(),
-            accounts: accounts
-                .into_iter()
-                .map(|account| PoolAccount {
-                    label: account.label,
-                    secret: account.credential.secret.expose().to_owned(),
-                    auth: match account.credential.kind {
-                        CredentialKind::OAuthBearer => AuthMethod::Bearer,
-                        CredentialKind::ApiKey => AuthMethod::ApiKey,
-                    },
-                    account_id: account.account_id,
-                })
-                .collect(),
+            accounts,
             cooldowns,
             events,
             session_id,
             announced_skip: AtomicBool::new(false),
+            start_index,
             now: Instant::now,
         })
     }
@@ -251,9 +297,8 @@ impl ocean_protocol::Provider for AccountPoolProvider {
         options: &StreamOptions,
     ) -> ocean_protocol::Result<AssistantMessageEventStream> {
         let now = (self.now)();
-        let ready: Vec<&PoolAccount> = self
-            .accounts
-            .iter()
+        let ready: Vec<&PoolAccount> = (0..self.accounts.len())
+            .map(|offset| &self.accounts[(self.start_index + offset) % self.accounts.len()])
             .filter(|account| {
                 self.cooldowns
                     .cooling_for(&self.provider, &account.label, now)
@@ -268,11 +313,14 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             ready
         };
 
-        let main = &self.accounts[0];
-        if !std::ptr::eq(order[0], main) && !self.announced_skip.swap(true, Ordering::Relaxed) {
-            let left = self.cooldowns.cooling_for(&self.provider, &main.label, now);
+        let preferred = &self.accounts[self.start_index];
+        if !std::ptr::eq(order[0], preferred) && !self.announced_skip.swap(true, Ordering::Relaxed)
+        {
+            let left = self
+                .cooldowns
+                .cooling_for(&self.provider, &preferred.label, now);
             self.switched(
-                &main.label,
+                &preferred.label,
                 &order[0].label,
                 "still resting after its limit",
                 left,
@@ -465,6 +513,22 @@ mod tests {
         (pool, rx, tx)
     }
 
+    fn three_account_pool(cooldowns: Arc<AccountCooldowns>, spread: bool) -> AccountPoolProvider {
+        AccountPoolProvider::for_turn_with_spread(
+            "openai-codex",
+            vec![
+                account("main", "main-token"),
+                account("2", "two-token"),
+                account("3", "three-token"),
+            ],
+            cooldowns,
+            None,
+            None,
+            spread,
+        )
+        .unwrap()
+    }
+
     fn switches(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     ) -> Vec<(String, String, String, Option<u64>)> {
@@ -606,6 +670,99 @@ mod tests {
             .is_err());
         assert_eq!(take_seen().len(), 1);
         assert!(switches(&mut rx).is_empty());
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn spread_rotates_turn_starts_and_keeps_each_start_across_rounds() {
+        take_seen();
+        test_stub::set(Some(always_ok));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+
+        for expected in ["main-token", "two-token", "three-token", "main-token"] {
+            let pool = three_account_pool(cooldowns.clone(), true);
+            for _ in 0..2 {
+                let _ = pool
+                    .stream(&model(), &Context::default(), &StreamOptions::default())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                take_seen()
+                    .iter()
+                    .map(|seen| seen.0.as_str())
+                    .collect::<Vec<_>>(),
+                [expected, expected]
+            );
+        }
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn spread_skips_a_resting_login() {
+        take_seen();
+        test_stub::set(Some(always_ok));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        cooldowns.note_limited(
+            "openai-codex",
+            "2",
+            AccountLimit {
+                quota_exhausted: true,
+                resets_in_secs: Some(60),
+            },
+            Instant::now(),
+        );
+
+        for expected in ["main-token", "three-token", "main-token"] {
+            let _ = three_account_pool(cooldowns.clone(), true)
+                .stream(&model(), &Context::default(), &StreamOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(take_seen()[0].0, expected);
+        }
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn spread_off_always_starts_with_main() {
+        take_seen();
+        test_stub::set(Some(always_ok));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        for _ in 0..4 {
+            let _ = three_account_pool(cooldowns.clone(), false)
+                .stream(&model(), &Context::default(), &StreamOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            take_seen()
+                .iter()
+                .map(|seen| seen.0.as_str())
+                .collect::<Vec<_>>(),
+            ["main-token"; 4]
+        );
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn spread_refusal_moves_on_and_cools_the_refused_login() {
+        take_seen();
+        test_stub::set(Some(main_spent));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        let _ = three_account_pool(cooldowns.clone(), true)
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            take_seen()
+                .iter()
+                .map(|seen| seen.0.as_str())
+                .collect::<Vec<_>>(),
+            ["main-token", "two-token"]
+        );
+        assert!(cooldowns
+            .cooling_for("openai-codex", "main", Instant::now())
+            .is_some());
         test_stub::set(None);
     }
 
