@@ -114,7 +114,7 @@ The workspace currently contains 32 Rust packages.
 
 ## Non-default Members
 
-- `ocean-ast` is built transitively through `ocean-runtime` for structural queries and edit previews. Its standalone summary API has no live read tool. Run its summary tests explicitly with `cargo test -p ocean-ast`.
+- `ocean-ast` is built transitively through `ocean-runtime` for structural queries and edit previews. Its standalone summary API has no live read tool. Run its unit tests explicitly with `cargo test -p ocean-ast` (extension/language tables in `lang`, query targets and syntax validation in `query`, summary folding in `summary`).
 - `ocean-agent` assembles opt-in `web_search`, `ocean-mcp` owns the Brave MCP
   adapter, and `ocean-runtime` owns source citations. The registered-tool
   fixture is `cargo test --locked -p ocean-agent --lib tests::web_search::`.

@@ -251,6 +251,9 @@ mod tests {
         for extension in ["", "txt", "md", "rsx"] {
             assert_eq!(Lang::from_extension(extension), None, "{extension}");
         }
+        // Leading dots are stripped, composing with case normalization.
+        assert_eq!(Lang::from_extension(".rs"), Some(Lang::Rust));
+        assert_eq!(Lang::from_extension(".RS"), Some(Lang::Rust));
     }
 
     #[test]
@@ -273,46 +276,58 @@ mod tests {
 
     #[test]
     fn node_kind_predicates_are_pinned_per_language() {
-        for (language, elidable, comment, groupable) in [
+        for (language, elidable, comment, groupable, excluded) in [
             (
                 Lang::Rust,
                 Some("block"),
                 Some("block_comment"),
                 Some("use_declaration"),
+                "string_literal",
             ),
             (
                 Lang::TypeScript,
                 Some("statement_block"),
                 Some("comment"),
                 Some("import_statement"),
+                "string",
             ),
             (
                 Lang::Tsx,
                 Some("statement_block"),
                 Some("comment"),
                 Some("import_statement"),
+                "string",
             ),
             (
                 Lang::JavaScript,
                 Some("statement_block"),
                 Some("comment"),
                 Some("import_statement"),
+                "string",
             ),
             (
                 Lang::Python,
                 Some("block"),
                 Some("comment"),
                 Some("import_statement"),
+                "call",
             ),
             (
                 Lang::Go,
                 Some("block"),
                 Some("comment"),
                 Some("import_declaration"),
+                "if_statement",
             ),
-            (Lang::Bash, Some("compound_statement"), None, None),
-            (Lang::Toml, None, None, None),
-            (Lang::Json, Some("object"), None, None),
+            (
+                Lang::Bash,
+                Some("compound_statement"),
+                None,
+                None,
+                "comment",
+            ),
+            (Lang::Toml, None, None, None, "table"),
+            (Lang::Json, Some("object"), None, None, "string"),
         ] {
             assert_eq!(
                 language.is_elidable_kind(elidable.unwrap_or("identifier")),
@@ -347,19 +362,21 @@ mod tests {
                 "{}",
                 language.name()
             );
+            // A grammar-specific kind that must stay unfolded per the tables
+            // above (e.g. TOML `table`, Bash line-comment `comment`).
             assert!(
-                !language.is_elidable_kind("identifier"),
-                "{}",
+                !language.is_elidable_kind(excluded),
+                "{excluded} must not be elidable for {}",
                 language.name()
             );
             assert!(
-                !language.is_comment_kind("identifier"),
-                "{}",
+                !language.is_comment_kind(excluded),
+                "{excluded} must not be a block comment for {}",
                 language.name()
             );
             assert!(
-                !language.is_groupable_kind("identifier"),
-                "{}",
+                !language.is_groupable_kind(excluded),
+                "{excluded} must not be groupable for {}",
                 language.name()
             );
         }
