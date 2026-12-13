@@ -125,7 +125,8 @@ transcripts by session id.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
   total ceilings as `provider_round_timeout`.
 - `oauth_refresh::ensure_native_claude_fresh` renews borrowed CLI file logins
-  only for a resolved Claude primary or eligible fallback after primary failure.
+  for the daemon model catalog and for turns with a resolved Claude primary
+  or eligible fallback after primary failure.
   Bounded exchange/publication tasks survive cancelled waiters; singleflight and
   60s failure cooldowns are scoped to the resolved credential file. Publish via
   compare-before-write snapshots off async workers, leaving Ocean auth.json and

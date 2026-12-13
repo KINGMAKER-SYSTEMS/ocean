@@ -245,14 +245,19 @@ target.
   listed efforts; the native CLI encoder swaps the suffix for the turn's
   thinking level. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- model_picker antigravity model_catalog_`.
-- `/v1/models` preserves current/id/provider/label/readiness/provenance and
-  additively exposes provider-owned `effort_levels` (an empty list is
+- `/v1/models` preserves current/id/provider/label/readiness/provenance, exposes
+  each credentialed provider's token-free login labels and ready/resting state in
+  `provider_accounts`, and additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
   canonical metadata and ordering without performing inference. Legacy `models`
-  stays intact; additive `routes` and `current.route` carry provider-qualified
+  stays intact. The discovered-model round-trip fixture checks the exact
+  top-level field names. Additive `routes` and `current.route` carry provider-qualified
   selections. Session creation/config accept both legacy ids and qualified
   catalog routes, persist the wire model/provider pair, and reconstruct the
   qualified route for resumed turns through `SessionModelConfig::model_spec`.
+- `GET /v1/models` awaits borrowed Claude CLI file renewal before computing
+  model, route, and provider account readiness using the same provider environment. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_renews_expired_borrowed_claude_login -- --exact`.
 - `model_catalog.rs` projects remembered refusals after merging discovery and
   account catalogs, before building the picker.
 - `local_model_discovery.rs` adds the models a configured local or

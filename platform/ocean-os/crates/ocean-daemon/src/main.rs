@@ -17137,8 +17137,8 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            7,
-            "legacy keys plus auth routes, picker, native status and native sandbox"
+            8,
+            "legacy keys plus auth routes, picker, account status, native status and native sandbox"
         );
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
@@ -17245,6 +17245,35 @@ mod tests {
                 5 + usize::from(entry.contains_key("credential_source")) + refusal_fields,
                 "unexpected picker fields: {entry:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_catalog_lists_provider_logins_without_credentials() {
+        let _convene_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            r#"{"openai-codex":{"type":"oauth","access":"main-secret","accountId":"acct-main"},
+                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"}}"#,
+        )
+        .unwrap();
+        let mut state = permission_test_state();
+        state.provider_logins = Arc::new(provider_auth::ProviderLogins::with_auth_file(auth_file));
+
+        let Json(body) = models_list(State(state)).await;
+
+        assert_eq!(
+            body["provider_accounts"]["openai-codex"],
+            json!([
+                {"account":"main", "status":"ready", "resets_in_secs":null},
+                {"account":"2", "status":"ready", "resets_in_secs":null}
+            ])
+        );
+        let serialized = body.to_string();
+        for secret in ["main-secret", "backup-secret", "acct-main", "acct-two"] {
+            assert!(!serialized.contains(secret));
         }
     }
 
@@ -17361,6 +17390,67 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn model_catalog_renews_expired_borrowed_claude_login() {
+        if run_isolated_model_catalog_fixture(
+            "tests::model_catalog_renews_expired_borrowed_claude_login",
+        ) {
+            return;
+        }
+
+        let claude_dir =
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".claude");
+        std::fs::create_dir(&claude_dir).unwrap();
+        let credentials = claude_dir.join(".credentials.json");
+        std::fs::write(
+            &credentials,
+            r#"{"claudeAiOauth":{"accessToken":"expired","refreshToken":"valid-refresh","expiresAt":1,"scopes":["user:inference"]}}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        std::env::set_var(
+            "OCEAN_OAUTH_ANTHROPIC_TOKEN_URL",
+            format!("http://{}/oauth/token", listener.local_addr().unwrap()),
+        );
+        let mock = Router::new().route(
+            "/oauth/token",
+            post(|Json(grant): Json<serde_json::Value>| async move {
+                assert_eq!(grant["grant_type"], "refresh_token");
+                assert_eq!(grant["refresh_token"], "valid-refresh");
+                Json(json!({
+                    "access_token": "renewed",
+                    "refresh_token": "rotated",
+                    "expires_in": 3600,
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .with_state(permission_test_state());
+        let (status, _, body) =
+            persistent_room_http_request(app, axum::http::Method::GET, "/v1/models", None, false)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        for collection in ["models", "routes"] {
+            let claude: Vec<_> = body[collection]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["provider"] == "claude-code")
+                .collect();
+            assert!(!claude.is_empty(), "missing Claude entries in {collection}");
+            assert!(claude.iter().all(|entry| entry["ready"] == true));
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(credentials).unwrap()).unwrap();
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "rotated");
+        server.abort();
     }
 
     #[cfg(unix)]
@@ -17798,10 +17888,25 @@ esac
         let expected_static = expected_static.as_array().unwrap();
         let models = body["models"].as_array().expect("models array");
         assert_eq!(&models[..expected_static.len()], &expected_static[..]);
+        let mut response_keys: Vec<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        response_keys.sort_unstable();
         assert_eq!(
-            body.as_object().unwrap().len(),
-            7,
-            "response keys: legacy keys plus auth routes, picker, native status and native sandbox"
+            response_keys,
+            [
+                "current",
+                "models",
+                "native_cli_sandbox",
+                "native_cli_status",
+                "ok",
+                "picker",
+                "provider_accounts",
+                "routes",
+            ]
         );
 
         // Tool-capable models are listed; the embedder and the model without

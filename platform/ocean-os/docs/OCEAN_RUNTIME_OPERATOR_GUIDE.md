@@ -712,7 +712,7 @@ POST   /v1/browser/input                  forward pointer/keyboard input to the 
 # Model selection
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
-GET    /v1/models                         available models for a client picker
+GET    /v1/models                         available models plus non-secret provider account readiness
 
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
