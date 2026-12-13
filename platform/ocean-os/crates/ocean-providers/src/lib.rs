@@ -395,7 +395,11 @@ fn discovered_names(
         let label = if source.provider == ProviderId::Ollama.as_str()
             || source.ollama_tags.contains_key(name)
         {
-            local_model_label(label_tag, "Local")
+            local_model_label_with_quant(
+                label_tag,
+                "Local",
+                source.served_quants.get(name).map(String::as_str),
+            )
         } else {
             format!("{name} ({})", source.provider)
         };
@@ -406,7 +410,11 @@ fn discovered_names(
         .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
     Some((
         format!("{name}@{}", peer.name),
-        with_context(local_model_label(label_tag, &peer.name)),
+        with_context(local_model_label_with_quant(
+            label_tag,
+            &peer.name,
+            source.served_quants.get(name).map(String::as_str),
+        )),
     ))
 }
 
@@ -417,6 +425,10 @@ fn hugging_face_repo(tag: &str) -> Option<&str> {
 }
 
 fn local_model_label(tag: &str, location: &str) -> String {
+    local_model_label_with_quant(tag, location, None)
+}
+
+fn local_model_label_with_quant(tag: &str, location: &str, quantization: Option<&str>) -> String {
     let (name, variant) = tag
         .rsplit_once(':')
         .filter(|(_, variant)| !variant.contains('/'))
@@ -464,6 +476,7 @@ fn local_model_label(tag: &str, location: &str) -> String {
         };
         (name, variant)
     };
+    let variant = quantization.unwrap_or(&variant).to_owned();
     let mut letters = location.chars();
     let location = letters
         .next()
@@ -551,6 +564,8 @@ pub struct DiscoveredLocalModels {
     pub models: Vec<String>,
     /// Native Ollama digests for served tags. All tags remain in `models`.
     pub ollama_tags: BTreeMap<String, String>,
+    /// Quantization levels reported by the serving backend, keyed by model id.
+    pub served_quants: BTreeMap<String, String>,
     pub local: BTreeMap<String, LocalModelState>,
     pub configured_contexts: BTreeMap<String, u32>,
     /// Whether the endpoint's latest refresh succeeded. `models` may be an
@@ -4652,6 +4667,7 @@ mod tests {
             base_url: base_url.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable: true,
@@ -4672,6 +4688,7 @@ mod tests {
             base_url: STUDIO_PEER.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable,

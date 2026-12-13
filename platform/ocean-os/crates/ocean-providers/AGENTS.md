@@ -73,7 +73,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
   a short alias. Mesh and Ollama picker labels use the Hugging Face repo and
-  quantization when available, followed by the peer name or `Local`. All
+  backend-reported quantization when available (otherwise the tag), followed
+  by the peer name or `Local`. All
   served tags keep their original qualified selection ids.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
 - Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K2.8 Preview and K2.7
