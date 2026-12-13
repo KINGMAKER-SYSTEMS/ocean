@@ -2,6 +2,21 @@
 //! messages for the TUI transcript and status line. Idempotent for strings that
 //! are already human-readable (no "humanize(humanize(x))" corruption).
 
+/// Marks a reason the daemon itself stated for refusing a request. It is
+/// already written for a person, so it is shown as written and never
+/// classified by substring: it can echo a model id containing `401`,
+/// `expired` or `timeout`.
+pub(crate) const DAEMON_REASON_PREFIX: &str = "daemon refused: ";
+
+/// The daemon's stated reason in `err`, after the "turn: "/"session: " prefix
+/// app.rs prepends.
+fn daemon_reason(err: &str) -> Option<&str> {
+    err.strip_prefix("turn: ")
+        .or_else(|| err.strip_prefix("session: "))
+        .unwrap_or(err)
+        .strip_prefix(DAEMON_REASON_PREFIX)
+}
+
 /// Check whether `s` proves that no connection to the daemon was established.
 /// Generic send failures and timeouts are deliberately excluded: once a request
 /// connected, the daemon may have accepted it even if the response was lost.
@@ -31,6 +46,10 @@ fn is_uncertain_transport_pattern(s: &str) -> bool {
 /// Mirrors the combined checks inside `humanize` so that callers can pick the
 /// right transcript prefix for `TurnSendFailed` without duplicating the logic.
 pub(crate) fn is_connect_shaped(err: &str) -> bool {
+    // A stated refusal proves the daemon answered.
+    if daemon_reason(err).is_some() {
+        return false;
+    }
     if is_connect_pattern(err) {
         return true;
     }
@@ -51,6 +70,11 @@ pub(crate) fn is_connect_shaped(err: &str) -> bool {
 /// This generic path is also used when the turn POST acknowledgement is lost,
 /// so uncertain transport errors deliberately preserve outcome-unknown copy.
 pub fn humanize(err: &str) -> String {
+    // ── a reason the daemon stated: shown as written ──────────────────────
+    if let Some(reason) = daemon_reason(err) {
+        return reason.to_string();
+    }
+
     // ── turn: / session: prefix added by app.rs ───────────────────────────
     let body = err
         .strip_prefix("turn: ")
@@ -278,6 +302,23 @@ mod tests {
     fn json_no_error_field() {
         let got = humanize("turn: {\"status\":\"ok\"}");
         assert_eq!(got, "{\"status\":\"ok\"}");
+    }
+
+    #[test]
+    fn a_reason_the_daemon_stated_is_shown_as_written() {
+        // The id it echoes would otherwise read as a credential, timeout or
+        // connection failure, and a list of choices would be cut short.
+        for reason in [
+            "unknown model id `qwen-20240115-timeout`; GET /v1/models lists the ids",
+            "unknown model id `oauth-expired-401`",
+            "model id needs its provider; pick one: mesh/qwen4-uncensored:35b-a3b-q4km@studio, \
+             mesh/qwen4-uncensored:35b-a3b-q4km@studio-fast, mesh/qwen4-uncensored:35b-a3b-q4km@air",
+            "connection refused by policy",
+        ] {
+            let err = format!("session: {DAEMON_REASON_PREFIX}{reason}");
+            assert_eq!(humanize(&err), reason);
+            assert!(!is_connect_shaped(&err), "{reason}");
+        }
     }
 
     #[test]
