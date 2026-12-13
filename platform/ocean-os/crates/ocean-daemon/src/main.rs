@@ -6688,25 +6688,55 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
+        Self::admit_with_provenance(runtime, lease, req, None, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_with_provenance(
+        runtime: &Arc<AgentRuntime>,
+        lease: &SessionOperationLease,
+        req: &PromptRequest,
+        origin: Option<String>,
+        agent_name: Option<String>,
+        agent_strict: bool,
+    ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
             .expect("request id reserved before admission");
+        let cwd = Some(req.cwd.clone());
         let result = if req.create_if_missing {
             runtime.session_exists_with_lease(lease).and_then(|exists| {
                 if exists {
-                    runtime.record_turn_started_with_lease(lease, request_id, &req.prompt)
+                    runtime.record_strict_provenanced_turn_started_with_lease(
+                        lease,
+                        request_id,
+                        &req.prompt,
+                        cwd,
+                        agent_name,
+                        agent_strict,
+                        origin,
+                    )
                 } else {
-                    runtime.record_new_turn_started_with_lease(
+                    runtime.record_new_provenanced_turn_started_with_lease(
                         lease,
                         request_id,
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
+                        origin,
                     )
                 }
             })
         } else {
-            runtime.record_turn_started_with_lease(lease, request_id, &req.prompt)
+            runtime.record_strict_provenanced_turn_started_with_lease(
+                lease,
+                request_id,
+                &req.prompt,
+                cwd,
+                agent_name,
+                agent_strict,
+                origin,
+            )
         };
         result.map_err(|error| {
             tracing::warn!(%request_id, %error, "could not persist turn admission");
@@ -7535,7 +7565,14 @@ async fn agent_turn_admission(
         decision_token: decision_token.clone(),
     };
 
-    let mut durable = match DurableTurnGuard::admit(&state.runtime, &session_lease, &prompt_req) {
+    let mut durable = match DurableTurnGuard::admit_with_provenance(
+        &state.runtime,
+        &session_lease,
+        &prompt_req,
+        None,
+        agent.clone(),
+        require_named_agent,
+    ) {
         Ok(durable) => durable,
         Err(reason) => {
             return (
@@ -14279,6 +14316,10 @@ mod tests {
             finished_ms: Some(4_500),
             prompt: "exact admitted prompt".into(),
             accepted_user_boundary: Some(3),
+            origin: None,
+            cwd: None,
+            agent: None,
+            agent_strict: false,
         });
         detail
     }
@@ -14486,6 +14527,47 @@ mod tests {
         assert_eq!(turns[0].id, AgentTurnId(request_id));
         assert_eq!(turns[0].status, AgentTurnStatus::Cancelled);
         assert_eq!(turns[0].error.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_room_work_card_is_not_continued() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        let (id, _, _) = state.runtime.create_session(".", None).unwrap();
+        let lease = state.runtime.try_session_operation(id).unwrap();
+        state
+            .runtime
+            .record_strict_provenanced_turn_started_with_lease(
+                &lease,
+                RequestId::new_v4(),
+                "room trigger",
+                Some(tmp.path().to_string_lossy().into_owned()),
+                None,
+                false,
+                Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+            )
+            .unwrap();
+        drop(lease);
+
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        assert!(state.runtime.pending_continuations().is_empty());
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(id)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("interrupted")
+        );
     }
 
     #[tokio::test]
