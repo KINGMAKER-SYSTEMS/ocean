@@ -72,6 +72,11 @@ pub struct Session {
     pub last_turn_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<ocean_core::DurableSessionTurn>,
+    /// Restart continuation (#635) the startup sweep owes this session after
+    /// settling an interrupted ordinary turn. Cleared when any successor turn
+    /// is admitted or when the daemon declines to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_continuation: Option<ocean_core::PendingContinuation>,
 }
 
 impl Session {
@@ -125,6 +130,7 @@ impl Session {
             last_turn_status: None,
             last_turn_error: None,
             durable_turn: None,
+            pending_continuation: None,
         }
     }
 
@@ -978,10 +984,41 @@ fn bounded_excerpt(text: &str, match_span: MatchSpan) -> String {
 pub(crate) fn recovery_candidates(
     config_dir: &Path,
 ) -> anyhow::Result<(Vec<Session>, Vec<anyhow::Error>)> {
+    let (winners, errors) = authoritative_winners(config_dir)?;
+    Ok((
+        winners
+            .into_iter()
+            .filter(|(session, _)| {
+                session.last_turn_status.as_deref() == Some("running")
+                    && session
+                        .durable_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.finished_ms.is_none())
+            })
+            .map(|(session, _)| session)
+            .collect(),
+        errors,
+    ))
+}
+
+/// Every authoritative session copy that still owes a restart continuation.
+pub(crate) fn pending_continuations(config_dir: &Path) -> anyhow::Result<Vec<Session>> {
+    Ok(authoritative_winners(config_dir)?
+        .0
+        .into_iter()
+        .map(|(session, _)| session)
+        .filter(|session| session.pending_continuation.is_some())
+        .collect())
+}
+
+/// One authoritative copy per session id, newest-first ranked, settled or not.
+fn authoritative_winners(
+    config_dir: &Path,
+) -> anyhow::Result<(Vec<(Session, ())>, Vec<anyhow::Error>)> {
     let dir = sessions_dir(config_dir);
     struct Candidate {
         rank: (i64, usize, PathBuf),
-        unfinished: Option<Session>,
+        session: Option<Session>,
     }
     let mut winners: HashMap<SessionId, Candidate> = HashMap::new();
     let mut seen = std::collections::HashSet::new();
@@ -1055,13 +1092,13 @@ pub(crate) fn recovery_candidates(
                     let rank = (session.updated_ms, session.messages.len(), path);
                     if winners.get(&session.id).is_none_or(|s| rank > s.rank) {
                         let id = session.id;
-                        let unfinished = (session.last_turn_status.as_deref() == Some("running")
-                            && session
-                                .durable_turn
-                                .as_ref()
-                                .is_some_and(|t| t.finished_ms.is_none()))
-                        .then_some(session);
-                        winners.insert(id, Candidate { rank, unfinished });
+                        winners.insert(
+                            id,
+                            Candidate {
+                                rank,
+                                session: Some(session),
+                            },
+                        );
                     }
                 }
                 Ok(None) => {}
@@ -1073,7 +1110,10 @@ pub(crate) fn recovery_candidates(
         }
     }
     Ok((
-        winners.into_values().filter_map(|s| s.unfinished).collect(),
+        winners
+            .into_values()
+            .filter_map(|candidate| candidate.session.map(|session| (session, ())))
+            .collect(),
         errors,
     ))
 }
@@ -1714,6 +1754,7 @@ mod history_search_tests {
             last_turn_status: None,
             last_turn_error: None,
             durable_turn: None,
+            pending_continuation: None,
         }
     }
 

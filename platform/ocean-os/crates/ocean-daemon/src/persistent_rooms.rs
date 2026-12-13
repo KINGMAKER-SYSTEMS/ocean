@@ -4192,7 +4192,14 @@ pub(super) async fn spawn_room_agent_turn(
         cancel.clone(),
         || {
             room_agent_authority::append_admission_allow(&state, &admission)?;
-            match DurableTurnGuard::admit(&state.runtime, &session_lease, &admission_prompt) {
+            match DurableTurnGuard::admit_with_provenance(
+                &state.runtime,
+                &session_lease,
+                &admission_prompt,
+                Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
+                None,
+                false,
+            ) {
                 Ok(guard) => {
                     durable = Some(guard);
                     Ok(())

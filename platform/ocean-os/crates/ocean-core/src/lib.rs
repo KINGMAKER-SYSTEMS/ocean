@@ -459,6 +459,61 @@ pub struct DurableSessionTurn {
     /// Absent until that message has been durably accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_user_boundary: Option<usize>,
+    /// Admission provenance. `None` (and every legacy file) is an ordinary
+    /// operator turn. `"room"` marks a Room agent work card, which keeps its
+    /// fail-on-restart sweep and is never continued by ordinary restart
+    /// recovery. `"continuation"` marks a turn the daemon itself submitted to
+    /// continue an interrupted one, so an interrupted continuation is settled
+    /// without scheduling another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Working directory the turn was resolved to at admission. Written with
+    /// the marker because the session record only rebinds its own `cwd` when
+    /// the runtime executes the turn; a crash in between must not recover in
+    /// the previous turn's directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Folder-as-agent the turn was admitted with. Its instructions, tool
+    /// allowlist and subprocess capabilities live in the rebuilt system
+    /// prompt, not in the transcript, so restart continuation needs the name
+    /// to re-admit under the same ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// True when `agent` was admitted under the strict dispatch contract
+    /// (`require_named_agent`): a continuation must refuse rather than run
+    /// with a widened ceiling.
+    #[serde(default)]
+    pub agent_strict: bool,
+}
+
+/// [`DurableSessionTurn::origin`] of a Room agent work card.
+pub const TURN_ORIGIN_ROOM: &str = "room";
+/// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
+pub const TURN_ORIGIN_CONTINUATION: &str = "continuation";
+
+/// The restart continuation (#635) the startup sweep owes a session whose
+/// ordinary turn it settled as interrupted. Written in the same save that
+/// settles the marker, so a daemon that dies before admitting the
+/// continuation still finds it on the next boot; consumed when any successor
+/// turn is admitted or when the daemon declines to continue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingContinuation {
+    /// The interrupted turn's request id: proves the settled marker is this one.
+    pub request_id: RequestId,
+    /// Working directory the interrupted turn was admitted in.
+    pub cwd: String,
+    /// Folder-as-agent the interrupted turn ran under, when one applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Whether `agent` was admitted strictly (see
+    /// [`DurableSessionTurn::agent_strict`]).
+    #[serde(default)]
+    pub agent_strict: bool,
+    /// Text the continuation quotes: the full interrupted request when its
+    /// user message was never saved to the transcript, else a short excerpt.
+    pub context: String,
+    /// True when `context` is the whole request rather than an excerpt.
+    pub full_request: bool,
 }
 
 /// Detailed session transcript returned by `GET /v1/sessions/{id}`.

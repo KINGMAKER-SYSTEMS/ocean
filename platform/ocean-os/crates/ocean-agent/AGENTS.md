@@ -86,6 +86,10 @@ transcripts by session id.
   movement, clearing it when the accepted row is removed (never matching text).
   Verify `cargo test --locked -p ocean-agent --lib cap_session_history` and
   `cargo test --locked -p ocean-agent --lib compact_session_replaces_transcript_with_summary_and_protected_window`.
+  `interrupted_turn_sessions` exposes the same candidates read-only before the sweep
+  settles them (the daemon's #635 restart continuation reads its identity from
+  it); admission over a SETTLED marker requires a NEW request id, while an open
+  marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
   Recovery ranks ID-named regular bucket/loose copies by resume ordering,

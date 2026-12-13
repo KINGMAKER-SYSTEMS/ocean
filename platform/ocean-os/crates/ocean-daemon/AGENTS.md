@@ -517,6 +517,20 @@ target.
   unfinished successor admissions are not inferred to be interrupted. Verify
   `cargo test --locked -p ocean-daemon --bin ocean-daemon turns_from_detail`
   and the same command with the `durable_session_detail` filter.
+- Restart continuation (#635, part of #632): `turn_continuation.rs` reads every
+  unfinished ordinary session's persisted identity BEFORE the startup sweep
+  settles its marker, then after the sweep rechecks it under the session lease
+  (settled marker must be `interrupted` with the same request id) and resubmits
+  ONE marked continuation prompt through the ordinary `agent_turn_admission`
+  path in the same session and workspace (`client_type`
+  `ocean-daemon-restart`, no model/role/guidance/decision-token override, the
+  interrupted request quoted as context only, `ocean.turn_continued` announced).
+  Admission over a settled marker requires a NEW request id; an open marker is
+  still re-admitted only as itself. Room agent work cards keep their
+  fail-on-restart sweep and are not continued. Idempotent: a second boot finds
+  nothing. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon
+  interrupted_turn_is_continued_once_after_restart` and `cargo test --locked -p
+  ocean-agent --lib durable_turn`.
 - `request_control.rs` owns the private request/permission registry records, status-only snapshots, registration/handle mechanics, waiter cancellation, and bounded status transitions. Keep `AppState`, permission policy/orchestration, decision-token verification, HTTP/event mapping, GC scheduling, active-turn projection, and shutdown draining in composition; preserve sender/handle ownership and drop registry locks before signaling or awaiting.
 - `recall_registry.rs` owns only the private in-memory `title_id -> RecallVote` store, first-cast tally construction, distinct-voter casting, poison recovery, and named-tally removal. Keep UUID/live-title validation, persisted title and daemon-held Revoker authority, carried-outcome execution, HTTP mapping, and successful-only cleanup ordering in composition. Preserve the existing memory-only, unbounded retention of abandoned tallies during behavior-neutral extraction.
 - `persistent_rooms.rs` owns the shared room-store adapters, durable-room lifecycle/paging and Local/federated message, invite/redeem and agent-registration adapters. Keep AppState, startup, route composition, call persistence/retries and LiveKit authorization in composition. Local triggers persist the caller row and publish wakes before generation-bound admission, durable allow audit, convene footprint and spawn; confirmed federated claims revalidate current roster/credential and private binding before at-most-once dispatch. Replies use exact-generation local writes or the outbox, with daemon-minted generation-scoped session attribution. Preserve one concrete store, poison recovery, no store guard across await/event/spawn, ordinary three-state permission authority and closed-room audit replay. Local HTTP authors must be exact Human roster members; non-roster, whitespace variants and client-claimed Agent/System kinds fail closed without write. The message wire rejects caller `session_id`; admitted replies thread under the resolved root, with stale-parent degradation to top-level.

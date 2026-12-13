@@ -74,6 +74,7 @@ use ocean_agent_sdk::{AgentRole, Federation};
 /// telephony/STT/provider/Longhouse env, warn on partial feature config, and log
 /// a boot-time readiness summary. Called once at the top of `main`.
 mod startup;
+mod turn_continuation;
 
 /// W0 — effective per-surface harness gates. Resolves only the behavior this
 /// seam currently controls (hashline edits and artifact spill); global/unwired
@@ -1087,9 +1088,14 @@ async fn main() -> anyhow::Result<()> {
             .await,
     );
     // Reconcile before intake, under listener and session-store custody.
+    // #635: the sweep settles each interrupted marker AND records the
+    // continuation it is owed in the same save, so a daemon that exits here
+    // still finds the decision on the next boot. Room work cards and already
+    // spent continuations are owed none.
     for error in runtime.interrupt_unfinished_turns() {
         tracing::warn!(%error, "unfinished agent turn recovery failed");
     }
+    let interrupted_turns = runtime.pending_continuations();
 
     // Persistent rooms (OCEAN-107): open the durable SQLite store at startup so
     // rooms + transcripts survive a daemon restart. The DB lives under the same
@@ -1323,6 +1329,18 @@ async fn main() -> anyhow::Result<()> {
         turn_limiter: Arc::new(tokio::sync::Semaphore::new(max_concurrent_turns())),
         advisor_limiter: Arc::new(tokio::sync::Semaphore::new(ADVISOR_CONCURRENCY_LIMIT)),
     };
+
+    // #635: continue the turns the previous daemon left interrupted. Each
+    // continuation is a fresh, clearly identified turn admitted through the
+    // ordinary path under current authority. Candidates queue on the turn
+    // limiter in the background, so readiness never waits on them; the next
+    // boot finds every record consumed and submits nothing.
+    if !interrupted_turns.is_empty() {
+        tokio::spawn(turn_continuation::continue_after_restart(
+            state.clone(),
+            interrupted_turns,
+        ));
+    }
 
     // Retention/orphan sweeps run on their own cadence until shutdown; the
     // health card reports what the last sweep did.
@@ -6688,25 +6706,62 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
+        Self::admit_with_provenance(runtime, lease, req, None, None, false)
+    }
+
+    /// [`Self::admit`] recording the admission's durable provenance on the
+    /// marker: the marker origin (Room work cards are `room`; a restart
+    /// continuation is `continuation`) and the folder-as-agent the turn is
+    /// admitted under, with its strict flag. Legacy routes keep plain `admit`.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_with_provenance(
+        runtime: &Arc<AgentRuntime>,
+        lease: &SessionOperationLease,
+        req: &PromptRequest,
+        origin: Option<String>,
+        agent_name: Option<String>,
+        agent_strict: bool,
+    ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
             .expect("request id reserved before admission");
+        // The marker carries what restart continuation (#635) must recover
+        // and the session record does not hold: the turn's resolved cwd and
+        // its folder-as-agent name.
+        let cwd = Some(req.cwd.clone());
         let result = if req.create_if_missing {
             runtime.session_exists_with_lease(lease).and_then(|exists| {
                 if exists {
-                    runtime.record_turn_started_with_lease(lease, request_id, &req.prompt)
+                    runtime.record_strict_provenanced_turn_started_with_lease(
+                        lease,
+                        request_id,
+                        &req.prompt,
+                        cwd,
+                        agent_name,
+                        agent_strict,
+                        origin,
+                    )
                 } else {
-                    runtime.record_new_turn_started_with_lease(
+                    runtime.record_new_provenanced_turn_started_with_lease(
                         lease,
                         request_id,
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
+                        origin,
                     )
                 }
             })
         } else {
-            runtime.record_turn_started_with_lease(lease, request_id, &req.prompt)
+            runtime.record_strict_provenanced_turn_started_with_lease(
+                lease,
+                request_id,
+                &req.prompt,
+                cwd,
+                agent_name,
+                agent_strict,
+                origin,
+            )
         };
         result.map_err(|error| {
             tracing::warn!(%request_id, %error, "could not persist turn admission");
@@ -7098,7 +7153,7 @@ fn session_workspace_binding(
 
 /// Capture the named profile once at admission. Strict callers never substitute
 /// the surface profile after a missing, invalid, or unusable definition.
-fn resolve_turn_agent(
+pub(crate) fn resolve_turn_agent(
     name: Option<&str>,
     required: bool,
 ) -> Result<Option<persistent_rooms::ResolvedAgent>, &'static str> {
@@ -7199,7 +7254,7 @@ async fn agent_turn(
     }
 }
 
-async fn agent_turn_admission(
+pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
     _turn_permit: tokio::sync::OwnedSemaphorePermit,
@@ -7516,6 +7571,11 @@ async fn agent_turn_admission(
         Some(request_id),
         None,
     );
+    // Durable provenance for the marker (#635): a restart continuation
+    // declares itself through its client_type.
+    let turn_origin = (client_type.as_deref()
+        == Some(crate::turn_continuation::CONTINUATION_CLIENT))
+    .then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
         prompt: prompt.clone(),
         images,
@@ -7535,7 +7595,14 @@ async fn agent_turn_admission(
         decision_token: decision_token.clone(),
     };
 
-    let mut durable = match DurableTurnGuard::admit(&state.runtime, &session_lease, &prompt_req) {
+    let mut durable = match DurableTurnGuard::admit_with_provenance(
+        &state.runtime,
+        &session_lease,
+        &prompt_req,
+        turn_origin,
+        agent.clone(),
+        require_named_agent,
+    ) {
         Ok(durable) => durable,
         Err(reason) => {
             return (
@@ -14279,6 +14346,10 @@ mod tests {
             finished_ms: Some(4_500),
             prompt: "exact admitted prompt".into(),
             accepted_user_boundary: Some(3),
+            origin: None,
+            cwd: None,
+            agent: None,
+            agent_strict: false,
         });
         detail
     }
@@ -18277,6 +18348,346 @@ esac
             client_context: None,
             advisor: None,
         }
+    }
+
+    /// Interrupt a running ordinary turn the way a daemon crash leaves it,
+    /// then run the startup sweep. Returns the state and the session.
+    async fn interrupted_fixture(tmp: &tempfile::TempDir, prompt: &str) -> (AppState, SessionId) {
+        let state = isolated_room_fixture_state(tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let session = core_sid(ack.session_id);
+        // An open marker is exactly what a daemon crash leaves behind.
+        let lease = state.runtime.session_operation(session).await;
+        state
+            .runtime
+            .record_turn_started_with_lease(&lease, uuid::Uuid::new_v4(), prompt)
+            .unwrap();
+        drop(lease);
+        (state, session)
+    }
+
+    async fn drain_continuations(state: &AppState) {
+        turn_continuation::continue_after_restart(
+            state.clone(),
+            state.runtime.pending_continuations(),
+        )
+        .await;
+    }
+
+    /// Wait until every registered turn is terminal, so a spawned execution
+    /// has published its durable status.
+    async fn settle_spawned_turns(state: &AppState) {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if state
+                    .requests
+                    .read()
+                    .await
+                    .values()
+                    .all(|control| control.status.state.is_terminal())
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("spawned turns settle");
+    }
+
+    /// Reopen the session's latest marker as unfinished, the way a daemon
+    /// crash leaves a running turn, and restore `running` status.
+    fn reopen_latest_marker(state: &AppState, session: SessionId) {
+        let mut stored = state.runtime.session_write_for_test(session);
+        stored.durable_turn.as_mut().expect("marker").finished_ms = None;
+        stored.last_turn_status = Some("running".into());
+        state.runtime.save_session_for_test(stored);
+    }
+
+    fn env_keys() -> Vec<&'static str> {
+        vec![
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_is_continued_once_after_restart() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&env_keys());
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, session) = interrupted_fixture(&tmp, "finish the migration").await;
+        // The sweep settles the marker and records the owed continuation in
+        // the same save: a daemon exiting here still finds it next boot.
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        let pending = state.runtime.pending_continuations();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, session);
+        assert!(pending[0].1.full_request);
+        // Repeated boot before any continuation ran: still exactly one owed.
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        assert_eq!(state.runtime.pending_continuations().len(), 1);
+        drain_continuations(&state).await;
+        settle_spawned_turns(&state).await;
+        let detail = state.runtime.session_detail(session).unwrap();
+        assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+        assert_eq!(
+            detail.durable_turn.unwrap().origin.as_deref(),
+            Some("continuation")
+        );
+        let last_user = detail
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == "user")
+            .unwrap();
+        assert!(last_user
+            .text
+            .contains(turn_continuation::CONTINUATION_MARKER));
+        assert!(last_user.text.contains("finish the migration"));
+        assert!(state.runtime.pending_continuations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupted_continuation_is_not_continued_again() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&env_keys());
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, session) = interrupted_fixture(&tmp, "first ask").await;
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        drain_continuations(&state).await;
+        settle_spawned_turns(&state).await;
+        assert!(state.runtime.pending_continuations().is_empty());
+        // The daemon dies while the continuation runs: its own marker is
+        // left open. The next boot settles it without owing another.
+        reopen_latest_marker(&state, session);
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        assert!(state.runtime.pending_continuations().is_empty());
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(session)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("interrupted")
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_room_work_card_is_not_continued() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&env_keys());
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, session) = interrupted_fixture(&tmp, "room trigger").await;
+        // A Room work card is admitted with TURN_ORIGIN_ROOM on its marker.
+        let mut stored = state.runtime.session_write_for_test(session);
+        stored.durable_turn.as_mut().expect("marker").origin =
+            Some(ocean_core::TURN_ORIGIN_ROOM.to_string());
+        state.runtime.save_session_for_test(stored);
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        assert!(state.runtime.pending_continuations().is_empty());
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(session)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("interrupted")
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_recovers_its_own_cwd_and_unsaved_request() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&env_keys());
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, session) = interrupted_fixture(&tmp, "multi line request").await;
+        // The crash came after admission but before the user row was saved:
+        // the full request exists only on the marker, and the session still
+        // records the previous turn's directory.
+        let other = tmp.path().join("other-cwd");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = other.canonicalize().unwrap();
+        let other_cwd = other.to_string_lossy().into_owned();
+        let mut stored = state.runtime.session_write_for_test(session);
+        let marker = stored.durable_turn.as_mut().expect("marker");
+        marker.accepted_user_boundary = None;
+        marker.prompt = "first line\nsecond line: keep every requirement".to_string();
+        marker.cwd = Some(other_cwd.clone());
+        stored.cwd = Some(tmp.path().to_string_lossy().into_owned());
+        state.runtime.save_session_for_test(stored);
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        let pending = state.runtime.pending_continuations();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.cwd, other_cwd);
+        assert!(pending[0].1.full_request);
+        assert!(pending[0].1.context.contains("second line"));
+        drain_continuations(&state).await;
+        settle_spawned_turns(&state).await;
+        let detail = state.runtime.session_detail(session).unwrap();
+        assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+        let last_user = detail
+            .transcript
+            .iter()
+            .rev()
+            .find(|entry| entry.role == "user")
+            .unwrap();
+        assert!(last_user
+            .text
+            .contains("second line: keep every requirement"));
+        assert_eq!(detail.cwd.as_deref(), Some(other_cwd.as_str()));
+    }
+
+    #[tokio::test]
+    async fn interrupted_turns_queue_behind_the_turn_limiter() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&env_keys());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        state.turn_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut sessions = Vec::new();
+        for prompt in ["alpha", "beta", "gamma"] {
+            let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
+            let mut turn = sample_agent_turn();
+            turn.cwd = canonical_test_workspace(tmp.path());
+            let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let session = core_sid(ack.session_id);
+            let lease = state.runtime.session_operation(session).await;
+            state
+                .runtime
+                .record_turn_started_with_lease(&lease, uuid::Uuid::new_v4(), prompt)
+                .unwrap();
+            drop(lease);
+            sessions.push(session);
+        }
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        assert_eq!(state.runtime.pending_continuations().len(), 3);
+        // Nothing is dropped: each candidate waits for a permit in turn.
+        drain_continuations(&state).await;
+        settle_spawned_turns(&state).await;
+        for session in sessions {
+            assert_eq!(
+                state
+                    .runtime
+                    .session_detail(session)
+                    .unwrap()
+                    .last_turn_status
+                    .as_deref(),
+                Some("completed")
+            );
+        }
+        assert!(state.runtime.pending_continuations().is_empty());
+    }
+
+    /// Admit a strict named-agent turn under the `fake-tool` fixture and leave
+    /// its marker open, as a daemon crash would. `fake-tool` drives the real
+    /// loop, so the strict tool ceiling is really applied.
+    async fn admit_interrupted_strict_turn(
+        state: &AppState,
+        tmp: &tempfile::TempDir,
+        agent: &str,
+    ) -> SessionId {
+        let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        turn.agent = Some(agent.to_string());
+        turn.require_named_agent = true;
+        let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "{}",
+            ack.error.unwrap_or_default()
+        );
+        let session = core_sid(ack.session_id);
+        settle_spawned_turns(state).await;
+        reopen_latest_marker(state, session);
+        session
+    }
+
+    #[tokio::test]
+    async fn interrupted_turn_keeps_its_named_agent_or_stays_interrupted() {
+        let _guard = process_env_guard_async().await;
+        let mut keys = env_keys();
+        keys.push("OCEAN_AGENTS_DIR");
+        let _env = TestEnvRestore::capture(&keys);
+        let tmp = tempfile::tempdir().unwrap();
+        let agents = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_AGENTS_DIR", agents.path());
+        // The scripted call is `write`, so the fixture agent keeps that tool.
+        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+        write_agent_fixture(agents.path(), "writer", "tools = ['write']", None);
+        let _ = std::fs::remove_file(ocean_runtime::FAKE_TOOL_TARGET_PATH);
+        let mut state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        state.runtime = Arc::new(
+            AgentRuntime::with_config_dir(tmp.path().to_path_buf()).expect("fake-tool runtime"),
+        );
+        let session = admit_interrupted_strict_turn(&state, &tmp, "writer").await;
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        drain_continuations(&state).await;
+        settle_spawned_turns(&state).await;
+        let detail = state.runtime.session_detail(session).unwrap();
+        assert_eq!(
+            detail.last_turn_status.as_deref(),
+            Some("completed"),
+            "{}",
+            detail.last_turn_error.unwrap_or_default()
+        );
+        let marker = detail.durable_turn.expect("continuation marker");
+        assert_eq!(marker.origin.as_deref(), Some("continuation"));
+        // Re-admitted under the same strict agent: its marker keeps the name
+        // and the strict flag for any later restart.
+        assert_eq!(marker.agent.as_deref(), Some("writer"));
+        assert!(marker.agent_strict);
+        // The agent's restrictions can no longer be reconstructed, so the
+        // continuation is refused and the turn stays interrupted: first when
+        // it was admitted non-strictly (admission would silently drop them)…
+        std::fs::remove_dir_all(agents.path().join("writer")).unwrap();
+        reopen_latest_marker(&state, session);
+        let mut stored = state.runtime.session_write_for_test(session);
+        stored.durable_turn.as_mut().expect("marker").agent_strict = false;
+        state.runtime.save_session_for_test(stored);
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        drain_continuations(&state).await;
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(session)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("interrupted")
+        );
+        // …and then strictly, where admission must fail closed.
+        write_agent_fixture(agents.path(), "writer", "tools = ['write']", None);
+        let session = admit_interrupted_strict_turn(&state, &tmp, "writer").await;
+        std::fs::remove_dir_all(agents.path().join("writer")).unwrap();
+        assert!(state.runtime.interrupt_unfinished_turns().is_empty());
+        drain_continuations(&state).await;
+        settle_spawned_turns(&state).await;
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(session)
+                .unwrap()
+                .last_turn_status
+                .as_deref(),
+            Some("interrupted")
+        );
     }
 
     #[tokio::test]
