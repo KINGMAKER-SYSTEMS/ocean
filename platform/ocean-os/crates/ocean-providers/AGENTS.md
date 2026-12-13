@@ -77,7 +77,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
   a short alias. Mesh and Ollama picker labels use the Hugging Face repo and
-  quantization when available, followed by the peer name or `Local`. All
+  backend-reported quantization when available (otherwise the tag), followed
+  by the peer name or `Local`. All
   served tags keep their original qualified selection ids.
 - Quant tag rewriting recognizes compact, underscored and hyphenated GGUF/oMLX
   spellings without treating model names or size segments as quantizations.

@@ -247,6 +247,9 @@ target.
   backend with no capability endpoint lists what it serves. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
+  `/api/show` supplies the backend's served quantization for picker labels;
+  digest changes invalidate cached show metadata, and a still-matching digest
+  can carry one alias's reported quantization to its sibling tags.
   `/v1/models` attaches `local` metadata to both picker lists for Ollama,
   llama.cpp, mesh, and OpenAI-compatible routes. The existing discovery budget
   covers serving-state probes, including a fresh `/api/ps` per Ollama refresh.
@@ -268,7 +271,8 @@ target.
   its first ask is retried the same way. A running daemon re-lists its mesh
   peers on a 10 s timer (`keep_mesh_peers_warm`), so a picker read after a
   quiet minute reports a peer as it is rather than unavailable. `/metrics` reports each configured peer from the discovery cache, without asking it (`ocean_mesh_peer_up`, `ocean_mesh_peer_models`, `ocean_mesh_peer_last_answer_age_seconds`, labelled by peer name only), and the log warns once when a peer is silent past the 60 s offline window (counted from the first ask for a peer that never answered) and says when it answers again. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
-  stamp, so a refresh asks `/api/show` only about models it has not seen.
+  stamp and current `/api/tags` digest, so a refresh asks `/api/show` only about
+  models it has not seen or whose tag now points at different weights.
   Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
   listing they resolve as before. Session-config PATCH checks the catalog pair
