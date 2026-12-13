@@ -6,6 +6,7 @@
 //!  * `recorded_at` is a monotonic counter, not wall-clock — the workspace
 //!    forbids `Instant::now`/`Date.now` in some contexts and recency ordering
 //!    only needs monotonicity.
+//!
 //! The path-count (30), versions-per-path (4), and 64 MiB text-byte bounds
 //! are enforced together.
 
