@@ -112,7 +112,7 @@ impl ProviderLogins {
         )
     }
 
-    fn provider_env(&self) -> ProviderEnv {
+    pub(crate) fn provider_env(&self) -> ProviderEnv {
         #[cfg(test)]
         {
             self.provider_env.clone()
@@ -121,6 +121,14 @@ impl ProviderLogins {
         {
             ProviderEnv::from_process()
         }
+    }
+
+    pub(crate) fn models_provider_env(&self) -> ProviderEnv {
+        #[cfg(test)]
+        if self.auth_file.is_some() {
+            return self.provider_env.clone();
+        }
+        ProviderEnv::from_process()
     }
 
     fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Attempt>> {
@@ -240,6 +248,56 @@ fn display_label(provider: OAuthProvider) -> &'static str {
     }
 }
 
+const CREDENTIALED_PROVIDERS: [ProviderId; 13] = [
+    ProviderId::DeepSeek,
+    ProviderId::OpenAi,
+    ProviderId::OpenAiCodex,
+    ProviderId::OpenAiChatGpt,
+    ProviderId::Anthropic,
+    ProviderId::ClaudeCode,
+    ProviderId::MiniMax,
+    ProviderId::Kimi,
+    ProviderId::KimiCoding,
+    ProviderId::Glm,
+    ProviderId::Google,
+    ProviderId::Xai,
+    ProviderId::OpenAiCompatible,
+];
+
+fn account_statuses(
+    env: &ProviderEnv,
+    provider: &ProviderId,
+    cooling: &[ocean_agent::CoolingAccount],
+) -> Vec<Value> {
+    ocean_providers::provider_accounts(env, provider)
+        .into_iter()
+        .map(|account| {
+            let resting = cooling
+                .iter()
+                .find(|row| row.provider == provider.as_str() && row.account == account.label);
+            json!({
+                "account": account.label,
+                "status": if resting.is_some() { "resting" } else { "ready" },
+                "resets_in_secs": resting.map(|row| row.resets_in_secs),
+            })
+        })
+        .collect()
+}
+
+/// Non-secret login pools keyed by the provider ids used in model routes.
+pub(crate) fn provider_account_statuses(
+    env: &ProviderEnv,
+    cooling: &[ocean_agent::CoolingAccount],
+) -> std::collections::BTreeMap<String, Vec<Value>> {
+    CREDENTIALED_PROVIDERS
+        .iter()
+        .filter_map(|provider| {
+            let accounts = account_statuses(env, provider, cooling);
+            (!accounts.is_empty()).then(|| (provider.as_str().to_owned(), accounts))
+        })
+        .collect()
+}
+
 /// Stored OAuth facts and effective runtime credentials are independent. Use
 /// the runtime resolver even with an expired/present/unreadable Ocean block.
 fn provider_status(logins: &ProviderLogins, provider: OAuthProvider, now_ms: i64) -> Value {
@@ -272,21 +330,9 @@ fn provider_status(logins: &ProviderLogins, provider: OAuthProvider, now_ms: i64
     // Every login for this provider, in the order failover uses them, and
     // when each resting one is expected back. Labels only, never tokens.
     let provider_key = provider_id(provider);
+    let env = logins.provider_env();
     let cooling = ocean_agent::cooling_accounts();
-    let accounts: Vec<Value> =
-        ocean_providers::provider_accounts(&logins.provider_env(), &provider_key)
-            .into_iter()
-            .map(|account| {
-                let resting = cooling.iter().find(|row| {
-                    row.provider == provider_key.as_str() && row.account == account.label
-                });
-                json!({
-                    "account": account.label,
-                    "status": if resting.is_some() { "resting" } else { "ready" },
-                    "resets_in_secs": resting.map(|row| row.resets_in_secs),
-                })
-            })
-            .collect();
+    let accounts = account_statuses(&env, &provider_key, &cooling);
     json!({
         "provider": provider.label(),
         "label": display_label(provider),
@@ -793,6 +839,33 @@ mod tests {
         // Expired with no refresh token: the plan needs a new browser login.
         assert_eq!(providers[1]["provider"], "codex");
         assert_eq!(providers[1]["status"], "expired");
+    }
+
+    #[test]
+    fn account_statuses_reuse_failover_order_and_cooling_state() {
+        let (_dir, logins) = logins(Some(
+            r#"{"openai-codex":{"type":"oauth","access":"main-secret","accountId":"acct-main"},
+                "openai-codex#2":{"type":"oauth","access":"backup-secret","accountId":"acct-two"}}"#,
+        ));
+        let cooling = [ocean_agent::CoolingAccount {
+            provider: "openai-codex".into(),
+            account: "main".into(),
+            resets_in_secs: 42,
+        }];
+
+        let statuses = provider_account_statuses(&logins.provider_env(), &cooling);
+
+        assert_eq!(
+            json!(statuses["openai-codex"]),
+            json!([
+                {"account":"main", "status":"resting", "resets_in_secs":42},
+                {"account":"2", "status":"ready", "resets_in_secs":null}
+            ])
+        );
+        let serialized = serde_json::to_string(&statuses).unwrap();
+        for secret in ["main-secret", "backup-secret", "acct-main", "acct-two"] {
+            assert!(!serialized.contains(secret));
+        }
     }
 
     #[tokio::test]

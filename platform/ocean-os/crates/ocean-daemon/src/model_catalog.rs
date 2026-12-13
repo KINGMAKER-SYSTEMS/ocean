@@ -13,54 +13,66 @@ pub(super) async fn model_get(State(state): State<AppState>) -> Json<serde_json:
     Json(json!({"ok": true, "provider": provider, "model": model}))
 }
 
-/// List the models the daemon can route to, plus the currently selected one,
-/// for a client model picker.
+/// List the models the daemon can route to, the currently selected one, and
+/// each credentialed provider's non-secret login readiness.
 pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (provider, model) = state.runtime.current_model();
     // Per-model readiness (credential visible to THIS daemon process) so a
     // picker can tell the menu apart from what's actually selectable. Additive:
     // entries keep id/provider/label top-level and gain ready/credential_source.
     // Auth-file reads are blocking I/O, so they ride spawn_blocking.
-    let (mut models, mut routes, auth_file, native_status) = tokio::task::spawn_blocking(|| {
-        let env = ocean_agent::ProviderEnv::from_process();
-        let native_status = [
-            ocean_providers::ProviderId::Grok,
-            ocean_providers::ProviderId::Cursor,
-            ocean_providers::ProviderId::Antigravity,
-        ]
-        .into_iter()
-        .map(|provider| {
-            let status = ocean_providers::native_cli_status(&provider);
+    let provider_env = state.provider_logins.models_provider_env();
+    let (mut models, mut routes, auth_file, native_status, provider_accounts) =
+        tokio::task::spawn_blocking(move || {
+            let env = provider_env;
+            let native_status = [
+                ocean_providers::ProviderId::Grok,
+                ocean_providers::ProviderId::Cursor,
+                ocean_providers::ProviderId::Antigravity,
+            ]
+            .into_iter()
+            .map(|provider| {
+                let status = ocean_providers::native_cli_status(&provider);
+                (
+                    provider.as_str().to_owned(),
+                    match status {
+                        ocean_providers::NativeCliStatus::Ready => "signed in",
+                        ocean_providers::NativeCliStatus::Unauthenticated => "not signed in",
+                        ocean_providers::NativeCliStatus::Unavailable => "CLI unavailable",
+                    }
+                    .to_owned(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+            let mut models = ocean_providers::configured_models(&env);
+            let mut routes = ocean_providers::configured_routes(&env);
+            let antigravity = antigravity_routes(&env.vars);
+            models.extend(antigravity.iter().map(|route| ocean_providers::ReadyModel {
+                model: ocean_providers::KnownModel {
+                    id: route.id.clone(),
+                    provider: route.provider.clone(),
+                    label: route.label.clone(),
+                },
+                ready: route.ready,
+                unready: route.unready,
+                effort_levels: Vec::new(),
+                credential_source: None,
+            }));
+            routes.extend(antigravity);
+            let provider_accounts = super::provider_auth::provider_account_statuses(
+                &env,
+                &ocean_agent::cooling_accounts(),
+            );
             (
-                provider.as_str().to_owned(),
-                match status {
-                    ocean_providers::NativeCliStatus::Ready => "signed in",
-                    ocean_providers::NativeCliStatus::Unauthenticated => "not signed in",
-                    ocean_providers::NativeCliStatus::Unavailable => "CLI unavailable",
-                }
-                .to_owned(),
+                models,
+                routes,
+                env.auth_file,
+                native_status,
+                provider_accounts,
             )
         })
-        .collect::<std::collections::BTreeMap<_, _>>();
-        let mut models = ocean_providers::configured_models(&env);
-        let mut routes = ocean_providers::configured_routes(&env);
-        let antigravity = antigravity_routes(&env.vars);
-        models.extend(antigravity.iter().map(|route| ocean_providers::ReadyModel {
-            model: ocean_providers::KnownModel {
-                id: route.id.clone(),
-                provider: route.provider.clone(),
-                label: route.label.clone(),
-            },
-            ready: route.ready,
-            unready: route.unready,
-            effort_levels: Vec::new(),
-            credential_source: None,
-        }));
-        routes.extend(antigravity);
-        (models, routes, env.auth_file, native_status)
-    })
-    .await
-    .unwrap_or_default();
+        .await
+        .unwrap_or_default();
     // Models the configured local / OpenAI-compatible endpoints actually
     // serve. Additive and best-effort: an endpoint that is down or slow adds
     // nothing, and the static catalog above is returned as it always was.
@@ -195,6 +207,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         "models": models,
         "routes": routes,
         "picker": picker,
+        "provider_accounts": provider_accounts,
         "native_cli_status": native_status,
         "native_cli_sandbox": native_sandbox,
     }))

@@ -245,7 +245,9 @@ target.
   listed efforts; the native CLI encoder swaps the suffix for the turn's
   thinking level. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- model_picker antigravity model_catalog_`.
-- `/v1/models` preserves current/id/provider/label/readiness/provenance and
+- `/v1/models` preserves current/id/provider/label/readiness/provenance, exposes
+  each credentialed provider's token-free login labels and ready/resting state in
+  `provider_accounts`, and
   additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
   canonical metadata and ordering without performing inference. Legacy `models`
