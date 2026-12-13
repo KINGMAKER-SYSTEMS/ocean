@@ -292,6 +292,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hook_event_names_match_config_keys() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            hooks: HooksConfig,
+        }
+
+        const ALL_EVENTS: &[HookEvent] = &[HookEvent::Stop];
+
+        for &event in ALL_EVENTS {
+            let expected_key = match event {
+                HookEvent::Stop => "Stop",
+            };
+            assert_eq!(event.as_str(), expected_key);
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::Value::String(event.as_str().to_string())
+            );
+
+            let parsed: Wrapper = toml_like_parse(&format!(
+                "[hooks]\n[[hooks.{}]]\ncommand = \"node\"\n",
+                event.as_str()
+            ));
+            assert_eq!(parsed.hooks.count_for(event), 1);
+            assert_eq!(parsed.hooks.commands_for(event)[0].command, "node");
+
+            let serialized = serde_json::to_value(&parsed.hooks).unwrap();
+            let hooks_map = serialized
+                .as_object()
+                .expect("HooksConfig serializes as a map");
+            assert!(
+                hooks_map.contains_key(event.as_str()),
+                "HooksConfig serialized keys {:?} missing {}",
+                hooks_map.keys().collect::<Vec<_>>(),
+                event.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn commands_and_counts_are_scoped_to_event() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            hooks: HooksConfig,
+        }
+
+        let first = HookCommand {
+            command: "node".into(),
+            args: vec!["first.mjs".into()],
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            enabled: true,
+        };
+        let disabled = HookCommand {
+            command: "python3".into(),
+            args: vec![],
+            timeout_secs: 5,
+            enabled: false,
+        };
+        let config = HooksConfig {
+            stop: vec![first.clone(), disabled.clone()],
+        };
+        assert_eq!(config.count_for(HookEvent::Stop), 2);
+        assert_eq!(config.commands_for(HookEvent::Stop), &[first, disabled]);
+
+        let default_config = HooksConfig::default();
+        assert_eq!(default_config.count_for(HookEvent::Stop), 0);
+        assert!(default_config.commands_for(HookEvent::Stop).is_empty());
+
+        let empty_toml: Wrapper = toml_like_parse("[hooks]\n");
+        assert_eq!(empty_toml.hooks.count_for(HookEvent::Stop), 0);
+        assert!(empty_toml.hooks.commands_for(HookEvent::Stop).is_empty());
+    }
+
+    #[test]
+    fn validates_good_config_and_rejects_empty_command_with_event_name() {
+        assert!(HooksConfig::default().validate().is_ok());
+
+        let good_hook = HookCommand {
+            command: "node".into(),
+            args: vec![],
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            enabled: true,
+        };
+        assert!(good_hook.validate(HookEvent::Stop).is_ok());
+
+        let valid = HooksConfig {
+            stop: vec![good_hook.clone()],
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid_whitespace = HooksConfig {
+            stop: vec![HookCommand {
+                command: "  \t\n ".into(),
+                args: vec![],
+                timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+                enabled: true,
+            }],
+        };
+        let error = invalid_whitespace.validate().unwrap_err().to_string();
+        assert!(error.contains("[[hooks.Stop]]"), "{error}");
+        assert!(error.contains("command cannot be empty"), "{error}");
+
+        let invalid_later_entry = HooksConfig {
+            stop: vec![
+                good_hook,
+                HookCommand {
+                    command: "   ".into(),
+                    args: vec!["--flag".into()],
+                    timeout_secs: 5,
+                    enabled: false,
+                },
+            ],
+        };
+        let error = invalid_later_entry.validate().unwrap_err().to_string();
+        assert!(error.contains("[[hooks.Stop]]"), "{error}");
+        assert!(error.contains("command cannot be empty"), "{error}");
+
+        let error = HookCommand {
+            command: "".into(),
+            args: vec![],
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            enabled: true,
+        }
+        .validate(HookEvent::Stop)
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("[[hooks.Stop]]"), "{error}");
+        assert!(error.contains("command cannot be empty"), "{error}");
+    }
+
+    #[test]
     fn parses_stop_hook_config() {
         #[derive(Deserialize)]
         struct Wrapper {
@@ -304,13 +434,22 @@ mod tests {
             [[hooks.Stop]]
             command = "node"
             args = ["adapter.mjs"]
+
+            [[hooks.Stop]]
+            command = "echo"
             "#,
         );
 
-        assert_eq!(parsed.hooks.stop.len(), 1);
+        assert_eq!(parsed.hooks.stop.len(), 2);
         assert_eq!(parsed.hooks.stop[0].command, "node");
+        assert_eq!(parsed.hooks.stop[0].args, vec!["adapter.mjs"]);
         assert_eq!(parsed.hooks.stop[0].timeout_secs, DEFAULT_HOOK_TIMEOUT_SECS);
         assert!(parsed.hooks.stop[0].enabled);
+
+        assert_eq!(parsed.hooks.stop[1].command, "echo");
+        assert!(parsed.hooks.stop[1].args.is_empty());
+        assert_eq!(parsed.hooks.stop[1].timeout_secs, DEFAULT_HOOK_TIMEOUT_SECS);
+        assert!(parsed.hooks.stop[1].enabled);
     }
 
     #[cfg(unix)]

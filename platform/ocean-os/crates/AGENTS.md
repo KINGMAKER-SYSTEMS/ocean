@@ -94,7 +94,7 @@ The workspace currently contains 32 Rust packages.
 | `ocean-extension` | Schema-v1 extension package parsing, filesystem-independent metadata validation, SemVer compatibility, and confined resource validation | Install/trust/enable state; routes; execution | `ocean-extension/src/lib.rs` | `ocean-extension/AGENTS.md` | `cargo test -p ocean-extension` |
 | `ocean-hashline` | File-hash-anchored surgical edits, byte-bounded snapshots (64 MiB text per store) and stale recovery with non-evicting transient preflight forks | General AST summarization or session persistence | `ocean-hashline/src/lib.rs`, `patcher.rs` | — | `cargo test -p ocean-hashline` |
 | `ocean-heartbeat` | Scheduled/routine CLI that requests session-scoped replay when waiting for wake completion and preflights explicit wake models against the daemon catalog; wake ACK deadline defaults to 300 seconds and accepts a positive OCEAN_HEARTBEAT_TIMEOUT_SECS override | In-daemon scheduling authority | `ocean-heartbeat/src/main.rs` | — | `cargo test -p ocean-heartbeat` |
-| `ocean-hooks` | Plugin-agnostic subprocess lifecycle hooks; one per-hook deadline covers stdin writes and concurrent output collection, with explicit child kill and reap before returning a timeout warning | Plugin/MCP tool protocols | `ocean-hooks/src/lib.rs` | — | `cargo test -p ocean-hooks` |
+| `ocean-hooks` | Plugin-agnostic subprocess lifecycle hooks, TOML config validation, event-key/count helpers, and defaults; one per-hook deadline covers stdin writes and concurrent output collection, with explicit child kill and reap before returning a timeout warning | Plugin/MCP tool protocols | `ocean-hooks/src/lib.rs` | — | `cargo test -p ocean-hooks` |
 | `ocean-longhouse` | Correlation-aware sequential evidence, pure review planning, legacy net-weight quorum, council/convene (explicit nonempty model selection; no provider defaults), titles, escrow, recall/revocation, deterministic exact-token and inspectable skills/workflow preparation, advisory spec assembly | Daemon execution authority; extension-owned subagent dispatch/orchestration | `ocean-longhouse/src/lib.rs`, `evidence.rs`, `quorum.rs`, `planner.rs`, `convene.rs`, `prepare.rs`, `escrow.rs` | — | `cargo test -p ocean-longhouse` |
 | `ocean-lsp` | Language-server clients with drop/reload cleanup, discovery, diagnostics ledger, `lsp` tool | General AST parsing or editor UI | `ocean-lsp/src/lib.rs`, `tool.rs` | `ocean-lsp/AGENTS.md` | `cargo test -p ocean-lsp` |
 | `ocean-mcp` | External MCP client adapters and local-daemon stdio server | Daemon execution/identity authority; subprocess plugins | `ocean-mcp/src/lib.rs`, `provider.rs`, `ocean-mcp/src/bin/ocean_mcp.rs` | `ocean-mcp/AGENTS.md` | `cargo test -p ocean-mcp` |
@@ -172,7 +172,7 @@ The workspace currently contains 32 Rust packages.
   `cargo test --locked -p ocean-cli --test extension_author` builds the generated
   plugin and verifies stdio, namespacing, and the runtime adapter's permission
   flag. See [plugin authoring](../docs/PLUGINS.md#scaffold-a-local-tool-plugin).
-- `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its unit tests pin character-counted model suggestions, home expansion, config round trips, and use a local HTTP fixture to verify completed/failed wake exit codes without provider access.
+- `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its unit tests pin character-counted model suggestions, home expansion, config round trips, and use a local HTTP fixture to verify completed/failed wake exit codes without provider access. Generated launchd plists XML-escape every interpolated string value.
 - Prefer small, explicit package boundaries.
 - Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
@@ -198,7 +198,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-board/` — room transcript card projection → `ocean-board/AGENTS.md`
 - `ocean-agent/` — session/history, alias-safe startup reconciliation, system prompt loading, per-turn serving model, route and host, native CLI fallback compatibility, and folder-agent instructions and fallback policy → `ocean-agent/AGENTS.md`
 - `ocean-core/` — shared protocol types → `ocean-core/AGENTS.md`
-- `ocean-daemon/` — HTTP daemon, process-lifetime session custody, API surface and named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
+- `ocean-daemon/` — HTTP daemon, process-lifetime session custody, API surface, guarded restart continuation, named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
 - `ocean-dap/` — bounded debug adapter transport → `ocean-dap/AGENTS.md`
 - `ocean-extension/` — non-executing extension package schema validation → `ocean-extension/AGENTS.md`
 - `ocean-lsp/` — code intelligence over workspace language servers → `ocean-lsp/AGENTS.md`
