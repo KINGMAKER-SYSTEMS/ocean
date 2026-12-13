@@ -375,26 +375,76 @@ fn discovered_names(
     label_tag: &str,
 ) -> Option<(String, String)> {
     let with_context = |mut label: String| {
+        let count = |window: u32| {
+            if window.is_multiple_of(1_048_576) {
+                format!("{}M", window / 1_048_576)
+            } else if window.is_multiple_of(1024) {
+                format!("{}K", window / 1024)
+            } else {
+                window.to_string()
+            }
+        };
         if let Some(window) = source
             .local
             .get(name)
             .and_then(|state| state.context_window)
         {
-            let count = if window % 1_048_576 == 0 {
-                format!("{}M", window / 1_048_576)
-            } else if window % 1024 == 0 {
-                format!("{}K", window / 1024)
-            } else {
-                window.to_string()
-            };
-            label.push_str(&format!(" · {count} ctx"));
+            label.push_str(&format!(" · {} ctx", count(window)));
+        } else if let Some(window) = source.ollama_tags.get(name).and_then(|digest| {
+            // No runner state on the selected alias itself: another alias of
+            // the same weights runs them, with one serving context when any
+            // of the group configures it.
+            let context = source.serving_context(name).or_else(|| {
+                source
+                    .ollama_tags
+                    .iter()
+                    .find(|(tag, other)| *other == digest && source.serving_context(tag).is_some())
+                    .and_then(|(tag, _)| source.serving_context(tag))
+            });
+            source
+                .local
+                .iter()
+                .find(|(tag, state)| {
+                    source.ollama_tags.get(*tag) == Some(digest)
+                        && source.serving_context(tag) == context
+                        && state.context_window.is_some()
+                })
+                .and_then(|(_, state)| state.context_window)
+        }) {
+            // No runner state on the selected alias itself: another alias of
+            // the same serving group (one digest and configured context) runs
+            // the weights with that context window.
+            label.push_str(&format!(" · {} ctx", count(window)));
         }
         label
     };
+    // A served quant labels every alias of the same weights: the selected
+    // tag's own report first, then any sibling's report in its digest group.
+    let served_quant = source
+        .served_quants
+        .get(name)
+        .or_else(|| {
+            source.ollama_tags.get(name).and_then(|digest| {
+                source
+                    .ollama_tags
+                    .iter()
+                    .find(|(tag, other)| {
+                        *other == digest && source.served_quants.contains_key(*tag)
+                    })
+                    .and_then(|(tag, _)| source.served_quants.get(tag))
+            })
+        })
+        .map(|quant| replace_tag_quant(label_tag, quant));
+    let label_tag = served_quant.as_deref().unwrap_or(label_tag);
     if source.provider != ProviderId::Mesh.as_str() {
         let label = if source.provider == ProviderId::Ollama.as_str()
             || source.ollama_tags.contains_key(name)
         {
+            local_model_label(label_tag, "Local")
+        } else if served_quant.is_some() {
+            // A compatible backend that reports quants (LM Studio and Studio
+            // relays do) labels the weights it serves, though selection keeps
+            // the endpoint's wire id.
             local_model_label(label_tag, "Local")
         } else {
             format!("{name} ({})", source.provider)
@@ -414,6 +464,93 @@ fn hugging_face_repo(tag: &str) -> Option<&str> {
     let (_, repo_tag) = tag.strip_prefix("hf.co/")?.split_once('/')?;
     let (repo, _) = repo_tag.rsplit_once(':')?;
     (!repo.is_empty() && !repo.contains('/')).then_some(repo)
+}
+
+/// Whether `variant` names a quantization: `q`/`iq` levels with the classic
+/// suffix shapes (`q4km`, `q4_k_m`, `iq4xs`), `nvfp*`, fixed-point spellings
+/// (`fp16`, `fp8`, `bf16`, `f16`, `f8`, `mxfp4`) and oMLX's `o`-prefixed
+/// quant spellings (`oq4e`, `omxfp4`, ...). Size parts (`qwen7b`) and other
+/// variant tokens never match.
+fn looks_like_quant(variant: &str) -> bool {
+    let stem = variant.to_ascii_lowercase();
+    let stem = stem.strip_prefix('o').unwrap_or(&stem);
+    if let Some(rest) = stem.strip_prefix("iq") {
+        return rest.chars().next().is_some_and(|c| c.is_ascii_digit());
+    }
+    if (stem.starts_with("nvfp") || stem.starts_with("mxfp"))
+        && stem[4..].chars().all(|c| c.is_ascii_digit())
+        && stem.len() > 4
+    {
+        return true;
+    }
+    matches!(stem, "fp16" | "fp8" | "bf16" | "f16" | "f8")
+        || (stem.starts_with('q') && stem[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Rewrite `tag`'s quant token to the served `quant`: size parts (`35b`, `a3b`)
+/// survive, a whole Hugging Face variant is replaced, a tag without a variant
+/// gains one, and a hyphenated quant spelling (`q4-k-m`) is replaced in full
+/// while unrelated variant parts survive.
+fn replace_tag_quant(tag: &str, quant: &str) -> String {
+    let (name, variant) = tag
+        .rsplit_once(':')
+        .filter(|(_, variant)| !variant.contains('/'))
+        .unwrap_or((tag, ""));
+    if variant.is_empty() || hugging_face_repo(tag).is_some() {
+        return format!("{name}:{quant}");
+    }
+    let parts: Vec<&str> = variant.split('-').collect();
+    let Some(start) = parts.iter().position(|part| looks_like_quant(part)) else {
+        return format!("{name}:{variant}-{quant}");
+    };
+    let skip = start + quant_parts(&parts[start..]);
+    let mut rewritten: Vec<&str> = parts[..start].to_vec();
+    rewritten.push(quant);
+    rewritten.extend(&parts[skip..]);
+    format!("{name}:{}", rewritten.join("-"))
+}
+
+/// How many leading `parts` spell one quantization: the quant stem plus its
+/// hyphenated suffixes (`q4-k-m`, `q8-0`, `iq4-xs`, `oq4e-mtp`). Zero when the
+/// parts do not start with a quant, so size parts (`35b`) and unrelated parts
+/// (`instruct`) never count.
+fn quant_parts(parts: &[&str]) -> usize {
+    let Some(first) = parts.first() else {
+        return 0;
+    };
+    let stem = first.to_ascii_lowercase();
+    let stem = stem
+        .strip_prefix('o')
+        .filter(|stem| looks_like_quant(stem))
+        .unwrap_or(&stem);
+    if !looks_like_quant(stem) {
+        return 0;
+    }
+    if !(stem.starts_with('q') || stem.starts_with("iq")) {
+        // `nvfp4`, `mxfp4`, `fp16`, ... only oMLX's `mtp` suffix extends them.
+        return usize::from(parts.len() > 1 && parts[1].eq_ignore_ascii_case("mtp")) + 1;
+    }
+    1 + match parts.get(1).map(|part| part.to_ascii_lowercase()) {
+        // `q4-k-m`, `q6-k`
+        Some(suffix) if suffix == "k" => match parts.get(2).map(|part| part.to_ascii_lowercase()) {
+            Some(level) if matches!(level.as_str(), "s" | "m" | "l") => 2,
+            _ => 1,
+        },
+        // `iq4-xs`, `iq3-xxs`, `iq4-nl`, `oq4e-mtp`
+        Some(suffix) if matches!(suffix.as_str(), "xs" | "xxs" | "nl" | "mtp") => 1,
+        // Legacy numbered shapes: `q8-0`, `q4-0-4-8`.
+        Some(suffix) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => {
+            1 + parts[2..]
+                .iter()
+                .take(2)
+                .take_while(|part| {
+                    let part = part.to_ascii_lowercase();
+                    part.len() == 1 && part.chars().all(|c| c.is_ascii_digit())
+                })
+                .count()
+        }
+        _ => 0,
+    }
 }
 
 fn local_model_label(tag: &str, location: &str) -> String {
@@ -453,6 +590,7 @@ fn local_model_label(tag: &str, location: &str) -> String {
         let variant = match variant.to_ascii_lowercase().as_str() {
             "q4km" | "q4-k-m" => "Q4_K_M".into(),
             "q8" => "Q8_0".into(),
+            "oq4e" | "oq4e-mtp" | "oq4e_mtp" => "oQ4e".into(),
             other if other.starts_with("nvfp") || other.starts_with('q') => {
                 variant.to_ascii_uppercase()
             }
@@ -551,6 +689,9 @@ pub struct DiscoveredLocalModels {
     pub models: Vec<String>,
     /// Native Ollama digests for served tags. All tags remain in `models`.
     pub ollama_tags: BTreeMap<String, String>,
+    /// Quant a tag's serving backend reported (for example from `/api/show`),
+    /// used to rewrite picker labels across alias groups of the same weights.
+    pub served_quants: BTreeMap<String, String>,
     pub local: BTreeMap<String, LocalModelState>,
     pub configured_contexts: BTreeMap<String, u32>,
     /// Whether the endpoint's latest refresh succeeded. `models` may be an
@@ -566,21 +707,44 @@ impl DiscoveredLocalModels {
         self.picker_models().count()
     }
 
-    /// Return (advertised id, label tag), in the order weights first appear.
+    /// The configured serving context one tag's picker group serves: its own
+    /// configuration, else none.
+    fn serving_context(&self, tag: &str) -> Option<u32> {
+        self.configured_contexts.get(tag).copied()
+    }
+
+    /// How this source groups the tags it serves: one Ollama digest serving
+    /// one context counts once; a tag without a digest groups by its own
+    /// served-quant report at its position in the listing.
     fn picker_models(&self) -> impl Iterator<Item = (&str, &str)> {
-        let mut default_contexts = BTreeMap::new();
-        for (tag, context) in &self.configured_contexts {
-            if let Some(digest) = self.ollama_tags.get(tag) {
-                default_contexts.entry(digest).or_insert(context);
+        // The serving context one digest group is known to serve, from a tag
+        // whose own `/api/show` report names one.
+        let mut by_digest = BTreeMap::new();
+        for (tag, digest) in &self.ollama_tags {
+            if let Some(context) = self.serving_context(tag) {
+                by_digest.entry(digest.as_str()).or_insert(context);
             }
         }
         let group = move |tag: &String| {
-            let digest = self.ollama_tags.get(tag)?;
-            let context = self
-                .configured_contexts
-                .get(tag)
-                .or_else(|| default_contexts.get(digest).copied());
-            Some((digest, context))
+            if let Some(digest) = self.ollama_tags.get(tag) {
+                // A tag-only alias (no report of its own) belongs to the
+                // weights its digest names, with the context that digest is
+                // known to serve, instead of splitting into a second entry.
+                return Some((
+                    digest.as_str().to_string(),
+                    self.serving_context(tag)
+                        .or_else(|| by_digest.get(digest.as_str()).copied()),
+                ));
+            }
+            self.served_quants.get(tag).map(|quant| {
+                // Aliases a backend serves without `/api/tags` digests group
+                // by their identical quant reports and list position.
+                let position = self.models.iter().position(|listed| listed == tag);
+                (
+                    format!("quant:{quant}@{}", position.unwrap_or_default()),
+                    self.serving_context(tag),
+                )
+            })
         };
         let mut groups = BTreeMap::new();
         for tag in &self.models {
@@ -589,7 +753,16 @@ impl DiscoveredLocalModels {
                 if registry_tag(id) && !registry_tag(tag) {
                     *id = tag;
                 }
-                if hugging_face_repo(label_tag).is_none() && hugging_face_repo(tag).is_some() {
+                if self.served_quants.contains_key(*label_tag)
+                    || self.served_quants.contains_key(tag)
+                {
+                    // A served quant rewrites the native tag's own quant token,
+                    // so a group carrying one labels from its native alias.
+                    if hugging_face_repo(label_tag).is_some() && hugging_face_repo(tag).is_none() {
+                        *label_tag = tag;
+                    }
+                } else if hugging_face_repo(label_tag).is_none() && hugging_face_repo(tag).is_some()
+                {
                     *label_tag = tag;
                 }
             }
@@ -1447,10 +1620,7 @@ fn is_local_provider(provider: &ProviderId) -> bool {
 /// [`fallback_candidates`] for the route that failed. A local or mesh route
 /// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
 /// route, never a hosted model); every other route keeps the hosted policy.
-pub fn fallback_candidates_for(
-    env: &ProviderEnv,
-    failed: &ModelSelection,
-) -> Vec<ProviderConfig> {
+pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
     if !is_local_provider(&failed.provider) {
         return fallback_candidates(env, &failed.provider);
     }
@@ -1460,7 +1630,9 @@ pub fn fallback_candidates_for(
     let mut out: Vec<ProviderConfig> = Vec::new();
     for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let mut alias_env = env.clone();
-        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env
+            .vars
+            .insert("OCEAN_MODEL".to_string(), alias.to_string());
         alias_env.vars.remove("OCEAN_PROVIDER");
         let Ok(config) = resolve_provider_config(&alias_env) else {
             continue;
@@ -4652,6 +4824,7 @@ mod tests {
             base_url: base_url.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable: true,
@@ -4672,10 +4845,295 @@ mod tests {
             base_url: STUDIO_PEER.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable,
         }]
+    }
+
+    #[test]
+    fn served_quant_replaces_only_the_variant_quant_keeping_size_parts() {
+        // A size part stays; the quant token is rewritten to the served one.
+        assert_eq!(
+            replace_tag_quant("qwen4-uncensored:35b-a3b-q4km", "oQ4e"),
+            "qwen4-uncensored:35b-a3b-oQ4e"
+        );
+        // A whole Hugging Face variant is replaced, not suffixed.
+        assert_eq!(
+            replace_tag_quant(
+                "hf.co/bartowski/JTL11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M",
+                "oQ4e"
+            ),
+            "hf.co/bartowski/JTL11_GLM-4.7-Flash-heretic-GGUF:oQ4e"
+        );
+        // A tag without a variant gains the served quant as its variant.
+        assert_eq!(replace_tag_quant("seatC", "oQ4e"), "seatC:oQ4e");
+        // A hyphenated quant spelling is replaced in full; unrelated variant
+        // parts survive.
+        assert_eq!(
+            replace_tag_quant("model:27b-q4-k-m", "oQ4e"),
+            "model:27b-oQ4e"
+        );
+        assert_eq!(
+            replace_tag_quant("model:27b-iq4-xs-instruct", "oQ4e"),
+            "model:27b-oQ4e-instruct"
+        );
+        assert_eq!(
+            replace_tag_quant("model:27b-q8-0", "oQ4e"),
+            "model:27b-oQ4e"
+        );
+        // Every accepted quant spelling rewrites; other tokens never match.
+        for (variant, quant) in [
+            ("q4km", "oQ4e"),
+            ("q4_k_m", "oQ4e"),
+            ("iq4xs", "oQ4e"),
+            ("nvfp4", "oQ4e"),
+            ("fp16", "oQ4e"),
+            ("fp8", "oQ4e"),
+            ("bf16", "oQ4e"),
+            ("f16", "oQ4e"),
+            ("f8", "oQ4e"),
+            ("mxfp4", "oQ4e"),
+            ("oq4e", "nvfp4"),
+            ("oq4e-mtp", "nvfp4-mtp"),
+            ("oq4e_mtp", "nvfp4-mtp"),
+        ] {
+            let tag = format!("model:27b-a3b-{variant}");
+            assert_eq!(
+                replace_tag_quant(&tag, quant),
+                format!("model:27b-a3b-{quant}"),
+                "variant {variant}"
+            );
+            assert!(!looks_like_quant("35b") && !looks_like_quant("a3b"));
+            assert!(!looks_like_quant("27b-mtp"));
+            // A name part that merely starts with `q` is not a quant: it
+            // survives the rewrite while the real quant is replaced.
+            assert!(!looks_like_quant("qwen"));
+            assert_eq!(
+                replace_tag_quant("model:7b-qwen-q4km", "oQ4e"),
+                "model:7b-qwen-oQ4e"
+            );
+            assert!(looks_like_quant(variant), "variant {variant}");
+        }
+        // The label of a rewritten oMLX tag reads as its quant, not prose.
+        assert_eq!(
+            local_model_label("qwen4-uncensored:35b-a3b-oq4e", "studio"),
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio"
+        );
+    }
+
+    #[test]
+    fn served_quant_is_carried_across_grouped_aliases() {
+        let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
+        let mut found = mesh_found(
+            &[
+                "qwen4-uncensored:35b-a3b-q4km",
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+            ],
+            true,
+        );
+        let source = &mut found[0];
+        // One digest group: the relay alias and the HF tag serve the weights.
+        source.ollama_tags = [
+            (
+                "qwen4-uncensored:35b-a3b-q4km".to_string(),
+                "sha256:abc".to_string(),
+            ),
+            (
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M".to_string(),
+                "sha256:abc".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // Only the HF tag's serving backend reports the quant.
+        source.served_quants = [(
+            "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M".to_string(),
+            "oQ4e".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        // The peer's local state belongs to the HF alias only.
+        let mut state = LocalModelState::default();
+        state.context_window = Some(32_768);
+        source.local = [(
+            "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M".to_string(),
+            state,
+        )]
+        .into_iter()
+        .collect();
+
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1, "one digest group is one picker entry");
+        assert_eq!(
+            routes[0].label,
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio · 32K ctx"
+        );
+    }
+
+    /// An OpenAI-compatible endpoint that reports a quant without any
+    /// `/api/tags` digest still labels the weights it serves; selection keeps
+    /// the endpoint's own wire id.
+    #[test]
+    fn a_served_quant_labels_an_openai_compatible_route_without_digests() {
+        let env = studio_seat_env();
+        let mut found = discovered(
+            "openai-compatible",
+            STUDIO_OLLAMA,
+            &["jtparkes/qwen4-uncensored-35b-a3b"],
+        );
+        found[0].served_quants = [(
+            "jtparkes/qwen4-uncensored-35b-a3b".to_string(),
+            "oQ4e".to_string(),
+        )]
+        .into_iter()
+        .collect();
+
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].model_id, "jtparkes/qwen4-uncensored-35b-a3b");
+        assert_eq!(
+            routes[0].label,
+            "Jtparkes/qwen4 Uncensored 35b A3b · oQ4e · Local"
+        );
+    }
+
+    /// A tag-only alias (no `/api/show` result of its own) stays in its
+    /// digest group's one picker entry with the context the group's reported
+    /// tag serves, instead of splitting off as a second entry.
+    #[test]
+    fn a_tag_only_alias_joins_its_digest_groups_context() {
+        let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
+        let mut found = mesh_found(&["model:27b-q4km", "model:27b-hyphenated-alias"], true);
+        let source = &mut found[0];
+        source.ollama_tags = [
+            ("model:27b-q4km".to_string(), "sha256:abc".to_string()),
+            (
+                "model:27b-hyphenated-alias".to_string(),
+                "sha256:abc".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // Only the first tag's own report names a context (and a quant); the
+        // alias answered no `/api/show` at all.
+        source.configured_contexts = [("model:27b-q4km".to_string(), 32_768)]
+            .into_iter()
+            .collect();
+        source.local = [(
+            "model:27b-q4km".to_string(),
+            LocalModelState {
+                context_window: Some(32_768),
+                ..LocalModelState::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1, "the alias never becomes a second entry");
+        assert_eq!(routes[0].id, "mesh/model:27b-q4km@studio");
+        assert_eq!(routes[0].label, "Model 27B · Q4_K_M · Studio · 32K ctx");
+    }
+
+    /// The selected tag's own report wins over a sibling's: the exact wire id
+    /// the picker sends is labeled with its own quant.
+    #[test]
+    fn the_selected_tags_own_quant_report_beats_its_siblings() {
+        let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
+        let mut found = mesh_found(&["model:27b-q4km", "model:27b-oq4e"], true);
+        let source = &mut found[0];
+        source.ollama_tags = [
+            ("model:27b-q4km".to_string(), "sha256:abc".to_string()),
+            ("model:27b-oq4e".to_string(), "sha256:abc".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        // `BTreeMap` order visits `model:27b-oq4e` first, so the old
+        // sibling-first lookup mislabeled the selected `q4km` tag.
+        source.served_quants = [
+            ("model:27b-q4km".to_string(), "Q4_K_M".to_string()),
+            ("model:27b-oq4e".to_string(), "oQ4e".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].label, "Model 27B · Q4_K_M · Studio");
+    }
+
+    /// A context suffix only crosses to an alias inside the same serving
+    /// group: same weights and one configured context, never another
+    /// configuration of the same weights. Each configured alias here names
+    /// its own configuration, so only the configured long-context alias's
+    /// group carries the 1M suffix.
+    #[test]
+    fn the_context_suffix_stays_within_one_serving_group() {
+        let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
+        let mut found = mesh_found(
+            &[
+                "qwen4-uncensored:35b-a3b-q4km",
+                "qwen4-uncensored:35b-a3b-long-context",
+            ],
+            true,
+        );
+        let source = &mut found[0];
+        source.ollama_tags = [
+            (
+                "qwen4-uncensored:35b-a3b-q4km".to_string(),
+                "sha256:abc-plain".to_string(),
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-long-context".to_string(),
+                "sha256:abc-1m".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        // The long-context alias serves 1M; the plain alias serves none.
+        source.configured_contexts = [(
+            "qwen4-uncensored:35b-a3b-long-context".to_string(),
+            1_048_576,
+        )]
+        .into_iter()
+        .collect();
+        // Only the long-context alias has runner state.
+        let mut state = LocalModelState::default();
+        state.context_window = Some(1_048_576);
+        source.local = [("qwen4-uncensored:35b-a3b-long-context".to_string(), state)]
+            .into_iter()
+            .collect();
+
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 2, "one serving group per picker entry");
+        assert_eq!(
+            routes[0].label,
+            "Qwen4 Uncensored 35B A3B · Q4_K_M · Studio"
+        );
+        assert_eq!(
+            routes[1].label,
+            "Qwen4 Uncensored 35B A3B · Long Context · Studio · 1M ctx"
+        );
+    }
+
+    /// A digest-less sibling with a runner state still supplies the context
+    /// suffix when no other configuration separates the aliases.
+    #[test]
+    fn a_digest_less_alias_keeps_the_grouped_context_fallback() {
+        let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
+        let mut found = mesh_found(&["qwen4-uncensored:35b-a3b-q4km"], true);
+        let source = &mut found[0];
+        // No `/api/tags` digest, and no configuration of the weights: the
+        // fallback cannot restrict itself by either, and stays a sibling
+        // search. This test pins that one.
+        source.served_quants = [("qwen4-uncensored:35b-a3b-q4km".to_string(), "oQ4e".into())]
+            .into_iter()
+            .collect();
+        let routes = discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].label, "Qwen4 Uncensored 35B A3B · oQ4e · Studio");
     }
 
     #[test]
@@ -4963,7 +5421,13 @@ mod tests {
         };
         let routes: Vec<_> = fallback_candidates_for(&env, &failed)
             .into_iter()
-            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
             .collect();
         assert_eq!(
             routes,

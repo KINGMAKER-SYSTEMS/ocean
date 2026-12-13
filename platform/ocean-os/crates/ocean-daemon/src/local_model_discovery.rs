@@ -107,6 +107,10 @@ struct Entry {
 struct Listing {
     models: Vec<String>,
     ollama_tags: BTreeMap<String, String>,
+    served_quants: BTreeMap<String, String>,
+    /// The `/api/tags` digest each tag's own quant report described, so a
+    /// stale report never labels a re-pointed tag's new weights.
+    reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
 }
@@ -118,6 +122,7 @@ impl Listing {
             base_url: source.base_url.clone(),
             models: self.models,
             ollama_tags: self.ollama_tags,
+            served_quants: self.served_quants,
             local: self.local,
             configured_contexts: self.configured_contexts,
             reachable,
@@ -162,6 +167,26 @@ impl Listing {
                     .or(state.context_window);
             }
         }
+        // Every alias of one digest group serves the same weights: a sibling's
+        // reported quant labels the aliases whose own `/api/show` lookup said
+        // nothing (a relay peer that only forwards the tag list). A report is
+        // carried only while the weights it described are the ones served.
+        let by_digest: BTreeMap<String, String> = self
+            .served_quants
+            .iter()
+            .filter_map(|(tag, quant)| {
+                let digest = self.ollama_tags.get(tag)?;
+                let reported = self.reported_digests.get(tag)?;
+                (reported == digest).then(|| (digest.clone(), quant.clone()))
+            })
+            .collect();
+        for (tag, digest) in &self.ollama_tags {
+            if let Some(quant) = by_digest.get(digest) {
+                self.served_quants
+                    .entry(tag.clone())
+                    .or_insert_with(|| quant.clone());
+            }
+        }
         self
     }
 }
@@ -188,6 +213,12 @@ type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
 struct ShowMetadata {
     capabilities: Vec<String>,
     context: Option<u32>,
+    /// The quantization the backend reported for these weights, if any, plus
+    /// the `/api/tags` digest the weights had when it was read. A re-pointed
+    /// tag (weights changed under one id) asks again: relays that omit
+    /// `created` would otherwise keep the old quant forever.
+    quantization: Option<String>,
+    digest: Option<String>,
 }
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
@@ -662,7 +693,10 @@ async fn fetch_tool_capable_models(
         cached.retain(|stored, _| {
             stored.0 != provider || stored.1 != endpoint || current.contains(stored)
         });
-        current.iter().map(|key| cached.get(key).cloned()).collect()
+        current
+            .iter()
+            .map(|key| cached.get(key).cloned())
+            .collect::<Vec<_>>()
     };
     let remember = |index: usize, known: &ShowMetadata| {
         cache
@@ -711,6 +745,9 @@ async fn fetch_tool_capable_models(
             while let Some(joined) = lookups.join_next().await {
                 // A dropped task means nothing was learned about this model.
                 if let Ok((index, Capabilities::Known(known))) = joined {
+                    // A report's digest stamp rides with the report through
+                    // the cache; it is compared against `/api/tags` after the
+                    // tags fetch lands, below.
                     remember(index, &known);
                     capabilities[index] = Some(known);
                 }
@@ -733,6 +770,26 @@ async fn fetch_tool_capable_models(
     );
     let tags = tags.ok().flatten().unwrap_or_default();
     let ps = ps.ok().flatten();
+    // What `/api/tags` serves each tag now, and whether a cached quant report
+    // still describes those weights: a tag the endpoint re-pointed asks again
+    // even when the relay never sent a `created` stamp to distinguish them.
+    let tags_digest = |tag: &str| {
+        tags.iter()
+            .find(|entry| entry.name == tag)
+            .filter(|entry| !entry.digest.is_empty())
+            .map(|entry| entry.digest.as_str())
+    };
+    for (index, (id, _)) in models.iter().enumerate() {
+        let stale = capabilities[index]
+            .as_ref()
+            .zip(tags_digest(id))
+            .is_some_and(|(known, digest)| {
+                known.digest.is_some() && known.digest.as_deref() != Some(digest)
+            });
+        if stale {
+            capabilities[index] = None;
+        }
+    }
     match lookups {
         Ok(Some(Refresh::Listed(mut listing))) => {
             if let Some(info) = lm_studio.ok().flatten() {
@@ -756,6 +813,11 @@ async fn fetch_tool_capable_models(
     }
     let mut listing = Listing {
         local,
+        reported_digests: tags
+            .iter()
+            .filter(|tag| !tag.digest.is_empty())
+            .map(|tag| (tag.name.clone(), tag.digest.clone()))
+            .collect(),
         ..Listing::default()
     };
     for ((id, _), known) in models.into_iter().zip(capabilities) {
@@ -768,6 +830,9 @@ async fn fetch_tool_capable_models(
             if let Some(context) = known.context {
                 listing.configured_contexts.insert(id.clone(), context);
                 listing.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            if let Some(quantization) = known.quantization {
+                listing.served_quants.insert(id.clone(), quantization);
             }
             listing.models.push(id);
         }
@@ -951,9 +1016,59 @@ async fn show_capabilities(
                 .filter_map(|capability| capability.as_str().map(str::to_string))
                 .collect(),
             context: configured_ollama_context(&body),
+            quantization: reported_quantization(&body),
+            digest: None,
         }),
         None => Capabilities::NoEndpoint,
     }
+}
+
+/// The quantization one `/api/show` report names: Ollama's `details` block,
+/// its top level, or a `model_info` architecture entry.
+fn reported_quantization(body: &Value) -> Option<String> {
+    let level = |value: &Value| -> Option<String> {
+        let level = value.as_str()?.trim();
+        (!level.is_empty()).then(|| level.to_string())
+    };
+    let level = |value: &Value| -> Option<String> {
+        let level = value.as_str()?.trim();
+        (!level.is_empty()).then(|| level.to_string())
+    };
+    level(&body["details"]["quantization_level"])
+        .or_else(|| level(&body["quantization_level"]))
+        .or_else(|| {
+            let info = body["model_info"].as_object()?;
+            // A backend may hang the level straight off `model_info`
+            // (`{"llama.quantization_level":"Q4_K_M"}`) or one level deeper
+            // (`{"general.architecture":{"quantization_level":...}}`).
+            let flat = info.keys().find_map(|key| {
+                key.ends_with("quantization_level")
+                    .then(|| level(&info[key]))
+                    .flatten()
+            });
+            flat.or_else(|| {
+                info.values().find_map(|info| {
+                    info.as_object()?.iter().find_map(|(key, value)| {
+                        key.ends_with("quantization_level")
+                            .then(|| level(value))
+                            .flatten()
+                    })
+                })
+            })
+        })
+}
+
+/// A flat `model_info` key (`{"llama.quantization_level":"Q4_K_M"}`) also
+/// names the served quant, beside the nested architecture shape.
+#[test]
+fn reported_quantization_reads_a_flat_model_info_key() {
+    let flat = serde_json::json!({ "model_info": { "llama.quantization_level": " Q4_K_M " } });
+    assert_eq!(reported_quantization(&flat).as_deref(), Some("Q4_K_M"));
+    let nested = serde_json::json!({
+        "details": { "quantization_level": "Q8_0" },
+        "model_info": { "llama.quantization_level": "Q4_K_M" }
+    });
+    assert_eq!(reported_quantization(&nested).as_deref(), Some("Q8_0"));
 }
 
 #[cfg(test)]
@@ -986,16 +1101,22 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
     ) -> StubEndpoint {
-        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], None).await
+        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], None, &[], &[]).await
     }
 
     /// A stub on `address`; `/api/show` never answers for `unreachable` models.
+    /// `quants` maps a model id to the `details.quantization_level` its
+    /// `/api/show` report carries; `model_info_quants` puts the level in a
+    /// flat `model_info` key instead.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn stub_endpoint_on(
         address: &str,
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
         unreachable: &[&str],
         tags: Option<&[(&str, &str)]>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
     ) -> StubEndpoint {
         let list_requests = Arc::new(AtomicUsize::new(0));
         let show_requests = Arc::new(AtomicUsize::new(0));
@@ -1029,6 +1150,14 @@ pub(super) mod tests {
                 })
                 .collect();
             let unreachable: Vec<String> = unreachable.iter().map(|id| (*id).to_string()).collect();
+            let quants: HashMap<String, String> = quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
+            let model_info_quants: HashMap<String, String> = model_info_quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
             let counter = show_requests.clone();
             app = app.route(
                 "/api/show",
@@ -1036,6 +1165,13 @@ pub(super) mod tests {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or_default().to_string();
                     let found = capabilities.get(&model).cloned();
+                    let quantization = quants.get(&model).cloned();
+                    let architecture = model
+                        .split(|c: char| c == ':' || c == '/' || c == '.' || c == '-')
+                        .next()
+                        .unwrap_or("llama")
+                        .to_string();
+                    let flat_quant = model_info_quants.get(&model).cloned();
                     async move {
                         // A busy model never answers.
                         if unreachable.contains(&model) {
@@ -1043,9 +1179,19 @@ pub(super) mod tests {
                         }
                         match found {
                             Some(capabilities) => {
+                                let details = quantization
+                                    .map(|quant| json!({ "quantization_level": quant }));
+                                let model_info = match flat_quant {
+                                    Some(quant) => json!({
+                                        format!("{architecture}.quantization_level"): quant
+                                    }),
+                                    None => serde_json::Value::Null,
+                                };
                                 Ok(Json(json!({
                                     "capabilities": capabilities,
-                                    "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
+                                    "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" },
+                                    "details": details,
+                                    "model_info": model_info,
                                 })))
                             }
                             None => Err(axum::http::StatusCode::NOT_FOUND),
@@ -1162,6 +1308,8 @@ pub(super) mod tests {
             Some(&capabilities),
             &[],
             Some(&STUDIO_TAGS),
+            &[],
+            &[],
         )
         .await
     }
@@ -1181,6 +1329,85 @@ pub(super) mod tests {
         assert_eq!(found[0].models.len(), STUDIO_TAGS.len());
     }
 
+    /// A backend-reported quant reaches the picker through the daemon's cached
+    /// listing: one `/api/show` report labels the whole digest group, with the
+    /// native relay alias advertising the rewritten label.
+    #[tokio::test]
+    async fn served_quants_flow_from_api_show_to_picker_labels() {
+        // The relay tag and its Hugging Face alias share one digest; only the
+        // HF alias's own `/api/show` report names the quantization.
+        let tags = [
+            ("glm-4.7-flash-heretic:q4-k-m", "glm-digest"),
+            (
+                "hf.co/bartowski/jtl11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M",
+                "glm-digest",
+            ),
+        ];
+        let models = tags.map(|(id, _)| id);
+        let capabilities = models.map(|id| (id, &["completion", "tools"][..]));
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &models,
+            Some(&capabilities),
+            &[],
+            Some(&tags),
+            &[(
+                "hf.co/bartowski/jtl11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M",
+                "oQ4e",
+            )],
+            &[],
+        )
+        .await;
+        let sources = [source(ProviderId::Ollama, &stub.base_url)];
+        let found = cache(Duration::from_secs(60)).discovered(&sources).await;
+        assert_eq!(
+            found[0].served_quants,
+            [
+                ("glm-4.7-flash-heretic:q4-k-m".to_string(), "oQ4e".into()),
+                (
+                    "hf.co/bartowski/jtl11_GLM-4.7-Flash-heretic-GGUF:Q4_K_M".to_string(),
+                    "oQ4e".into()
+                ),
+            ]
+            .into_iter()
+            .collect()
+        );
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars
+            .insert("OCEAN_OLLAMA_BASE_URL".into(), stub.base_url.clone());
+        let routes = ocean_providers::discovered_model_routes(&env, &found);
+        assert_eq!(routes.len(), 1, "one digest group is one picker entry");
+        assert_eq!(routes[0].id, "ollama/glm-4.7-flash-heretic:q4-k-m");
+        assert_eq!(routes[0].label, "Glm 4.7 Flash Heretic · oQ4e · Local");
+    }
+
+    /// A flat `model_info` key (`{"llama.quantization_level":"Q4_K_M"}`)
+    /// also names the served quant, and labels the tag like any report.
+    #[tokio::test]
+    async fn a_flat_model_info_quantization_key_names_the_served_quant() {
+        let models = ["mimo-v2.6:9b-q4km"];
+        let capabilities = [("mimo-v2.6:9b-q4km", &["completion", "tools"][..])];
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &models,
+            Some(&capabilities),
+            &[],
+            None,
+            &[],
+            &[("mimo-v2.6:9b-q4km", "Q6_K")],
+        )
+        .await;
+        let sources = [source(ProviderId::Ollama, &stub.base_url)];
+        let found = cache(Duration::from_secs(60)).discovered(&sources).await;
+        assert_eq!(
+            found[0]
+                .served_quants
+                .get("mimo-v2.6:9b-q4km")
+                .map(String::as_str),
+            Some("Q6_K")
+        );
+    }
+
     #[tokio::test]
     async fn ollama_runner_state_refreshes_independently_of_capabilities() {
         let tags = [
@@ -1196,6 +1423,8 @@ pub(super) mod tests {
             Some(&capabilities),
             &[],
             Some(&tags),
+            &[],
+            &[],
         )
         .await;
         let sources = [source(ProviderId::Mesh, &stub.base_url)];
@@ -1300,6 +1529,7 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 reachable: true,
@@ -1362,6 +1592,7 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 reachable: true,
@@ -1539,6 +1770,8 @@ pub(super) mod tests {
                         Some(&capabilities),
                         &["qwen3.9:32b"],
                         None,
+                        &[],
+                        &[],
                     )
                     .await,
                 );
