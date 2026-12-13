@@ -291,6 +291,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_text_enforces_character_boundaries_and_trims() {
+        assert!(matches!(
+            validate_text(" \t\n "),
+            Err(MemoryError::BadInput(_))
+        ));
+        assert!(matches!(
+            validate_text("durable\0fact"),
+            Err(MemoryError::BadInput(_))
+        ));
+
+        let maximum = "é".repeat(MAX_FACT_CHARS);
+        assert_eq!(validate_text(&maximum).unwrap(), maximum);
+
+        let too_long = "🌊".repeat(MAX_FACT_CHARS + 1);
+        assert!(matches!(
+            validate_text(&too_long),
+            Err(MemoryError::BadInput(_))
+        ));
+        assert_eq!(validate_text("  durable fact  ").unwrap(), "durable fact");
+    }
+
+    #[test]
+    fn validate_text_rejects_labeled_secret_without_echoing_it() {
+        let secret = "abc123";
+        let error = validate_text(&format!("api_key = {secret}"))
+            .expect_err("a labeled secret must be rejected")
+            .to_string();
+        assert!(!error.contains(secret));
+    }
+
+    #[test]
+    fn retain_fact_stores_trimmed_text() {
+        let mut store = SqliteMemoryStore::open_in_memory().unwrap();
+        let owner = PrincipalId::new("operator");
+        let mut scoped = store.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
+        let retained = scoped
+            .retain_fact("  durable fact  ", MemoryKind::Fact, Uuid::new_v4(), 10)
+            .unwrap();
+
+        assert_eq!(retained.text, "durable fact");
+    }
+
+    #[test]
     fn scoped_lifecycle_survives_reopen_and_keeps_cursors() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("memory.sqlite");
