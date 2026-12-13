@@ -416,6 +416,94 @@ fn hugging_face_repo(tag: &str) -> Option<&str> {
     (!repo.is_empty() && !repo.contains('/')).then_some(repo)
 }
 
+fn looks_like_quant(variant: &str) -> bool {
+    let compact = variant.to_ascii_lowercase().replace(['-', '_'], "");
+    let compact = compact.strip_suffix("mtp").unwrap_or(&compact);
+    let quant = compact.strip_prefix('o').unwrap_or(&compact);
+    let digits_then = |prefix: &str, suffixes: &[&str]| {
+        quant.strip_prefix(prefix).is_some_and(|rest| {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && suffixes.contains(&&rest[digits..])
+        })
+    };
+
+    matches!(quant, "fp16" | "fp8" | "bf16" | "f16" | "f8")
+        || digits_then("q", &["", "k", "ks", "km", "kl", "e", "s", "m", "l"])
+        || digits_then("iq", &["", "xs", "xxs", "nl", "s", "m", "l"])
+        || digits_then("nvfp", &[""])
+        || digits_then("mxfp", &[""])
+}
+
+fn quant_parts(parts: &[&str]) -> usize {
+    let Some(first) = parts.first() else {
+        return 0;
+    };
+    if !looks_like_quant(first) {
+        return 0;
+    }
+
+    let lower = first.to_ascii_lowercase().replace('_', "");
+    let quant = lower.strip_prefix('o').unwrap_or(&lower);
+    let stem_digits = |prefix: &str| {
+        quant
+            .strip_prefix(prefix)
+            .filter(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+            .is_some()
+    };
+
+    if stem_digits("q") {
+        if parts
+            .get(1)
+            .is_some_and(|part| part.eq_ignore_ascii_case("k"))
+        {
+            return 2 + usize::from(parts.get(2).is_some_and(|part| {
+                matches!(part.to_ascii_lowercase().as_str(), "s" | "m" | "l")
+            }));
+        }
+        let digit_suffixes = parts[1..]
+            .iter()
+            .take_while(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+            .count();
+        if digit_suffixes > 0 {
+            return 1 + digit_suffixes;
+        }
+    }
+    if stem_digits("iq")
+        && parts
+            .get(1)
+            .is_some_and(|part| matches!(part.to_ascii_lowercase().as_str(), "xs" | "xxs" | "nl"))
+    {
+        return 2;
+    }
+    1 + usize::from(
+        parts
+            .get(1)
+            .is_some_and(|part| part.eq_ignore_ascii_case("mtp")),
+    )
+}
+
+fn replace_tag_quant(tag: &str, quant: &str) -> String {
+    let Some((name, variant)) = tag.rsplit_once(':') else {
+        return format!("{tag}:{quant}");
+    };
+    if hugging_face_repo(tag).is_some() {
+        return format!("{name}:{quant}");
+    }
+
+    let parts = variant.split('-').collect::<Vec<_>>();
+    for start in 0..parts.len() {
+        let count = quant_parts(&parts[start..]);
+        if count > 0 {
+            let mut rewritten = Vec::with_capacity(parts.len() - count + 1);
+            rewritten.extend_from_slice(&parts[..start]);
+            rewritten.push(quant);
+            rewritten.extend_from_slice(&parts[start + count..]);
+            return format!("{name}:{}", rewritten.join("-"));
+        }
+    }
+    format!("{tag}-{quant}")
+}
+
 fn local_model_label(tag: &str, location: &str) -> String {
     let (name, variant) = tag
         .rsplit_once(':')
@@ -433,7 +521,11 @@ fn local_model_label(tag: &str, location: &str) -> String {
             .or_else(|| repo.strip_suffix("_GGUF"))
             .unwrap_or(repo)
             .replace(['-', '_'], " ");
-        (name, variant.to_owned())
+        let variant = match variant.to_ascii_lowercase().as_str() {
+            "oq4e" | "oq4e-mtp" | "oq4e_mtp" => "oQ4e".into(),
+            _ => variant.to_owned(),
+        };
+        (name, variant)
     } else {
         let mut name = name
             .split(['-', '_'])
@@ -451,6 +543,7 @@ fn local_model_label(tag: &str, location: &str) -> String {
         }
         let variant = parts.collect::<Vec<_>>().join("-");
         let variant = match variant.to_ascii_lowercase().as_str() {
+            "oq4e" | "oq4e-mtp" | "oq4e_mtp" => "oQ4e".into(),
             "q4km" | "q4-k-m" => "Q4_K_M".into(),
             "q8" => "Q8_0".into(),
             other if other.starts_with("nvfp") || other.starts_with('q') => {
@@ -4835,6 +4928,65 @@ mod tests {
             assert_eq!(
                 local_model_label(tag, "studio"),
                 format!("{label} · Studio")
+            );
+        }
+    }
+
+    #[test]
+    fn served_quant_replaces_only_the_variant_quant_keeping_size_parts() {
+        for accepted in [
+            "q4", "q4km", "q4_k_m", "q4-k-m", "q6-k", "q8-0", "q4-0-4-8", "iq4xs", "iq4-xs",
+            "iq3-xxs", "iq4-nl", "nvfp4", "mxfp4", "fp16", "fp8", "bf16", "f16", "f8", "oq4e",
+            "oq4e-mtp", "oq4e_mtp", "omxfp4", "onvfp4", "ofp16",
+        ] {
+            assert!(looks_like_quant(accepted), "should accept {accepted}");
+        }
+        for rejected in ["35b", "a3b", "qwen"] {
+            assert!(!looks_like_quant(rejected), "should reject {rejected}");
+        }
+
+        assert_eq!(quant_parts(&["q4", "k", "m", "instruct"]), 3);
+        assert_eq!(quant_parts(&["q6", "k", "instruct"]), 2);
+        assert_eq!(quant_parts(&["iq4", "xs", "instruct"]), 2);
+        assert_eq!(quant_parts(&["oq4e", "mtp", "instruct"]), 2);
+        assert_eq!(quant_parts(&["q4", "0", "4", "8", "instruct"]), 4);
+        assert_eq!(quant_parts(&["mxfp4", "mtp", "instruct"]), 2);
+
+        for (tag, expected) in [
+            (
+                "qwen4-uncensored:35b-a3b-q4km",
+                "qwen4-uncensored:35b-a3b-oQ4e",
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-q4-k-m-instruct",
+                "qwen4-uncensored:35b-a3b-oQ4e-instruct",
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-instruct-iq4-xs",
+                "qwen4-uncensored:35b-a3b-instruct-oQ4e",
+            ),
+            (
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:oQ4e",
+            ),
+            ("qwen4-uncensored", "qwen4-uncensored:oQ4e"),
+            (
+                "qwen4-uncensored:35b-a3b-instruct",
+                "qwen4-uncensored:35b-a3b-instruct-oQ4e",
+            ),
+        ] {
+            assert_eq!(replace_tag_quant(tag, "oQ4e"), expected);
+        }
+
+        let rewritten = replace_tag_quant("qwen4-uncensored:35b-a3b-q4km", "oQ4e");
+        assert_eq!(
+            local_model_label(&rewritten, "studio"),
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio"
+        );
+        for spelling in ["oq4e", "oq4e-mtp", "oq4e_mtp"] {
+            assert_eq!(
+                local_model_label(&format!("hf.co/org/Qwen4-GGUF:{spelling}"), "studio"),
+                "Qwen4 · oQ4e · Studio"
             );
         }
     }
