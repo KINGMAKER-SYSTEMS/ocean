@@ -15,8 +15,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStderr, Command},
 };
 
 const MAX_LINE: usize = 1024 * 1024;
@@ -50,6 +50,28 @@ pub fn native_cli_permission_args(provider: &str, cwd: &str) -> serde_json::Valu
 }
 
 const TURN_FAILED: &str = "native CLI turn failed (check CLI login/status)";
+/// Spent provider balance. Fixed text: the CLI's own message is never echoed.
+const OUT_OF_CREDIT: &str = "native CLI usage balance exhausted (status 402 Payment Required)";
+/// Bytes of CLI stderr kept for classifying a failed turn; the rest is drained and discarded.
+const STDERR_LIMIT: u64 = 4096;
+
+fn is_out_of_credit(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("usage balance exhausted") || text.contains("status 402")
+}
+
+/// The turn error for a failed CLI result: a spent balance is distinguished
+/// from a generic failure so callers do not treat it as a sign-in problem.
+fn turn_failure(text: &str, generic: &str) -> Error {
+    Error::Other(
+        if is_out_of_credit(text) {
+            OUT_OF_CREDIT
+        } else {
+            generic
+        }
+        .into(),
+    )
+}
 
 fn executable(provider: &str) -> Result<PathBuf> {
     let name = match provider {
@@ -343,8 +365,13 @@ impl Parser {
     }
 
     fn line(&mut self, line: &str) -> Result<Vec<AssistantMessageEvent>> {
-        let v: Value = serde_json::from_str(line)
-            .map_err(|_| Error::InvalidResponse("invalid native CLI JSON".into()))?;
+        let v: Value = serde_json::from_str(line).map_err(|_| {
+            if is_out_of_credit(line) {
+                Error::Other(OUT_OF_CREDIT.into())
+            } else {
+                Error::InvalidResponse("invalid native CLI JSON".into())
+            }
+        })?;
         let mut out = vec![];
         if self.antigravity {
             self.antigravity_line(&v, &mut out)?;
@@ -494,15 +521,19 @@ impl Parser {
                         Some("error" | "error_during_execution" | "error_max_turns")
                     )
                 {
-                    return Err(Error::Other(TURN_FAILED.into()));
+                    return Err(turn_failure(
+                        v["result"].as_str().unwrap_or(""),
+                        TURN_FAILED,
+                    ));
                 }
                 let result = v["result"].as_str().unwrap_or("");
                 self.finish_text(result, &mut out)?;
                 self.done = true;
             }
             "error" => {
-                return Err(Error::Other(
-                    "native CLI error (check CLI login/status)".into(),
+                return Err(turn_failure(
+                    v["message"].as_str().unwrap_or(""),
+                    "native CLI error (check CLI login/status)",
                 ))
             }
             // Init/user/heartbeat and future metadata do not contain assistant text.
@@ -585,6 +616,48 @@ fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> Strin
                 .and_then(|base| base.strip_suffix('-'))
         })
         .map_or_else(|| id.to_owned(), |base| format!("{base}-{wanted}"))
+}
+
+/// Bounded stderr head. The drain task fills it as bytes arrive, so a diagnostic
+/// the child already wrote is readable without waiting for EOF (a descendant may
+/// hold stderr open). The drain is aborted when the turn ends.
+struct Stderr {
+    head: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Stderr {
+    fn spawn(mut pipe: ChildStderr) -> Self {
+        let head = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = head.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = pipe.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut head) = sink.lock() {
+                    let room = (STDERR_LIMIT as usize).saturating_sub(head.len());
+                    head.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+        });
+        Self { head, task }
+    }
+    /// Gives the drain a bounded chance to reach EOF, then returns what was captured.
+    async fn finish(&mut self) -> String {
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.task).await;
+        let head = self
+            .head
+            .lock()
+            .map(|head| head.clone())
+            .unwrap_or_default();
+        String::from_utf8_lossy(&head).into_owned()
+    }
+}
+impl Drop for Stderr {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 // A dropped provider stream must not leave shell/tool descendants running.
@@ -684,7 +757,7 @@ fn stream_with_executable(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -698,6 +771,8 @@ fn stream_with_executable(
         if cancel.is_cancelled() { Err(Error::Cancelled)?; }
         let mut child = cmd.spawn().map_err(|_| Error::Other("native CLI launch failed".into()))?;
         let _group = ProcessGroup(child.id());
+        // Bounded diagnostic head; the rest is drained so the child never blocks on a full pipe.
+        let mut stderr = Stderr::spawn(child.stderr.take().expect("piped stderr"));
         let _prompt_file = prompt_file; // keep private input alive through execution
         if let Some(mut stdin) = child.stdin.take() {
             let write = async { stdin.write_all(input.as_bytes()).await?; stdin.shutdown().await };
@@ -738,7 +813,9 @@ fn stream_with_executable(
             let parsed = parser.line(line);
             yield AssistantMessageEvent::NativeProgress { usage: parser.usage.clone() };
             let events = match parsed {
-                Err(error) if antigravity && parser.done => {
+                // Grok stderr may still hold the real diagnostic (e.g. a spent balance), so
+                // a parser failure is classified after stderr below.
+                Err(error) if !antigravity || parser.done => {
                     terminal_error = Some(error);
                     break;
                 }
@@ -756,6 +833,12 @@ fn stream_with_executable(
             }?;
             drop(_group);
             if let Some(error) = terminal_error { Err(error)?; }
+        } else if let Some(error) = terminal_error {
+            // Bounded wait: a child that keeps running must not stall the failure.
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let diagnostics = stderr.finish().await;
+            let error = if is_out_of_credit(&diagnostics) { Error::Other(OUT_OF_CREDIT.into()) } else { error };
+            Err(error)?;
         } else {
             let status = tokio::select! {
                 biased;
@@ -763,12 +846,13 @@ fn stream_with_executable(
                 status = child.wait() => status.map_err(Error::Io),
             }?;
             if !status.success() {
-                let message = if antigravity {
-                    ANTIGRAVITY_SIGN_IN
+                let diagnostics = stderr.finish().await;
+                let error = if antigravity {
+                    Error::Other(ANTIGRAVITY_SIGN_IN.into())
                 } else {
-                    "native CLI exited unsuccessfully (check CLI login/status)"
+                    turn_failure(&diagnostics, "native CLI exited unsuccessfully (check CLI login/status)")
                 };
-                Err(Error::Other(message.into()))?;
+                Err(error)?;
             }
         }
         if !parser.done { Err(Error::InvalidResponse("native CLI ended without a result".into()))?; }
@@ -1215,6 +1299,128 @@ exit 17
             .line(r#"{"type":"error","message":"Couldn't set model 'synthetic-secret'","cwd":"/tmp"}"#)
             .unwrap_err();
         assert!(!e.to_string().contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn grok_spent_balance_is_reported_with_status_and_message() {
+        for line in [
+            r#"{"type":"error","message":"API error (status 402 Payment Required): Grok Build usage balance exhausted"}"#,
+            r#"{"type":"result","is_error":true,"result":"API error (status 402 Payment Required): Grok Build usage balance exhausted"}"#,
+            "API error (status 402 Payment Required): Grok Build usage balance exhausted",
+        ] {
+            let text = Parser::default().line(line).unwrap_err().to_string();
+            assert!(
+                text.contains("402") && text.contains("balance exhausted"),
+                "{text}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_spent_balance_on_stderr_fails_with_status_and_message() {
+        use futures::TryStreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let grok = cwd.join("grok");
+        fs::write(
+            &grok,
+            "#!/bin/sh\necho 'API error (status 402 Payment Required): Grok Build usage balance exhausted' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Model::openai_compat("grok", "grok-4.6", "", 100, 100);
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd.clone()),
+            ..Default::default()
+        };
+        let events = stream_with_executable(&model, &Context::default(), &options, |provider| {
+            assert_eq!(provider, "grok");
+            Ok(grok.clone())
+        })
+        .unwrap();
+        let text = events
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("402") && text.contains("balance exhausted"),
+            "{text}"
+        );
+        assert!(!text.contains("check CLI login"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn grok_generic_stdout_error_still_checks_stderr_for_spent_balance() {
+        use futures::TryStreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let grok = cwd.join("grok");
+        fs::write(
+            &grok,
+            "#!/bin/sh\necho '{\"type\":\"error\",\"message\":\"unexpected response\"}'\necho 'API error (status 402 Payment Required): Grok Build usage balance exhausted' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Model::openai_compat("grok", "grok-4.6", "", 100, 100);
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd.clone()),
+            ..Default::default()
+        };
+        let events =
+            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
+                .unwrap();
+        let text = events
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("402") && text.contains("balance exhausted"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grok_spent_balance_is_not_held_behind_a_descendant_holding_stderr() {
+        use futures::TryStreamExt;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let grok = cwd.join("grok");
+        // The background sleep inherits stderr and keeps that pipe open after the CLI exits.
+        fs::write(
+            &grok,
+            "#!/bin/sh\nsleep 30 >/dev/null &\necho 'API error (status 402 Payment Required): Grok Build usage balance exhausted' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&grok, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = Model::openai_compat("grok", "grok-4.6", "", 100, 100);
+        let options = StreamOptions {
+            native_cli_authorized: true,
+            native_cli_cwd: Some(cwd.clone()),
+            ..Default::default()
+        };
+        let events =
+            stream_with_executable(&model, &Context::default(), &options, |_| Ok(grok.clone()))
+                .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(10), events.try_collect::<Vec<_>>())
+            .await
+            .expect("failure must not wait for descendant EOF")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("402") && text.contains("balance exhausted"),
+            "{text}"
+        );
     }
 
     #[test]
