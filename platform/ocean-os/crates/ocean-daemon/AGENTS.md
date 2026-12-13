@@ -218,6 +218,19 @@ target.
   identity from the process user. The projection is local configuration, not
   caller authentication or permission to bypass Room/operator authority.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `model_picker.rs` builds the additive `/v1/models` `picker`: the one model
+  menu every client renders (TUI, Surface, AgentsWorld). Only ready routes,
+  minus local routes whose endpoint answered without them
+  (`ocean_providers::local_route_listed`); within a cloud provider an older
+  version of a model line is hidden when a newer one is offered; one entry per
+  id and per provider label; grouped as `[{group, models}]`, Local first. The
+  current default is always kept. `OCEAN_PICKER_SHOW` (route ids) keeps older
+  versions and `OCEAN_PICKER_HIDE` (route ids or `provider/*`) hides routes;
+  hidden routes stay selectable by id. Antigravity's per-effort `agy` ids
+  (`gemini-4-neon-high`) collapse to one route whose `effort_levels` name the
+  listed efforts; the native CLI encoder swaps the suffix for the turn's
+  thinking level. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon -- model_picker antigravity model_catalog_`.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance and
   additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
@@ -234,6 +247,9 @@ target.
   backend with no capability endpoint lists what it serves. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
+  `/api/show` supplies the backend's served quantization for picker labels;
+  digest changes invalidate cached show metadata, and a still-matching digest
+  can carry one alias's reported quantization to its sibling tags.
   `/v1/models` attaches `local` metadata to both picker lists for Ollama,
   llama.cpp, mesh, and OpenAI-compatible routes. The existing discovery budget
   covers serving-state probes, including a fresh `/api/ps` per Ollama refresh.
@@ -254,8 +270,9 @@ target.
   a peer reached through a relay; a peer that misses the inline budget on
   its first ask is retried the same way. A running daemon re-lists its mesh
   peers on a 10 s timer (`keep_mesh_peers_warm`), so a picker read after a
-  quiet minute reports a peer as it is rather than unavailable. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
-  stamp, so a refresh asks `/api/show` only about models it has not seen.
+  quiet minute reports a peer as it is rather than unavailable. `/metrics` reports each configured peer from the discovery cache, without asking it (`ocean_mesh_peer_up`, `ocean_mesh_peer_models`, `ocean_mesh_peer_last_answer_age_seconds`, labelled by peer name only), and the log warns once when a peer is silent past the 60 s offline window (counted from the first ask for a peer that never answered) and says when it answers again. Local endpoints refresh inline. Capabilities are cached per endpoint, model id and listed `created`
+  stamp and current `/api/tags` digest, so a refresh asks `/api/show` only about
+  models it has not seen or whose tag now points at different weights.
   Startup rejects malformed `OCEAN_MESH_PEERS` entries. `POST /v1/model` and session-config `PATCH` refuse a
   selection whose endpoint answered and does not serve it; with no usable
   listing they resolve as before. Session-config PATCH checks the catalog pair
@@ -426,6 +443,20 @@ target.
   model/provider atomically with the new session at `config_revision: 1` before
   returning or publishing `SessionCreated`; unknown model ids fail 400 without
   creating a session. This is the first-turn pin path, not a create→PATCH pair.
+- Session create and session-config `PATCH` resolve the requested model through
+  `resolve_session_model`: the static catalog first, then, only on a miss, a
+  bare id through `ocean_providers::discovered_bare_model`. `GET /v1/models`
+  lists a discovered model with a bare `id` (`<name>`, or `<name>@<peer>` on a
+  mesh peer), so a client that sends it back is not refused. A bare id is
+  pinned only as the local route `resolve_model_selection` already gives it in
+  the daemon's environment, because a turn carrying the same bare `model_id`
+  runs there; discovery can veto that route (the endpoint answered and does
+  not serve the model) but a missing listing cannot. A bare id that routes
+  elsewhere or nowhere while a configured endpoint serves it is a 400 naming
+  that endpoint's qualified ids. Every create rejection logs a warning and
+  carries its reason in the additive response `error` field (absent on
+  success). Narrow test:
+  `cargo test -p ocean-daemon --bin ocean-daemon -- session_create_and_config_accept`.
 - `GET /v1/agent/sessions/{id}` preserves the runtime's optional-session result:
   absence returns 404; runtime-reported read/parse failures return a fixed 500
   `internal server error`, without storage paths or error text. Keep successful
@@ -639,7 +670,12 @@ target.
 - `room_profile.rs` owns Stage 2b profile GET/PUT and required-slot status
   against runtime-captured config authority. `agent_mention_convening` is a
   default-off per-room boolean in GET/PUT/inspect, bound to the decision digest;
-  false preserves pre-policy digests. It stores intent only, not dispatch.
+  false preserves pre-policy digests. Confirmed shared-room Agent messages
+  pass their exact ledger mention IDs to the store for opt-in, binding and
+  consecutive-turn checks. The existing mention dispatcher applies target
+  ownership, activation and admission before starting a turn. Authorized
+  outbox replies use the same confirmation path. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon p2c_agent_mentions_dispatch_only_until_the_shared_stream_cap`.
   Fresh opt-in, retained opt-in and disable decisions also require the current
   eligible room owner: Local daemon human, or credential-bound federated User/Owner.
   PUT retains the header-only operator gate (never caller-supplied owner ids) and

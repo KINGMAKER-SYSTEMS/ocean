@@ -565,6 +565,28 @@ fn antigravity_notice(response: &str) -> Option<String> {
     Some(error)
 }
 
+/// `agy` names one model per effort (`gemini-4-neon-high`). Ocean lists each
+/// model once and carries the effort as the turn's thinking level, so swap the
+/// listed suffix for the picked one. Levels `agy` has no suffix for (`off`,
+/// `minimal`, `max`) and ids without an effort suffix run as listed.
+fn antigravity_model_for_effort(id: &str, level: Option<ThinkingLevel>) -> String {
+    const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+    let wanted = match level {
+        Some(ThinkingLevel::Low) => "low",
+        Some(ThinkingLevel::Medium) => "medium",
+        Some(ThinkingLevel::High) => "high",
+        Some(ThinkingLevel::Xhigh) => "xhigh",
+        _ => return id.to_owned(),
+    };
+    EFFORTS
+        .iter()
+        .find_map(|effort| {
+            id.strip_suffix(effort)
+                .and_then(|base| base.strip_suffix('-'))
+        })
+        .map_or_else(|| id.to_owned(), |base| format!("{base}-{wanted}"))
+}
+
 // A dropped provider stream must not leave shell/tool descendants running.
 struct ProcessGroup(Option<u32>);
 impl Drop for ProcessGroup {
@@ -649,7 +671,12 @@ fn stream_with_executable(
             cmd.env_remove(key);
         }
     }
-    cmd.args(args(&model.provider, &model.id, cwd, prompt_path)?)
+    let model_id = if antigravity {
+        antigravity_model_for_effort(&model.id, options.reasoning)
+    } else {
+        model.id.clone()
+    };
+    cmd.args(args(&model.provider, &model_id, cwd, prompt_path)?)
         .current_dir(cwd)
         .stdin(if antigravity || model.provider == "cursor" {
             Stdio::piped()
@@ -756,6 +783,28 @@ fn stream_with_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_effort_picks_the_matching_listed_model() {
+        use crate::types::ThinkingLevel as L;
+        assert_eq!(
+            antigravity_model_for_effort("gemini-4-neon-high", Some(L::Low)),
+            "gemini-4-neon-low"
+        );
+        assert_eq!(
+            antigravity_model_for_effort("gemini-4-neon-high", Some(L::Xhigh)),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            antigravity_model_for_effort("gemini-4-neon-high", None),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
+            antigravity_model_for_effort("gemini-4-neon-high", Some(L::Max)),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(antigravity_model_for_effort("auto", Some(L::Low)), "auto");
+    }
     #[test]
     fn failed_results_retain_reported_usage() {
         for (mut parser, line) in [

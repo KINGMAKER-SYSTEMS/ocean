@@ -213,8 +213,27 @@ impl DaemonClient {
         loop {
             attempt += 1;
             let sent = self.http.post(url).json(body).send().await;
-            match sent.and_then(|r| r.error_for_status()) {
-                Ok(resp) => return resp.json::<T>().await.map_err(|e| e.to_string()),
+            match sent {
+                Ok(resp) => {
+                    // A rejection reports the daemon's own reason when the
+                    // body carries one, so a refused request says why. The
+                    // reason replaces reqwest's status line and is marked as
+                    // the daemon's words, so it is shown as written.
+                    let Err(status) = resp.error_for_status_ref() else {
+                        return resp.json::<T>().await.map_err(|e| e.to_string());
+                    };
+                    let reason = resp
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|text| rejection_reason(&text));
+                    return Err(match reason {
+                        Some(reason) => {
+                            format!("{}{reason}", super::errfmt::DAEMON_REASON_PREFIX)
+                        }
+                        None => status.to_string(),
+                    });
+                }
                 // No connection was established: the daemon is down or
                 // mid-restart and the request never landed — safe to retry.
                 Err(e) if e.is_connect() && attempt < total => {
@@ -910,6 +929,20 @@ pub struct ModelEntry {
     /// the field and deserialize to empty.
     #[serde(default)]
     pub effort_levels: Vec<String>,
+    /// Picker group heading from the daemon's `picker` (`Claude`, `Local`, …).
+    /// Empty for entries read from `routes`/`models`; the provider id heads
+    /// those instead.
+    #[serde(default)]
+    pub group: String,
+}
+
+/// One heading of the daemon's `picker`: the models of one provider (or all
+/// local models) that can run on this daemon, newest first.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PickerGroup {
+    pub group: String,
+    #[serde(default)]
+    pub models: Vec<ModelEntry>,
 }
 
 impl ModelEntry {
@@ -958,10 +991,28 @@ pub struct ModelsResponse {
     pub models: Vec<ModelEntry>,
     #[serde(default)]
     pub routes: Option<Vec<ModelEntry>>,
+    /// The daemon-built picker: only routes that can run, grouped, one entry
+    /// per model. Older daemons omit it and the full `routes` list is shown;
+    /// a present empty picker (everything hidden) stays empty.
+    #[serde(default)]
+    pub picker: Option<Vec<PickerGroup>>,
 }
 
 impl ModelsResponse {
     pub fn into_choices(self) -> (String, Vec<ModelEntry>) {
+        if let Some(groups) = self.picker {
+            let entries = groups
+                .into_iter()
+                .flat_map(|group| {
+                    let name = group.group;
+                    group.models.into_iter().map(move |mut entry| {
+                        entry.group = name.clone();
+                        entry
+                    })
+                })
+                .collect();
+            return (self.current.route.unwrap_or(self.current.model), entries);
+        }
         match self.routes {
             Some(routes) => (self.current.route.unwrap_or(self.current.model), routes),
             None => (self.current.model, self.models),
@@ -974,6 +1025,22 @@ pub struct SessionConfigResponse {
     pub session_id: AgentSessionId,
     pub model: String,
     pub config_revision: u64,
+}
+
+/// The daemon's stated reason in a rejected request's JSON body (`error`),
+/// bounded so a long "valid ids" listing cannot flood the transcript notice.
+fn rejection_reason(body: &str) -> Option<String> {
+    const MAX_CHARS: usize = 240;
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let reason = value.get("error")?.as_str()?.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    let mut out: String = reason.chars().take(MAX_CHARS).collect();
+    if reason.chars().count() > MAX_CHARS {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// Preserve explicit daemon provider authority; bare input uses catalog aliases.
@@ -998,6 +1065,21 @@ pub fn model_routes_match(a: &str, b: &str) -> bool {
         return false;
     }
     model_route_id(a, None) == model_route_id(b, None)
+        || bare_id_names_local_route(a, b)
+        || bare_id_names_local_route(b, a)
+}
+
+/// Whether `route` is the qualified local route of the bare id `bare`. The
+/// catalog has no route for a bare local model id, and the daemon pins one as
+/// `<provider>/<same id>` on the endpoint that serves it, so the two name the
+/// same selection. Hosted catalog ids keep their strict comparison.
+fn bare_id_names_local_route(bare: &str, route: &str) -> bool {
+    const LOCAL_PROVIDERS: [&str; 4] = ["openai-compatible", "ollama", "llama-cpp", "mesh"];
+    !bare.contains('/')
+        && ocean_providers::catalog_model(bare).is_none()
+        && ocean_providers::catalog_model(route).is_some_and(|known| {
+            known.id == bare && LOCAL_PROVIDERS.contains(&known.provider.as_str())
+        })
 }
 
 impl<'de> serde::Deserialize<'de> for SessionConfigResponse {
@@ -1682,6 +1764,28 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_request_reports_the_daemons_reason_bounded_to_one_line() {
+        assert_eq!(
+            rejection_reason(r#"{"session_id":"s","cwd":"","error":" unknown model id `x` "}"#)
+                .as_deref(),
+            Some("unknown model id `x`")
+        );
+        // No reason, an empty one, or a body that is not JSON: status line only.
+        for body in [
+            r#"{"session_id":"s","cwd":""}"#,
+            r#"{"error":""}"#,
+            "",
+            "<html>",
+        ] {
+            assert_eq!(rejection_reason(body), None, "{body}");
+        }
+        let long = format!(r#"{{"error":"{}"}}"#, "v".repeat(1000));
+        let bounded = rejection_reason(&long).unwrap();
+        assert_eq!(bounded.chars().count(), 241);
+        assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
     fn only_pre_execution_4xx_statuses_are_rejections() {
         assert!(status_proves_turn_rejection(
             reqwest::StatusCode::BAD_REQUEST
@@ -1749,6 +1853,43 @@ mod tests {
     }
 
     #[test]
+    fn daemon_picker_replaces_the_full_route_list_with_its_groups() {
+        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "current": {"model": "glm-5.4", "route": "glm/glm-5.4"},
+            "models": [],
+            "routes": [
+                {"id":"glm/glm-5.4","provider":"glm","label":"GLM 5.4","ready":true},
+                {"id":"glm/glm-5.3","provider":"glm","label":"GLM 5.3","ready":true},
+                {"id":"anthropic/claude-opus-5-5","provider":"anthropic","label":"Opus","ready":false}
+            ],
+            "picker": [
+                {"group":"Local","models":[{"id":"ollama/qwen4","provider":"ollama","label":"qwen4 · Studio","ready":true}]},
+                {"group":"GLM","models":[{"id":"glm/glm-5.4","provider":"glm","label":"GLM 5.4","ready":true}]}
+            ]
+        }))
+        .unwrap();
+        let (current, choices) = response.into_choices();
+        assert_eq!(current, "glm/glm-5.4");
+        let shown: Vec<_> = choices
+            .iter()
+            .map(|c| (c.group.as_str(), c.id.as_str()))
+            .collect();
+        assert_eq!(shown, [("Local", "ollama/qwen4"), ("GLM", "glm/glm-5.4")]);
+    }
+
+    #[test]
+    fn a_present_empty_picker_hides_everything_instead_of_falling_back() {
+        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "current": {"model": "glm-5.4", "route": "glm/glm-5.4"},
+            "models": [],
+            "routes": [{"id":"glm/glm-5.4","provider":"glm","label":"GLM 5.4","ready":true}],
+            "picker": []
+        }))
+        .unwrap();
+        assert!(response.into_choices().1.is_empty());
+    }
+
+    #[test]
     fn qualified_catalog_and_legacy_catalog_project_their_own_current_ids() {
         for (payload, current, count) in [
             (
@@ -1805,6 +1946,24 @@ mod tests {
             "openai-codex/gpt-6-astra"
         ));
         assert!(!model_routes_match("gpt-6-astra", "openai/gpt-6-astra"));
+        // A bare local id and the qualified local route the daemon pins it as
+        // are one selection; a mesh route keeps its peer in the id.
+        for (bare, route) in [
+            ("qwen3.8:27b-nvfp4", "openai-compatible/qwen3.8:27b-nvfp4"),
+            ("qwen3.8:27b-nvfp4", "ollama/qwen3.8:27b-nvfp4"),
+            ("qwen3.8:27b-nvfp4@studio", "mesh/qwen3.8:27b-nvfp4@studio"),
+        ] {
+            assert!(model_routes_match(bare, route), "{bare} {route}");
+            assert!(model_routes_match(route, bare), "{route} {bare}");
+        }
+        assert!(!model_routes_match(
+            "qwen3.8:27b-nvfp4",
+            "mesh/qwen3.8:27b-nvfp4@studio"
+        ));
+        assert!(!model_routes_match(
+            "qwen3.8:27b-nvfp4",
+            "openai-compatible/mimo-v2.6:9b-nvfp4"
+        ));
     }
 
     #[tokio::test]

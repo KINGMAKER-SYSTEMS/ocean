@@ -172,6 +172,9 @@ pub struct LoginSession {
     /// back to the provider's public default. Read once at [`begin`] time.
     token_url_override: Option<String>,
     chatgpt: Option<ChatGptLogin>,
+    /// Backup-login label: the credential lands in `<block>#<label>` next to
+    /// the primary block instead of replacing it.
+    account: Option<String>,
 }
 
 struct ChatGptLogin {
@@ -363,10 +366,36 @@ pub async fn begin(provider: OAuthProvider, auth_file: Option<PathBuf>) -> Resul
         auth_path,
         token_url_override,
         chatgpt,
+        account: None,
     })
 }
 
+/// Whether `label` can name a backup login: 1-32 ASCII letters, digits, `-` or
+/// `_`, and not the primary's own label.
+pub fn valid_account_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 32
+        && label != ocean_providers::PRIMARY_ACCOUNT
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl LoginSession {
+    /// Store this login as a backup account named `label` (for example `2`)
+    /// rather than replacing the provider's main login. Ocean moves work to a
+    /// backup when the main login hits its limit.
+    pub fn as_backup_account(mut self, label: &str) -> Result<Self> {
+        if self.provider == OAuthProvider::ChatGptPlan {
+            bail!("the ChatGPT plan login does not take backup accounts");
+        }
+        if !valid_account_label(label) {
+            bail!("invalid account label");
+        }
+        self.account = Some(label.to_string());
+        Ok(self)
+    }
+
     /// Await the browser callback (300s timeout), exchange the authorization
     /// code for tokens, and persist the credential block. Consumes the session;
     /// the callback server shuts down on return.
@@ -434,9 +463,12 @@ impl LoginSession {
         };
         let block = build_block(self.provider, &token);
         let auth_path = self.auth_path.clone();
-        let provider_key = self.provider.auth_json_key();
+        let provider_key = match &self.account {
+            Some(label) => format!("{}#{label}", self.provider.auth_json_key()),
+            None => self.provider.auth_json_key().to_string(),
+        };
         publication
-            .persist(move || store::merge_and_write(&auth_path, provider_key, block))
+            .persist(move || store::merge_and_write(&auth_path, &provider_key, block))
             .await?;
 
         Ok(LoginOutcome {

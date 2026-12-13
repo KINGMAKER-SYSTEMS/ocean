@@ -34,6 +34,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+mod account_pool;
+pub use account_pool::{cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
     DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, WebSearchConfig,
@@ -115,10 +117,10 @@ impl ProviderRefusalQuarantine {
     fn fallback_candidates(
         &self,
         env: &ProviderEnv,
-        exclude: &ProviderId,
+        failed: &ocean_providers::ModelSelection,
         now: Instant,
     ) -> Vec<ProviderConfig> {
-        ocean_providers::fallback_candidates(env, exclude)
+        ocean_providers::fallback_candidates_for(env, failed)
             .into_iter()
             .filter(|config| !self.is_quarantined(&config.selection.provider, now))
             .collect()
@@ -1003,7 +1005,7 @@ impl AgentRuntime {
     /// no credentials, only provider/model identifiers.
     /// Observed 401/403 refusals are filtered until expiry or successful service.
     pub fn fallback_providers(&self) -> Vec<String> {
-        let primary = self.snapshot().provider_config.selection.provider;
+        let primary = self.snapshot().provider_config.selection;
         let env = self.turn_env();
         self.provider_quarantine
             .fallback_candidates(&env, &primary, self.provider_now())
@@ -1334,6 +1336,8 @@ impl AgentRuntime {
             &env,
             &self.provider_quarantine,
             self.provider_now(),
+            &control,
+            &cwd,
         ) {
             Ok(state) => state,
             Err(stderr) => {
@@ -1530,9 +1534,8 @@ impl AgentRuntime {
     /// Given the effective per-turn state, returns a state whose provider is
     /// *ready* to serve the turn:
     /// - if the requested provider is already ready, returns it unchanged;
-    /// - otherwise resolves the highest-priority ready *alternate* (see
-    ///   [`ocean_providers::resolve_fallback_config`]), logs the reroute, and
-    ///   returns the alternate's state;
+    /// - otherwise resolves the highest-priority ready *alternate* that
+    ///   passes native dispatch controls, logs the reroute, and returns its state;
     /// - if no alternate is ready, returns `Err(message)` describing that **all**
     ///   providers are degraded — a clear failure instead of a silent hang or a
     ///   bare single-provider preflight error.
@@ -1550,6 +1553,8 @@ impl AgentRuntime {
         env: &ProviderEnv,
         quarantine: &ProviderRefusalQuarantine,
         now: Instant,
+        control: &PromptControl,
+        cwd: &str,
     ) -> Result<RuntimeState, String> {
         // Ready primary → use it as-is. This is the overwhelmingly common path
         // and adds only a readiness check (no env re-resolution).
@@ -1561,12 +1566,9 @@ impl AgentRuntime {
         // environment the primary used (so credentials line up).
         let primary = requested.provider_config.selection.provider.clone();
         let primary_model = requested.provider_config.selection.model.clone();
-        let alternate = quarantine
-            .fallback_candidates(env, &primary, now)
-            .into_iter()
-            .next();
-
-        match alternate.and_then(|cfg| state_from_provider_config(cfg).ok()) {
+        let candidates =
+            quarantine.fallback_candidates(env, &requested.provider_config.selection, now);
+        match compatible_fallback(candidates, control, cwd) {
             Some(alt_state) => {
                 tracing::warn!(
                     primary_provider = primary.as_str(),
@@ -1584,7 +1586,7 @@ impl AgentRuntime {
                 let primary_detail = Self::preflight_error_for(&requested)
                     .unwrap_or_else(|| "provider is not ready".to_string());
                 Err(format!(
-                    "all providers degraded: {primary_detail}. No ready fallback provider \
+                    "all providers degraded: {primary_detail}. No compatible ready fallback provider \
                      is configured (set credentials for an alternate, or configure \
                      {} to point at a ready one).",
                     ocean_providers::ENV_PROVIDER_FALLBACK
@@ -1603,7 +1605,7 @@ impl AgentRuntime {
     ///   be replayed) **and** the error is transient/availability. A mid-stream
     ///   failure, a user/content error, or a cancellation is returned as-is;
     /// - at most ONE alternate is tried (the highest-priority ready provider
-    ///   other than the one that just failed), so failover can never fan out or
+    ///   compatible with native dispatch controls), so failover can never fan out or
     ///   loop. If the alternate also fails, its error is returned.
     ///
     /// The returned error is always the plain underlying `anyhow::Error` (the
@@ -1673,15 +1675,18 @@ impl AgentRuntime {
                     oauth_refresh::ensure_native_claude_fresh(env.clone()).await;
                 }
                 // Pre-stream availability failure: try ONE ready alternate.
-                let alternate = self
-                    .provider_quarantine
-                    .fallback_candidates(env, &attempted_provider, self.provider_now())
-                    .into_iter()
-                    .next()
-                    .and_then(|cfg| state_from_provider_config(cfg).ok());
-                let Some(alt_state) = alternate else {
-                    // No alternate to try — return the original failure as-is.
-                    return Err(take_turn_failure(e, failure));
+                let candidates = self.provider_quarantine.fallback_candidates(
+                    env,
+                    &state.provider_config.selection,
+                    self.provider_now(),
+                );
+                let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
+                    let error = take_turn_failure(e, failure);
+                    return if attempted_provider == ProviderId::Mesh {
+                        Err(error.context("The mesh model is not answering."))
+                    } else {
+                        Err(error)
+                    };
                 };
                 tracing::warn!(
                     primary_provider = attempted_provider.as_str(),
@@ -3444,7 +3449,10 @@ impl AgentRuntime {
             req.client_type.as_deref(),
             &self.config_dir,
             prompt_memory,
+            snapshot,
         );
+        let selection = &snapshot.provider_config.selection;
+        system_prompt::append_turn_model_context(&mut system_prompt, &snapshot.model, selection);
         // A retained handle is not an advertised capability when the caller
         // selected the stronger fail-closed `without_tools()` boundary.
         if room_history.is_some() && !tools_disabled {
@@ -3459,7 +3467,6 @@ impl AgentRuntime {
         if let Some(instructions) = agent_instructions.as_deref() {
             system_prompt::append_folder_agent_instructions(&mut system_prompt, instructions);
         }
-        let selection = &snapshot.provider_config.selection;
         let provider = selection.provider.as_str();
         let round_timeout_secs = provider_round_timeout_secs(
             &self.provider_round_timeout_secs,
@@ -3531,6 +3538,22 @@ impl AgentRuntime {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
+        // Several logins for this provider: wrap the route so a login that hits
+        // its limit hands the same request to the next one. The pool holds only
+        // a weak sender, so the event channel still closes with the loop.
+        if cfg.provider.is_none() && snapshot.model.api != "native-cli" {
+            let provider = &snapshot.provider_config.selection.provider;
+            let accounts = ocean_providers::provider_accounts(&self.turn_env(), provider);
+            if let Some(pool) = account_pool::AccountPoolProvider::for_turn(
+                provider.as_str(),
+                accounts,
+                account_pool::shared_cooldowns(),
+                Some(tx.downgrade()),
+                Some(session_id.to_string()),
+            ) {
+                cfg = cfg.with_provider(std::sync::Arc::new(pool));
+            }
+        }
         // Parent-side durable transcript. The runtime sends only completed-round
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.
@@ -5257,6 +5280,19 @@ fn validate_dispatch_control(
     Ok(())
 }
 
+// A rejected native route cannot serve as an automatic fallback. Keep the
+// explicit route and dispatch checks in place for all actual attempts.
+fn compatible_fallback(
+    candidates: Vec<ProviderConfig>,
+    control: &PromptControl,
+    cwd: &str,
+) -> Option<RuntimeState> {
+    candidates
+        .into_iter()
+        .filter_map(|config| state_from_provider_config(config).ok())
+        .find(|state| validate_native_cli_control(&state.model, control, cwd).is_ok())
+}
+
 // Native delegation is unrestricted host execution, not Ocean tool mediation.
 // Reject before accepting/persisting a user turn or spawning any subprocess.
 fn validate_native_cli_control(
@@ -6199,6 +6235,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn turn_model_context_uses_the_selected_mesh_model_and_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            (
+                "OCEAN_MESH_PEERS",
+                "studio=http://studio.example.test/v1?token=private",
+            ),
+            (
+                "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                r#"{"mesh/qwen4-uncensored:35b-a3b-q4km@studio":32768}"#,
+            ),
+        ]);
+        let mut runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::OpenAiCodex, "gpt-5.6-sol", true),
+            Some(env),
+        );
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let question = "what model are you and where do you run?";
+        let mut req = prompt_req(question, None);
+        req.cwd = dir.path().display().to_string();
+        let response = runtime
+            .prompt(
+                req,
+                PromptControl::yolo(false)
+                    .without_tools()
+                    .with_model_id(Some("qwen4-uncensored:35b-a3b-q4km@studio".into())),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+
+        let turns = seen.lock().unwrap();
+        let [(system, users)] = turns.as_slice() else {
+            panic!("expected one provider call");
+        };
+        assert!(system.contains(concat!(
+            "Model: \"qwen4-uncensored:35b-a3b-q4km\"\n",
+            "Provider route: mesh\n",
+            "Mesh host: \"studio\"\n",
+            "Endpoint host: \"studio.example.test\"\n",
+        )));
+        assert!(!system.contains("gpt-5.6-sol"));
+        assert!(!system.contains("token=private"));
+        assert_eq!(users, &[format!("[?] {question}")]);
+    }
+
     /// Folder-as-agent rules ride in the system prompt, rebuilt every turn, and
     /// never in the user message: present on turn 1, absent from every user
     /// message on turn 2+ (while still in force), a changed rules file reaches
@@ -6350,6 +6436,7 @@ mod tests {
                             id: query.into(),
                             name: "search_tools".into(),
                             arguments: serde_json::json!({"query": query}),
+                            thought_signature: None,
                         })
                         .to_vec();
                     message.stop_reason = ocean_protocol::StopReason::ToolUse;
@@ -6431,6 +6518,62 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
         assert_eq!(results[1]["matches"], serde_json::json!([]));
+        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serving_route_system_prompt_follows_fallback_and_session_switch() {
+        let mut runtime = provider_refusal_runtime(
+            "serving-route-fallback",
+            provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-tool")]),
+        );
+        runtime
+            .test_dispatch_status
+            .insert(ProviderId::Google.as_str(), 503);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SeenTurn>::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(ContextCaptureProvider(
+            seen.clone(),
+        ))));
+        let response = runtime
+            .prompt(
+                provider_refusal_prompt(&runtime),
+                PromptControl::yolo(false).without_tools(),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+        let session_id = response.session_id.expect("session id");
+        runtime
+            .set_session_model(session_id, "fake-surface".into(), "fake".into())
+            .await
+            .unwrap()
+            .expect("session model updated");
+        let mut next = provider_refusal_prompt(&runtime);
+        next.session_id = Some(session_id);
+        next.create_if_missing = false;
+        let config = runtime
+            .session_model_config_optional(session_id)
+            .unwrap()
+            .expect("session model config");
+        let response = runtime
+            .prompt(
+                next,
+                PromptControl::yolo(false)
+                    .without_tools()
+                    .with_model_id(Some(config.model_spec())),
+            )
+            .await;
+        assert!(response.ok, "{}", response.stderr);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0]
+            .0
+            .contains("You are running on fake-tool (provider fake)."));
+        assert!(!seen[0].0.contains("(provider google)"));
+        assert!(seen[1]
+            .0
+            .contains("You are running on fake-surface (provider fake)."));
+        assert!(!seen[1].0.contains("fake-tool"));
         std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }
 
@@ -7395,6 +7538,7 @@ mod tests {
                 id: id.into(),
                 name: "read".into(),
                 arguments: serde_json::json!({}),
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),
@@ -8109,6 +8253,7 @@ mod tests {
             id: "call-1".into(),
             name: "ls".into(),
             arguments: serde_json::json!({ "path": "." }),
+            thought_signature: None,
         }];
         tool_round.stop_reason = ocean_protocol::StopReason::ToolUse;
         tool_round.usage = ocean_protocol::Usage {
@@ -8299,6 +8444,7 @@ mod tests {
                     id: "call-1".into(),
                     name: "ls".into(),
                     arguments: serde_json::json!({ "path": "." }),
+                    thought_signature: None,
                 },
             ],
             api: "test".into(),
@@ -8473,6 +8619,7 @@ mod tests {
                             id: "call-1".into(),
                             name: "ls".into(),
                             arguments: serde_json::json!({ "path": "." }),
+                            thought_signature: None,
                         }],
                         ocean_protocol::StopReason::ToolUse,
                         95_000,
@@ -8670,6 +8817,7 @@ mod tests {
                 id: "c1".into(),
                 name: "read".into(),
                 arguments: serde_json::json!({ "pad": "y".repeat(600) }),
+                thought_signature: None,
             }],
             api: "test".into(),
             provider: "test".into(),
@@ -8930,6 +9078,7 @@ mod tests {
             id: "previous-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({}),
+            thought_signature: None,
         }];
         stored.messages = vec![
             Message::user_text("read fixture"),
@@ -9051,6 +9200,7 @@ mod tests {
             id: "oversized-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"pad": "x".repeat(40_000)}),
+            thought_signature: None,
         }];
         let mut original = vec![
             Message::Assistant(call),
@@ -9081,6 +9231,7 @@ mod tests {
             id: "oversized-call".into(),
             name: "read".into(),
             arguments: serde_json::json!({"pad": "x".repeat(400)}),
+            thought_signature: None,
         }];
         let result = Message::ToolResult(ocean_protocol::ToolResultMessage {
             tool_call_id: "oversized-call".into(),
@@ -11981,6 +12132,90 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
+    #[test]
+    fn mesh_fallback_compatibility_skips_native_cli_with_client_tools() {
+        let native = provider_config(ProviderId::Grok, "grok-4.7", false);
+        let api = provider_config(ProviderId::Ollama, "fixture", false);
+        let control =
+            PromptControl::yolo(true).with_extra_tools(vec![tool("plugin__factory__fixture")]);
+        let selected = compatible_fallback(vec![native.clone(), api], &control, ".")
+            .expect("the API route can serve the turn");
+        assert_eq!(
+            selected.provider_config.selection.provider,
+            ProviderId::Ollama
+        );
+        assert!(compatible_fallback(vec![native.clone()], &control, ".").is_none());
+
+        let unrestricted = PromptControl::yolo(true);
+        let selected = compatible_fallback(vec![native], &unrestricted, ".")
+            .expect("an unrestricted turn can still use the native route");
+        assert_eq!(selected.model.api, "native-cli");
+    }
+
+    #[tokio::test]
+    async fn mesh_fallback_keeps_factory_tools_and_reports_unavailable_without_an_alternate() {
+        for fallback in ["cursor/auto,ollama/fixture", "cursor/auto"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = provider_env(&[
+                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                ("OCEAN_LOCAL_FALLBACK", fallback),
+                ("OCEAN_PROVIDER_FALLBACK", "cursor/auto"),
+                (
+                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                    r#"{"mesh/qwen4-uncensored:35b-a3b-q4km@studio":32768,"ollama/fixture":32768}"#,
+                ),
+            ]);
+            let mut runtime = runtime_with_env(
+                dir.path().to_path_buf(),
+                provider_config(ProviderId::Cursor, "auto", false),
+                Some(env),
+            );
+            runtime.test_dispatch_status.insert("mesh", 503);
+            let tools = Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(
+                StrictToolCaptureProvider(tools.clone()),
+            )));
+
+            let mut req = prompt_req("hello", None);
+            req.cwd = dir.path().display().to_string();
+            let response = runtime
+                .prompt(
+                    req,
+                    PromptControl::yolo(false)
+                        .with_model_id(Some("mesh/qwen4-uncensored:35b-a3b-q4km@studio".into()))
+                        .with_strict_tool_allowlist(vec!["plugin__factory__fixture".into()])
+                        .with_extra_tools(vec![tool("plugin__factory__fixture")]),
+                )
+                .await;
+
+            let attempts = runtime.test_dispatch_attempts.lock().unwrap();
+            if fallback.contains("ollama") {
+                assert!(response.ok, "{}", response.stderr);
+                assert!(response.stdout.contains("done"));
+                assert!(response.terminal_error.is_none());
+                assert_eq!(*attempts, ["mesh", "ollama"]);
+                let seen = tools.lock().unwrap();
+                assert_eq!(seen.len(), 1);
+                assert!(seen[0]
+                    .iter()
+                    .any(|name| name == "plugin__factory__fixture"));
+                let detail = runtime
+                    .session_detail(response.session_id.unwrap())
+                    .unwrap();
+                assert_eq!(detail.provider, "mesh");
+                assert_eq!(detail.effective_provider.as_deref(), Some("ollama"));
+            } else {
+                assert!(!response.ok);
+                assert_eq!(response.code, Some(503));
+                assert_eq!(
+                    response.terminal_error.as_deref(),
+                    Some("The mesh model is not answering.")
+                );
+                assert_eq!(*attempts, ["mesh"]);
+            }
+        }
+    }
+
     // A selection-time reroute must be visible in the persisted session record,
     // so a client reading `GET /v1/sessions/{id}` afterwards can see the model
     // it asked for was not the model that actually ran.
@@ -12914,6 +13149,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .expect("ready primary must resolve");
         assert_eq!(
@@ -12944,6 +13181,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .expect("a ready alternate must be selected");
         assert_eq!(
@@ -12975,6 +13214,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .expect_err("no ready provider anywhere must be an error");
         assert!(
@@ -13009,6 +13250,8 @@ done
             &env,
             &ProviderRefusalQuarantine::default(),
             Instant::now(),
+            &PromptControl::yolo(false),
+            ".",
         )
         .unwrap();
         assert_eq!(out.provider_config.selection.provider, ProviderId::DeepSeek);
@@ -13127,6 +13370,8 @@ done
             &env,
             &quarantine,
             now,
+            &PromptControl::yolo(false),
+            ".",
         )
         .unwrap();
         assert_eq!(
@@ -13138,6 +13383,8 @@ done
             &env,
             &quarantine,
             now + PROVIDER_REFUSAL_TTL,
+            &PromptControl::yolo(false),
+            ".",
         )
         .unwrap();
         assert_eq!(
@@ -13150,8 +13397,15 @@ done
             true,
         ))
         .unwrap();
-        let explicit =
-            AgentRuntime::resolve_turn_state_with_failover(ready, &env, &quarantine, now).unwrap();
+        let explicit = AgentRuntime::resolve_turn_state_with_failover(
+            ready,
+            &env,
+            &quarantine,
+            now,
+            &PromptControl::yolo(false),
+            ".",
+        )
+        .unwrap();
         assert_eq!(
             explicit.provider_config.selection.provider,
             ProviderId::ClaudeCode
@@ -13164,9 +13418,15 @@ done
             false,
         ))
         .unwrap();
-        let error =
-            AgentRuntime::resolve_turn_state_with_failover(degraded, &env, &quarantine, now)
-                .unwrap_err();
+        let error = AgentRuntime::resolve_turn_state_with_failover(
+            degraded,
+            &env,
+            &quarantine,
+            now,
+            &PromptControl::yolo(false),
+            ".",
+        )
+        .unwrap_err();
         assert!(error.contains("all providers degraded"));
         assert!(error.contains(ocean_providers::ENV_PROVIDER_FALLBACK));
     }
@@ -14006,6 +14266,7 @@ done
                         id: tool_call_id.clone(),
                         name: "read".into(),
                         arguments: serde_json::json!({"path": "README.md"}),
+                        thought_signature: None,
                     },
                 ],
                 api: model.api.clone(),
@@ -14079,6 +14340,7 @@ done
                     id: format!("call-{index}"),
                     name: "read".into(),
                     arguments: serde_json::json!({"path": "README.md"}),
+                    thought_signature: None,
                 }],
                 api: model.api.clone(),
                 provider: model.provider.clone(),

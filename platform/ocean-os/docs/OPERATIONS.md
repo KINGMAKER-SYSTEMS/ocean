@@ -79,6 +79,53 @@ A model is ready only when its provider and credentials resolve. `/health`
 proves liveness; use `/ready` and the model readiness surfaces when validating a
 real turn.
 
+### Backup accounts for one provider
+
+Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
+When the main login is refused with HTTP 429 (a spent plan or a rate limit),
+the same request moves to the next login for that provider with the same model
+and context, at any round of a turn. The refused login rests until the reset
+the provider gave (30 minutes when it gave none, 60 seconds for a plain rate
+limit), and every later request tries the main login first again, so work
+returns to it on its own. Only when every login is refused does the turn fall
+through to cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
+
+A local or mesh turn never fails over to a hosted model. To keep local chats
+answering when one engine is stuck, list other local routes in
+`OCEAN_LOCAL_FALLBACK`, in order, for example
+`OCEAN_LOCAL_FALLBACK=mesh/qwen4-uncensored:35b-a3b-q4km@studio`. A local turn
+that fails before producing any output (connection refused, dropped, or silent
+past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
+not the route that failed. Entries that resolve to anything but Ollama,
+llama.cpp or a mesh peer are ignored.
+
+A mesh peer gets one request per model at a time, so a second turn on the same
+model waits on this daemon until the first request ends. A batching server
+(oMLX, vLLM) can take more: set `OCEAN_MESH_PARALLEL` to comma-separated
+`peer=n` entries, by name from `OCEAN_MESH_PEERS`, by base URL, or `*` for every
+peer, for example `OCEAN_MESH_PARALLEL=studio-fast=8`. Without it, a chat waits
+behind every long agent turn already using that model. Leave Ollama peers at 1.
+
+Add a backup login in either of these ways:
+
+- Sign in through the daemon with an account label:
+  `POST /v1/auth/providers/codex/login?account=2` (also `claude`). Use a
+  browser profile signed in to the second account. The login is stored as
+  `openai-codex#2` next to `openai-codex` in Ocean's `auth.json`, refreshed like
+  the main login, and never replaces it.
+- For Codex, list extra Codex CLI `auth.json` files (one per `CODEX_HOME`) in
+  `OCEAN_CODEX_BACKUP_AUTH_FILES`, separated like `PATH`.
+- For API-key providers, add `"<provider>#<label>": {"api_key": "..."}` blocks,
+  for example `"glm#2"`.
+
+Logins are tried as main, then labels in order (`2` before `10`, numbers before
+names). Each switch is a visible `account_switched` turn event naming the
+provider, the two account labels, the reason and when the refused login is
+expected back, and a daemon log line. `GET /v1/auth/providers` lists every
+login and whether it is ready or resting. Failover only uses the logins in this
+daemon's own provider setup. `OCEAN_CODEX_BASE_URL` points the Codex route at
+another server, for a local stand-in when testing this.
+
 ## Permissions
 
 Mutating tools are gated unless the operator explicitly enables a trusted mode.

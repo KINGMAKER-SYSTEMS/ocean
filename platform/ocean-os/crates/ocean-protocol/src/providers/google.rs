@@ -9,6 +9,7 @@
 //! server sends `data:` framed records.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_stream::stream;
 use async_trait::async_trait;
@@ -20,7 +21,7 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_response, parse_retry_after, retry_config, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -69,6 +70,8 @@ struct Part {
     text: Option<String>,
     #[serde(default)]
     function_call: Option<FunctionCall>,
+    #[serde(alias = "thought_signature")]
+    thought_signature: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -156,6 +159,7 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                             id,
                             name,
                             arguments,
+                            thought_signature,
                         } => {
                             // OCEAN-145 (2): echo the call id on the replayed
                             // functionCall so it round-trips with the matching
@@ -167,17 +171,13 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
                             if !id.is_empty() {
                                 call["id"] = json!(id);
                             }
-                            parts.push(json!({ "functionCall": call }));
+                            let mut part = json!({ "functionCall": call });
+                            if let Some(signature) = thought_signature {
+                                part["thoughtSignature"] = json!(signature);
+                            }
+                            parts.push(part);
                         }
-                        // OCEAN-140: Gemini only replays model thinking via opaque
-                        // `thoughtSignature` blobs attached to the original parts —
-                        // it does not accept free-form thinking text as a model
-                        // input part, and a raw `text` part would corrupt the
-                        // transcript rather than restore the thought. Ocean's
-                        // Content::Thinking carries an Anthropic-style signature,
-                        // not a Gemini thoughtSignature, so there is nothing valid
-                        // to re-encode. Drop it EXPLICITLY here instead of a silent
-                        // `_ => {}` (kills the OCEAN-101 silent-drop class).
+                        // Standalone thinking is not a replayable Gemini part.
                         Content::Thinking { .. } => {}
                         // Images never appear in model (assistant) content.
                         Content::Image { .. } => {}
@@ -331,6 +331,41 @@ fn apply_reasoning(body: &mut Value, level: ThinkingLevel) {
     });
 }
 
+/// Gemini 3 and newer think by `thinkingLevel` (`low`, `medium`, `high`)
+/// rather than a token budget, and Gemini 4 refuses a budget sent beside a
+/// level. Thinking cannot be switched off on them, so `Off` sends nothing and
+/// the model's default applies; levels above `high` clamp to `high`.
+fn gemini_thinking_level(model_id: &str, level: ThinkingLevel) -> Option<&'static str> {
+    let id = model_id.rsplit('/').next().unwrap_or(model_id);
+    let leveled = ["gemini-3", "gemini-4"]
+        .iter()
+        .any(|prefix| id.starts_with(prefix));
+    if !leveled {
+        return None;
+    }
+    match level {
+        ThinkingLevel::Off => None,
+        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+        ThinkingLevel::Medium => Some("medium"),
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high"),
+    }
+}
+
+/// Replace any token budget with the model's `thinkingLevel` where the model
+/// thinks by level (see [`gemini_thinking_level`]).
+fn apply_thinking_level(body: &mut Value, model: &Model, options: &StreamOptions) {
+    let Some(name) = options
+        .reasoning
+        .and_then(|level| gemini_thinking_level(&model.id, level))
+    else {
+        return;
+    };
+    if !body["generationConfig"].is_object() {
+        body["generationConfig"] = json!({});
+    }
+    body["generationConfig"]["thinkingConfig"] = json!({ "thinkingLevel": name });
+}
+
 /// The options a request body is built from. A model that does not think
 /// rejects `thinkingConfig`, which fails the whole turn, so its reasoning
 /// level is dropped here rather than encoded.
@@ -422,6 +457,44 @@ fn build_body(context: &Context, options: &StreamOptions) -> Value {
     body
 }
 
+fn has_daily_quota_violation(body: &str) -> bool {
+    let Ok(response) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &response["error"];
+    if error["code"].as_u64() != Some(429) || error["status"].as_str() != Some("RESOURCE_EXHAUSTED")
+    {
+        return false;
+    }
+    error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.QuotaFailure")
+        .filter_map(|detail| detail["violations"].as_array())
+        .flatten()
+        .any(|violation| {
+            matches!(
+                violation["quotaId"].as_str(),
+                Some(
+                    "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+                        | "GenerateContentInputTokensPerModelPerDay-FreeTier"
+                )
+            )
+        })
+}
+
+fn failed_response<T>(status: u16, body: String, retry_after: Option<Duration>) -> Attempt<T> {
+    let retryable = !(status == 429 && has_daily_quota_violation(&body))
+        && classify_response(status, &body).is_some();
+    let error = Error::ProviderError { status, body };
+    if retryable {
+        Attempt::Retry { error, retry_after }
+    } else {
+        Attempt::Fatal(error)
+    }
+}
+
 pub struct GoogleProvider {
     client: reqwest::Client,
 }
@@ -466,7 +539,8 @@ impl Provider for GoogleProvider {
             model.id,
             api_key,
         );
-        let body = build_body(context, &body_options(model, options));
+        let mut body = build_body(context, &body_options(model, options));
+        apply_thinking_level(&mut body, model, options);
         crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
@@ -510,36 +584,44 @@ impl Provider for GoogleProvider {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_retry_after);
-                    let body_text = r.text().await.unwrap_or_default();
-                    let err = Error::ProviderError {
-                        status: status.as_u16(),
-                        body: body_text,
-                    };
-                    match classify_status(status.as_u16()) {
-                        Some(_) => Attempt::Retry {
-                            error: err,
-                            retry_after,
-                        },
-                        None => Attempt::Fatal(err),
-                    }
+                    failed_response(
+                        status.as_u16(),
+                        r.text().await.unwrap_or_default(),
+                        retry_after,
+                    )
                 }
             },
         )
         .await?;
 
+        Ok(Self::collect_stream(
+            resp.bytes_stream().eventsource().boxed(),
+            model,
+            cancel,
+        ))
+    }
+}
+
+impl GoogleProvider {
+    fn collect_stream(
+        mut sse: futures::stream::BoxStream<
+            'static,
+            std::result::Result<eventsource_stream::Event, EventStreamError<reqwest::Error>>,
+        >,
+        model: &Model,
+        cancel_for_stream: Option<tokio_util::sync::CancellationToken>,
+    ) -> AssistantMessageEventStream {
         let api = model.api.clone();
         let provider = model.provider.clone();
         let model_id = model.id.clone();
-        let cancel_for_stream = cancel.clone();
 
         let s = stream! {
             yield Ok(AssistantMessageEvent::Start);
-            let mut sse = resp.bytes_stream().eventsource();
 
             let mut text_buf = String::new();
             let mut text_started = false;
             let mut text_index: usize = 0;
-            let mut tool_blocks: Vec<(String, String, Value)> = Vec::new();
+            let mut tool_blocks = Vec::new();
             let mut stop = StopReason::Stop;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
@@ -636,7 +718,12 @@ impl Provider for GoogleProvider {
                                     arguments: fc.args.clone(),
                                 });
                                 if fc.finish_reason_set_to_tool_use() { stop = StopReason::ToolUse; }
-                                tool_blocks.push((id, fc.name, fc.args));
+                                tool_blocks.push(Content::ToolCall {
+                                    id,
+                                    name: fc.name,
+                                    arguments: fc.args,
+                                    thought_signature: part.thought_signature,
+                                });
                             }
                         }
                     }
@@ -688,9 +775,7 @@ impl Provider for GoogleProvider {
             if text_started {
                 out_content.push(Content::Text { text: text_buf });
             }
-            for (id, name, args) in tool_blocks {
-                out_content.push(Content::ToolCall { id, name, arguments: args });
-            }
+            out_content.extend(tool_blocks);
             let _ = text_index;
             let message = AssistantMessage {
                 content: out_content,
@@ -705,7 +790,7 @@ impl Provider for GoogleProvider {
             yield Ok(AssistantMessageEvent::Done { reason: stop, message });
         };
 
-        Ok(s.boxed())
+        s.boxed()
     }
 }
 
@@ -720,7 +805,185 @@ impl FunctionCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retry::{RetryConfig, RetryObserver};
     use crate::types::now_ms;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn structured_daily_quota_controls_retry_attempts() {
+        let requests_per_day = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        let tokens_per_day = "GenerateContentInputTokensPerModelPerDay-FreeTier";
+        let requests_per_minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+        let quota_failure = |detail_type: &str, ids: &[&str]| {
+            let violations: Vec<_> = ids.iter().map(|id| json!({"quotaId": id})).collect();
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{"@type": detail_type, "violations": violations}]
+                }
+            })
+        };
+        let quota_type = "type.googleapis.com/google.rpc.QuotaFailure";
+        let daily = quota_failure(quota_type, &[requests_per_day]);
+        let mut malformed = daily.clone();
+        malformed["error"]["details"][0]["violations"] = json!({"quotaId": requests_per_day});
+        let message_only = json!({"error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": requests_per_day
+        }});
+
+        let cases = [
+            ("daily requests", 429, daily.clone(), true),
+            (
+                "daily tokens",
+                429,
+                quota_failure(quota_type, &[tokens_per_day]),
+                true,
+            ),
+            (
+                "mixed",
+                429,
+                quota_failure(quota_type, &[requests_per_minute, requests_per_day]),
+                true,
+            ),
+            (
+                "minute only",
+                429,
+                quota_failure(quota_type, &[requests_per_minute]),
+                false,
+            ),
+            (
+                "unknown ID",
+                429,
+                quota_failure(quota_type, &["UnknownPerDay-FreeTier"]),
+                false,
+            ),
+            (
+                "wrong detail type",
+                429,
+                quota_failure("google.rpc.ErrorInfo", &[requests_per_day]),
+                false,
+            ),
+            ("message only", 429, message_only, false),
+            ("malformed violations", 429, malformed, false),
+            ("server error", 503, daily, false),
+        ];
+        let cases =
+            cases.map(|(label, status, body, daily)| (label, status, body.to_string(), daily));
+        let invalid_json = (
+            "malformed JSON",
+            429,
+            format!("{{{requests_per_day}"),
+            false,
+        );
+        for (label, status, body, daily) in cases.into_iter().chain([invalid_json]) {
+            let cfg = RetryConfig {
+                max_attempts: 2,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(20),
+            };
+            let delays = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&delays);
+            let observer = RetryObserver::new(move |notice| {
+                recorded.lock().unwrap().push(notice.delay_ms);
+            });
+            let mut attempts = 0;
+            let result = with_retry_observed::<(), _, _>(&cfg, None, Some(&observer), |_| {
+                attempts += 1;
+                let retry_after = Some(Duration::from_millis(5));
+                std::future::ready(failed_response(status, body.clone(), retry_after))
+            })
+            .await;
+
+            let error = result.unwrap_err();
+            let original = if daily {
+                assert_eq!(attempts, 1, "{label}");
+                assert!(delays.lock().unwrap().is_empty(), "{label}");
+                assert!(error.is_retryable_availability(), "{label}");
+                error
+            } else {
+                assert_eq!(attempts, 2, "{label}");
+                assert_eq!(*delays.lock().unwrap(), [5], "{label}");
+                let Error::RetryExhausted {
+                    attempts: 2,
+                    source,
+                } = error
+                else {
+                    panic!("{label}: expected retry exhaustion");
+                };
+                *source
+            };
+            let Error::ProviderError {
+                status: actual,
+                body: returned_body,
+            } = original
+            else {
+                panic!("{label}: expected provider error");
+            };
+            assert_eq!(actual, status, "{label}");
+            assert!(
+                returned_body == body,
+                "{label}: provider error body changed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn function_call_thought_signatures_round_trip() {
+        // Gemini GenerateContent SSE fixture with placeholder signatures.
+        let fixture = concat!(
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-glob","name":"glob","args":{"pattern":"*.rs"}},"thoughtSignature":"c2lnLTE="}]}}]}"#,
+            "\n\n",
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-read","name":"read","args":{"path":"lib.rs"}},"thoughtSignature":"c2lnLTI="}]},"finishReason":"STOP"}]}"#,
+            "\n\n",
+        );
+        let sse = futures::stream::iter([Ok(fixture.as_bytes())])
+            .eventsource()
+            .boxed();
+        let model = Model::gemini("gemini-4-hydrogen", 8192, 1024);
+        let mut events = GoogleProvider::collect_stream(sse, &model, None);
+        let message = loop {
+            match events.next().await.expect("missing Done event").unwrap() {
+                AssistantMessageEvent::Done { message, reason } => {
+                    assert_eq!(reason, StopReason::ToolUse);
+                    break message;
+                }
+                _ => continue,
+            }
+        };
+
+        let mut context = empty_context();
+        context.messages.push(Message::Assistant(message));
+        for (id, name) in [("fc-glob", "glob"), ("fc-read", "read")] {
+            context
+                .messages
+                .push(Message::ToolResult(crate::types::ToolResultMessage {
+                    tool_call_id: id.into(),
+                    tool_name: name.into(),
+                    content: vec![Content::text("ok")],
+                    is_error: false,
+                    timestamp: now_ms(),
+                }));
+        }
+        let body = build_body(&context, &StreamOptions::default());
+        let replayed_model = &body["contents"][1];
+        assert_eq!(replayed_model["role"], "model");
+        assert_eq!(
+            replayed_model["parts"],
+            json!([
+                {
+                    "functionCall": {"id": "fc-glob", "name": "glob", "args": {"pattern": "*.rs"}},
+                    "thoughtSignature": "c2lnLTE="
+                },
+                {
+                    "functionCall": {"id": "fc-read", "name": "read", "args": {"path": "lib.rs"}},
+                    "thoughtSignature": "c2lnLTI="
+                }
+            ])
+        );
+    }
 
     // OCEAN-99: vision parity. A user message carrying a Content::Image must
     // serialize as a Gemini inlineData part, not be dropped to text-only.
@@ -820,11 +1083,7 @@ mod tests {
         assert!(!has_inline, "text-only result must not emit inlineData");
     }
 
-    // OCEAN-140: a replayed model turn carrying a Content::Thinking block must hit
-    // an EXPLICIT match arm, not the old silent `_ => {}`. Gemini replays thinking
-    // only via opaque thoughtSignature blobs (which Ocean does not carry), so the
-    // documented behavior is an intentional drop: the thinking text must NOT appear
-    // as a model part, while text and functionCall parts survive in order.
+    // Standalone thinking stays out of Gemini history while text and tool calls replay.
     #[test]
     fn model_thinking_is_explicitly_dropped() {
         let messages = vec![Message::Assistant(AssistantMessage {
@@ -838,6 +1097,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "calc".into(),
                     arguments: serde_json::json!({"x": 1}),
+                    thought_signature: None,
                 },
             ],
             api: "generateContent".into(),
@@ -867,7 +1127,10 @@ mod tests {
         // Exactly the text part + the functionCall part — thinking produced none.
         assert_eq!(parts.len(), 2, "thinking must not add a part: {parts:?}");
         assert_eq!(parts[0]["text"], "visible answer");
-        assert_eq!(parts[1]["functionCall"]["name"], "calc");
+        assert_eq!(
+            parts[1],
+            json!({"functionCall": {"id": "call_1", "name": "calc", "args": {"x": 1}}})
+        );
     }
 
     // OCEAN-101: a content-filter / abnormal finishReason must NOT map to a clean
@@ -1019,6 +1282,42 @@ mod tests {
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             16384
         );
+    }
+
+    #[test]
+    fn gemini_3_and_4_send_a_thinking_level_never_a_budget() {
+        let model = Model::gemini("gemini-4-neon", 1_000_000, 8_192);
+        for (level, expected) in [
+            (ThinkingLevel::Low, json!({"thinkingLevel": "low"})),
+            (ThinkingLevel::Medium, json!({"thinkingLevel": "medium"})),
+            (ThinkingLevel::Xhigh, json!({"thinkingLevel": "high"})),
+        ] {
+            let options = StreamOptions {
+                reasoning: Some(level),
+                ..Default::default()
+            };
+            let mut body = build_body(&empty_context(), &body_options(&model, &options));
+            apply_thinking_level(&mut body, &model, &options);
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"], expected,
+                "{level:?}"
+            );
+        }
+        let off = StreamOptions {
+            reasoning: Some(ThinkingLevel::Off),
+            ..Default::default()
+        };
+        let mut body = build_body(&empty_context(), &body_options(&model, &off));
+        apply_thinking_level(&mut body, &model, &off);
+        assert!(body.get("generationConfig").is_none(), "{body}");
+        let old = Model::gemini_2_0_flash();
+        let high = StreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+        let mut body = build_body(&empty_context(), &body_options(&old, &high));
+        apply_thinking_level(&mut body, &old, &high);
+        assert!(body.get("generationConfig").is_none(), "{body}");
     }
 
     #[test]
@@ -1393,11 +1692,13 @@ mod tests {
                         id: "fc-paris".into(),
                         name: "get_temp".into(),
                         arguments: serde_json::json!({"city": "Paris"}),
+                        thought_signature: None,
                     },
                     Content::ToolCall {
                         id: "fc-london".into(),
                         name: "get_temp".into(),
                         arguments: serde_json::json!({"city": "London"}),
+                        thought_signature: None,
                     },
                 ],
                 api: "generateContent".into(),

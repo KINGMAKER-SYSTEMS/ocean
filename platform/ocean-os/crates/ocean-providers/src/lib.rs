@@ -7,11 +7,16 @@
 mod auth_file;
 mod native_claude;
 mod native_cli;
+mod refusals;
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
 pub use native_cli::{
     antigravity_models, native_cli_executable, native_cli_status, NativeCliStatus,
+};
+
+pub use refusals::{
+    account_key, RefusalAccount, RefusalObservation, RefusalStore, UnreadyReason, MAX_REFUSAL_TTL,
 };
 
 use std::{
@@ -395,7 +400,11 @@ fn discovered_names(
         let label = if source.provider == ProviderId::Ollama.as_str()
             || source.ollama_tags.contains_key(name)
         {
-            local_model_label(label_tag, "Local")
+            local_model_label_with_quant(
+                label_tag,
+                "Local",
+                source.served_quants.get(name).map(String::as_str),
+            )
         } else {
             format!("{name} ({})", source.provider)
         };
@@ -406,7 +415,11 @@ fn discovered_names(
         .find(|peer| same_base_url(&peer.base_url, &source.base_url))?;
     Some((
         format!("{name}@{}", peer.name),
-        with_context(local_model_label(label_tag, &peer.name)),
+        with_context(local_model_label_with_quant(
+            label_tag,
+            &peer.name,
+            source.served_quants.get(name).map(String::as_str),
+        )),
     ))
 }
 
@@ -416,7 +429,99 @@ fn hugging_face_repo(tag: &str) -> Option<&str> {
     (!repo.is_empty() && !repo.contains('/')).then_some(repo)
 }
 
+fn looks_like_quant(variant: &str) -> bool {
+    let compact = variant.to_ascii_lowercase().replace(['-', '_'], "");
+    let compact = compact.strip_suffix("mtp").unwrap_or(&compact);
+    let quant = compact.strip_prefix('o').unwrap_or(&compact);
+    let digits_then = |prefix: &str, suffixes: &[&str]| {
+        quant.strip_prefix(prefix).is_some_and(|rest| {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && suffixes.contains(&&rest[digits..])
+        })
+    };
+
+    matches!(quant, "fp16" | "fp8" | "bf16" | "f16" | "f8")
+        || digits_then("q", &["", "k", "ks", "km", "kl", "e", "s", "m", "l"])
+        || digits_then("iq", &["", "xs", "xxs", "nl", "s", "m", "l"])
+        || digits_then("nvfp", &[""])
+        || digits_then("mxfp", &[""])
+}
+
+fn quant_parts(parts: &[&str]) -> usize {
+    let Some(first) = parts.first() else {
+        return 0;
+    };
+    if !looks_like_quant(first) {
+        return 0;
+    }
+
+    let lower = first.to_ascii_lowercase().replace('_', "");
+    let quant = lower.strip_prefix('o').unwrap_or(&lower);
+    let stem_digits = |prefix: &str| {
+        quant
+            .strip_prefix(prefix)
+            .filter(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+            .is_some()
+    };
+
+    if stem_digits("q") {
+        if parts
+            .get(1)
+            .is_some_and(|part| part.eq_ignore_ascii_case("k"))
+        {
+            return 2 + usize::from(parts.get(2).is_some_and(|part| {
+                matches!(part.to_ascii_lowercase().as_str(), "s" | "m" | "l")
+            }));
+        }
+        let digit_suffixes = parts[1..]
+            .iter()
+            .take_while(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+            .count();
+        if digit_suffixes > 0 {
+            return 1 + digit_suffixes;
+        }
+    }
+    if stem_digits("iq")
+        && parts
+            .get(1)
+            .is_some_and(|part| matches!(part.to_ascii_lowercase().as_str(), "xs" | "xxs" | "nl"))
+    {
+        return 2;
+    }
+    1 + usize::from(
+        parts
+            .get(1)
+            .is_some_and(|part| part.eq_ignore_ascii_case("mtp")),
+    )
+}
+
+fn replace_tag_quant(tag: &str, quant: &str) -> String {
+    let Some((name, variant)) = tag.rsplit_once(':') else {
+        return format!("{tag}:{quant}");
+    };
+    if hugging_face_repo(tag).is_some() {
+        return format!("{name}:{quant}");
+    }
+
+    let parts = variant.split('-').collect::<Vec<_>>();
+    for start in 0..parts.len() {
+        let count = quant_parts(&parts[start..]);
+        if count > 0 {
+            let mut rewritten = Vec::with_capacity(parts.len() - count + 1);
+            rewritten.extend_from_slice(&parts[..start]);
+            rewritten.push(quant);
+            rewritten.extend_from_slice(&parts[start + count..]);
+            return format!("{name}:{}", rewritten.join("-"));
+        }
+    }
+    format!("{tag}-{quant}")
+}
+
 fn local_model_label(tag: &str, location: &str) -> String {
+    local_model_label_with_quant(tag, location, None)
+}
+
+fn local_model_label_with_quant(tag: &str, location: &str, quantization: Option<&str>) -> String {
     let (name, variant) = tag
         .rsplit_once(':')
         .filter(|(_, variant)| !variant.contains('/'))
@@ -433,7 +538,11 @@ fn local_model_label(tag: &str, location: &str) -> String {
             .or_else(|| repo.strip_suffix("_GGUF"))
             .unwrap_or(repo)
             .replace(['-', '_'], " ");
-        (name, variant.to_owned())
+        let variant = match variant.to_ascii_lowercase().as_str() {
+            "oq4e" | "oq4e-mtp" | "oq4e_mtp" => "oQ4e".into(),
+            _ => variant.to_owned(),
+        };
+        (name, variant)
     } else {
         let mut name = name
             .split(['-', '_'])
@@ -451,6 +560,7 @@ fn local_model_label(tag: &str, location: &str) -> String {
         }
         let variant = parts.collect::<Vec<_>>().join("-");
         let variant = match variant.to_ascii_lowercase().as_str() {
+            "oq4e" | "oq4e-mtp" | "oq4e_mtp" => "oQ4e".into(),
             "q4km" | "q4-k-m" => "Q4_K_M".into(),
             "q8" => "Q8_0".into(),
             other if other.starts_with("nvfp") || other.starts_with('q') => {
@@ -464,6 +574,7 @@ fn local_model_label(tag: &str, location: &str) -> String {
         };
         (name, variant)
     };
+    let variant = quantization.unwrap_or(&variant).to_owned();
     let mut letters = location.chars();
     let location = letters
         .next()
@@ -551,6 +662,8 @@ pub struct DiscoveredLocalModels {
     pub models: Vec<String>,
     /// Native Ollama digests for served tags. All tags remain in `models`.
     pub ollama_tags: BTreeMap<String, String>,
+    /// Quantization levels reported by the serving backend, keyed by model id.
+    pub served_quants: BTreeMap<String, String>,
     pub local: BTreeMap<String, LocalModelState>,
     pub configured_contexts: BTreeMap<String, u32>,
     /// Whether the endpoint's latest refresh succeeded. `models` may be an
@@ -560,6 +673,12 @@ pub struct DiscoveredLocalModels {
 }
 
 impl DiscoveredLocalModels {
+    /// How many entries the model picker shows for this source: tags that
+    /// serve the same weights (one Ollama digest and serving context) count once.
+    pub fn picker_model_count(&self) -> usize {
+        self.picker_models().count()
+    }
+
     /// Return (advertised id, label tag), in the order weights first appear.
     fn picker_models(&self) -> impl Iterator<Item = (&str, &str)> {
         let mut default_contexts = BTreeMap::new();
@@ -718,6 +837,86 @@ pub fn discovered_ready_models(
     models
 }
 
+/// How a bare model id that [`catalog_model`] does not know maps onto this
+/// daemon's configured local, OpenAI-compatible and mesh endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BareLocalModel {
+    /// Nothing local routes to it or lists it.
+    NotServed,
+    /// The local route the bare id already takes in this daemon: the pair a
+    /// session pin stores.
+    Route(KnownModel),
+    /// Served, but not where the bare id routes: the qualified ids that select
+    /// it, in discovery order.
+    NeedsQualifiedId(Vec<String>),
+}
+
+/// Resolve a bare model id that [`catalog_model`] does not know to the pair a
+/// session pin stores. `GET /v1/models` lists a discovered model with a bare
+/// `id` (`<name>`, or `<name>@<peer>` on a mesh peer), so a client may send
+/// that id back.
+///
+/// The bare id is pinned only as the local route [`resolve_model_selection`]
+/// already gives it in `env`, which is also where a turn carrying the same
+/// bare `model_id` runs; a pin on any other endpoint would disagree with the
+/// turn. As with a qualified id, discovery can veto that route (its endpoint
+/// answered and does not serve the model) but an endpoint with no usable
+/// listing cannot. A bare id that routes elsewhere, or nowhere, while a
+/// configured endpoint serves it gets that endpoint's qualified ids instead.
+pub fn discovered_bare_model(
+    env: &ProviderEnv,
+    name: &str,
+    discovered: &[DiscoveredLocalModels],
+) -> BareLocalModel {
+    if !local_model_name(name) {
+        return BareLocalModel::NotServed;
+    }
+    let mut probe = env.clone();
+    probe.vars.insert("OCEAN_MODEL".into(), name.into());
+    if let Ok(selection) = resolve_model_selection(&probe) {
+        let local = matches!(
+            selection.provider,
+            ProviderId::OpenAiCompatible
+                | ProviderId::Mesh
+                | ProviderId::Ollama
+                | ProviderId::LlamaCpp
+        );
+        let provider = selection.provider.as_str();
+        let id = format!("{provider}/{}", selection.model);
+        if local
+            && matches!(
+                check_local_selection(env, name, discovered),
+                LocalSelectionCheck::Served | LocalSelectionCheck::Unverified
+            )
+            && resolves_to(env, &id, provider, &selection.base_url, &selection.model)
+        {
+            if let Some(known) = catalog_model(&id) {
+                return BareLocalModel::Route(known);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for source in discovered {
+        if !source.models.iter().any(|model| model == name) {
+            continue;
+        }
+        let Some((model_id, _)) = discovered_names(env, source, name, name) else {
+            continue;
+        };
+        let id = format!("{}/{model_id}", source.provider);
+        if resolves_to(env, &id, &source.provider, &source.base_url, &model_id)
+            && !candidates.contains(&id)
+        {
+            candidates.push(id);
+        }
+    }
+    if candidates.is_empty() {
+        BareLocalModel::NotServed
+    } else {
+        BareLocalModel::NeedsQualifiedId(candidates)
+    }
+}
+
 /// Outcome of checking a requested selection against discovered local models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalSelectionCheck {
@@ -784,6 +983,41 @@ pub fn check_local_selection(
             model: selection.model,
         }
     }
+}
+
+/// Whether a local, OpenAI-compatible or mesh selection is in its endpoint's
+/// current listing. `Some(false)` only when the endpoint answered on its latest
+/// refresh and does not list the model, so a picker can hide a route that
+/// would fail (an operator-named tag the server never pulled, a model that was
+/// deleted). `None` for non-local selections and endpoints with no fresh
+/// listing: nothing can be said, so nothing is hidden.
+pub fn local_route_listed(
+    env: &ProviderEnv,
+    spec: &str,
+    discovered: &[DiscoveredLocalModels],
+) -> Option<bool> {
+    let mut probe = env.clone();
+    probe.vars.insert("OCEAN_MODEL".into(), spec.trim().into());
+    let selection = resolve_model_selection(&probe).ok()?;
+    if !matches!(
+        selection.provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::OpenAiCompatible | ProviderId::Mesh
+    ) {
+        return None;
+    }
+    let source = discovered.iter().find(|source| {
+        source.provider == selection.provider.as_str()
+            && same_base_url(&source.base_url, &selection.base_url)
+    })?;
+    if !source.reachable {
+        return None;
+    }
+    let served_id = if selection.provider == ProviderId::Mesh {
+        mesh_wire_model(&selection.model)
+    } else {
+        selection.model.as_str()
+    };
+    Some(source.models.iter().any(|model| model == served_id))
 }
 
 /// An env OpenAI key on a daemon whose `OCEAN_OPENAI_BASE_URL` names another
@@ -1308,6 +1542,55 @@ pub fn fallback_candidates(
     out
 }
 
+/// Env var holding local routes a failed local route falls back to, in order,
+/// comma-separated: e.g. `mesh/qwen4:35b@studio,ollama/qwen4:35b`. A local or
+/// mesh turn never falls back to a hosted model (its history stays on the
+/// operator's machines), so without this a stuck local engine only fails.
+/// Entries that resolve to anything but Ollama, llama.cpp or a mesh peer are
+/// ignored, so a hosted route can never be named here by mistake.
+pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
+
+fn is_local_provider(provider: &ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
+    )
+}
+
+/// [`fallback_candidates`] for the route that failed. A local or mesh route
+/// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
+/// route, never a hosted model); every other route keeps the hosted policy.
+pub fn fallback_candidates_for(
+    env: &ProviderEnv,
+    failed: &ModelSelection,
+) -> Vec<ProviderConfig> {
+    if !is_local_provider(&failed.provider) {
+        return fallback_candidates(env, &failed.provider);
+    }
+    let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ProviderConfig> = Vec::new();
+    for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut alias_env = env.clone();
+        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env.vars.remove("OCEAN_PROVIDER");
+        let Ok(config) = resolve_provider_config(&alias_env) else {
+            continue;
+        };
+        let selection = &config.selection;
+        if !is_local_provider(&selection.provider)
+            || (selection.provider == failed.provider && selection.model == failed.model)
+            || !config.readiness().ok
+            || out.iter().any(|c| c.selection == *selection)
+        {
+            continue;
+        }
+        out.push(config);
+    }
+    out
+}
+
 /// Resolve the single best ready alternate provider for failover, or `None` when
 /// every configured fallback is unavailable.
 ///
@@ -1322,6 +1605,202 @@ pub fn resolve_fallback_config(
     fallback_candidates(env, exclude_provider)
         .into_iter()
         .next()
+}
+
+// ---------------------------------------------------------------------------
+// Backup accounts for one provider
+// ---------------------------------------------------------------------------
+//
+// Someone with two Codex (or GLM, or Claude) plans wants the second to take
+// over when the first runs out. Each extra login is a block in the Ocean auth
+// file named `<block>#<label>` next to the primary block, for example
+// `openai-codex#2` beside `openai-codex`, in the same shape as the primary.
+// Codex also accepts extra Codex CLI homes through
+// `OCEAN_CODEX_BACKUP_AUTH_FILES` (a path list of `auth.json` files). The agent
+// layer decides when to switch; this only lists what exists, in order.
+
+/// Label of the account selected by the normal credential precedence.
+pub const PRIMARY_ACCOUNT: &str = "main";
+
+/// Path list of extra Codex CLI `auth.json` files used as backup accounts.
+pub const ENV_CODEX_BACKUP_AUTH_FILES: &str = "OCEAN_CODEX_BACKUP_AUTH_FILES";
+
+/// One usable login for a provider. `label` is non-secret and safe to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccount {
+    pub label: String,
+    pub credential: ResolvedCredential,
+    /// ChatGPT account id for Codex logins; `None` elsewhere.
+    pub account_id: Option<String>,
+}
+
+/// The auth-file block a provider's primary login lives in; backups use
+/// `<block>#<label>`.
+pub fn account_block(provider: &ProviderId) -> &'static str {
+    match provider {
+        ProviderId::OpenAiCodex => "openai-codex",
+        ProviderId::ClaudeCode => "claude-code",
+        ProviderId::OpenAiChatGpt => "openai-chatgpt",
+        other => other.as_str(),
+    }
+}
+
+fn provider_uses_oauth_blocks(provider: &ProviderId) -> bool {
+    matches!(
+        provider,
+        ProviderId::OpenAiCodex | ProviderId::ClaudeCode | ProviderId::OpenAiChatGpt
+    )
+}
+
+/// Order labels so `2` comes before `10`, and numbers before names.
+fn account_label_order(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// Every usable login for `provider`, primary first, then backups in label
+/// order. Logins whose token is missing or expired are left out, and a login
+/// that repeats an earlier one's token is listed once. Empty when the provider
+/// needs no credential or none is usable.
+pub fn provider_accounts(env: &ProviderEnv, provider: &ProviderId) -> Vec<ProviderAccount> {
+    if !provider.requires_credential() {
+        return Vec::new();
+    }
+    let mut out: Vec<ProviderAccount> = Vec::new();
+    // Labels are the account identity for cooldowns, so they must be unique:
+    // a repeated label (two CLI homes in folders of the same name, or a CLI
+    // folder named like an auth-file label) gets `-2`, `-3`, ... appended.
+    let push = |out: &mut Vec<ProviderAccount>, mut account: ProviderAccount| {
+        if out
+            .iter()
+            .any(|seen| seen.credential.secret.expose() == account.credential.secret.expose())
+        {
+            return;
+        }
+        let base = account.label.clone();
+        let mut n = 2;
+        while out.iter().any(|seen| seen.label == account.label) {
+            account.label = format!("{base}-{n}");
+            n += 1;
+        }
+        out.push(account);
+    };
+    if let Ok(Some(credential)) = resolve_credential(env, provider) {
+        let account_id = matches!(provider, ProviderId::OpenAiCodex)
+            .then(|| resolve_codex_account_id(env))
+            .flatten();
+        push(
+            &mut out,
+            ProviderAccount {
+                label: PRIMARY_ACCOUNT.into(),
+                credential,
+                account_id,
+            },
+        );
+    }
+
+    let block = account_block(provider);
+    if let Some(path) = env.auth_file.as_ref().filter(|path| path.exists()) {
+        if let Ok(json) = read_auth_json(path) {
+            let prefix = format!("{block}#");
+            let mut labels: Vec<&str> = json
+                .as_object()
+                .map(|map| {
+                    map.keys()
+                        .filter_map(|key| key.strip_prefix(&prefix))
+                        .filter(|label| !label.trim().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            labels.sort_by(|a, b| account_label_order(a, b));
+            for label in labels {
+                let key = format!("{block}#{label}");
+                let (token, kind) = if provider_uses_oauth_blocks(provider) {
+                    (oauth_access_token(&json, &key), CredentialKind::OAuthBearer)
+                } else {
+                    (auth_file_key(&json, &key), CredentialKind::ApiKey)
+                };
+                let Some(secret) = token.and_then(SecretString::new) else {
+                    continue;
+                };
+                let account_id = matches!(provider, ProviderId::OpenAiCodex)
+                    .then(|| {
+                        json.get(&key)?
+                            .get("accountId")?
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
+                    })
+                    .flatten();
+                push(
+                    &mut out,
+                    ProviderAccount {
+                        label: label.to_string(),
+                        credential: ResolvedCredential {
+                            secret,
+                            source: CredentialSource::OceanAuthFile {
+                                path: path.display().to_string(),
+                            },
+                            kind,
+                        },
+                        account_id,
+                    },
+                );
+            }
+        }
+    }
+
+    if matches!(provider, ProviderId::OpenAiCodex) {
+        if let Some(raw) = env.get(ENV_CODEX_BACKUP_AUTH_FILES) {
+            for (index, path) in std::env::split_paths(raw).enumerate() {
+                if path.as_os_str().is_empty() || !path.exists() {
+                    continue;
+                }
+                let Ok(json) = read_auth_json(&path) else {
+                    continue;
+                };
+                let Some(secret) = json
+                    .pointer("/tokens/access_token")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(SecretString::new)
+                else {
+                    continue;
+                };
+                let account_id = json
+                    .pointer("/tokens/account_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                let label = path
+                    .parent()
+                    .and_then(|dir| dir.file_name())
+                    .map(|name| name.to_string_lossy().trim_start_matches('.').to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("cli-{}", index + 2));
+                push(
+                    &mut out,
+                    ProviderAccount {
+                        label,
+                        credential: ResolvedCredential {
+                            secret,
+                            source: CredentialSource::CodexCliAuthFile {
+                                path: path.display().to_string(),
+                            },
+                            kind: CredentialKind::OAuthBearer,
+                        },
+                        account_id,
+                    },
+                );
+            }
+        }
+    }
+    out
 }
 
 /// Read the ChatGPT account id from the same source that supplied the Codex
@@ -1412,7 +1891,7 @@ fn resolve_codex_auth(env: &ProviderEnv) -> Result<Option<CodexAuth>, ProviderCo
 
 /// A user-selectable model: the canonical id to pass to `OCEAN_MODEL` /
 /// `POST /v1/model`, its provider, and a short human label for a picker.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownModel {
     /// Canonical model id (also a valid alias for selection).
     pub id: String,
@@ -1568,7 +2047,7 @@ pub fn known_models() -> Vec<KnownModel> {
     // the static entries. Only ids the resolver routes back to the same id
     // are advertised (see `known_models_id_equals_resolved_model`).
     let extras: Vec<KnownModel> = discovered_codex_models()
-        .into_iter()
+        .iter()
         .filter(|found| {
             !STATIC_CODEX_IDS.contains(&found.slug.as_str())
                 && resolve_model_selection(&ProviderEnv {
@@ -1579,7 +2058,7 @@ pub fn known_models() -> Vec<KnownModel> {
         })
         .map(|found| KnownModel {
             label: format!("{} (Codex)", found.display_name),
-            id: found.slug,
+            id: found.slug.clone(),
             provider: "openai-codex".to_string(),
         })
         .collect();
@@ -1628,6 +2107,12 @@ struct DiscoveredCodexModel {
 
 #[cfg(test)]
 thread_local! {
+    /// How many times this thread parsed a Codex catalog file.
+    static CODEX_CACHE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Per-thread stand-in for `CODEX_HOME` so tests never mutate process env.
     static TEST_CODEX_HOME: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -1667,14 +2152,54 @@ fn intern_efforts(levels: Vec<&'static str>) -> &'static [&'static str] {
     leaked
 }
 
+/// How long one parse of the Codex catalog is trusted while the file's size
+/// and modification time stay the same. A rewrite to the same size within one
+/// coarse timestamp tick looks unchanged; this bounds how long it can go unseen.
+const CODEX_CATALOG_REUSE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The Codex CLI catalog, parsed again when the file changes (its path, size
+/// or modification time) or the last parse is older than
+/// [`CODEX_CATALOG_REUSE_FOR`]. Catalog lookups ask for it once per known
+/// model (`model_routes` → `model_effort_levels`), and `models_cache.json`
+/// runs to hundreds of kilobytes: parsed per call, one `GET /v1/models` parsed
+/// it thousands of times and took over 20 seconds of CPU.
+fn discovered_codex_models() -> std::sync::Arc<Vec<DiscoveredCodexModel>> {
+    type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+    type Parsed = BTreeMap<
+        PathBuf,
+        (
+            Stamp,
+            std::time::Instant,
+            std::sync::Arc<Vec<DiscoveredCodexModel>>,
+        ),
+    >;
+    static PARSED: std::sync::Mutex<Parsed> = std::sync::Mutex::new(BTreeMap::new());
+    let Some(path) = codex_models_cache_path() else {
+        return std::sync::Arc::default();
+    };
+    let stamp: Stamp = std::fs::metadata(&path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    let mut parsed = PARSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((parsed_stamp, parsed_at, models)) = parsed.get(&path) {
+        if *parsed_stamp == stamp && parsed_at.elapsed() < CODEX_CATALOG_REUSE_FOR {
+            return models.clone();
+        }
+    }
+    let models = std::sync::Arc::new(parse_codex_models(&path));
+    parsed.insert(path, (stamp, std::time::Instant::now(), models.clone()));
+    models
+}
+
 /// Read-only, best-effort parse of the Codex CLI catalog. Any failure yields an
 /// empty list; nothing is logged above debug level.
-fn discovered_codex_models() -> Vec<DiscoveredCodexModel> {
-    let Some(path) = codex_models_cache_path() else {
-        return Vec::new();
-    };
+fn parse_codex_models(path: &Path) -> Vec<DiscoveredCodexModel> {
+    #[cfg(test)]
+    CODEX_CACHE_PARSES.with(|parses| parses.set(parses.get() + 1));
     let read = || -> Option<serde_json::Value> {
-        let file = std::fs::File::open(&path).ok()?;
+        let file = std::fs::File::open(path).ok()?;
         if file.metadata().ok()?.len() > MAX_CODEX_CACHE_BYTES {
             return None;
         }
@@ -1757,8 +2282,9 @@ fn discovered_codex_model(id: &str) -> Option<DiscoveredCodexModel> {
         return None;
     }
     discovered_codex_models()
-        .into_iter()
+        .iter()
         .find(|found| found.slug == id)
+        .cloned()
 }
 
 fn discovered_codex_context(id: &str) -> u32 {
@@ -1850,6 +2376,10 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
         // only the three distinct settings are offered (see
         // `glm_reasoning_effort` in ocean-protocol's OpenAI encoder).
         &["off", "medium", "high"]
+    } else if id.starts_with("gemini-3") || id.starts_with("gemini-4") {
+        // Gemini 3+ thinks by `thinkingLevel` and cannot switch thinking off
+        // (see `gemini_thinking_level` in ocean-protocol's Google encoder).
+        &["low", "medium", "high"]
     } else if id.starts_with("MiniMax-")
         || id.starts_with("gemini-")
         || id.starts_with("kimi-k3.1")
@@ -2069,6 +2599,7 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
             label: route.label,
         })
         .or_else(|| chatgpt_account_model(spec))
+        .or_else(|| antigravity_catalog_model(spec))
         .or_else(|| mesh_catalog_model(spec))
         .or_else(|| {
             let (provider, name) = qualified_local_model(spec)
@@ -2080,6 +2611,24 @@ pub fn catalog_model(spec: &str) -> Option<KnownModel> {
                 label: name.into(),
             })
         })
+}
+
+/// A qualified `antigravity/<id>` route that `agy models` listed. Antigravity
+/// ids are discovered per signed-in account and passed to `agy` verbatim (see
+/// `resolve_model_selection`), so like the ChatGPT plan only the shape is
+/// checked here; without this a session pinned on a listed Gemini model is
+/// refused at creation.
+fn antigravity_catalog_model(spec: &str) -> Option<KnownModel> {
+    let id = spec.strip_prefix("antigravity/")?;
+    let valid = !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    valid.then(|| KnownModel {
+        id: id.to_string(),
+        provider: ProviderId::Antigravity.as_str().into(),
+        label: id.to_string(),
+    })
 }
 
 /// A qualified `mesh/<model>@<peer>` route, so a session pin on a mesh model
@@ -2141,6 +2690,25 @@ pub fn model_routes_with_readiness(env: &ProviderEnv) -> Vec<ModelRoute> {
 
 /// Resolve model selection without reading credential values.
 pub fn resolve_model_selection(env: &ProviderEnv) -> Result<ModelSelection, ProviderConfigError> {
+    let mut selection = resolve_model_selection_inner(env)?;
+    // Point the Codex subscription route at another server, for a local
+    // stand-in when testing account failover or a proxy. Unset in production.
+    if selection.provider == ProviderId::OpenAiCodex {
+        if let Some(base) = env
+            .get(ENV_CODEX_BASE_URL)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            selection.base_url = base.to_string();
+        }
+    }
+    Ok(selection)
+}
+
+/// Overrides the Codex subscription endpoint (`chatgpt.com/backend-api/codex`).
+pub const ENV_CODEX_BASE_URL: &str = "OCEAN_CODEX_BASE_URL";
+
+fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, ProviderConfigError> {
     // No hardcoded model. The operator's choice flows in as OCEAN_MODEL (set
     // explicitly, or injected from the persisted last-used selection). A cold
     // machine with no choice anywhere may set OCEAN_DEFAULT_MODEL in its env —
@@ -4197,6 +4765,7 @@ mod tests {
             base_url: base_url.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable: true,
@@ -4217,6 +4786,7 @@ mod tests {
             base_url: STUDIO_PEER.into(),
             models: models.iter().map(|model| (*model).into()).collect(),
             ollama_tags: BTreeMap::new(),
+            served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
             reachable,
@@ -4385,6 +4955,65 @@ mod tests {
     }
 
     #[test]
+    fn served_quant_replaces_only_the_variant_quant_keeping_size_parts() {
+        for accepted in [
+            "q4", "q4km", "q4_k_m", "q4-k-m", "q6-k", "q8-0", "q4-0-4-8", "iq4xs", "iq4-xs",
+            "iq3-xxs", "iq4-nl", "nvfp4", "mxfp4", "fp16", "fp8", "bf16", "f16", "f8", "oq4e",
+            "oq4e-mtp", "oq4e_mtp", "omxfp4", "onvfp4", "ofp16",
+        ] {
+            assert!(looks_like_quant(accepted), "should accept {accepted}");
+        }
+        for rejected in ["35b", "a3b", "qwen"] {
+            assert!(!looks_like_quant(rejected), "should reject {rejected}");
+        }
+
+        assert_eq!(quant_parts(&["q4", "k", "m", "instruct"]), 3);
+        assert_eq!(quant_parts(&["q6", "k", "instruct"]), 2);
+        assert_eq!(quant_parts(&["iq4", "xs", "instruct"]), 2);
+        assert_eq!(quant_parts(&["oq4e", "mtp", "instruct"]), 2);
+        assert_eq!(quant_parts(&["q4", "0", "4", "8", "instruct"]), 4);
+        assert_eq!(quant_parts(&["mxfp4", "mtp", "instruct"]), 2);
+
+        for (tag, expected) in [
+            (
+                "qwen4-uncensored:35b-a3b-q4km",
+                "qwen4-uncensored:35b-a3b-oQ4e",
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-q4-k-m-instruct",
+                "qwen4-uncensored:35b-a3b-oQ4e-instruct",
+            ),
+            (
+                "qwen4-uncensored:35b-a3b-instruct-iq4-xs",
+                "qwen4-uncensored:35b-a3b-instruct-oQ4e",
+            ),
+            (
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+                "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:oQ4e",
+            ),
+            ("qwen4-uncensored", "qwen4-uncensored:oQ4e"),
+            (
+                "qwen4-uncensored:35b-a3b-instruct",
+                "qwen4-uncensored:35b-a3b-instruct-oQ4e",
+            ),
+        ] {
+            assert_eq!(replace_tag_quant(tag, "oQ4e"), expected);
+        }
+
+        let rewritten = replace_tag_quant("qwen4-uncensored:35b-a3b-q4km", "oQ4e");
+        assert_eq!(
+            local_model_label(&rewritten, "studio"),
+            "Qwen4 Uncensored 35B A3B · oQ4e · Studio"
+        );
+        for spelling in ["oq4e", "oq4e-mtp", "oq4e_mtp"] {
+            assert_eq!(
+                local_model_label(&format!("hf.co/org/Qwen4-GGUF:{spelling}"), "studio"),
+                "Qwen4 · oQ4e · Studio"
+            );
+        }
+    }
+
+    #[test]
     fn discovered_mesh_models_are_routes_that_round_trip_with_their_peer() {
         let env = mesh_env(&[("OCEAN_PROVIDER", "ollama")]);
         let found = mesh_found(&["qwen3.8:27b-nvfp4", "mimo-v2.6:9b-nvfp4"], true);
@@ -4484,6 +5113,43 @@ mod tests {
             (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
         ]);
         assert!(fallback_candidates(&env, &ProviderId::Mesh).is_empty());
+    }
+
+    #[test]
+    fn a_stuck_mesh_peer_falls_back_only_to_other_local_routes() {
+        let env = env(&[
+            (
+                MESH_PEERS_ENV,
+                "studio-fast=http://100.64.0.7:8001/v1,studio=http://100.64.0.7:11434/v1",
+            ),
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (
+                ENV_LOCAL_FALLBACK,
+                "mesh/qwen:35b@studio-fast, deepseek-v4-pro, mesh/qwen:35b@studio, mesh/qwen:35b@studio",
+            ),
+        ]);
+        let failed = ModelSelection {
+            provider: ProviderId::Mesh,
+            model: "qwen:35b@studio-fast".into(),
+            base_url: "http://100.64.0.7:8001/v1".into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        let routes: Vec<_> = fallback_candidates_for(&env, &failed)
+            .into_iter()
+            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![(
+                ProviderId::Mesh,
+                "qwen:35b@studio".to_string(),
+                "http://100.64.0.7:11434/v1".to_string()
+            )],
+            "the same route, a hosted model and duplicates are all skipped"
+        );
+        let unset = mesh_env(&[("DEEPSEEK_API_KEY", "sk-test")]);
+        assert!(fallback_candidates_for(&unset, &failed).is_empty());
     }
 
     #[test]
@@ -4647,6 +5313,126 @@ mod tests {
         let models = discovered_ready_models(&unpinned, &found);
         let ids: Vec<_> = models.iter().map(|model| model.model.id.as_str()).collect();
         assert_eq!(ids, ["qwen3.8:27b-nvfp4"]);
+    }
+
+    #[test]
+    fn a_bare_id_is_pinned_as_the_local_route_the_daemon_already_gives_it() {
+        let name = "qwen4-uncensored:35b-a3b-q4km";
+        let route = |env: &ProviderEnv, bare: &str, found: &[DiscoveredLocalModels]| {
+            match discovered_bare_model(env, bare, found) {
+                BareLocalModel::Route(known) => Some((known.provider, known.id)),
+                _ => None,
+            }
+        };
+        // The seat's own endpoint: the bare id `GET /v1/models` lists is the
+        // pair its qualified route pins, and the route a turn with the same
+        // bare `model_id` takes.
+        let seat = studio_seat_env();
+        let found = discovered("openai-compatible", STUDIO_OLLAMA, &[name, "seatC"]);
+        assert!(
+            catalog_model(name).is_none(),
+            "the static catalog alone does not know a discovered bare id"
+        );
+        assert_eq!(
+            route(&seat, name, &found),
+            Some(("openai-compatible".into(), name.into()))
+        );
+        // The endpoint answered and does not serve it, or it is no model name.
+        for refused in ["qwen4-uncensored:long-context", "has space", ""] {
+            assert_eq!(
+                discovered_bare_model(&seat, refused, &found),
+                BareLocalModel::NotServed,
+                "{refused}"
+            );
+        }
+        // No usable listing: discovery can veto a route, never the lack of one.
+        assert_eq!(
+            route(&seat, name, &[]),
+            Some(("openai-compatible".into(), name.into()))
+        );
+
+        // A mesh model's listed bare id keeps its peer. The wire id alone
+        // routes nowhere on this daemon, so it gets the qualified id back.
+        let mesh = mesh_env(&[]);
+        let found = mesh_found(&["qwen3.8:27b-nvfp4"], true);
+        assert_eq!(
+            route(&mesh, "qwen3.8:27b-nvfp4@studio", &found),
+            Some(("mesh".into(), "qwen3.8:27b-nvfp4@studio".into()))
+        );
+        assert_eq!(
+            discovered_bare_model(&mesh, "qwen3.8:27b-nvfp4", &found),
+            BareLocalModel::NeedsQualifiedId(vec!["mesh/qwen3.8:27b-nvfp4@studio".into()])
+        );
+        assert_eq!(
+            discovered_bare_model(&mesh, "gone:7b@studio", &found),
+            BareLocalModel::NotServed
+        );
+
+        // An operator-named model stays selectable bare under its provider pin
+        // even when the endpoint's listing omits it.
+        let mut ollama = env_local();
+        ollama.vars.insert("OCEAN_PROVIDER".into(), "ollama".into());
+        let listed = discovered("ollama", "http://127.0.0.1:11434/v1", &["mimo:9b"]);
+        assert_eq!(
+            route(&ollama, "pinned:1b", &listed),
+            Some(("ollama".into(), "pinned:1b".into()))
+        );
+        assert_eq!(
+            discovered_bare_model(&ollama, "other:1b", &listed),
+            BareLocalModel::NotServed
+        );
+    }
+
+    #[test]
+    fn a_bare_id_is_never_pinned_where_a_turn_with_that_id_would_not_run() {
+        let name = "qwen4-uncensored:35b-a3b-q4km";
+        let qualified = |ids: &[&str]| {
+            BareLocalModel::NeedsQualifiedId(ids.iter().map(|id| (*id).to_string()).collect())
+        };
+        // Two peers serve it and the bare id routes to neither.
+        let peers = "studio=http://100.64.0.7:11434/v1,studio-fast=http://100.64.0.7:8001/v1";
+        let mut found = mesh_found(&[name], true);
+        found.push(DiscoveredLocalModels {
+            base_url: "http://100.64.0.7:8001/v1".into(),
+            ..found[0].clone()
+        });
+        let mesh = env(&[(MESH_PEERS_ENV, peers)]);
+        assert_eq!(
+            discovered_bare_model(&mesh, name, &found),
+            qualified(&[
+                "mesh/qwen4-uncensored:35b-a3b-q4km@studio",
+                "mesh/qwen4-uncensored:35b-a3b-q4km@studio-fast",
+            ])
+        );
+
+        // The seat's own endpoint is where the bare id runs, whatever the
+        // peers also serve.
+        let mut seat = studio_seat_env();
+        seat.vars.insert(MESH_PEERS_ENV.into(), peers.into());
+        found.extend(discovered("openai-compatible", STUDIO_OLLAMA, &[name]));
+        assert_eq!(
+            discovered_bare_model(&seat, name, &found),
+            BareLocalModel::Route(catalog_model(&format!("openai-compatible/{name}")).unwrap())
+        );
+
+        // A hosted provider pin sends the bare id to that provider, and a
+        // hosted alias keeps its hosted route: neither is pinned on the local
+        // endpoint that happens to list the same name.
+        let local = discovered("openai-compatible", STUDIO_OLLAMA, &[name, "sonnet"]);
+        let mut hosted = studio_seat_env();
+        hosted
+            .vars
+            .insert("OCEAN_PROVIDER".into(), "anthropic".into());
+        assert_eq!(
+            discovered_bare_model(&hosted, name, &local),
+            qualified(&["openai-compatible/qwen4-uncensored:35b-a3b-q4km"])
+        );
+        let mut unpinned = studio_seat_env();
+        unpinned.vars.remove("OCEAN_PROVIDER");
+        assert_eq!(
+            discovered_bare_model(&unpinned, "sonnet", &local),
+            qualified(&["openai-compatible/sonnet"])
+        );
     }
 
     #[test]
@@ -4862,6 +5648,42 @@ mod tests {
         let out = f();
         TEST_CODEX_HOME.with(|c| *c.borrow_mut() = None);
         out
+    }
+
+    #[test]
+    fn the_codex_catalog_is_parsed_once_until_it_changes() {
+        let parses = || CODEX_CACHE_PARSES.with(std::cell::Cell::get);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models_cache.json");
+        std::fs::write(&path, r#"{"models":[{"slug":"gpt-7-test"}]}"#).unwrap();
+        TEST_CODEX_HOME.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let before = parses();
+        let routes = model_routes();
+        model_routes();
+        catalog_model("openai-codex/gpt-7-test");
+        assert!(routes.len() > 10);
+        assert_eq!(
+            parses() - before,
+            1,
+            "every catalog lookup reuses one parse of an unchanged file"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"models":[{"slug":"gpt-7-test"},{"slug":"gpt-7-next"}]}"#,
+        )
+        .unwrap();
+        let slugs: Vec<_> = discovered_codex_models()
+            .iter()
+            .map(|found| found.slug.clone())
+            .collect();
+        assert_eq!(
+            slugs,
+            ["gpt-7-test", "gpt-7-next"],
+            "a changed file is read again"
+        );
+        assert_eq!(parses() - before, 2);
+        TEST_CODEX_HOME.with(|c| *c.borrow_mut() = None);
     }
 
     fn codex_ids() -> Vec<String> {
@@ -5531,6 +6353,17 @@ mod tests {
     }
 
     #[test]
+    fn listed_antigravity_ids_are_catalog_selections() {
+        let known = catalog_model("antigravity/gemini-4-neon-high").expect("listed agy id");
+        assert_eq!(
+            (known.id.as_str(), known.provider.as_str()),
+            ("gemini-4-neon-high", "antigravity")
+        );
+        assert!(catalog_model("antigravity/").is_none());
+        assert!(catalog_model("antigravity/../x").is_none());
+    }
+
+    #[test]
     fn november_2026_refresh_routes_new_ids_with_wire_casing_and_limits() {
         let cases = [
             (
@@ -5611,7 +6444,10 @@ mod tests {
             model_effort_levels("claude-fable-5-2"),
             &["low", "medium", "high", "xhigh", "max"]
         );
-        assert!(model_effort_levels("gemini-4-argon").is_empty());
+        assert_eq!(
+            model_effort_levels("gemini-4-argon"),
+            &["low", "medium", "high"]
+        );
 
         let routes = model_routes();
         for (id, window) in [
@@ -6090,5 +6926,130 @@ mod native_readiness_tests {
             assert!(!status.ok);
             assert!(status.error.unwrap().to_string().contains("not signed in"));
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_account_tests {
+    use super::*;
+
+    fn env_for(dir: &Path, root: serde_json::Value) -> ProviderEnv {
+        let auth = dir.join("auth.json");
+        std::fs::write(&auth, serde_json::to_vec(&root).unwrap()).unwrap();
+        ProviderEnv {
+            vars: BTreeMap::new(),
+            auth_file: Some(auth),
+            codex_auth_file: None,
+        }
+    }
+
+    #[test]
+    fn codex_backups_follow_the_primary_in_label_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(
+            dir.path(),
+            serde_json::json!({
+                "openai-codex": {"type":"oauth","access":"main-token","accountId":"acct-main"},
+                "openai-codex#10": {"type":"oauth","access":"ten-token"},
+                "openai-codex#2": {"type":"oauth","access":"two-token","accountId":"acct-two"},
+                "openai-codex#spare": {"type":"oauth","access":"spare-token"},
+                "openai-codex#expired": {"type":"oauth","access":"old","expires":1},
+                "openai-codex#same": {"type":"oauth","access":"main-token"},
+            }),
+        );
+        let accounts = provider_accounts(&env, &ProviderId::OpenAiCodex);
+        let labels: Vec<_> = accounts.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["main", "2", "10", "spare"]);
+        assert_eq!(accounts[0].account_id.as_deref(), Some("acct-main"));
+        assert_eq!(accounts[1].account_id.as_deref(), Some("acct-two"));
+        assert_eq!(accounts[1].credential.secret.expose(), "two-token");
+        assert_eq!(accounts[1].credential.kind, CredentialKind::OAuthBearer);
+    }
+
+    #[test]
+    fn api_key_providers_take_backup_keys_and_unrelated_blocks_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(
+            dir.path(),
+            serde_json::json!({
+                "glm": {"api_key":"glm-main"},
+                "glm#2": {"api_key":"glm-two"},
+                "glm-other#2": {"api_key":"nope"},
+            }),
+        );
+        let accounts = provider_accounts(&env, &ProviderId::Glm);
+        let labels: Vec<_> = accounts.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["main", "2"]);
+        assert_eq!(accounts[1].credential.kind, CredentialKind::ApiKey);
+    }
+
+    #[test]
+    fn extra_codex_cli_homes_are_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".codex-work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"access_token":"cli-token","account_id":"acct-cli"}}"#,
+        )
+        .unwrap();
+        let mut env = env_for(
+            dir.path(),
+            serde_json::json!({"openai-codex": {"type":"oauth","access":"main-token"}}),
+        );
+        env.vars.insert(
+            ENV_CODEX_BACKUP_AUTH_FILES.into(),
+            home.join("auth.json").display().to_string(),
+        );
+        let accounts = provider_accounts(&env, &ProviderId::OpenAiCodex);
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[1].label, "codex-work");
+        assert_eq!(accounts[1].account_id.as_deref(), Some("acct-cli"));
+    }
+
+    #[test]
+    fn repeated_labels_are_made_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for (owner, token) in [("a", "tok-a"), ("b", "tok-b")] {
+            let home = dir.path().join(owner).join(".codex");
+            std::fs::create_dir_all(&home).unwrap();
+            let file = home.join("auth.json");
+            std::fs::write(
+                &file,
+                format!(r#"{{"tokens":{{"access_token":"{token}"}}}}"#),
+            )
+            .unwrap();
+            files.push(file);
+        }
+        let mut env = env_for(
+            dir.path(),
+            serde_json::json!({
+                "openai-codex": {"type":"oauth","access":"main-token"},
+                "openai-codex#codex": {"type":"oauth","access":"file-token"},
+            }),
+        );
+        env.vars.insert(
+            ENV_CODEX_BACKUP_AUTH_FILES.into(),
+            std::env::join_paths(&files)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let labels: Vec<_> = provider_accounts(&env, &ProviderId::OpenAiCodex)
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(labels, ["main", "codex", "codex-2", "codex-3"]);
+    }
+
+    #[test]
+    fn a_single_login_is_a_pool_of_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_for(
+            dir.path(),
+            serde_json::json!({"openai-codex": {"type":"oauth","access":"main-token"}}),
+        );
+        assert_eq!(provider_accounts(&env, &ProviderId::OpenAiCodex).len(), 1);
     }
 }

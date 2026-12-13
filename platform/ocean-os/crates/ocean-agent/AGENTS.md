@@ -19,6 +19,18 @@ transcripts by session id.
 
 ## Local Contracts
 
+- Named project command catalogs are invocable only when every granted source
+  was completely enumerated. Missing optional source directories remain valid;
+  read, canonicalization, or bounded-enumeration failures retain diagnostics but
+  clear combined commands and bodies, so unknown cross-source duplicates cannot
+  reach daemon session admission. Native source precedence and workspace trust
+  remain enforced. Verify with `cargo test --locked -p ocean-agent project_command::tests`.
+- `run_prompt` derives model identity from the effective provider attempt, including
+  retries after a reroute. The turn system prompt names the wire
+  model, provider route, and endpoint hostname or configured mesh peer when
+  available. It excludes URL credentials, paths, queries, and fragments.
+  Verify with `cargo test --locked -p ocean-agent --lib turn_model_context`.
+
 - Enroll global and per-turn subprocess launches in the runtime's
   `OwnedPlugins` before tool discovery. Skip occupied per-turn plugin
   namespaces before spawning. Retire an owned process after its exit receipt.
@@ -262,6 +274,11 @@ transcripts by session id.
   --lib checkpoint_rewind_`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
 - Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
+- Automatic failover skips native CLI candidates that would reject the turn's
+  controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
+  If a mesh attempt fails before output and has no eligible alternate, its
+  terminal error reads “The mesh model is not answering.” Verify with
+  `cargo test --locked -p ocean-agent --lib mesh_fallback`.
 - Selection-time and pre-stream failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
   `SessionDetail` (serde default + skip-if-none; legacy files deserialize them
@@ -442,6 +459,20 @@ transcripts by session id.
   and `without_tools()` suppresses the handle. Verify reservation with
   `cargo test --locked -p ocean-agent --lib room_turn_tool`.
 
+- `src/account_pool.rs` wraps a turn's HTTP provider route when
+  `ocean_providers::provider_accounts` returns more than one login. A request
+  refused with HTTP 429 moves to the next login with the same model and
+  context; nothing streamed, so this is safe at any round. Refused logins rest
+  in daemon-wide memory until the stated reset (bounded), and each request
+  tries logins in priority order, so the main login takes work back after it
+  resets. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
+  log line. When every login is refused the last refusal reaches the turn and
+  cross-provider failover applies as before. Native CLI routes and single
+  logins are untouched. Verify with
+  `cargo test --locked -p ocean-agent --lib account_pool`.
+- Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
+  expiry, single-flight, cooldown and compare-before-publish rules.
+
 ## Work Guidance
 
 - Issue #29's bounded restore owns only `src/lib.rs` and this contract: private
@@ -459,6 +490,10 @@ transcripts by session id.
   explicit filesystem `EILSEQ` rejection during synthetic creation; other
   creation/listing errors fail, and valid Unicode listing/read tests always run.
 - Keep prompt-loading behavior deterministic and easy for cold agents to reason about.
+- Turn system context names the provider and model from the dispatched runtime
+  snapshot on every attempt, including fallback. Mesh routes include the peer,
+  and native CLI routes distinguish automatic selection from an explicit request.
+  Validate with `cargo test --locked -p ocean-agent --lib serving_route_system_prompt`.
 - `src/system_prompt.rs` is one intact cohesion boundary. Prompt wording and literal bytes are behavior; do not mix wording changes with structural extraction.
 - `src/session/mod.rs` is the intact persistence boundary. Do not split it or change schema, atomic-save order, duplicate healing, or resume behavior without a separately approved design and compatibility tests.
 - Avoid client-specific assumptions; daemon, TUI, and surface clients share this session layer.

@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_response, parse_retry_after, provider_error_body, retry_config, with_retry_observed,
+    Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -124,6 +125,7 @@ fn convert_input(messages: &[Message], replay_route: Option<(&str, &str)>) -> Ve
                             id,
                             name,
                             arguments,
+                            ..
                         } => {
                             // Flush any accumulated text as its own message item
                             // ahead of the call, preserving order.
@@ -911,7 +913,7 @@ impl Provider for CodexProvider {
                         status: status.as_u16(),
                         body,
                     };
-                    match classify_status(status.as_u16()) {
+                    match classify_response(status.as_u16(), provider_error_body(&err)) {
                         Some(_) => Attempt::Retry {
                             error: err,
                             retry_after,
@@ -1312,6 +1314,7 @@ impl Provider for CodexProvider {
                     id: tc.call_id,
                     name: tc.name,
                     arguments: args,
+                    thought_signature: None,
                 }));
             }
             let salvage_base = pieces.iter().map(|(i, _)| *i + 1).max().unwrap_or(0);
@@ -1324,7 +1327,7 @@ impl Provider for CodexProvider {
                     name: name.clone(),
                     arguments: arguments.clone(),
                 });
-                pieces.push((block_index, Content::ToolCall { id, name, arguments }));
+                pieces.push((block_index, Content::ToolCall { id, name, arguments, thought_signature: None }));
             }
             pieces.sort_by_key(|(i, _)| *i);
             let out_content: Vec<Content> = pieces.into_iter().map(|(_, c)| c).collect();
@@ -1703,6 +1706,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "calc".into(),
                     arguments: serde_json::json!({"x": 1}),
+                    thought_signature: None,
                 },
             ],
             api: "responses".into(),
@@ -2334,6 +2338,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "edit".into(),
                     arguments: json!({"path": "/tmp/x"}),
+                    thought_signature: None,
                 },
             ],
             api: "responses".into(),

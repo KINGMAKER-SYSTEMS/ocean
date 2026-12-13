@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_response, parse_retry_after, provider_error_body, retry_config, with_retry_observed,
+    Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -435,6 +436,7 @@ fn content_to_block(c: &Content) -> Option<Value> {
             id,
             name,
             arguments,
+            ..
         } => Some(json!({
             "type": "tool_use",
             "id": id,
@@ -872,7 +874,7 @@ impl Provider for AnthropicProvider {
                             status: status.as_u16(),
                             body,
                         };
-                        match classify_status(status.as_u16()) {
+                        match classify_response(status.as_u16(), provider_error_body(&err)) {
                             Some(_) => Attempt::Retry {
                                 error: err,
                                 retry_after,
@@ -1140,6 +1142,7 @@ impl Provider for AnthropicProvider {
                                 id: st.tool_id.clone(),
                                 name: st.tool_name.clone(),
                                 arguments: args,
+                                thought_signature: None,
                             });
                         }
                         BlockKind::Unknown => {}

@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::providers::Provider;
 use crate::retry::{
-    classify_status, parse_retry_after, retry_config, with_retry_observed, Attempt,
+    classify_response, parse_retry_after, provider_error_body, retry_config, with_retry_observed,
+    Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
@@ -542,6 +543,7 @@ fn convert_messages(
                             id,
                             name,
                             arguments,
+                            ..
                         } => {
                             tool_calls.push(json!({
                                 "id": id,
@@ -930,11 +932,52 @@ fn resolve_api_key(
     Err(Error::MissingApiKey(provider.to_string()))
 }
 
-/// The gate that admits one request at a time to one model on one mesh peer,
-/// shared by every turn in this process.
+/// Requests one model on a mesh peer may run at once: `OCEAN_MESH_PARALLEL`.
+pub const MESH_PARALLEL_ENV: &str = "OCEAN_MESH_PARALLEL";
+
+/// How many requests the peer at `base_url` takes per model at once.
+///
+/// `spec` is `OCEAN_MESH_PARALLEL`: comma-separated `key=n`, where a key is a
+/// peer name from `peers` (`OCEAN_MESH_PEERS`, `name=url`), the peer's base
+/// URL, or `*` for every peer. A named or URL entry wins over `*`. Unset,
+/// malformed or zero entries mean 1, the safe default for a server that runs
+/// one request at a time (Ollama loads a second context copy for a second).
+/// A batching server such as oMLX or vLLM can take more: with 1, a chat waits
+/// behind every long agent turn on the same model.
+fn mesh_parallel(spec: &str, peers: &str, base_url: &str) -> usize {
+    let url = base_url.trim_end_matches('/');
+    let named = peers.split(',').filter_map(|entry| {
+        let (name, peer_url) = entry.split_once('=')?;
+        (peer_url.trim().trim_end_matches('/') == url).then(|| name.trim())
+    });
+    let names: Vec<&str> = named.collect();
+    let mut any = None;
+    for entry in spec.split(',') {
+        let Some((key, count)) = entry.split_once('=') else {
+            continue;
+        };
+        let Ok(count) = count.trim().parse::<usize>() else {
+            continue;
+        };
+        if count == 0 {
+            continue;
+        }
+        let key = key.trim();
+        if key == "*" {
+            any = Some(count);
+        } else if key.trim_end_matches('/') == url || names.contains(&key) {
+            return count;
+        }
+    }
+    any.unwrap_or(1)
+}
+
+/// The gate that admits requests to one model on one mesh peer, shared by
+/// every turn in this process. It admits one at a time unless
+/// `OCEAN_MESH_PARALLEL` says the peer takes more (see `mesh_parallel`).
 ///
 /// A mesh peer is another machine whose model servers run inside a fixed
-/// resource reservation. A second concurrent request to the same model would
+/// resource reservation. A request beyond what the server runs at once would
 /// only queue there, or make the server hold a second copy of its context, so
 /// requests from this daemon wait here instead, in arrival order.
 fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -951,7 +994,13 @@ fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semapho
             base_url.trim_end_matches('/').to_string(),
             model.to_string(),
         ))
-        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .or_insert_with(|| {
+            let spec = std::env::var(MESH_PARALLEL_ENV).unwrap_or_default();
+            let peers = std::env::var("OCEAN_MESH_PEERS").unwrap_or_default();
+            Arc::new(tokio::sync::Semaphore::new(mesh_parallel(
+                &spec, &peers, base_url,
+            )))
+        })
         .clone()
 }
 
@@ -1058,7 +1107,7 @@ impl Provider for OpenAiProvider {
                         status: status.as_u16(),
                         body,
                     };
-                    match classify_status(status.as_u16()) {
+                    match classify_response(status.as_u16(), provider_error_body(&err)) {
                         Some(_) => Attempt::Retry {
                             error: err,
                             retry_after,
@@ -1433,6 +1482,7 @@ impl Provider for OpenAiProvider {
                     id: tc.id,
                     name: tc.name,
                     arguments: args,
+                    thought_signature: None,
                 });
             }
 
@@ -1446,7 +1496,7 @@ impl Provider for OpenAiProvider {
                     name: name.clone(),
                     arguments: arguments.clone(),
                 });
-                out_content.push(Content::ToolCall { id, name, arguments });
+                out_content.push(Content::ToolCall { id, name, arguments, thought_signature: None });
             }
 
             let message = AssistantMessage {
@@ -2139,6 +2189,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "calc".into(),
                     arguments: serde_json::json!({"x": 1}),
+                    thought_signature: None,
                 },
             ],
             api: "chat".into(),
@@ -2338,6 +2389,7 @@ mod tests {
                     id: id.into(),
                     name: name.into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 }],
                 api: "openai-completions".into(),
                 provider: "kimi".into(),
@@ -2396,6 +2448,7 @@ mod tests {
                     id: id.into(),
                     name: name.into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 }],
                 api: "openai-completions".into(),
                 provider: "kimi".into(),
@@ -2889,11 +2942,13 @@ mod tests {
                         id: "call-read".into(),
                         name: "read_file".into(),
                         arguments: serde_json::json!({"path": "STATUS.md"}),
+                        thought_signature: None,
                     },
                     Content::ToolCall {
                         id: "call-git".into(),
                         name: "git_status".into(),
                         arguments: serde_json::json!({"short": true}),
+                        thought_signature: None,
                     },
                 ],
                 api: "openai-completions".into(),
@@ -3284,6 +3339,28 @@ mod tests {
         assert_eq!(
             concurrent_requests_seen("ollama", "qwen-gate-test:27b").await,
             2
+        );
+    }
+
+    #[test]
+    fn a_batching_mesh_peer_can_take_several_requests_per_model() {
+        let peers = "studio=http://10.0.0.5:11434/v1,studio-fast=http://10.0.0.5:8001/v1/";
+        let fast = "http://10.0.0.5:8001/v1";
+        let slow = "http://10.0.0.5:11434/v1/";
+        // Unset: one at a time, as before.
+        assert_eq!(mesh_parallel("", peers, fast), 1);
+        // By peer name, and only that peer.
+        assert_eq!(mesh_parallel("studio-fast=8", peers, fast), 8);
+        assert_eq!(mesh_parallel("studio-fast=8", peers, slow), 1);
+        // By URL, ignoring a trailing slash.
+        assert_eq!(mesh_parallel("http://10.0.0.5:8001/v1/=4", peers, fast), 4);
+        // `*` covers every peer; a named entry wins over it in any order.
+        assert_eq!(mesh_parallel("*=3", peers, slow), 3);
+        assert_eq!(mesh_parallel("*=3,studio=1", peers, slow), 1);
+        // Malformed or zero entries fall back to one.
+        assert_eq!(
+            mesh_parallel("studio-fast=0,studio-fast=x,junk", peers, fast),
+            1
         );
     }
 

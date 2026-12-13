@@ -10,11 +10,22 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Scope: `crates/ocean-providers/`; parent: `../AGENTS.md`.
 - `src/lib.rs` owns routing/catalog and exports the shared custody interface.
 - `src/auth_file.rs` owns cooperating Ocean writers' lease and publication.
+- `src/refusals.rs` owns credential-scoped storage in `provider-refusals.json`.
+  It fingerprints credentials with SHA-256 and uses auth-file custody for
+  atomic writes. Refusals expire at the supplied reset or after six hours,
+  whichever comes first. Verify with `cargo test -p ocean-providers refusals`.
 - `src/native_claude.rs` owns native Claude login discovery and opaque file-renewal snapshots.
 - `src/native_cli.rs` owns Grok/Cursor/Antigravity executable discovery and safe readiness
   probes; native turn execution remains in `ocean-protocol`.
 
 ## Local Contracts
+
+- `provider_accounts` lists one provider's usable logins in failover order:
+  the normal resolver's credential labeled `main`, then auth-file blocks named
+  `<account_block>#<label>` (numeric labels first), then for Codex the
+  `OCEAN_CODEX_BACKUP_AUTH_FILES` CLI files. Expired or duplicate tokens are
+  left out. It never decides when to switch; `ocean-agent::account_pool` does.
+  Verify with `cargo test --locked -p ocean-providers --lib backup_account`.
 
 - `resolve_credential_origin` projects only the fixed `CredentialOrigin` enum
   from the same private resolver used by runtime credentials. Keep tokens,
@@ -66,8 +77,11 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
   a short alias. Mesh and Ollama picker labels use the Hugging Face repo and
-  quantization when available, followed by the peer name or `Local`. All
+  backend-reported quantization when available (otherwise the tag), followed
+  by the peer name or `Local`. All
   served tags keep their original qualified selection ids.
+- Quant tag rewriting recognizes compact, underscored and hyphenated GGUF/oMLX
+  spellings without treating model names or size segments as quantizations.
 - Route retired DeepSeek Flash aliases to deepseek-flash and expose only the current wire ID in new picker entries. Keep old qualified pins resolvable.
 - Kimi Code advertises K3.1 Pro, K3.1 Pro Highspeed, K2.8 Preview and K2.7
   Code Highspeed. The `kimi-coding` and `kimi-code` aliases select K3.1 Pro.

@@ -21,12 +21,16 @@
 //! A running daemon re-lists its mesh peers on a timer
 //! ([`keep_mesh_peers_warm`]), so readiness stays current while nobody opens
 //! the picker: the first read after a quiet minute reports the peer as it is.
+//! Each peer's standing is on `/metrics` ([`mesh_peer_health`]), and the log
+//! says when a peer stops answering and when it answers again.
 
 use ocean_protocol::local_context::{
     configured_ollama_context, llama_cpp_context, llama_cpp_props, metadata, ollama_runner_context,
     ollama_runner_matches, ollama_running_models, token_count,
 };
-use ocean_providers::{DiscoveredLocalModels, LocalModelSource, LocalModelState, ProviderId};
+use ocean_providers::{
+    DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -86,22 +90,43 @@ type SourceKey = (String, String);
 type Entries = Arc<Mutex<HashMap<SourceKey, Entry>>>;
 
 struct Entry {
+    /// When the endpoint was first asked: a peer that never answered counts
+    /// its silence from here.
+    first_asked: Instant,
     checked_at: Instant,
     refresh_failed: bool,
     /// When the endpoint last answered its listing.
     last_answered: Option<Instant>,
     last_good: Option<(Instant, Listing)>,
+    /// The log has said this mesh peer stopped answering, and not yet that it
+    /// answers again.
+    reported_silent: bool,
 }
 
 #[derive(Clone, Default)]
 struct Listing {
     models: Vec<String>,
     ollama_tags: BTreeMap<String, String>,
+    served_quants: BTreeMap<String, String>,
+    reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
 }
 
 impl Listing {
+    fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
+        DiscoveredLocalModels {
+            provider: source.provider.as_str().into(),
+            base_url: source.base_url.clone(),
+            models: self.models,
+            ollama_tags: self.ollama_tags,
+            served_quants: self.served_quants,
+            local: self.local,
+            configured_contexts: self.configured_contexts,
+            reachable,
+        }
+    }
+
     fn with_ollama(mut self, tags: Vec<OllamaTag>, ps: Option<&Value>) -> Self {
         let served: HashSet<_> = self.models.iter().cloned().collect();
         let digests: HashSet<_> = tags
@@ -140,6 +165,23 @@ impl Listing {
                     .or(state.context_window);
             }
         }
+        self.finish()
+    }
+
+    fn finish(mut self) -> Self {
+        let reported = self.served_quants.clone();
+        for (tag, digest) in &self.ollama_tags {
+            if self.reported_digests.get(tag) != Some(digest) || reported.contains_key(tag) {
+                continue;
+            }
+            if let Some(quant) = reported.iter().find_map(|(sibling, quant)| {
+                (self.reported_digests.get(sibling) == Some(digest)
+                    && self.ollama_tags.get(sibling) == Some(digest))
+                .then_some(quant)
+            }) {
+                self.served_quants.insert(tag.clone(), quant.clone());
+            }
+        }
         self
     }
 }
@@ -166,6 +208,8 @@ type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
 struct ShowMetadata {
     capabilities: Vec<String>,
     context: Option<u32>,
+    quantization: Option<String>,
+    digest: Option<String>,
 }
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
@@ -211,6 +255,27 @@ pub(super) async fn keep_mesh_peers_warm(shutdown: CancellationToken) {
     shared()
         .keep_warm(mesh_peers, KEEP_WARM_EVERY, shutdown)
         .await;
+}
+
+/// How one configured mesh peer stands, as `/metrics` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MeshPeerHealth {
+    /// The peer's name in `OCEAN_MESH_PEERS`.
+    pub(super) name: String,
+    /// It answered its listing within [`OFFLINE_AFTER`], so its models route.
+    pub(super) up: bool,
+    /// Models its last good listing puts in the picker: tags serving the
+    /// same weights count once.
+    pub(super) models: usize,
+    /// Time since it last answered its listing; `None` if it never has.
+    pub(super) since_answer: Option<Duration>,
+}
+
+/// How each configured mesh peer stands, in configuration order. Reads the
+/// discovery cache only: it never asks a peer.
+pub(super) fn mesh_peer_health() -> Vec<MeshPeerHealth> {
+    let configured = std::env::var(ocean_providers::MESH_PEERS_ENV).unwrap_or_default();
+    shared().peer_health(&ocean_providers::parse_mesh_peers(&configured).0)
 }
 
 impl LocalModelDiscovery {
@@ -302,7 +367,7 @@ impl LocalModelDiscovery {
         while let Some(joined) = refreshes.join_next().await {
             if let Ok((index, refresh)) = joined {
                 let missed = !matches!(refresh, Refresh::Listed(_));
-                store(&self.entries, &sources[index], refresh);
+                store(&self.entries, &sources[index], refresh, self.offline_after);
                 if missed && sources[index].provider == ProviderId::Mesh {
                     self.refresh_in_background(&sources[index]);
                 }
@@ -312,15 +377,7 @@ impl LocalModelDiscovery {
             .iter()
             .filter_map(|source| {
                 let (listing, reachable) = self.usable(source)?;
-                Some(DiscoveredLocalModels {
-                    provider: source.provider.as_str().into(),
-                    base_url: source.base_url.clone(),
-                    models: listing.models,
-                    ollama_tags: listing.ollama_tags,
-                    local: listing.local,
-                    configured_contexts: listing.configured_contexts,
-                    reachable,
-                })
+                Some(listing.discovered(source, reachable))
             })
             .collect()
     }
@@ -344,6 +401,38 @@ impl LocalModelDiscovery {
                 self.discovered(&sources).await;
             }
         }
+    }
+
+    fn peer_health(&self, peers: &[MeshPeer]) -> Vec<MeshPeerHealth> {
+        let entries = self.entries.lock().expect("discovery cache poisoned");
+        peers
+            .iter()
+            .map(|peer| {
+                let source = LocalModelSource {
+                    provider: ProviderId::Mesh,
+                    base_url: peer.base_url.clone(),
+                    bearer: None,
+                };
+                let entry = entries.get(&key(&source));
+                let since_answer = entry
+                    .and_then(|entry| entry.last_answered)
+                    .map(|at| at.elapsed());
+                MeshPeerHealth {
+                    name: peer.name.clone(),
+                    up: since_answer.is_some_and(|since| since <= self.offline_after),
+                    models: entry.and_then(|entry| entry.last_good.as_ref()).map_or(
+                        0,
+                        |(_, listing)| {
+                            listing
+                                .clone()
+                                .discovered(&source, true)
+                                .picker_model_count()
+                        },
+                    ),
+                    since_answer,
+                }
+            })
+            .collect()
     }
 
     fn needs_refresh(&self, source: &LocalModelSource) -> bool {
@@ -391,11 +480,12 @@ impl LocalModelDiscovery {
         let entries = self.entries.clone();
         let capabilities = self.capabilities.clone();
         let budget = self.background;
+        let offline_after = self.offline_after;
         let source = source.clone();
         tokio::spawn(async move {
             let _in_flight = in_flight;
             let refresh = fetch_tool_capable_models(&client, &source, &capabilities, budget).await;
-            store(&entries, &source, refresh);
+            store(&entries, &source, refresh, offline_after);
         });
     }
 
@@ -425,19 +515,50 @@ impl LocalModelDiscovery {
 }
 
 /// Record what one refresh of `source` learned.
-fn store(entries: &Mutex<HashMap<SourceKey, Entry>>, source: &LocalModelSource, refresh: Refresh) {
+/// Record what a refresh of `source` learned. A mesh peer silent past
+/// `offline_after` (since its last answer, or since it was first asked) is
+/// logged once, and again when it next answers.
+fn store(
+    entries: &Mutex<HashMap<SourceKey, Entry>>,
+    source: &LocalModelSource,
+    refresh: Refresh,
+    offline_after: Duration,
+) {
     let now = Instant::now();
     let mut entries = entries.lock().expect("discovery cache poisoned");
     let entry = entries.entry(key(source)).or_insert(Entry {
+        first_asked: now,
         checked_at: now,
         refresh_failed: false,
         last_answered: None,
         last_good: None,
+        reported_silent: false,
     });
     entry.checked_at = now;
     entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    let mesh = source.provider == ProviderId::Mesh;
     if !matches!(refresh, Refresh::Unreachable) {
+        if mesh && entry.reported_silent {
+            tracing::info!(
+                base_url = %source.base_url,
+                "mesh peer answers again; its models route"
+            );
+        }
+        entry.reported_silent = false;
         entry.last_answered = Some(now);
+    } else if mesh && !entry.reported_silent {
+        // A peer slow to answer its first, inline-budget ask gets a patient
+        // retry; only silence past the offline window is worth reporting.
+        let silent_for = now.duration_since(entry.last_answered.unwrap_or(entry.first_asked));
+        if silent_for > offline_after {
+            entry.reported_silent = true;
+            tracing::warn!(
+                base_url = %source.base_url,
+                silent_secs = silent_for.as_secs(),
+                never_answered = entry.last_answered.is_none(),
+                "mesh peer does not answer; its models are unavailable"
+            );
+        }
     }
     match refresh {
         Refresh::Listed(models) => entry.last_good = Some((now, models)),
@@ -552,6 +673,17 @@ async fn fetch_tool_capable_models(
     if models.is_empty() {
         return Refresh::Listed(Listing::default());
     }
+    let remaining = budget.refresh.saturating_sub(started.elapsed());
+    let tags = tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let tag_digests: BTreeMap<_, _> = tags
+        .iter()
+        .filter(|tag| !tag.digest.is_empty())
+        .map(|tag| (tag.name.as_str(), tag.digest.as_str()))
+        .collect();
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
         (provider.clone(), endpoint.clone(), id.clone(), *created)
@@ -563,13 +695,29 @@ async fn fetch_tool_capable_models(
         cached.retain(|stored, _| {
             stored.0 != provider || stored.1 != endpoint || current.contains(stored)
         });
-        current.iter().map(|key| cached.get(key).cloned()).collect()
+        current
+            .iter()
+            .map(|key| {
+                cached
+                    .get(key)
+                    .filter(|known| {
+                        tag_digests
+                            .get(key.2.as_str())
+                            .is_none_or(|digest| known.digest.as_deref() == Some(*digest))
+                    })
+                    .cloned()
+            })
+            .collect()
     };
     let remember = |index: usize, known: &ShowMetadata| {
+        let mut known = known.clone();
+        known.digest = tag_digests
+            .get(models[index].0.as_str())
+            .map(|digest| (*digest).to_string());
         cache
             .lock()
             .expect("capability cache poisoned")
-            .insert(cache_key(&models[index]), known.clone());
+            .insert(cache_key(&models[index]), known);
     };
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
@@ -620,9 +768,8 @@ async fn fetch_tool_capable_models(
         None
     };
     let optional = |path| read_metadata(client, budget.request, root, bearer, path);
-    let (lookups, tags, ps, lm_studio) = tokio::join!(
+    let (lookups, ps, lm_studio) = tokio::join!(
         tokio::time::timeout(remaining, lookups),
-        tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer)),
         tokio::time::timeout(remaining, optional("api/ps")),
         tokio::time::timeout(remaining, async {
             if source.provider == ProviderId::OpenAiCompatible {
@@ -632,7 +779,6 @@ async fn fetch_tool_capable_models(
             }
         }),
     );
-    let tags = tags.ok().flatten().unwrap_or_default();
     let ps = ps.ok().flatten();
     match lookups {
         Ok(Some(Refresh::Listed(mut listing))) => {
@@ -655,6 +801,13 @@ async fn fetch_tool_capable_models(
     if capabilities.iter().any(Option::is_none) {
         return Refresh::Unverified;
     }
+    for (index, known) in capabilities.iter_mut().enumerate() {
+        let known = known.as_mut().expect("checked above");
+        known.digest = tag_digests
+            .get(models[index].0.as_str())
+            .map(|digest| (*digest).to_string());
+        remember(index, known);
+    }
     let mut listing = Listing {
         local,
         ..Listing::default()
@@ -666,6 +819,12 @@ async fn fetch_tool_capable_models(
             .iter()
             .any(|capability| capability == "tools")
         {
+            if let Some(quantization) = known.quantization {
+                listing.served_quants.insert(id.clone(), quantization);
+            }
+            if let Some(digest) = known.digest {
+                listing.reported_digests.insert(id.clone(), digest);
+            }
             if let Some(context) = known.context {
                 listing.configured_contexts.insert(id.clone(), context);
                 listing.local.entry(id.clone()).or_default().context_window = Some(context);
@@ -738,6 +897,7 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
             .or_else(|| info["meta"]["size"].as_u64()),
         context_window: token_count(&info["context_window"])
             .or_else(|| token_count(&info["context_length"]))
+            .or_else(|| token_count(&info["max_model_len"]))
             .or_else(|| token_count(&info["num_ctx"])),
         expires_at: (loaded == Some(true))
             .then(|| info["expires_at"].as_str().map(str::to_owned))
@@ -852,9 +1012,34 @@ async fn show_capabilities(
                 .filter_map(|capability| capability.as_str().map(str::to_string))
                 .collect(),
             context: configured_ollama_context(&body),
+            quantization: reported_quantization(&body),
+            digest: None,
         }),
         None => Capabilities::NoEndpoint,
     }
+}
+
+fn reported_quantization(body: &Value) -> Option<String> {
+    let quantization = body["details"]["quantization_level"]
+        .as_str()
+        .or_else(|| body["quantization_level"].as_str())
+        .or_else(|| {
+            let info = body.get("model_info")?.as_object()?;
+            info.iter().find_map(|(key, value)| {
+                if key.ends_with("quantization_level") {
+                    value.as_str()
+                } else {
+                    value.as_object()?.iter().find_map(|(nested, value)| {
+                        nested
+                            .ends_with("quantization_level")
+                            .then(|| value.as_str())
+                            .flatten()
+                    })
+                }
+            })
+        })?
+        .trim();
+    (!quantization.is_empty()).then(|| quantization.to_string())
 }
 
 #[cfg(test)]
@@ -887,7 +1072,7 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
     ) -> StubEndpoint {
-        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], None).await
+        stub_endpoint_on("127.0.0.1:0", models, capabilities, &[], &[], &[], None).await
     }
 
     /// A stub on `address`; `/api/show` never answers for `unreachable` models.
@@ -895,6 +1080,8 @@ pub(super) mod tests {
         address: &str,
         models: &[&str],
         capabilities: Option<&[(&str, &[&str])]>,
+        quants: &[(&str, &str)],
+        model_info_quants: &[(&str, &str)],
         unreachable: &[&str],
         tags: Option<&[(&str, &str)]>,
     ) -> StubEndpoint {
@@ -929,6 +1116,14 @@ pub(super) mod tests {
                     )
                 })
                 .collect();
+            let quants: HashMap<String, String> = quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
+            let model_info_quants: HashMap<String, String> = model_info_quants
+                .iter()
+                .map(|(id, quant)| ((*id).to_string(), (*quant).to_string()))
+                .collect();
             let unreachable: Vec<String> = unreachable.iter().map(|id| (*id).to_string()).collect();
             let counter = show_requests.clone();
             app = app.route(
@@ -937,6 +1132,8 @@ pub(super) mod tests {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let model = body["model"].as_str().unwrap_or_default().to_string();
                     let found = capabilities.get(&model).cloned();
+                    let quant = quants.get(&model).cloned();
+                    let model_info_quant = model_info_quants.get(&model).cloned();
                     async move {
                         // A busy model never answers.
                         if unreachable.contains(&model) {
@@ -946,6 +1143,10 @@ pub(super) mod tests {
                             Some(capabilities) => {
                                 Ok(Json(json!({
                                     "capabilities": capabilities,
+                                    "details": {"quantization_level": quant},
+                                    "model_info": model_info_quant.map(|quant| json!({
+                                        "general.quantization_level": quant
+                                    })).unwrap_or_default(),
                                     "parameters": if model.ends_with(":long-context") { "num_ctx 1048576" } else { "" }
                                 })))
                             }
@@ -1013,6 +1214,28 @@ pub(super) mod tests {
                 .trim_end_matches("/v1")
                 .to_string()
         }
+
+        /// A stub serving only `/v1/models`, whose entries carry the given
+        /// metadata. `/api/show` never answers, so the listing is the sole
+        /// source of what these models report.
+        pub(crate) async fn listing_stub(listing: serde_json::Value) -> StubEndpoint {
+            let app = Router::new().route("/v1/models", get(move || async move { Json(listing) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stub endpoint");
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            StubEndpoint {
+                base_url,
+                list_requests: Arc::new(AtomicUsize::new(0)),
+                show_requests: Arc::new(AtomicUsize::new(0)),
+                listing_delay_ms: Arc::new(AtomicU64::new(0)),
+                running: Arc::new(Mutex::new(None)),
+                server,
+            }
+        }
     }
 
     /// The Studio's Ollama shape: tool models, one without tools, one embedder.
@@ -1062,6 +1285,8 @@ pub(super) mod tests {
             &models,
             Some(&capabilities),
             &[],
+            &[],
+            &[],
             Some(&STUDIO_TAGS),
         )
         .await
@@ -1095,6 +1320,8 @@ pub(super) mod tests {
             "127.0.0.1:0",
             &models,
             Some(&capabilities),
+            &[],
+            &[],
             &[],
             Some(&tags),
         )
@@ -1175,6 +1402,28 @@ pub(super) mod tests {
         assert_eq!(listing.local["cold"].loaded, None);
     }
 
+    /// A relay that only serves `/v1/models` still reports context: the
+    /// metadata on each listed entry is what a OpenAI-only relay knows.
+    #[tokio::test]
+    async fn listed_model_metadata_reports_max_model_len() {
+        let stub = StubEndpoint::listing_stub(json!({
+            "object": "list",
+            "data": [
+                {"id": "seatC", "object": "model", "max_model_len": 131072},
+                {"id": "other", "object": "model", "context_length": 8192},
+                {"id": "bare", "object": "model"}
+            ]
+        }))
+        .await;
+        let compatible = [source(ProviderId::OpenAiCompatible, &stub.base_url)];
+        let found = cache(Duration::from_secs(60)).discovered(&compatible).await;
+        assert_eq!(found[0].models, ["seatC", "other", "bare"]);
+        assert_eq!(found[0].local["seatC"].context_window, Some(131_072));
+        assert_eq!(found[0].local["other"].context_window, Some(8_192));
+        // A model with no context metadata reports nothing rather than a guess.
+        assert!(!found[0].local.contains_key("bare"));
+    }
+
     fn source(provider: ProviderId, base_url: &str) -> LocalModelSource {
         LocalModelSource {
             provider,
@@ -1185,6 +1434,60 @@ pub(super) mod tests {
 
     fn cache(fresh_for: Duration) -> LocalModelDiscovery {
         LocalModelDiscovery::new(fresh_for, Duration::ZERO, Duration::from_secs(300))
+    }
+
+    #[test]
+    fn reported_quantization_reads_a_flat_model_info_key() {
+        assert_eq!(
+            reported_quantization(&json!({
+                "model_info": {"general.quantization_level": " Q5_K_M "}
+            })),
+            Some("Q5_K_M".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn served_quants_flow_from_api_show_to_picker_labels() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["weights:latest"],
+            Some(&[("weights:latest", &["tools"])]),
+            &[("weights:latest", "Q5_K_M")],
+            &[],
+            &[],
+            Some(&[("weights:latest", "digest")]),
+        )
+        .await;
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        assert_eq!(found[0].served_quants["weights:latest"], "Q5_K_M");
+
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert(
+            "OCEAN_MESH_PEERS".into(),
+            format!("studio={}", stub.base_url),
+        );
+        let routes = ocean_providers::discovered_model_routes(&env, &found);
+        assert_eq!(routes[0].label, "Weights · Q5_K_M · Studio");
+    }
+
+    #[tokio::test]
+    async fn a_flat_model_info_quantization_key_names_the_served_quant() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["weights:latest"],
+            Some(&[("weights:latest", &["tools"])]),
+            &[],
+            &[("weights:latest", "IQ4_XS")],
+            &[],
+            Some(&[("weights:latest", "digest")]),
+        )
+        .await;
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        assert_eq!(found[0].served_quants["weights:latest"], "IQ4_XS");
     }
 
     #[tokio::test]
@@ -1201,6 +1504,7 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 reachable: true,
@@ -1263,6 +1567,7 @@ pub(super) mod tests {
                 base_url: stub.base_url.clone(),
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
+                served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
                 reachable: true,
@@ -1277,6 +1582,113 @@ pub(super) mod tests {
         assert_eq!(down.len(), 1, "the peer's models stay listed");
         assert_eq!(down[0].models, up[0].models);
         assert!(!down[0].reachable, "...as unavailable");
+    }
+
+    #[tokio::test]
+    async fn each_configured_peer_reports_how_it_stands() {
+        let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let peers = [
+            MeshPeer {
+                name: "studio".into(),
+                base_url: format!("{}/", stub.base_url),
+            },
+            MeshPeer {
+                name: "lab".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+            },
+        ];
+        let discovery = cache(Duration::ZERO).with_offline_after(Duration::from_millis(200));
+        let never_asked = discovery.peer_health(&peers);
+        assert!(never_asked
+            .iter()
+            .all(|peer| !peer.up && peer.models == 0 && peer.since_answer.is_none()));
+
+        discovery
+            .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
+            .await;
+        let health = discovery.peer_health(&peers);
+        assert_eq!(health[0].name, "studio");
+        assert!(health[0].up, "the trailing slash names the same peer");
+        assert_eq!(health[0].models, 2);
+        assert!(health[0].since_answer.is_some());
+        assert_eq!(
+            health[1],
+            MeshPeerHealth {
+                name: "lab".into(),
+                up: false,
+                models: 0,
+                since_answer: None,
+            },
+            "a configured peer never reached is reported down"
+        );
+
+        stub.stop();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let down = &discovery.peer_health(&peers)[0];
+        assert!(!down.up, "silent past the offline window");
+        assert_eq!(down.models, 2, "its last listing is still counted");
+        assert!(down
+            .since_answer
+            .is_some_and(|since| since >= Duration::from_millis(300)));
+    }
+
+    #[tokio::test]
+    async fn a_peer_counts_its_models_as_the_picker_shows_them() {
+        let studio = studio_endpoint().await;
+        let peers = [MeshPeer {
+            name: "studio".into(),
+            base_url: studio.base_url.clone(),
+        }];
+        let discovery = cache(Duration::ZERO);
+        let listed = discovery
+            .discovered(&[source(ProviderId::Mesh, &studio.base_url)])
+            .await;
+        assert_eq!(
+            listed[0].models.len(),
+            STUDIO_TAGS.len(),
+            "every tag is listed"
+        );
+        let distinct: HashSet<_> = STUDIO_TAGS.iter().map(|(_, digest)| digest).collect();
+        assert_eq!(
+            discovery.peer_health(&peers)[0].models,
+            distinct.len(),
+            "tags serving the same weights count once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_is_reported_silent_only_past_the_offline_window() {
+        let entries = Mutex::new(HashMap::new());
+        let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
+        let offline_after = Duration::from_millis(200);
+        let reported = |entries: &Mutex<HashMap<SourceKey, Entry>>| {
+            entries.lock().unwrap()[&key(&peer)].reported_silent
+        };
+
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(
+            !reported(&entries),
+            "a first ask that misses its budget is not yet silence"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(reported(&entries), "never answered within the window");
+
+        store(
+            &entries,
+            &peer,
+            Refresh::Listed(Listing::default()),
+            offline_after,
+        );
+        assert!(!reported(&entries), "it answers again");
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(
+            !reported(&entries),
+            "one miss after an answer is not silence"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        assert!(reported(&entries));
     }
 
     #[tokio::test]
@@ -1331,6 +1743,8 @@ pub(super) mod tests {
                         &address,
                         &models,
                         Some(&capabilities),
+                        &[],
+                        &[],
                         &["qwen3.9:32b"],
                         None,
                     )
