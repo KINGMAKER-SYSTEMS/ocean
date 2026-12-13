@@ -1885,7 +1885,7 @@ pub fn known_models() -> Vec<KnownModel> {
     // the static entries. Only ids the resolver routes back to the same id
     // are advertised (see `known_models_id_equals_resolved_model`).
     let extras: Vec<KnownModel> = discovered_codex_models()
-        .into_iter()
+        .iter()
         .filter(|found| {
             !STATIC_CODEX_IDS.contains(&found.slug.as_str())
                 && resolve_model_selection(&ProviderEnv {
@@ -1896,7 +1896,7 @@ pub fn known_models() -> Vec<KnownModel> {
         })
         .map(|found| KnownModel {
             label: format!("{} (Codex)", found.display_name),
-            id: found.slug,
+            id: found.slug.clone(),
             provider: "openai-codex".to_string(),
         })
         .collect();
@@ -1945,6 +1945,12 @@ struct DiscoveredCodexModel {
 
 #[cfg(test)]
 thread_local! {
+    /// How many times this thread parsed a Codex catalog file.
+    static CODEX_CACHE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Per-thread stand-in for `CODEX_HOME` so tests never mutate process env.
     static TEST_CODEX_HOME: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
@@ -1984,14 +1990,54 @@ fn intern_efforts(levels: Vec<&'static str>) -> &'static [&'static str] {
     leaked
 }
 
+/// How long one parse of the Codex catalog is trusted while the file's size
+/// and modification time stay the same. A rewrite to the same size within one
+/// coarse timestamp tick looks unchanged; this bounds how long it can go unseen.
+const CODEX_CATALOG_REUSE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The Codex CLI catalog, parsed again when the file changes (its path, size
+/// or modification time) or the last parse is older than
+/// [`CODEX_CATALOG_REUSE_FOR`]. Catalog lookups ask for it once per known
+/// model (`model_routes` → `model_effort_levels`), and `models_cache.json`
+/// runs to hundreds of kilobytes: parsed per call, one `GET /v1/models` parsed
+/// it thousands of times and took over 20 seconds of CPU.
+fn discovered_codex_models() -> std::sync::Arc<Vec<DiscoveredCodexModel>> {
+    type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+    type Parsed = BTreeMap<
+        PathBuf,
+        (
+            Stamp,
+            std::time::Instant,
+            std::sync::Arc<Vec<DiscoveredCodexModel>>,
+        ),
+    >;
+    static PARSED: std::sync::Mutex<Parsed> = std::sync::Mutex::new(BTreeMap::new());
+    let Some(path) = codex_models_cache_path() else {
+        return std::sync::Arc::default();
+    };
+    let stamp: Stamp = std::fs::metadata(&path)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    let mut parsed = PARSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((parsed_stamp, parsed_at, models)) = parsed.get(&path) {
+        if *parsed_stamp == stamp && parsed_at.elapsed() < CODEX_CATALOG_REUSE_FOR {
+            return models.clone();
+        }
+    }
+    let models = std::sync::Arc::new(parse_codex_models(&path));
+    parsed.insert(path, (stamp, std::time::Instant::now(), models.clone()));
+    models
+}
+
 /// Read-only, best-effort parse of the Codex CLI catalog. Any failure yields an
 /// empty list; nothing is logged above debug level.
-fn discovered_codex_models() -> Vec<DiscoveredCodexModel> {
-    let Some(path) = codex_models_cache_path() else {
-        return Vec::new();
-    };
+fn parse_codex_models(path: &Path) -> Vec<DiscoveredCodexModel> {
+    #[cfg(test)]
+    CODEX_CACHE_PARSES.with(|parses| parses.set(parses.get() + 1));
     let read = || -> Option<serde_json::Value> {
-        let file = std::fs::File::open(&path).ok()?;
+        let file = std::fs::File::open(path).ok()?;
         if file.metadata().ok()?.len() > MAX_CODEX_CACHE_BYTES {
             return None;
         }
@@ -2074,8 +2120,9 @@ fn discovered_codex_model(id: &str) -> Option<DiscoveredCodexModel> {
         return None;
     }
     discovered_codex_models()
-        .into_iter()
+        .iter()
         .find(|found| found.slug == id)
+        .cloned()
 }
 
 fn discovered_codex_context(id: &str) -> u32 {
@@ -5341,6 +5388,42 @@ mod tests {
         let out = f();
         TEST_CODEX_HOME.with(|c| *c.borrow_mut() = None);
         out
+    }
+
+    #[test]
+    fn the_codex_catalog_is_parsed_once_until_it_changes() {
+        let parses = || CODEX_CACHE_PARSES.with(std::cell::Cell::get);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models_cache.json");
+        std::fs::write(&path, r#"{"models":[{"slug":"gpt-7-test"}]}"#).unwrap();
+        TEST_CODEX_HOME.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let before = parses();
+        let routes = model_routes();
+        model_routes();
+        catalog_model("openai-codex/gpt-7-test");
+        assert!(routes.len() > 10);
+        assert_eq!(
+            parses() - before,
+            1,
+            "every catalog lookup reuses one parse of an unchanged file"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"models":[{"slug":"gpt-7-test"},{"slug":"gpt-7-next"}]}"#,
+        )
+        .unwrap();
+        let slugs: Vec<_> = discovered_codex_models()
+            .iter()
+            .map(|found| found.slug.clone())
+            .collect();
+        assert_eq!(
+            slugs,
+            ["gpt-7-test", "gpt-7-next"],
+            "a changed file is read again"
+        );
+        assert_eq!(parses() - before, 2);
+        TEST_CODEX_HOME.with(|c| *c.borrow_mut() = None);
     }
 
     fn codex_ids() -> Vec<String> {
