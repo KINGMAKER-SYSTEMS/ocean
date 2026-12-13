@@ -16,7 +16,8 @@
 //! the last [`OFFLINE_AFTER`]: a busy peer whose capability lookups run late,
 //! or whose listing misses one refresh, keeps its last good listing and stays
 //! reachable. Each model's capabilities are remembered per endpoint and listed
-//! `created` stamp, so a refresh asks only about models it has not seen.
+//! `created` stamp and Ollama weights digest, so a refresh asks only about
+//! models it has not seen at the currently served build.
 //!
 //! A running daemon re-lists its mesh peers on a timer
 //! ([`keep_mesh_peers_warm`]), so readiness stays current while nobody opens
@@ -26,7 +27,7 @@
 
 use ocean_protocol::local_context::{
     configured_ollama_context, llama_cpp_context, llama_cpp_props, metadata, ollama_runner_context,
-    ollama_runner_matches, ollama_running_models, token_count,
+    ollama_runner_matches, ollama_running_models, served_ollama_quantization, token_count,
 };
 use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
@@ -198,10 +199,10 @@ enum Refresh {
     Unreachable,
 }
 
-/// `(provider, base url, model id, listed created stamp)`.
-type CapabilityKey = (String, String, String, Option<i64>);
+/// `(provider, base url, model id, listed created stamp, weights digest)`.
+type CapabilityKey = (String, String, String, Option<i64>, Option<String>);
 /// Capabilities each endpoint reported per model. A model's capabilities do not
-/// change while its listed `created` stamp stays the same.
+/// change while its listed `created` stamp and weights digest stay the same.
 type CapabilityCache = Arc<Mutex<HashMap<CapabilityKey, ShowMetadata>>>;
 
 #[derive(Clone)]
@@ -209,7 +210,6 @@ struct ShowMetadata {
     capabilities: Vec<String>,
     context: Option<u32>,
     quantization: Option<String>,
-    digest: Option<String>,
 }
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
@@ -686,7 +686,15 @@ async fn fetch_tool_capable_models(
         .collect();
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
-        (provider.clone(), endpoint.clone(), id.clone(), *created)
+        (
+            provider.clone(),
+            endpoint.clone(),
+            id.clone(),
+            *created,
+            tag_digests
+                .get(id.as_str())
+                .map(|digest| (*digest).to_string()),
+        )
     };
     let mut capabilities: Vec<Option<ShowMetadata>> = {
         let mut cached = cache.lock().expect("capability cache poisoned");
@@ -695,29 +703,13 @@ async fn fetch_tool_capable_models(
         cached.retain(|stored, _| {
             stored.0 != provider || stored.1 != endpoint || current.contains(stored)
         });
-        current
-            .iter()
-            .map(|key| {
-                cached
-                    .get(key)
-                    .filter(|known| {
-                        tag_digests
-                            .get(key.2.as_str())
-                            .is_none_or(|digest| known.digest.as_deref() == Some(*digest))
-                    })
-                    .cloned()
-            })
-            .collect()
+        current.iter().map(|key| cached.get(key).cloned()).collect()
     };
     let remember = |index: usize, known: &ShowMetadata| {
-        let mut known = known.clone();
-        known.digest = tag_digests
-            .get(models[index].0.as_str())
-            .map(|digest| (*digest).to_string());
         cache
             .lock()
             .expect("capability cache poisoned")
-            .insert(cache_key(&models[index]), known);
+            .insert(cache_key(&models[index]), known.clone());
     };
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
@@ -801,11 +793,8 @@ async fn fetch_tool_capable_models(
     if capabilities.iter().any(Option::is_none) {
         return Refresh::Unverified;
     }
-    for (index, known) in capabilities.iter_mut().enumerate() {
-        let known = known.as_mut().expect("checked above");
-        known.digest = tag_digests
-            .get(models[index].0.as_str())
-            .map(|digest| (*digest).to_string());
+    for (index, known) in capabilities.iter().enumerate() {
+        let known = known.as_ref().expect("checked above");
         remember(index, known);
     }
     let mut listing = Listing {
@@ -814,21 +803,23 @@ async fn fetch_tool_capable_models(
     };
     for ((id, _), known) in models.into_iter().zip(capabilities) {
         let Some(known) = known else { continue };
+        if let Some(quantization) = known.quantization {
+            listing.served_quants.insert(id.clone(), quantization);
+        }
+        if let Some(digest) = tag_digests.get(id.as_str()) {
+            listing
+                .reported_digests
+                .insert(id.clone(), (*digest).to_string());
+        }
+        if let Some(context) = known.context {
+            listing.configured_contexts.insert(id.clone(), context);
+            listing.local.entry(id.clone()).or_default().context_window = Some(context);
+        }
         if known
             .capabilities
             .iter()
             .any(|capability| capability == "tools")
         {
-            if let Some(quantization) = known.quantization {
-                listing.served_quants.insert(id.clone(), quantization);
-            }
-            if let Some(digest) = known.digest {
-                listing.reported_digests.insert(id.clone(), digest);
-            }
-            if let Some(context) = known.context {
-                listing.configured_contexts.insert(id.clone(), context);
-                listing.local.entry(id.clone()).or_default().context_window = Some(context);
-            }
             listing.models.push(id);
         }
     }
@@ -1012,34 +1003,10 @@ async fn show_capabilities(
                 .filter_map(|capability| capability.as_str().map(str::to_string))
                 .collect(),
             context: configured_ollama_context(&body),
-            quantization: reported_quantization(&body),
-            digest: None,
+            quantization: served_ollama_quantization(&body),
         }),
         None => Capabilities::NoEndpoint,
     }
-}
-
-fn reported_quantization(body: &Value) -> Option<String> {
-    let quantization = body["details"]["quantization_level"]
-        .as_str()
-        .or_else(|| body["quantization_level"].as_str())
-        .or_else(|| {
-            let info = body.get("model_info")?.as_object()?;
-            info.iter().find_map(|(key, value)| {
-                if key.ends_with("quantization_level") {
-                    value.as_str()
-                } else {
-                    value.as_object()?.iter().find_map(|(nested, value)| {
-                        nested
-                            .ends_with("quantization_level")
-                            .then(|| value.as_str())
-                            .flatten()
-                    })
-                }
-            })
-        })?
-        .trim();
-    (!quantization.is_empty()).then(|| quantization.to_string())
 }
 
 #[cfg(test)]
@@ -1436,16 +1403,6 @@ pub(super) mod tests {
         LocalModelDiscovery::new(fresh_for, Duration::ZERO, Duration::from_secs(300))
     }
 
-    #[test]
-    fn reported_quantization_reads_a_flat_model_info_key() {
-        assert_eq!(
-            reported_quantization(&json!({
-                "model_info": {"general.quantization_level": " Q5_K_M "}
-            })),
-            Some("Q5_K_M".into())
-        );
-    }
-
     #[tokio::test]
     async fn served_quants_flow_from_api_show_to_picker_labels() {
         let stub = stub_endpoint_on(
@@ -1488,6 +1445,71 @@ pub(super) mod tests {
             .discovered(&[source(ProviderId::Mesh, &stub.base_url)])
             .await;
         assert_eq!(found[0].served_quants["weights:latest"], "IQ4_XS");
+    }
+
+    #[tokio::test]
+    async fn show_metadata_is_kept_for_non_tool_models_added_by_digest() {
+        let models = ["weights:tools", "weights:long-context"];
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &models,
+            Some(&[(models[0], &["tools"]), (models[1], &["completion"])]),
+            &[(models[0], "Q4-K-M"), (models[1], "Q5-K-M")],
+            &[],
+            &[],
+            Some(&[(models[0], "digest"), (models[1], "digest")]),
+        )
+        .await;
+
+        let found = cache(Duration::ZERO)
+            .discovered(&[source(ProviderId::Ollama, &stub.base_url)])
+            .await;
+
+        assert_eq!(found[0].models, models);
+        assert_eq!(found[0].served_quants[models[1]], "Q5_K_M");
+        assert_eq!(found[0].configured_contexts[models[1]], 1_048_576);
+    }
+
+    #[tokio::test]
+    async fn a_changed_weights_digest_invalidates_cached_capabilities() {
+        let generation = Arc::new(AtomicUsize::new(0));
+        let show_requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "alias", "created": 1}]})) }),
+            )
+            .route("/api/tags", get({
+                let generation = generation.clone();
+                move || {
+                    let digest = format!("digest-{}", generation.load(Ordering::SeqCst));
+                    async move { Json(json!({"models": [{"name": "alias", "digest": digest}]})) }
+                }
+            }))
+            .route("/api/show", post({
+                let show_requests = show_requests.clone();
+                move || {
+                    show_requests.fetch_add(1, Ordering::SeqCst);
+                    async { Json(json!({"capabilities": ["tools"]})) }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Ollama, &base_url);
+        let capabilities = CapabilityCache::default();
+
+        for expected in 1..=2 {
+            let refresh =
+                fetch_tool_capable_models(&reqwest::Client::new(), &source, &capabilities, INLINE)
+                    .await;
+            assert!(matches!(refresh, Refresh::Listed(_)));
+            assert_eq!(show_requests.load(Ordering::SeqCst), expected);
+            generation.fetch_add(1, Ordering::SeqCst);
+        }
+        server.abort();
     }
 
     #[tokio::test]

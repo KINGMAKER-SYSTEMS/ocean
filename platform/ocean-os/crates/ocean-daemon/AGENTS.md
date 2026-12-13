@@ -260,7 +260,9 @@ target.
   can group Ollama aliases while selection still recognizes every served tag.
   `/api/show` supplies the backend's served quantization for picker labels;
   digest changes invalidate cached show metadata, and a still-matching digest
-  can carry one alias's reported quantization to its sibling tags.
+  can carry one alias's reported quantization to its sibling tags. Preserve
+  show-reported quantization and context for every model with metadata, even
+  when only a tool-capable sibling makes those shared weights picker-visible.
   `/v1/models` attaches `local` metadata to both picker lists for Ollama,
   llama.cpp, mesh, and OpenAI-compatible routes. The existing discovery budget
   covers serving-state probes, including a fresh `/api/ps` per Ollama refresh.
