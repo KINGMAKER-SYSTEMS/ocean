@@ -422,3 +422,178 @@ impl ObservatoryState {
             })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cursor_accepts_valid_digits() {
+        assert_eq!(parse_cursor("0"), 0);
+        assert_eq!(parse_cursor("42"), 42);
+        assert_eq!(parse_cursor("18446744073709551615"), u64::MAX);
+    }
+
+    #[test]
+    fn parse_cursor_falls_back_to_zero_on_empty_and_malformed() {
+        assert_eq!(parse_cursor(""), 0);
+        assert_eq!(parse_cursor("abc"), 0);
+        assert_eq!(parse_cursor("-7"), 0);
+        assert_eq!(parse_cursor(" 12"), 0);
+        assert_eq!(parse_cursor("18446744073709551616"), 0);
+    }
+
+    #[test]
+    fn short_id_truncates_to_ten_chars() {
+        assert_eq!(short_id(""), "");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id("abcdefghij"), "abcdefghij");
+        assert_eq!(short_id("0123456789xyz"), "0123456789");
+        // Chars, not bytes: the multi-byte rune counts as one.
+        assert_eq!(short_id("ééééééééééxx"), "éééééééééé");
+    }
+
+    #[test]
+    fn execution_phase_labels_and_terminals_cover_every_variant() {
+        assert_eq!(ExecutionPhase::Admitted.label(), "admitted");
+        assert!(!ExecutionPhase::Admitted.is_terminal());
+        assert_eq!(ExecutionPhase::Running.label(), "running");
+        assert!(!ExecutionPhase::Running.is_terminal());
+        assert_eq!(ExecutionPhase::Finished.label(), "complete");
+        assert!(ExecutionPhase::Finished.is_terminal());
+        assert_eq!(ExecutionPhase::Error.label(), "error");
+        assert!(ExecutionPhase::Error.is_terminal());
+        assert_eq!(ExecutionPhase::Canceled.label(), "interrupted");
+        assert!(ExecutionPhase::Canceled.is_terminal());
+        assert_eq!(ExecutionPhase::TimedOut.label(), "timed out");
+        assert!(ExecutionPhase::TimedOut.is_terminal());
+    }
+
+    #[test]
+    fn attention_priority_labels_cover_every_variant() {
+        assert_eq!(AttentionPriority::Critical.label(), "critical");
+        assert_eq!(AttentionPriority::High.label(), "high");
+        assert_eq!(AttentionPriority::Medium.label(), "medium");
+        assert_eq!(AttentionPriority::Low.label(), "low");
+        assert_eq!(AttentionPriority::Info.label(), "info");
+    }
+
+    #[test]
+    fn integrity_state_labels_and_veils_cover_every_variant() {
+        assert_eq!(IntegrityState::Live.label(), "live");
+        assert!(!IntegrityState::Live.veils_floor());
+        assert_eq!(IntegrityState::Gap.label(), "incomplete");
+        assert!(IntegrityState::Gap.veils_floor());
+        assert_eq!(IntegrityState::Stale.label(), "resyncing");
+        assert!(IntegrityState::Stale.veils_floor());
+        assert_eq!(IntegrityState::Disconnected.label(), "offline");
+        assert!(IntegrityState::Disconnected.veils_floor());
+        assert_eq!(IntegrityState::Historical.label(), "replay");
+        assert!(!IntegrityState::Historical.veils_floor());
+        assert_eq!(
+            IntegrityState::ReplayUnavailable.label(),
+            "replay unavailable"
+        );
+        assert!(IntegrityState::ReplayUnavailable.veils_floor());
+    }
+
+    fn execution(id: &str, phase: ExecutionPhase) -> ExecutionState {
+        ExecutionState {
+            execution_id: id.to_string(),
+            root_execution_id: id.to_string(),
+            parent_execution_id: None,
+            session_id: String::new(),
+            turn_id: String::new(),
+            phase,
+            truth: TruthProvenance::HostObserved,
+            labels: Vec::new(),
+            tools: BTreeMap::new(),
+            permission_waiting: false,
+            permission_reason: None,
+            model_alias: None,
+            floor_slot: 0,
+            started_at: String::new(),
+            last_cursor: 0,
+            duration_millis: None,
+        }
+    }
+
+    fn empty_state() -> ObservatoryState {
+        ObservatoryState::default()
+    }
+
+    fn all_terminal_state() -> ObservatoryState {
+        let mut state = ObservatoryState::default();
+        state.integrity = IntegrityState::Live;
+        for (id, phase) in [
+            ("finished", ExecutionPhase::Finished),
+            ("error", ExecutionPhase::Error),
+            ("canceled", ExecutionPhase::Canceled),
+            ("timed-out", ExecutionPhase::TimedOut),
+        ] {
+            state.nodes.insert(id.to_string(), execution(id, phase));
+        }
+        state
+    }
+
+    fn mixed_state() -> ObservatoryState {
+        let mut state = ObservatoryState::default();
+        state.integrity = IntegrityState::Live;
+        state.nodes.insert(
+            "running".to_string(),
+            execution("running", ExecutionPhase::Running),
+        );
+        state.nodes.insert(
+            "finished".to_string(),
+            execution("finished", ExecutionPhase::Finished),
+        );
+        let mut waiting = execution("waiting", ExecutionPhase::Admitted);
+        waiting.permission_waiting = true;
+        state.nodes.insert("waiting".to_string(), waiting);
+        let mut tooling = execution("tooling", ExecutionPhase::Admitted);
+        tooling.tools.insert(
+            "tool".to_string(),
+            ActivityState {
+                tool_name: "read".to_string(),
+                started_cursor: 1,
+            },
+        );
+        state.nodes.insert("tooling".to_string(), tooling);
+        state
+    }
+
+    #[test]
+    fn counts_on_empty_state() {
+        let state = empty_state();
+        assert_eq!(state.active_count(), 0);
+        assert_eq!(state.running_count(), 0);
+        assert!(!state.needs_animation());
+    }
+
+    #[test]
+    fn counts_on_all_terminal_state() {
+        let state = all_terminal_state();
+        assert_eq!(state.active_count(), 0);
+        assert_eq!(state.running_count(), 0);
+        assert!(!state.needs_animation());
+    }
+
+    #[test]
+    fn counts_on_mixed_state() {
+        let state = mixed_state();
+        // Only the Running node counts as active; Admitted waiting/tooling
+        // nodes are active too (non-terminal), but not "running".
+        assert_eq!(state.running_count(), 1);
+        assert_eq!(state.active_count(), 3);
+        assert!(state.needs_animation());
+    }
+
+    #[test]
+    fn needs_animation_requires_live_integrity() {
+        let mut state = mixed_state();
+        state.integrity = IntegrityState::Gap;
+        assert!(!state.needs_animation());
+        state.integrity = IntegrityState::Historical;
+        assert!(!state.needs_animation());
+    }
+}
