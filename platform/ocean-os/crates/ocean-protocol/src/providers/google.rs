@@ -20,9 +20,7 @@ use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::providers::Provider;
-use crate::retry::{
-    classify_response, parse_retry_after, retry_config, with_retry_observed, Attempt,
-};
+use crate::retry::{classify_response, parse_retry_after, with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
     now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
@@ -546,7 +544,7 @@ impl Provider for GoogleProvider {
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
 
         let resp = with_retry_observed(
-            retry_config(),
+            options.effective_retry_config(),
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
