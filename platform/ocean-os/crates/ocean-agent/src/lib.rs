@@ -14,8 +14,8 @@ use ocean_core::{
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
-    resolve_provider_config, resolve_provider_config_from_env, ProviderConfig, ProviderId,
-    ProviderReadiness,
+    account_key, resolve_provider_config, resolve_provider_config_from_env, ProviderConfig,
+    ProviderId, ProviderReadiness, RefusalObservation, RefusalStore, SecretString, UnreadyReason,
 };
 // Re-export the model catalogue (and the env snapshot readiness reads from) so
 // the daemon can serve a picker without taking a direct ocean-providers
@@ -92,6 +92,53 @@ const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// An observed refusal is evidence about fallback eligibility, never a probe.
 /// Explicit primary attempts can re-prove service before this bound expires.
 const PROVIDER_REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn readiness_observer(
+    config_dir: &Path,
+    provider: ProviderId,
+) -> ocean_protocol::ReadinessObserver {
+    let store = RefusalStore::in_config_dir(config_dir);
+    ocean_protocol::ReadinessObserver::new(move |credential, model, observation| {
+        let credential = SecretString::new(credential).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty provider credential",
+            )
+        })?;
+        let account = account_key(&provider, Some(&credential));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let (scope, refusal) = match observation {
+            Some(observation) => {
+                let reason = match observation.reason {
+                    ocean_protocol::ReadinessReason::Unauthenticated => {
+                        UnreadyReason::Unauthenticated
+                    }
+                    ocean_protocol::ReadinessReason::NoBalance => UnreadyReason::NoBalance,
+                    ocean_protocol::ReadinessReason::NoSubscription => {
+                        UnreadyReason::NoSubscription
+                    }
+                    ocean_protocol::ReadinessReason::QuotaExhausted => {
+                        UnreadyReason::QuotaExhausted
+                    }
+                };
+                (
+                    observation.model_scoped.then_some(model),
+                    Some(RefusalObservation {
+                        reason,
+                        ready_again_at: observation.ready_again_at,
+                    }),
+                )
+            }
+            None => (Some(model), None),
+        };
+        store
+            .record(&account, scope, refusal, now)
+            .map_err(std::io::Error::other)
+    })
+}
 
 #[derive(Debug, Default)]
 struct ProviderRefusalQuarantine {
@@ -1129,6 +1176,11 @@ impl AgentRuntime {
 
         let mut options = ocean_protocol::StreamOptions {
             api_key: state.api_key.clone(),
+            readiness_provider: Some(state.provider_config.selection.provider.as_str().into()),
+            readiness_observer: Some(readiness_observer(
+                &self.config_dir,
+                state.provider_config.selection.provider.clone(),
+            )),
             base_url: Some(state.provider_config.selection.base_url.clone()),
             auth: auth_method_for(&state.provider_config),
             ..Default::default()
@@ -2623,6 +2675,11 @@ impl AgentRuntime {
         let mut options = StreamOptions {
             max_tokens: Some(summary_max_tokens),
             api_key: snapshot.api_key.clone(),
+            readiness_provider: Some(snapshot.provider_config.selection.provider.as_str().into()),
+            readiness_observer: Some(readiness_observer(
+                &self.config_dir,
+                snapshot.provider_config.selection.provider.clone(),
+            )),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
             auth: auth_method_for(&snapshot.provider_config),
             session_id: Some(id.to_string()),
@@ -3503,6 +3560,12 @@ impl AgentRuntime {
             cfg.stream_options.native_cli_authorized = true;
         }
         cfg.stream_options.api_key = snapshot.api_key.clone();
+        cfg.stream_options.readiness_provider =
+            Some(snapshot.provider_config.selection.provider.as_str().into());
+        cfg.stream_options.readiness_observer = Some(readiness_observer(
+            &self.config_dir,
+            snapshot.provider_config.selection.provider.clone(),
+        ));
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
         cfg.stream_options.auth = auth_method_for(&snapshot.provider_config);
         cfg.stream_options.cancel = cancel;
