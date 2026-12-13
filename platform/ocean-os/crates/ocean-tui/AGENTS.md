@@ -504,6 +504,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
 - Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
+- File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`
 - `cargo check --workspace` (`--tests` too when shared enums changed)
