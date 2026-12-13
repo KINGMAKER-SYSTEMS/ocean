@@ -798,7 +798,11 @@ pub async fn run_agent_with_history(
         let idle = ocean_protocol::http::StreamingTimeouts::from_env().stall;
         // HTTP uses the transport's byte-level read timeout, including SSE
         // keepalives and incomplete frames. Other providers expose only events.
-        let event_idle = config.provider.is_some() || config.model.api == "native-cli";
+        let event_idle = config
+            .provider
+            .as_ref()
+            .is_some_and(|provider| !provider.uses_http_transport())
+            || config.model.api == "native-cli";
         let mut interrupted_round_retried = false;
         let mut attempt = 0;
         loop {

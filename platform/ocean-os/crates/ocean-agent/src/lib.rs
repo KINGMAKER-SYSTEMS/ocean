@@ -34,6 +34,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+mod account_pool;
+pub use account_pool::{cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
     DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, WebSearchConfig,
@@ -3533,6 +3535,22 @@ impl AgentRuntime {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
+        // Several logins for this provider: wrap the route so a login that hits
+        // its limit hands the same request to the next one. The pool holds only
+        // a weak sender, so the event channel still closes with the loop.
+        if cfg.provider.is_none() && snapshot.model.api != "native-cli" {
+            let provider = &snapshot.provider_config.selection.provider;
+            let accounts = ocean_providers::provider_accounts(&self.turn_env(), provider);
+            if let Some(pool) = account_pool::AccountPoolProvider::for_turn(
+                provider.as_str(),
+                accounts,
+                account_pool::shared_cooldowns(),
+                Some(tx.downgrade()),
+                Some(session_id.to_string()),
+            ) {
+                cfg = cfg.with_provider(std::sync::Arc::new(pool));
+            }
+        }
         // Parent-side durable transcript. The runtime sends only completed-round
         // deltas; keeping the valid prefix here avoids cloning the full history
         // on every browser/tool round.

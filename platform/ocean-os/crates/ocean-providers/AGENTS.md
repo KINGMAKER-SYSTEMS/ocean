@@ -16,6 +16,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Local Contracts
 
+- `provider_accounts` lists one provider's usable logins in failover order:
+  the normal resolver's credential labeled `main`, then auth-file blocks named
+  `<account_block>#<label>` (numeric labels first), then for Codex the
+  `OCEAN_CODEX_BACKUP_AUTH_FILES` CLI files. Expired or duplicate tokens are
+  left out. It never decides when to switch; `ocean-agent::account_pool` does.
+  Verify with `cargo test --locked -p ocean-providers --lib backup_account`.
+
 - `resolve_credential_origin` projects only the fixed `CredentialOrigin` enum
   from the same private resolver used by runtime credentials. Keep tokens,
   credential blocks, file paths, and environment names out of this projection.
