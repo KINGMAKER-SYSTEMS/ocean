@@ -1751,7 +1751,9 @@ pub fn fallback_candidates_for_matching(
     let mut out: Vec<ProviderConfig> = Vec::new();
     for alias in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let mut alias_env = env.clone();
-        alias_env.vars.insert("OCEAN_MODEL".to_string(), alias.to_string());
+        alias_env
+            .vars
+            .insert("OCEAN_MODEL".to_string(), alias.to_string());
         alias_env.vars.remove("OCEAN_PROVIDER");
         let Ok(config) = resolve_provider_config(&alias_env) else {
             continue;
@@ -5442,7 +5444,13 @@ mod tests {
         };
         let routes: Vec<_> = fallback_candidates_for(&env, &failed)
             .into_iter()
-            .map(|c| (c.selection.provider, c.selection.model, c.selection.base_url))
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
             .collect();
         assert_eq!(
             routes,
