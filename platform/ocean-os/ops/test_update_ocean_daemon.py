@@ -509,7 +509,7 @@ class PortableTimeout(unittest.TestCase):
                 ).stdout.strip()
                 (bin_dir / tool).symlink_to(found)
             return subprocess.run(
-                ["/bin/bash", "-c", 'source "$1"\n' + commands, "_", str(HELPER)],
+                ["/bin/bash", "-c", 'source "$1" || exit $?\n' + commands, "_", str(HELPER)],
                 env={"PATH": str(bin_dir)}, capture_output=True, text=True, timeout=30,
             )
 

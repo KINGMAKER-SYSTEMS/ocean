@@ -58,22 +58,20 @@ access before removing an existing working installation.
 ocean-update
 ```
 
-That reinstalls the package-local `ocean` + `ocean-daemon` pair via bun (or
-npm as fallback). It does not replace an already-running daemon process. Finish
-active turns and restart the exact unsupervised `ocean-daemon` process before
-expecting a newly installed sibling binary to serve requests; `ocean-update`
-prints this reminder instead of guessing at or pattern-killing a process.
+The command reinstalls the package via Bun or npm and compares the
+installed build's full revision with the local daemon's `/health` response.
+A match prints `already current`. Otherwise it waits up to 15 minutes for
+zero executing turns and only terminal requests, then checks again before
+restarting. If work is still active, it prints `daemon busy, will retry`.
+Run `ocean-update` again to retry.
 
-### Existing supervised daemon installations
-
-The npm package does not rewrite launchd state or
-`~/.local/libexec/ocean-daemon/current`. If the
-`dev.risingtides.ocean-daemon` LaunchAgent is installed, the TUI intentionally
-uses that separately managed immutable daemon artifact rather than directly
-spawning the package sibling. Update that supervised daemon from an updated
-`main` checkout with `ops/install-ocean-daemon.sh`; `ocean-update` updates only
-the npm distribution. On machines without the LaunchAgent, the TUI discovers
-and directly starts the package's sibling `ocean-daemon`.
+For an unsupervised daemon, it restarts the verified package sibling
+listening on the daemon port. With the `dev.risingtides.ocean-daemon`
+LaunchAgent or `ocean-daemon.service` systemd user unit, it promotes the
+release under `~/.local/libexec/ocean-daemon` with the installer lock held.
+If the new revision fails its health check, it restores the previous
+selection. If the shared helper is unavailable, the package install still
+finishes and reports that the daemon could not be restarted.
 
 ## Publishing a release (maintainers)
 
@@ -101,8 +99,13 @@ pinned SHA-256, then generates the TUI and daemon dependency-license graphs
 with `--frozen --fail`, reproduces applicable Moka and LiveKit protocol NOTICE
 files from those exact graphs, and requires byte-identical consecutive output.
 
+Release staging sets `oceanRevision` in `package.json` to the same full
+commit used for the binary build and sets the release version from the tag.
+The package smoke check verifies the staged revision against the build commit.
+
 The npm package uses the SPDX expression `MIT OR Apache-2.0`. Its exact
-12-file payload is the two binaries, updater, README, package metadata, root
+13-file payload is the two binaries, updater, shared helper, README, package
+metadata, root
 `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE.md`, `CREDITS.md`,
 `TRADEMARKS.md`, and generated `THIRD-PARTY-LICENSES.txt`. `test-package.sh`
 byte-compares the project legal files to the current source tree, checks the
