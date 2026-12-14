@@ -37,7 +37,7 @@ continuation then.
 The restore also reserves its own room now. Before, the instruction was added
 after trimming, so the request ran over the trim budget by its size and used
 up the 5% margin. That margin also covers the tool schemas, which the trim
-does not count. For GLM's 200,000-token window that slack was harmless. On a
+does not count. GLM's window is 200,000 tokens, so that margin is 10,000. On a
 32,768-token local route the server refuses a prompt past its window, so the
 restore could turn a lost instruction into a failed round. Now, when the
 instruction must come back, the history is trimmed again with its size
@@ -82,7 +82,10 @@ Run on this box with one crate built (`ocean-runtime`):
 - First head (7838f89a), independent review: no correctness defects. It
   raised the budget risk that the restored instruction was not counted in
   the trim budget, now fixed. It also caught a test comment that said four
-  tool rounds instead of three.
+  tool rounds instead of three. It noted a validation gap: the eight-file mesh
+  turn has not been re-run with the fix. That needs a daemon built from the
+  merged change, so it runs after the rollout; this event records only the
+  failing runs from before.
 - Second head (b977e8dd): no defects. It confirmed that the re-trim keeps the
   restored instruction in order, ahead of every kept message (including
   through the last-tool-call anchor and the last-resort branch), and that the
