@@ -338,11 +338,13 @@ target.
   narrowed to models whose `/api/show` capabilities include `tools`; a
   backend with no capability endpoint lists what it serves. A successful or
   cached capability lookup makes another model’s 404 conclusive for the
-  current refresh, but only Ollama's 404 naming the model as not found: any
-  other 404 (a gateway whose backend for that model has no `/api/show`, or a
-  proxy rewriting the error) leaves the model unknown, neither routed nor
-  refused, and an unreadable 404 body is a failed lookup. Recheck the missing
-  model on the next refresh. Native
+  current refresh, but only Ollama's 404 naming that model as not found. Any
+  other 404 (a gateway whose backend for that model has no `/api/show`, a
+  proxy's own not-found, or a rewritten error) means no capability
+  information: once the endpoint is decided, the model is listed unverified
+  (neither routed nor refused) and the listing still verifies, for mesh and
+  non-mesh sources alike. A 404 body cut off mid-read is a failed lookup.
+  Recheck both kinds on the next refresh. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
   `/api/show` supplies the backend's served quantization for picker labels;
