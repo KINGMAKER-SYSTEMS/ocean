@@ -40,7 +40,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
-    client::{catalog_thinking_level, DaemonClient, LocalState, ModelEntry, TurnSubmitError},
+    client::{
+        catalog_thinking_level, DaemonClient, LocalState, ModelEntry, ModelPullStatus,
+        TurnSubmitError,
+    },
     component::Component,
     components::{
         board::BoardComponent,
@@ -682,6 +685,10 @@ pub struct App {
     models_next_poll: Instant,
     models_polling: bool,
     models_entries: Vec<ModelEntry>,
+    models_pull_peers: Option<Vec<String>>,
+    models_pull_form: Option<ModelPullForm>,
+    models_pull_running: bool,
+    models_pull_text: Option<String>,
     models_current: String,
     models_sel: usize,
     models_hit: Vec<(Rect, usize)>,
@@ -902,6 +909,10 @@ impl App {
             models_next_poll: Instant::now(),
             models_polling: false,
             models_entries: Vec::new(),
+            models_pull_peers: None,
+            models_pull_form: None,
+            models_pull_running: false,
+            models_pull_text: None,
             models_current: String::new(),
             models_sel: 0,
             models_hit: Vec::new(),
@@ -1026,7 +1037,11 @@ impl App {
             tokio::spawn(async move {
                 if let Ok(r) = client.models().await {
                     let (current, entries) = r.into_choices();
-                    let _ = tx.send(Action::ModelsLoaded { current, entries });
+                    let _ = tx.send(Action::ModelsLoaded {
+                        current,
+                        entries,
+                        pull_peers: None,
+                    });
                 }
             });
         }
@@ -1453,7 +1468,16 @@ impl App {
                     self.models_mouse(m);
                     return;
                 }
-                CrosstermEvent::Paste(_) => return,
+                CrosstermEvent::Paste(text) => {
+                    if let Some(field) = self
+                        .models_pull_form
+                        .as_mut()
+                        .and_then(ModelPullForm::text_field)
+                    {
+                        field.push_str(text.trim());
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
@@ -3758,18 +3782,30 @@ impl App {
                 let client = self.client.clone();
                 let tx = self.actions_tx.clone();
                 tokio::spawn(async move {
-                    match client.models().await {
+                    match client.models_with_pull_peers().await {
                         Ok(r) => {
+                            let pull_peers = r.pull_peers.clone();
                             let (current, entries) = r.into_choices();
-                            let _ = tx.send(Action::ModelsLoaded { current, entries });
+                            let _ = tx.send(Action::ModelsLoaded {
+                                current,
+                                entries,
+                                pull_peers,
+                            });
                         }
                         Err(e) => {
-                            let _ = tx.send(Action::Error(format!("models: {e}")));
+                            let _ = tx.send(Action::ModelsFetchFailed(e));
                         }
                     }
                 });
             }
-            Action::ModelsLoaded { current, entries } => {
+            Action::ModelsLoaded {
+                current,
+                entries,
+                pull_peers,
+            } => {
+                if let Some(peers) = pull_peers {
+                    self.models_pull_peers = Some(peers.clone());
+                }
                 self.models_loading = false;
                 self.models_entries = order_models(entries.clone());
                 self.models_current = current.clone();
@@ -3788,6 +3824,18 @@ impl App {
                 // cursor on the model it's currently set to.
                 if self.advisor_open {
                     self.seat_advisor_cursor();
+                }
+            }
+            Action::ModelsFetchFailed(error) => {
+                self.models_loading = false;
+                self.models_load_notice = Some(error.clone());
+            }
+            Action::ModelPullProgress(text) => self.models_pull_text = Some(text.clone()),
+            Action::ModelPullFinished { notice, catalog } => {
+                self.models_pull_running = false;
+                self.models_pull_text = notice.clone();
+                if let Some(catalog) = catalog {
+                    self.models_update_loads(catalog.clone());
                 }
             }
             Action::ModelLoadStarted { route, result } => match result {
@@ -3824,7 +3872,11 @@ impl App {
                         match client.models().await {
                             Ok(r) => {
                                 let (current, entries) = r.into_choices();
-                                let _ = tx.send(Action::ModelsLoaded { current, entries });
+                                let _ = tx.send(Action::ModelsLoaded {
+                                    current,
+                                    entries,
+                                    pull_peers: None,
+                                });
                             }
                             Err(e) => {
                                 let _ = tx.send(Action::Error(format!("models: {e}")));
@@ -5122,10 +5174,84 @@ impl App {
         }
     }
 
+    // The add row uses the index just past the catalog. Its visual position
+    // is at the end of Local, even when other catalog groups follow.
+    fn models_add_position(&self) -> Option<usize> {
+        self.models_pull_peers.as_ref()?;
+        Some(
+            self.models_entries
+                .iter()
+                .rposition(|entry| entry.group == "Local")
+                .map_or(self.models_entries.len(), |idx| idx + 1),
+        )
+    }
+
+    fn models_move(&mut self, delta: isize) {
+        let len = self.models_entries.len();
+        if let Some(add) = self.models_add_position() {
+            let position = if self.models_sel == len {
+                add
+            } else {
+                self.models_sel + usize::from(self.models_sel >= add)
+            };
+            let next = position.saturating_add_signed(delta).min(len);
+            self.models_sel = if next == add {
+                len
+            } else {
+                next - usize::from(next > add)
+            };
+        } else {
+            self.models_sel = self
+                .models_sel
+                .saturating_add_signed(delta)
+                .min(len.saturating_sub(1));
+        }
+    }
+
+    fn models_pull_key(&mut self, key: crossterm::event::KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.models_pull_form = None;
+            return;
+        }
+        let Some(form) = self.models_pull_form.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Enter => {
+                let (name, context) = match form.request() {
+                    Ok(request) => request,
+                    Err(error) => {
+                        form.error = Some(error);
+                        return;
+                    }
+                };
+                let endpoint = form.machines[form.machine].clone();
+                self.models_pull_form = None;
+                self.models_pull_running = true;
+                self.models_pull_text = Some(format!("↓ {name}  starting…"));
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                tokio::spawn(async move {
+                    let (notice, catalog) =
+                        match client.start_model_pull(&endpoint, &name, context).await {
+                            Ok(job) => poll_model_pull(&client, &tx, job, &name).await,
+                            Err(error) => (Some(error), None),
+                        };
+                    let _ = tx.send(Action::ModelPullFinished { notice, catalog });
+                });
+            }
+            _ => form.edit(key),
+        }
+    }
+
     /// Keys for the `/models` picker overlay: ↑/↓ move, ⏎ applies the model
     /// and staged effort, ←/→ stage a level offered for the HIGHLIGHTED model,
     /// Esc/q discard staged effort. Enter on a not-ready model explains why.
     fn models_key(&mut self, k: crossterm::event::KeyEvent) {
+        if self.models_pull_form.is_some() {
+            self.models_pull_key(k);
+            return;
+        }
         if self.models_load_confirm.is_some() {
             match k.code {
                 KeyCode::Char('y') => self.models_request_load(),
@@ -5137,14 +5263,8 @@ impl App {
         match k.code {
             KeyCode::Char('l') => self.models_request_load(),
             KeyCode::Esc | KeyCode::Char('q') => self.models_close(),
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.models_sel = self.models_sel.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.models_entries.is_empty() {
-                    self.models_sel = (self.models_sel + 1).min(self.models_entries.len() - 1);
-                }
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.models_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.models_move(1),
             KeyCode::Left => {
                 let allowed = self.highlighted_effort_levels();
                 let current = self
@@ -5296,6 +5416,8 @@ impl App {
                 }
             }
         }
+        let add_selected =
+            self.models_add_position().is_some() && self.models_sel == self.models_entries.len();
         let highlighted = self
             .models_entries
             .get(self.models_sel)
@@ -5310,6 +5432,9 @@ impl App {
         self.models_sel = highlighted
             .and_then(|id| self.models_entries.iter().position(|entry| entry.id == id))
             .unwrap_or(0);
+        if add_selected {
+            self.models_sel = self.models_entries.len();
+        }
         if self.advisor_open {
             self.advisor_sel = advisor
                 .and_then(|id| {
@@ -5335,17 +5460,13 @@ impl App {
     /// selected row (or double-click) to apply, wheel scrolls the cursor,
     /// click outside the modal closes it.
     fn models_mouse(&mut self, m: crossterm::event::MouseEvent) {
-        if self.models_load_confirm.is_some() {
+        if self.models_load_confirm.is_some() || self.models_pull_form.is_some() {
             return;
         }
         let pos = (m.column, m.row);
         match m.kind {
-            MouseEventKind::ScrollUp => self.models_sel = self.models_sel.saturating_sub(1),
-            MouseEventKind::ScrollDown => {
-                if !self.models_entries.is_empty() {
-                    self.models_sel = (self.models_sel + 1).min(self.models_entries.len() - 1);
-                }
-            }
+            MouseEventKind::ScrollUp => self.models_move(-1),
+            MouseEventKind::ScrollDown => self.models_move(1),
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((_, idx)) = self
                     .models_hit
@@ -5374,6 +5495,19 @@ impl App {
     /// daemon config PATCH. Not-ready models don't apply — the status line says
     /// what's missing instead.
     fn models_apply(&mut self) {
+        if self.models_loading {
+            return;
+        }
+        if self.models_sel == self.models_entries.len() {
+            if let Some(peers) = self
+                .models_pull_peers
+                .as_ref()
+                .filter(|_| !self.models_pull_running)
+            {
+                self.models_pull_form = Some(ModelPullForm::new(peers.clone()));
+            }
+            return;
+        }
         let Some(entry) = self.models_entries.get(self.models_sel) else {
             return;
         };
@@ -5395,6 +5529,7 @@ impl App {
     }
 
     fn models_close(&mut self) {
+        self.models_pull_form = None;
         self.models_load_confirm = None;
         self.models_open = false;
         self.models_thinking_override = None;
@@ -5950,11 +6085,18 @@ impl App {
             return;
         }
 
-        if self.models_loading || self.models_entries.is_empty() {
+        if let Some(form) = &self.models_pull_form {
+            form.draw(frame, inner);
+            return;
+        }
+        let add = self.models_add_position();
+        if self.models_loading || (self.models_entries.is_empty() && add.is_none()) {
             let msg = if self.models_loading {
                 "loading registry…"
             } else {
-                "no models — is the daemon up?"
+                self.models_load_notice
+                    .as_deref()
+                    .unwrap_or("no models — is the daemon up?")
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(msg, Style::default().fg(theme::COMMENT)))
@@ -5979,6 +6121,26 @@ impl App {
                 last = Some((heading, e.ready));
             }
             rows.push(Some(i));
+        }
+
+        let add_index = self.models_entries.len();
+        if let Some(position) = add {
+            let has_local = self
+                .models_entries
+                .iter()
+                .any(|entry| entry.group == "Local");
+            if has_local && position < add_index {
+                let next = rows
+                    .iter()
+                    .position(|row| *row == Some(position))
+                    .unwrap_or(rows.len());
+                rows.insert(next.saturating_sub(1), Some(add_index));
+            } else {
+                if !has_local {
+                    rows.push(None);
+                }
+                rows.push(Some(add_index));
+            }
         }
 
         // Scroll the flattened rows so the selected entry stays visible.
@@ -6016,7 +6178,8 @@ impl App {
                     // Provider header for the run that starts on the next row.
                     let (prov, ready) = rows[vi..]
                         .iter()
-                        .find_map(|r| r.map(|i| &self.models_entries[i]))
+                        .find_map(|r| *r)
+                        .and_then(|i| self.models_entries.get(i))
                         .map(|e| {
                             let heading = if e.group.is_empty() {
                                 &e.provider
@@ -6025,7 +6188,7 @@ impl App {
                             };
                             (heading.clone(), e.ready)
                         })
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| ("Local".into(), true));
                     let style = if ready {
                         Style::default()
                             .fg(theme::BLUE)
@@ -6039,6 +6202,19 @@ impl App {
                             .style(Style::default().bg(theme::SLATE)),
                         Rect::new(inner.x, ry, inner.width, 1),
                     );
+                }
+                Some(i) if *i == add_index => {
+                    let selected = self.models_sel == *i;
+                    let marker = if selected { g("▎", "|") } else { " " };
+                    let text = self.models_pull_text.as_deref().unwrap_or("+ Add model…");
+                    let bed = if selected { theme::BG_HL } else { theme::SLATE };
+                    let rect = Rect::new(inner.x, ry, inner.width, 1);
+                    frame.render_widget(
+                        Paragraph::new(format!("{marker} {text}"))
+                            .style(Style::default().fg(theme::CYAN).bg(bed)),
+                        rect,
+                    );
+                    self.models_hit.push((rect, *i));
                 }
                 Some(i) => {
                     let e = &self.models_entries[*i];
@@ -7756,6 +7932,223 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+struct ModelPullForm {
+    name: String,
+    machines: Vec<String>,
+    machine: usize,
+    context: String,
+    field: usize,
+    error: Option<&'static str>,
+}
+
+impl ModelPullForm {
+    fn new(mut peers: Vec<String>) -> Self {
+        peers.push("local".into());
+        Self {
+            name: String::new(),
+            machines: peers,
+            machine: 0,
+            context: "max".into(),
+            field: 0,
+            error: None,
+        }
+    }
+
+    fn edit(&mut self, key: crossterm::event::KeyEvent) {
+        self.error = None;
+        match key.code {
+            KeyCode::Tab | KeyCode::Down => self.field = (self.field + 1) % 3,
+            KeyCode::BackTab | KeyCode::Up => self.field = (self.field + 2) % 3,
+            KeyCode::Left if self.field == 1 => {
+                self.machine = (self.machine + self.machines.len() - 1) % self.machines.len();
+            }
+            KeyCode::Right if self.field == 1 => {
+                self.machine = (self.machine + 1) % self.machines.len();
+            }
+            _ => {
+                let Some(text) = self.text_field() else {
+                    return;
+                };
+                match key.code {
+                    KeyCode::Char(ch)
+                        if !ch.is_control()
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        text.push(ch);
+                    }
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn text_field(&mut self) -> Option<&mut String> {
+        match self.field {
+            0 => Some(&mut self.name),
+            2 => Some(&mut self.context),
+            _ => None,
+        }
+    }
+
+    fn request(&self) -> Result<(String, serde_json::Value), &'static str> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err("Enter an Ollama tag or an hf.co model name.");
+        }
+        let context = self.context.trim().to_ascii_lowercase();
+        let context = if context == "max" {
+            serde_json::json!("max")
+        } else {
+            let (digits, scale) = if let Some(digits) = context.strip_suffix('k') {
+                (digits, 1024)
+            } else if let Some(digits) = context.strip_suffix('m') {
+                (digits, 1024 * 1024)
+            } else {
+                (context.as_str(), 1)
+            };
+            let tokens = digits
+                .parse::<u32>()
+                .ok()
+                .and_then(|count| count.checked_mul(scale))
+                .filter(|count| *count > 0)
+                .ok_or("Enter max or a token count such as 256K.")?;
+            serde_json::json!(tokens)
+        };
+        Ok((name.into(), context))
+    }
+
+    fn draw(&self, frame: &mut ratatui::Frame, inner: Rect) {
+        let machine = &self.machines[self.machine];
+        let fields = [
+            ("Model", self.name.as_str()),
+            (
+                "Machine",
+                if machine == "local" {
+                    "this machine"
+                } else {
+                    machine
+                },
+            ),
+            ("Context", self.context.as_str()),
+        ];
+        for (idx, (label, value)) in fields.into_iter().enumerate() {
+            let selected = idx == self.field;
+            let marker = if selected { g("▎", "|") } else { " " };
+            let value = if idx == 1 && selected && self.machines.len() > 1 {
+                format!("‹ {value} ›")
+            } else {
+                value.to_owned()
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{marker} {label:<8} {value}")).style(
+                    Style::default().fg(theme::FG).bg(if selected {
+                        theme::BG_HL
+                    } else {
+                        theme::SLATE
+                    }),
+                ),
+                Rect::new(inner.x, inner.y + idx as u16, inner.width, 1),
+            );
+        }
+        if inner.height > 3 {
+            frame.render_widget(
+                Paragraph::new(self.error.unwrap_or("Enter to download · Esc to cancel"))
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .style(Style::default().fg(theme::CYAN).bg(theme::SLATE)),
+                Rect::new(inner.x, inner.y + 3, inner.width, inner.height - 3),
+            );
+        }
+    }
+}
+
+async fn poll_model_pull(
+    client: &DaemonClient,
+    tx: &tokio::sync::mpsc::UnboundedSender<Action>,
+    job: uuid::Uuid,
+    name: &str,
+) -> (Option<String>, Option<crate::shell::client::ModelsResponse>) {
+    let name = truncate_str(name, 32);
+    let interval = Duration::from_secs(2);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let notice = loop {
+        ticks.tick().await;
+        let status = match client.model_pull_status(job).await {
+            Ok(status) => status,
+            Err(error) => return (Some(error), None),
+        };
+        let text = match status {
+            ModelPullStatus::Pulling {
+                completed_bytes,
+                total_bytes,
+            } => {
+                if total_bytes == 0 {
+                    format!("↓ {name}  downloading…")
+                } else {
+                    format!(
+                        "↓ {name}  {:.1} / {:.1} GB",
+                        completed_bytes as f64 / 1e9,
+                        total_bytes as f64 / 1e9
+                    )
+                }
+            }
+            ModelPullStatus::Creating {
+                context_tokens: Some(tokens),
+            } => {
+                format!(
+                    "making {} copy…",
+                    compact_tokens(u64::from(tokens), TokenUnits::Binary)
+                )
+            }
+            ModelPullStatus::Creating {
+                context_tokens: None,
+            } => "making long-context copy…".into(),
+            ModelPullStatus::Done {
+                tools: Some(false), ..
+            } => {
+                break Some("This model can't call tools, so Ocean won't list it.");
+            }
+            ModelPullStatus::Done {
+                warning: Some(_), ..
+            } => {
+                break Some(
+                    "Ollama did not report a trained context. No long-context copy was made.",
+                );
+            }
+            ModelPullStatus::Done { .. } => break None,
+            ModelPullStatus::Failed {
+                context_tokens: Some(_),
+            } => {
+                break Some("Ollama could not make the long-context copy.");
+            }
+            ModelPullStatus::Failed {
+                context_tokens: None,
+            } => {
+                break Some("Ollama could not finish downloading this model.");
+            }
+        };
+        if tx.send(Action::ModelPullProgress(text)).is_err() {
+            return (None, None);
+        }
+    };
+    match client.models().await {
+        Ok(catalog) => (notice.map(str::to_owned), Some(catalog)),
+        Err(_) => (
+            Some(
+                notice
+                    .unwrap_or("Could not refresh the model list. Press r to retry.")
+                    .into(),
+            ),
+            None,
+        ),
+    }
+}
+
 fn model_preload_route(entry: &ModelEntry) -> String {
     if entry.id.starts_with(&format!("{}/", entry.provider)) {
         entry.id.clone()
@@ -9119,7 +9512,11 @@ mod tests {
             }))
             .expect("picker payload");
         let (current, entries) = response.into_choices();
-        app.dispatch(Action::ModelsLoaded { current, entries });
+        app.dispatch(Action::ModelsLoaded {
+            current,
+            entries,
+            pull_peers: None,
+        });
 
         let screen = render_app_to_string(&mut app, 100, 40);
         let rows: Vec<_> = screen
@@ -9188,6 +9585,8 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
     }
+
+    mod model_pull;
 
     #[tokio::test]
     async fn models_picker_confirms_what_the_endpoint_may_unload() {

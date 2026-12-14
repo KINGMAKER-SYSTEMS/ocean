@@ -1022,6 +1022,27 @@ pub struct ModelsResponse {
     /// a present empty picker (everything hidden) stays empty.
     #[serde(default)]
     pub picker: Option<Vec<PickerGroup>>,
+    #[serde(default)]
+    pub pull_peers: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum ModelPullStatus {
+    Pulling {
+        completed_bytes: u64,
+        total_bytes: u64,
+    },
+    Creating {
+        context_tokens: Option<u32>,
+    },
+    Done {
+        tools: Option<bool>,
+        warning: Option<serde::de::IgnoredAny>,
+    },
+    Failed {
+        context_tokens: Option<u32>,
+    },
 }
 
 impl ModelsResponse {
@@ -1197,9 +1218,22 @@ impl DaemonClient {
     /// `GET /v1/models` — the registry with per-model readiness, for the
     /// `/models` picker overlay.
     pub async fn models(&self) -> Result<ModelsResponse, String> {
-        self.http
-            .get(format!("{}/v1/models", self.base))
-            .timeout(Duration::from_secs(10))
+        self.model_catalog(false).await
+    }
+
+    pub async fn models_with_pull_peers(&self) -> Result<ModelsResponse, String> {
+        self.model_catalog(true).await
+    }
+
+    async fn model_catalog(&self, pull_peers: bool) -> Result<ModelsResponse, String> {
+        let request = self.http.get(format!("{}/v1/models", self.base));
+        let request = if pull_peers {
+            request.query(&[("pull_peers", true)])
+        } else {
+            request
+        };
+        request
+            .timeout(Duration::from_secs(15))
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -1207,6 +1241,57 @@ impl DaemonClient {
             .json::<ModelsResponse>()
             .await
             .map_err(|_| "The daemon returned an invalid model catalog.".to_owned())
+    }
+
+    pub async fn start_model_pull(
+        &self,
+        endpoint: &str,
+        name: &str,
+        context: serde_json::Value,
+    ) -> Result<uuid::Uuid, String> {
+        #[derive(serde::Deserialize)]
+        struct Started {
+            job: uuid::Uuid,
+        }
+
+        let response = self
+            .http
+            .post(format!("{}/v1/models/pull", self.base))
+            .timeout(Duration::from_secs(10))
+            .json(&serde_json::json!({ "endpoint": endpoint, "name": name, "context": context }))
+            .send()
+            .await
+            .map_err(|_| "Could not reach the daemon to start the download.")?;
+        match response.status() {
+            reqwest::StatusCode::ACCEPTED => response
+                .json::<Started>()
+                .await
+                .map(|started| started.job)
+                .map_err(|_| "The daemon returned an invalid download job.".into()),
+            reqwest::StatusCode::CONFLICT => {
+                Err("This machine is already downloading a model.".into())
+            }
+            reqwest::StatusCode::BAD_REQUEST => {
+                Err("Check the model name, context, and Ollama machine.".into())
+            }
+            reqwest::StatusCode::NOT_FOUND => {
+                Err("The daemon could not find this machine or the download route.".into())
+            }
+            _ => Err("The daemon refused to start the download.".into()),
+        }
+    }
+
+    pub async fn model_pull_status(&self, job: uuid::Uuid) -> Result<ModelPullStatus, String> {
+        self.http
+            .get(format!("{}/v1/models/pull/{}", self.base, job.simple()))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .and_then(|response| response.error_for_status())
+            .map_err(|_| "Could not read download progress from the daemon.".to_owned())?
+            .json()
+            .await
+            .map_err(|_| "The daemon returned invalid download progress.".to_owned())
     }
 
     /// Preloading uses the local daemon's operator key, kept off proxies and redirects.

@@ -17598,7 +17598,11 @@ mod tests {
         let state = permission_test_state();
         let (provider, model) = state.runtime.current_model();
 
-        let Json(body) = models_list(State(state.clone())).await;
+        let Json(body) = models_list(
+            State(state.clone()),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
         let expected_models = tokio::task::spawn_blocking(|| {
             let env = ocean_agent::ProviderEnv::from_process();
             ocean_providers::configured_models(&env)
@@ -17738,7 +17742,7 @@ mod tests {
         let mut state = permission_test_state();
         state.provider_logins = Arc::new(provider_auth::ProviderLogins::with_auth_file(auth_file));
 
-        let Json(body) = models_list(State(state)).await;
+        let Json(body) = models_list(State(state), axum::extract::Query(Default::default())).await;
 
         assert_eq!(
             body["provider_accounts"]["openai-codex"],
@@ -17992,7 +17996,11 @@ esac
                 expected.extend(discovered);
             }
             for _ in 0..2 {
-                let Json(body) = models_list(State(state.clone())).await;
+                let Json(body) = models_list(
+                    State(state.clone()),
+                    axum::extract::Query(Default::default()),
+                )
+                .await;
                 for key in ["routes", "models"] {
                     let entries: Vec<_> = body[key]
                         .as_array()
@@ -18357,7 +18365,11 @@ esac
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         use_local_endpoint(&stub.base_url);
 
-        let Json(body) = models_list(State(state.clone())).await;
+        let Json(body) = models_list(
+            State(state.clone()),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
         assert!(
             stub.list_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
             "the catalog must query this fixture, not a previous endpoint cache entry"
@@ -18488,7 +18500,11 @@ esac
             assert_eq!(set, selected);
             let Json(got) = model_get(State(state.clone())).await;
             assert_eq!(got, selected);
-            let Json(body) = models_list(State(state.clone())).await;
+            let Json(body) = models_list(
+                State(state.clone()),
+                axum::extract::Query(Default::default()),
+            )
+            .await;
             assert_eq!(
                 body["current"]["route"],
                 format!("openai-compatible/{model}")
@@ -18552,7 +18568,11 @@ esac
         use_local_endpoint(&dead_url);
 
         let started = std::time::Instant::now();
-        let Json(body) = models_list(State(state.clone())).await;
+        let Json(body) = models_list(
+            State(state.clone()),
+            axum::extract::Query(Default::default()),
+        )
+        .await;
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "a dead endpoint must not hold the picker"

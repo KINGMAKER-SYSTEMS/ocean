@@ -344,7 +344,14 @@ pub enum Action {
     ModelsLoaded {
         current: String,
         entries: Vec<crate::shell::client::ModelEntry>,
+        pull_peers: Option<Vec<String>>,
     },
+    ModelPullProgress(String),
+    ModelPullFinished {
+        notice: Option<String>,
+        catalog: Option<crate::shell::client::ModelsResponse>,
+    },
+    ModelsFetchFailed(String),
     ModelLoadStarted {
         route: String,
         result: Result<(), String>,
