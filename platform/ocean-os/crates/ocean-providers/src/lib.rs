@@ -1042,11 +1042,11 @@ pub fn discovered_bare_model(
     }
     let mut candidates = Vec::new();
     for source in discovered {
-        if !source
-            .models
-            .iter()
-            .chain(&source.unverified)
-            .any(|model| model == name)
+        if !source.models.iter().any(|model| model == name)
+            && !source
+                .unverified
+                .iter()
+                .any(|model| same_ollama_model(model, name))
         {
             continue;
         }
@@ -5613,6 +5613,10 @@ mod tests {
             check_local_selection(&env, "mesh/mlx-model:7b@studio", &found),
             LocalSelectionCheck::NotServed { .. }
         ));
+        assert_eq!(
+            discovered_bare_model(&env, "mlx-model:latest", &found),
+            BareLocalModel::NeedsQualifiedId(vec!["mesh/mlx-model:latest@studio".into()])
+        );
     }
 
     #[test]

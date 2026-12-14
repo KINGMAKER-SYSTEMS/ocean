@@ -40,7 +40,8 @@ take main, that would refuse these working models.
   that answer moves a model the older listing routed or refused to unverified
   too, and drops its old `:latest` tags while `/api/tags` is silent.
   `ocean-providers` treats an unverified `foo` and `foo:latest` as one model,
-  so selecting either is unverified and the picker hides neither. The listing still verifies, so a non-mesh source with such a
+  so selecting either is unverified, the picker hides neither, and a bare
+  `foo:latest` finds the qualified route. The listing still verifies, so a non-mesh source with such a
   model keeps serving its proven models and their runtime state, and is not
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
@@ -87,15 +88,16 @@ from a proxy in front of Ollama); the reasoning above stands.
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
 - `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
   of two runs, and none of the failures are in discovery. This host's `/tmp`
-  is a nearly full tmpfs. On the final head, run there, 1302 passed and 31
+  is a nearly full tmpfs. On the final head, run there, 1299 passed and 34
   that write temp files failed on space; rerun with `TMPDIR` on disk, those
-  31 passed. A full run with `TMPDIR` on disk on the previous head passed
+  34 passed. A full run with `TMPDIR` on disk on the previous head passed
   1329. Its other four are home-boundary tests that need a temp dir outside
   home, and they passed in the `/tmp` run.
 - `cargo test -p ocean-providers`: 145 and 6 passed. The extended
   `a_mesh_model_whose_lookup_has_not_completed_is_not_refused` checks that an
   unverified `mlx-model` selected as `mlx-model:latest` is unverified and
-  keeps its route, while `mlx-model:7b` is not served.
+  keeps its route, that a bare `mlx-model:latest` finds its qualified route,
+  and that `mlx-model:7b` is not served.
 - `cargo clippy -p ocean-daemon -p ocean-providers --all-targets`: nothing on
   the changed lines.
 - Live: the fast route answers `/api/show` with 200 and tools for
