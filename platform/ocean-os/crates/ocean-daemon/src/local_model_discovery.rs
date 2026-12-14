@@ -67,10 +67,9 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 const KEEP_WARM_EVERY: Duration = Duration::from_secs(10);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
-/// Models asked at once, before any capability is known for an endpoint,
-/// to decide whether it has a capability endpoint.
+/// Models asked at once while no lookup on an endpoint has answered.
 const FIRST_PROBES: usize = 4;
-/// Further models asked when none of the first probes answered.
+/// Further models asked, while none has answered, before a refresh stops.
 const UNDECIDED_PROBES: usize = 4;
 
 /// Time limits for one refresh: each request, and the whole refresh.
@@ -1084,88 +1083,50 @@ async fn fetch_tool_capable_models(
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
     let lookups = async {
-        // With nothing cached for this endpoint, the first `FIRST_PROBES`
-        // models, asked at once, decide whether it has a capability endpoint
-        // at all, so a gateway listing hundreds of models is asked only those.
-        // When every probe says it has none, it has none. Otherwise the rest
-        // are asked: one answer shows it has one, and only every model's
-        // latest lookup saying so shows it has none. A model whose own lookup
-        // fails (its backend down behind a gateway) decides nothing, and is
-        // asked again after the rest, so a fast failure is retried and a hung
-        // lookup holds back no other.
-        let mut ask_last = Vec::new();
-        let mut no_endpoint = vec![false; models.len()];
-        let mut asked = vec![false; models.len()];
-        if capabilities.iter().all(Option::is_none) {
-            let mut probes = tokio::task::JoinSet::new();
-            for (index, (id, _)) in models.iter().enumerate().take(FIRST_PROBES) {
-                asked[index] = true;
-                let client = client.clone();
-                let root = root.to_string();
-                let bearer = bearer.map(str::to_string);
-                let id = id.clone();
-                probes.spawn(async move {
-                    (
-                        index,
-                        show_capabilities(&client, budget.request, &root, bearer.as_deref(), &id)
-                            .await,
-                    )
-                });
-            }
-            // Each answer is kept as it lands, so a refresh that runs out of
-            // time keeps what the quicker probes learned.
-            let mut all_say_none = true;
-            while let Some(joined) = probes.join_next().await {
-                match joined {
-                    Ok((index, Capabilities::Known(known))) => {
-                        remember(index, &known);
-                        capabilities[index] = Some(known);
-                        all_say_none = false;
-                    }
-                    Ok((index, Capabilities::NoEndpoint)) => no_endpoint[index] = true,
-                    Ok((index, Capabilities::Failed)) => {
-                        ask_last.push(index);
-                        all_say_none = false;
-                    }
-                    // A dropped task learned nothing: no evidence of no endpoint.
-                    Err(_) => all_say_none = false,
-                }
-            }
-            if all_say_none {
-                return Some(Refresh::Listed(unfiltered()));
-            }
-        }
-        // While no lookup has answered, only `UNDECIDED_PROBES` more models are
-        // asked, so an endpoint whose lookups all fail is not swept on every
-        // retry; once one answers, every model still unknown is asked. Failed
-        // first probes are asked again last, once anything has answered.
+        // With nothing cached for this endpoint, the lookups decide whether it
+        // has a capability endpoint at all. While none has answered, only the
+        // first `FIRST_PROBES` models are asked at once, and only
+        // `FIRST_PROBES + UNDECIDED_PROBES` in all, so a gateway listing
+        // hundreds of models, or one whose lookups all fail, is not swept on
+        // every refresh. One answer shows it has one, and every model still
+        // unknown is then asked, `SHOW_CONCURRENCY` at a time in a sliding
+        // window, so a hung lookup holds only its own slot. Each answer is
+        // kept as it lands, so a refresh that runs out of time keeps what was
+        // learned. A lookup that fails fast (a reset, a 5xx) is asked once
+        // more after the rest, once anything has answered; one that timed out
+        // has spent its time, and its backend is busy, so it is not. Only
+        // every asked model's latest lookup saying there is no capability
+        // endpoint lists the endpoint unfiltered.
         let mut decided = capabilities.iter().any(Option::is_some);
-        let mut queued = vec![false; models.len()];
-        let mut queue = std::collections::VecDeque::new();
-        for index in (0..models.len())
-            .filter(|index| {
-                capabilities[*index].is_none() && !no_endpoint[*index] && !ask_last.contains(index)
-            })
-            .take(if decided {
-                usize::MAX
-            } else {
-                UNDECIDED_PROBES
-            })
-        {
-            queued[index] = true;
-            queue.push_back(index);
-        }
-        let mut retried = false;
+        let mut allowance = if decided {
+            usize::MAX
+        } else {
+            FIRST_PROBES + UNDECIDED_PROBES
+        };
+        let mut unasked: std::collections::VecDeque<usize> = (0..models.len())
+            .filter(|index| capabilities[*index].is_none())
+            .collect();
+        let mut retry = std::collections::VecDeque::new();
+        let mut retried = vec![false; models.len()];
+        let mut asked = vec![false; models.len()];
+        let mut no_endpoint = vec![false; models.len()];
+        let mut lookups = tokio::task::JoinSet::new();
         loop {
-            if queue.is_empty() && !retried {
-                retried = true;
-                if decided || no_endpoint.iter().any(|none| *none) {
-                    queue.extend(ask_last.iter().copied());
-                }
-            }
-            let mut lookups = tokio::task::JoinSet::new();
-            while lookups.len() < SHOW_CONCURRENCY {
-                let Some(index) = queue.pop_front() else {
+            let window = if decided {
+                SHOW_CONCURRENCY
+            } else {
+                FIRST_PROBES
+            };
+            while lookups.len() < window {
+                let next = if allowance > 0 && !unasked.is_empty() {
+                    allowance -= 1;
+                    unasked.pop_front()
+                } else if decided || no_endpoint.iter().any(|none| *none) {
+                    retry.pop_front()
+                } else {
+                    None
+                };
+                let Some(index) = next else {
                     break;
                 };
                 asked[index] = true;
@@ -1174,45 +1135,40 @@ async fn fetch_tool_capable_models(
                 let bearer = bearer.map(str::to_string);
                 let id = models[index].0.clone();
                 lookups.spawn(async move {
-                    (
-                        index,
+                    let asked_at = Instant::now();
+                    let answer =
                         show_capabilities(&client, budget.request, &root, bearer.as_deref(), &id)
-                            .await,
-                    )
+                            .await;
+                    (index, answer, asked_at.elapsed() < budget.request)
                 });
             }
-            if lookups.is_empty() {
+            let Some(joined) = lookups.join_next().await else {
                 break;
-            }
-            while let Some(joined) = lookups.join_next().await {
-                // A dropped task means nothing was learned about this model.
-                match joined {
-                    Ok((index, Capabilities::Known(known))) => {
-                        remember(index, &known);
-                        capabilities[index] = Some(known);
-                    }
-                    Ok((index, Capabilities::NoEndpoint)) => no_endpoint[index] = true,
-                    Ok((index, Capabilities::Failed)) => no_endpoint[index] = false,
-                    Err(_) => {}
+            };
+            // A dropped task means nothing was learned about this model.
+            match joined {
+                Ok((index, Capabilities::Known(known), _)) => {
+                    remember(index, &known);
+                    capabilities[index] = Some(known);
+                    no_endpoint[index] = false;
+                    decided = true;
+                    allowance = usize::MAX;
                 }
-            }
-            if !decided && capabilities.iter().any(Option::is_some) {
-                decided = true;
-                for index in 0..models.len() {
-                    if capabilities[index].is_none() && !queued[index] && !ask_last.contains(&index)
-                    {
-                        queued[index] = true;
-                        queue.push_back(index);
+                Ok((index, Capabilities::NoEndpoint, _)) => no_endpoint[index] = true,
+                Ok((index, Capabilities::Failed, fast)) => {
+                    no_endpoint[index] = false;
+                    if fast && !retried[index] {
+                        retried[index] = true;
+                        retry.push_back(index);
                     }
                 }
+                Err(_) => {}
             }
         }
-        // No answer, and every model asked says there is no capability
-        // endpoint, at its latest lookup.
         let all_say_none = (0..models.len())
             .filter(|index| asked[*index])
             .all(|index| no_endpoint[index]);
-        if capabilities.iter().all(Option::is_none) && all_say_none {
+        if !decided && all_say_none {
             return Some(Refresh::Listed(unfiltered()));
         }
         None
@@ -2364,6 +2320,74 @@ pub(super) mod tests {
                 ("hung".to_string(), None)
             ]
         );
+        server.abort();
+    }
+
+    /// A hung lookup holds only its own slot, and a lookup that fails fast
+    /// once anywhere in the sweep is asked again, within the same refresh.
+    #[tokio::test]
+    async fn a_hung_lookup_holds_only_its_own_slot() {
+        let failed_once = Arc::new(AtomicUsize::new(0));
+        let listing: Vec<_> = (0..12).map(|n| json!({"id": format!("m{n:02}")})).collect();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move { Json(json!({"data": listing})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let failed_once = failed_once.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let model = body["model"].as_str().unwrap_or_default().to_string();
+                        let fail =
+                            model == "m05" && failed_once.fetch_add(1, Ordering::SeqCst) == 0;
+                        async move {
+                            if model == "m01" {
+                                std::future::pending::<()>().await;
+                            }
+                            if fail {
+                                Err(axum::http::StatusCode::BAD_GATEWAY)
+                            } else {
+                                Ok(Json(json!({"capabilities": ["tools"]})))
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Mesh, &base_url);
+        let budget = Budget {
+            request: Duration::from_secs(5),
+            refresh: Duration::from_secs(1),
+        };
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            budget,
+        )
+        .await;
+        let Refresh::Unverified(served) = refresh else {
+            panic!("the hung lookup leaves the refresh unverified");
+        };
+        let unknown: Vec<_> = served
+            .tools()
+            .into_iter()
+            .filter(|(_, tools)| *tools != Some(true))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        assert_eq!(
+            unknown,
+            ["m01"],
+            "every other model, m05 on its retry, answered"
+        );
+        assert_eq!(failed_once.load(Ordering::SeqCst), 2, "m05 was asked twice");
         server.abort();
     }
 

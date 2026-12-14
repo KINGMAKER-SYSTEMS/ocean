@@ -33,24 +33,23 @@ expire their listing, keep serving nothing before a verified listing.
 
 With nothing cached for an endpoint, the refresh used to probe only the first
 listed model and give up when its lookup failed, so a peer whose first-listed
-model was the failing one proved nothing. The first `FIRST_PROBES` (4) models
-are now asked at once, each with the full request budget. All four saying the
-endpoint has no capability endpoint lists it unfiltered, as one probe did
-before. Otherwise the rest are asked, and the models whose lookup failed are
-asked again after them, so a fast failure is retried and a hung lookup holds
-back no other model. While no lookup has answered, only `UNDECIDED_PROBES` (4)
-more models are asked, and failed probes are not asked again, so an endpoint
-whose lookups all fail gets 8 lookups a refresh, not one per model; once one
-answers, every model still unknown is asked in the same refresh. A 429 or 408
-from `/api/show` is now a failed lookup, so four concurrent probes hitting a
-rate limit no longer read as a missing capability endpoint and route every
-model unfiltered. Each answer is kept as it lands, so a refresh that runs
-out of time keeps what the quicker probes learned. One answer shows the
-endpoint has a capability endpoint; only every asked model's latest lookup
-saying it has none lists it unfiltered, so a not-found answer beside a failure
-routes nothing unverified. A fresh peer whose
-answer proved nothing is served nothing, as before, so it refuses no selection
-and is retried inline.
+model was the failing one proved nothing; and it asked the rest in batches of
+eight, each batch waiting on its slowest lookup. The lookups now run in one
+sliding window. While none has answered, `FIRST_PROBES` (4) models are asked at
+once and `FIRST_PROBES + UNDECIDED_PROBES` (8) in all, so an endpoint whose
+lookups all fail, or a gateway without `/api/show` listing hundreds of models,
+is not swept on every refresh. Once one answers, every model still unknown is
+asked, `SHOW_CONCURRENCY` (8) at a time, a hung lookup holding only its own
+slot, and each answer kept as it lands, so a refresh that runs out of time
+keeps what was learned. A lookup that fails fast (a reset, a 5xx) is asked once
+more after the rest, once anything has answered; one that timed out has spent
+its time on a busy backend and is not. Only every asked model's latest lookup
+saying there is no capability endpoint lists the endpoint unfiltered, so a
+not-found answer beside a failure routes nothing unverified. A 429 or 408 from
+`/api/show` is now a failed lookup, so probes hitting a rate limit no longer
+read as a missing capability endpoint and route every model unfiltered. A
+fresh peer whose answer proved nothing is served nothing, as before, so it
+refuses no selection and is retried inline.
 
 A verified listing now records the models its lookups found without tools
 (`without_tools`), and a model it refused stays refused rather than becoming
@@ -59,7 +58,7 @@ weights digest changes.
 
 ## Validation
 
-- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 38
+- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 39
   passed, including the new `a_fresh_daemon_routes_what_a_partial_answer_proved`
   (a peer whose four first-listed models' lookups never answer, with an alias
   known only by its weights: the proven model routes, the others are
@@ -70,6 +69,9 @@ weights digest changes.
   and without `/api/show`: the listing completes),
   `an_endpoint_whose_lookups_all_fail_is_not_swept` (40 models, every lookup
   502 or 429: 8 lookups, not 40, and not unfiltered),
+  `a_hung_lookup_holds_only_its_own_slot` (one hung lookup, one 502 once in the
+  sweep: every other model answered, the 502 on its retry, before the refresh
+  timed out),
   `one_answer_after_failed_probes_has_every_model_asked` (30 models, the first
   four fail once: all 30 listed in one refresh) and `a_hung_first_probe_loses_no_other_answer` (the
   refresh times out on one hung probe and keeps the other two answers) and `a_model_added_since_the_verified_listing_routes_once_proven`
@@ -79,7 +81,7 @@ weights digest changes.
   `a_busy_mesh_peer_keeps_its_models_ready` and
   `a_model_on_new_weights_routes_once_its_own_lookup_shows_tools` fail on the
   first run after a rebuild and pass on reruns, as on `main`.
-- `cargo test -p ocean-daemon --bin ocean-daemon`: 1330 passed.
+- `cargo test -p ocean-daemon --bin ocean-daemon`: 1331 passed.
 - `cargo test -p ocean-providers --lib`: 145 passed, including the new
   `a_mesh_model_whose_lookup_has_not_completed_is_not_refused` (selection,
   picker route and bare id);
