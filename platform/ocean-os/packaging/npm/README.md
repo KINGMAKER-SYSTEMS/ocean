@@ -58,22 +58,15 @@ access before removing an existing working installation.
 ocean-update
 ```
 
-That reinstalls the package-local `ocean` + `ocean-daemon` pair via bun (or
-npm as fallback). It does not replace an already-running daemon process. Finish
-active turns and restart the exact unsupervised `ocean-daemon` process before
-expecting a newly installed sibling binary to serve requests; `ocean-update`
-prints this reminder instead of guessing at or pattern-killing a process.
+The command reinstalls the package via Bun or npm, compares the installed
+build revision with the local daemon, and waits up to 15 minutes for idle.
+If work is still active, it prints `daemon busy, will retry`. Run
+`ocean-update` again to retry.
 
-### Existing supervised daemon installations
-
-The npm package does not rewrite launchd state or
-`~/.local/libexec/ocean-daemon/current`. If the
-`dev.risingtides.ocean-daemon` LaunchAgent is installed, the TUI intentionally
-uses that separately managed immutable daemon artifact rather than directly
-spawning the package sibling. Update that supervised daemon from an updated
-`main` checkout with `ops/install-ocean-daemon.sh`; `ocean-update` updates only
-the npm distribution. On machines without the LaunchAgent, the TUI discovers
-and directly starts the package's sibling `ocean-daemon`.
+For an unsupervised daemon it restarts the package sibling listening on the
+daemon port. With the named LaunchAgent or systemd user unit, it promotes
+the new binary under `~/.local/libexec/ocean-daemon`, restarts that job,
+and restores the previous selection if the new revision fails its health check.
 
 ## Publishing a release (maintainers)
 
@@ -103,7 +96,7 @@ with `--frozen --fail`, reproduces applicable Moka and LiveKit protocol NOTICE
 files from those exact graphs, and requires byte-identical consecutive output.
 
 The npm package uses the SPDX expression `MIT OR Apache-2.0`. Its exact
-12-file payload is the two binaries, updater, README, package metadata, root
+13-file payload is the two binaries, updater and helper, README, package metadata, root
 `LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE.md`, `CREDITS.md`,
 `TRADEMARKS.md`, and generated `THIRD-PARTY-LICENSES.txt`. `test-package.sh`
 byte-compares the project legal files to the current source tree, checks the

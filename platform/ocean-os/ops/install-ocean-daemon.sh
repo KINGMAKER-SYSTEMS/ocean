@@ -15,6 +15,8 @@ UPDATE_PLIST_SRC="$REPO/deploy/$UPDATE_LABEL.plist"
 UPDATE_PLIST_DST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
 UPDATE_SCRIPT_SRC="$REPO/ops/update-ocean-daemon.sh"
 UPDATE_SCRIPT_DST="$LIBEXEC/update/update-ocean-daemon.sh"
+UPDATE_HELPER_SRC="$REPO/packaging/npm/ocean-daemon-update-common.sh"
+UPDATE_HELPER_DST="$LIBEXEC/update/ocean-daemon-update-common.sh"
 COMMAND_LINK="$HOME/.local/bin/ocean-daemon"
 # Only rustup's proxy directory: a direct toolchain bin would bypass the
 # platform/ocean-os/rust-toolchain.toml pin.
@@ -156,6 +158,7 @@ rollback() {
   if [[ "$UPDATE_TOUCHED" == 1 ]]; then
     launchctl bootout "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1 || true
     wait_unloaded "$UPDATE_LABEL" || failed=1
+    restore_path previous-update-helper "$UPDATE_HELPER_DST" || failed=1
     restore_path previous-update-script "$UPDATE_SCRIPT_DST" || failed=1
     restore_path previous-update-plist "$UPDATE_PLIST_DST" || failed=1
     if [[ "$failed" == 0 && "$PREVIOUS_UPDATE_LOADED" == 1 ]]; then
@@ -179,7 +182,7 @@ finish() {
     rollback || retain=1
   fi
   for path in "$LIBEXEC/current" "$LIBEXEC/launch.sh" "$PLIST_DST" "$COMMAND_LINK" \
-              "$UPDATE_SCRIPT_DST" "$UPDATE_PLIST_DST"; do
+              "$UPDATE_SCRIPT_DST" "$UPDATE_HELPER_DST" "$UPDATE_PLIST_DST"; do
     rm -f "$path.install.$$"
   done
   if [[ "$retain" == 0 && -n "$STAGE" ]]; then
@@ -234,7 +237,7 @@ fi
 # daemon drifted 92 commits behind main on one machine. The agent runs the
 # INSTALLED COPY of the updater — never a dev checkout (same isolation as
 # launch.sh) — and its source lives in a standalone clone, not a worktree.
-[[ -f "$UPDATE_PLIST_SRC" && -f "$UPDATE_SCRIPT_SRC" ]] || {
+[[ -f "$UPDATE_PLIST_SRC" && -f "$UPDATE_SCRIPT_SRC" && -f "$UPDATE_HELPER_SRC" ]] || {
   echo "FATAL: updater template or script missing from the checkout." >&2
   exit 70
 }
@@ -283,6 +286,7 @@ snapshot_path previous-current "$LIBEXEC/current"
 snapshot_path previous-launcher "$LIBEXEC/launch.sh"
 snapshot_path previous-plist "$PLIST_DST"
 snapshot_path previous-command "$COMMAND_LINK"
+snapshot_path previous-update-helper "$UPDATE_HELPER_DST"
 snapshot_path previous-update-script "$UPDATE_SCRIPT_DST"
 snapshot_path previous-update-plist "$UPDATE_PLIST_DST"
 if [[ -L "$LIBEXEC/current" ]]; then
@@ -356,6 +360,7 @@ echo "==> installing the daemon updater agent ($UPDATE_LABEL)"
 UPDATE_TOUCHED=1
 launchctl bootout "$DOMAIN/$UPDATE_LABEL" 2>/dev/null || true
 wait_unloaded "$UPDATE_LABEL" || exit 75
+publish_path "$UPDATE_HELPER_SRC" "$UPDATE_HELPER_DST"
 publish_path "$STAGE/update-script" "$UPDATE_SCRIPT_DST"
 publish_path "$STAGE/update-plist" "$UPDATE_PLIST_DST"
 bootstrap_unloaded "$UPDATE_LABEL" "$UPDATE_PLIST_DST" || exit 70

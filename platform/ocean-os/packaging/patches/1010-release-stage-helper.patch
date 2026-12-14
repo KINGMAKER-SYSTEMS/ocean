@@ -1,0 +1,32 @@
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -98,3 +98,9 @@
+       - name: Build release binaries
+-        run: cargo build --locked --release -p ocean-tui -p ocean-daemon
++        run: |
++          export OCEAN_BUILD_REVISION="$GITHUB_SHA"
++          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
++            export OCEAN_RELEASE_VERSION="${GITHUB_REF_NAME#v}"
++          fi
++          cargo build --locked --release -p ocean-tui -p ocean-daemon
++          test "$(target/release/ocean-daemon --version)" = "ocean-daemon ${GITHUB_SHA:0:12}"
+
+@@ -152,2 +158,3 @@
+           test "$(node -p 'require("./package.json").version')" = "$version"
++          npm pkg set "oceanRevision=$GITHUB_SHA"
+           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+@@ -177,3 +184,3 @@
+           mkdir -p release-staging/npm/bin release-staging/binary
+-          cp packaging/npm/package.json packaging/npm/README.md packaging/npm/ocean-update.sh release-staging/npm/
++          cp packaging/npm/package.json packaging/npm/README.md packaging/npm/ocean-update.sh packaging/npm/ocean-daemon-update-common.sh release-staging/npm/
+           cp packaging/npm/bin/ocean packaging/npm/bin/ocean-daemon release-staging/npm/bin/
+@@ -225,6 +232,6 @@
+
+-      - name: Smoke-test twelve-file npm and Bun installs
++      - name: Smoke-test thirteen-file npm and Bun installs
+         run: |
+           SOURCE_ROOT="$GITHUB_WORKSPACE/platform/ocean-os" RUN_BUN_SMOKE=1 \
+-            EXPECTED_VERSION="$RELEASE_VERSION" \
++            EXPECTED_VERSION="$RELEASE_VERSION" EXPECTED_REVISION="$GITHUB_SHA" \
+             packaging/npm/test-package.sh release-staging/npm

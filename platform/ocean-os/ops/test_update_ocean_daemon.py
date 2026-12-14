@@ -13,6 +13,7 @@ import time
 import unittest
 
 SOURCE = Path(__file__).with_name("update-ocean-daemon.sh")
+HELPER = SOURCE.parent.parent / "packaging/npm/ocean-daemon-update-common.sh"
 TARGET = "1" * 40
 PREVIOUS = "2" * 40
 
@@ -173,6 +174,7 @@ class UpdaterFixture(unittest.TestCase):
             script.write_text(re.sub(
                 r"(?<=\$)HOME\b|(?<=\$\{)HOME\b", "OCEAN_UPDATE_FIXTURE_HOME", SOURCE.read_text()
             ))
+            (home / HELPER.name).write_bytes(HELPER.read_bytes())
             repo = home / "dev/ocean"
             (repo / ".git").mkdir(parents=True)
             (repo / "platform/ocean-os").mkdir(parents=True)
@@ -484,7 +486,7 @@ class PortableTimeout(unittest.TestCase):
     """The updater must run where no GNU `timeout` is installed (stock macOS)."""
 
     def run_block(self, commands, *, tools):
-        text = SOURCE.read_text()
+        text = HELPER.read_text()
         start = text.index("# --- portable timeout")
         end = text.index("# --- end portable timeout")
         with tempfile.TemporaryDirectory() as tmp:
@@ -495,8 +497,9 @@ class PortableTimeout(unittest.TestCase):
                     capture_output=True, text=True, check=True,
                 ).stdout.strip()
                 (bin_dir / tool).symlink_to(found)
+            (bin_dir / "helper").write_text(text[start:end])
             return subprocess.run(
-                ["/bin/bash", "-c", text[start:end] + commands],
+                ["/bin/bash", "-c", 'source "$1" || exit $?\n' + commands, "_", str(bin_dir / "helper")],
                 env={"PATH": str(bin_dir)}, capture_output=True, text=True, timeout=30,
             )
 

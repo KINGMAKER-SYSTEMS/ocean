@@ -30,15 +30,15 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   directory: on machines without launchd supervision, the TUI discovers the
   daemon as a sibling of its own binary
   (`crates/ocean-tui/src/shell/daemon_boot.rs`).
-- The npm wrapper does not own launchd or
-  `~/.local/libexec/ocean-daemon/current`. An installed
-  `dev.risingtides.ocean-daemon` LaunchAgent continues to use the immutable
-  artifact published by `ops/install-ocean-daemon.sh`; package updates must not
-  silently flip that separately supervised artifact.
+- `ocean-update` uses the packaged full build revision and waits for idle
+  before restarting the verified sibling listener or promoting an artifact
+  through the existing supervision layout and installer lock.
+  `npm/ocean-daemon-update-common.sh` shares the idle and rollback code with
+  the source updater. `patches/1010-release-stage-helper.patch` stages it.
 - The release workflow must consume the exact `rust-toolchain.toml` pin, build
   with the lockfile, and fail closed unless both the runner and built binaries
   are macOS arm64.
-- The npm package declares `MIT OR Apache-2.0`. Both the 12-file npm payload and
+- The npm package declares `MIT OR Apache-2.0`. Both the 13-file npm payload and
   nine-file GitHub binary archive carry byte-identical root `LICENSE`,
   `LICENSE-APACHE`, `LICENSE-MIT`, `NOTICE.md`, `CREDITS.md`, and
   `TRADEMARKS.md`, plus generated `THIRD-PARTY-LICENSES.txt` containing full
@@ -77,7 +77,7 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   reconciliation have succeeded.
 - Teammate setup and update flow is documented in `npm/README.md`; keep it
   accurate when the workflow or package layout changes, including package
-  access settings and the non-hot-swapped unsupervised daemon caveat.
+  access settings and daemon restart behavior.
 
 ## Work Guidance
 
@@ -88,7 +88,7 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 
 - `node -e "JSON.parse(require('fs').readFileSync('packaging/npm/package.json','utf8'))"`
 - `bash -n packaging/generate-license-inventory.sh packaging/npm/test-package.sh`
-- `sh -n packaging/npm/ocean-update.sh`
+- `bash -n packaging/npm/ocean-update.sh` and `python3 -B ops/test_ocean_update.py`
 - `python3 -B packaging/test_license_inventory.py` checks all four cargo-about
   invocations for default and Linux targets with an executable fixture (Python
   3.11+), including
@@ -98,7 +98,7 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   `cmp` the results:
   `packaging/generate-license-inventory.sh /path/to/cargo-about /tmp/licenses.txt`.
 - With executable binaries plus the six project legal files and generated
-  inventory assembled as the workflow's 12-file staging package:
+  inventory assembled as the workflow's 13-file staging package:
   `RUN_BUN_SMOKE=1 EXPECTED_VERSION=0.0.0-dev packaging/npm/test-package.sh /path/to/staged/npm`.
 - After a tag push: confirm the Release workflow is green, verify the release
   tarball checksum, and confirm

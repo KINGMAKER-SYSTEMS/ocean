@@ -185,6 +185,9 @@ class InstallerFixture(unittest.TestCase):
             "<plist>__OCEAN_HOME__ update</plist>\n")
         (self.repo / "ops/update-ocean-daemon.sh").write_text(
             "#!/bin/sh\n# candidate updater script\n")
+        helper = self.repo / "packaging/npm/ocean-daemon-update-common.sh"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("# fixture helper\n")
         self.libexec = self.fixture_home / ".local/libexec/ocean-daemon"
         self.libexec.mkdir(parents=True)
         self.old_binary = self.libexec / f"ocean-daemon-{OLD_REV}"
@@ -327,6 +330,8 @@ class InstallerFixture(unittest.TestCase):
         script = self.libexec / "update/update-ocean-daemon.sh"
         script.parent.mkdir()
         script.write_bytes((self.repo / "ops/update-ocean-daemon.sh").read_bytes())
+        helper = script.with_name("ocean-daemon-update-common.sh")
+        helper.write_bytes(b"previous updater helper")
         plist = self.plist.with_name(f"{UPDATE_LABEL}.plist")
         plist.write_bytes(b"previous updater plist")
         self.state["update_loaded"] = True
@@ -334,6 +339,7 @@ class InstallerFixture(unittest.TestCase):
         self.assertTrue(self.state["update_loaded"])
         self.assertEqual(plist.read_bytes(), b"previous updater plist")
         self.assertEqual(script.read_bytes(), (self.repo / "ops/update-ocean-daemon.sh").read_bytes())
+        self.assertEqual(helper.read_bytes(), b"previous updater helper")
         self.assertEqual(self.state["update_loaded_bootstraps"], 12)
         self.assertIn("previous installation restored", self.last_output)
 
