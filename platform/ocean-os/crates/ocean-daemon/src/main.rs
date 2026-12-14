@@ -17616,9 +17616,10 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            9,
-            "legacy keys plus auth routes, picker, account status, native status, native sandbox and agent fallback"
+            10,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox and agent fallback"
         );
+        assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
@@ -18403,6 +18404,7 @@ esac
                 "ok",
                 "picker",
                 "provider_accounts",
+                "pull_peers",
                 "routes",
             ]
         );
