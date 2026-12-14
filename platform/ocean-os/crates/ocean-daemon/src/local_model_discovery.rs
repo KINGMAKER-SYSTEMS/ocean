@@ -33,7 +33,7 @@ use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -103,7 +103,7 @@ struct Entry {
     /// not be fully verified; `None` once a listing is verified. The last good
     /// listing is served only for these models, so a model the endpoint
     /// stopped listing stops routing, and comes back when it is listed again.
-    listed_unverified: Option<BTreeSet<String>>,
+    listed_unverified: Option<Served>,
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
@@ -114,8 +114,8 @@ impl Entry {
     fn serving(&self) -> Option<(Instant, Listing)> {
         let (listed_at, listing) = self.last_good.as_ref()?;
         let mut listing = listing.clone();
-        if let Some(listed) = &self.listed_unverified {
-            listing.retain_listed(listed);
+        if let Some(served) = &self.listed_unverified {
+            listing.retain_served(served);
         }
         Some((*listed_at, listing))
     }
@@ -132,14 +132,43 @@ struct Listing {
 }
 
 impl Listing {
-    /// Keep only the models the endpoint lists now.
-    fn retain_listed(&mut self, listed: &BTreeSet<String>) {
-        self.models.retain(|id| listed.contains(id));
-        self.ollama_tags.retain(|id, _| listed.contains(id));
-        self.served_quants.retain(|id, _| listed.contains(id));
-        self.reported_digests.retain(|id, _| listed.contains(id));
-        self.local.retain(|id, _| listed.contains(id));
-        self.configured_contexts.retain(|id, _| listed.contains(id));
+    /// Keep only what the endpoint serves now: a model it still lists on the
+    /// same weights and, while `/api/tags` is unknown, the last known aliases
+    /// of one. A model whose weights changed waits for its own verification.
+    fn retain_served(&mut self, served: &Served) {
+        let checked = |id: &str| {
+            self.reported_digests
+                .get(id)
+                .or_else(|| self.ollama_tags.get(id))
+        };
+        let mut kept: HashSet<String> = served
+            .models
+            .iter()
+            .filter(|(id, now)| match (now, checked(id)) {
+                (Some(now), Some(was)) => now == was,
+                _ => true,
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !served.tags_answered {
+            let weights: HashSet<&String> = kept
+                .iter()
+                .filter_map(|id| self.ollama_tags.get(id))
+                .collect();
+            let aliases: Vec<String> = self
+                .ollama_tags
+                .iter()
+                .filter(|(_, digest)| weights.contains(digest))
+                .map(|(name, _)| name.clone())
+                .collect();
+            kept.extend(aliases);
+        }
+        self.models.retain(|id| kept.contains(id));
+        self.ollama_tags.retain(|id, _| kept.contains(id));
+        self.served_quants.retain(|id, _| kept.contains(id));
+        self.reported_digests.retain(|id, _| kept.contains(id));
+        self.local.retain(|id, _| kept.contains(id));
+        self.configured_contexts.retain(|id, _| kept.contains(id));
     }
 
     fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
@@ -214,16 +243,27 @@ impl Listing {
     }
 }
 
+/// What an endpoint serves now, from a refresh that could not verify every
+/// model.
+struct Served {
+    /// Each model it serves (every `/v1/models` id, and each `/api/tags`
+    /// alias sharing a listed model's weights), with the weights digest
+    /// `/api/tags` reported for it.
+    models: BTreeMap<String, Option<String>>,
+    /// Whether `/api/tags` answered. Without it, an alias `/v1/models` leaves
+    /// out cannot be told from a removed tag.
+    tags_answered: bool,
+}
+
 /// What one refresh learned about an endpoint.
 enum Refresh {
     /// The endpoint answered and every listed model was checked: the
     /// tool-capable models it serves.
     Listed(Listing),
-    /// The endpoint answered its listing (these model ids), but not every
-    /// capability lookup completed. A listed model is not proven absent, so
-    /// the last good listing stands for it; one the endpoint no longer lists
-    /// is gone and is dropped.
-    Unverified(BTreeSet<String>),
+    /// The endpoint answered its listing, but not every capability lookup
+    /// completed. A model it still serves is not proven absent, so the last
+    /// good listing stands for it; one it no longer serves stops routing.
+    Unverified(Served),
     /// The endpoint's listing could not be read.
     Unreachable,
 }
@@ -588,8 +628,8 @@ fn store(
             entry.last_good = Some((now, models));
             entry.listed_unverified = None;
         }
-        Refresh::Unverified(listed) => {
-            entry.listed_unverified = Some(listed);
+        Refresh::Unverified(served) => {
+            entry.listed_unverified = Some(served);
             tracing::debug!(
                 provider = source.provider.as_str(),
                 base_url = %source.base_url,
@@ -706,8 +746,9 @@ async fn fetch_tool_capable_models(
     let tags = tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer))
         .await
         .ok()
-        .flatten()
-        .unwrap_or_default();
+        .flatten();
+    let tags_answered = tags.is_some();
+    let tags = tags.unwrap_or_default();
     let tag_digests: BTreeMap<_, _> = tags
         .iter()
         .filter(|tag| !tag.digest.is_empty())
@@ -720,15 +761,24 @@ async fn fetch_tool_capable_models(
             .iter()
             .filter_map(|(id, _)| tag_digests.get(id.as_str()).copied())
             .collect();
-        models
+        let models = models
             .iter()
-            .map(|(id, _)| id.clone())
+            .map(|(id, _)| {
+                let digest = tag_digests
+                    .get(id.as_str())
+                    .map(|digest| (*digest).to_string());
+                (id.clone(), digest)
+            })
             .chain(
                 tags.iter()
                     .filter(|tag| shared.contains(tag.digest.as_str()))
-                    .map(|tag| tag.name.clone()),
+                    .map(|tag| (tag.name.clone(), Some(tag.digest.clone()))),
             )
-            .collect::<BTreeSet<_>>()
+            .collect();
+        Served {
+            models,
+            tags_answered,
+        }
     };
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
@@ -2077,11 +2127,12 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn an_alias_the_peer_still_tags_keeps_routing_while_a_refresh_is_unverified() {
+    async fn an_alias_routes_while_unverified_only_on_the_weights_it_was_checked_on() {
         // `/v1/models` leaves out an alias that `/api/tags` reports with a
-        // listed model's weights. It routes from a verified listing; an
-        // unverified refresh that still tags it keeps it, and once the peer
-        // drops the tag it stops routing.
+        // listed model's weights, and it routes from a verified listing. While
+        // a new model's lookup keeps every refresh unverified, the alias stays
+        // while the peer still tags it, and while `/api/tags` does not answer;
+        // re-pointed at other weights, it stops routing.
         let tags = [
             ("qwen3.8:27b-nvfp4", "qwen"),
             ("qwen3.8:latest", "qwen"),
@@ -2112,39 +2163,35 @@ pub(super) mod tests {
         models.push("qwen3.9:32b");
         let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
         capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
-        let stub = restub(
-            &address,
-            &models,
-            &capabilities,
-            &["qwen3.9:32b"],
-            Some(&tags),
-        )
-        .await;
-        discovery.discovered(&sources).await;
-        discovery.settle().await;
-        let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
-        assert_eq!(listing.models, up[0].models, "the tagged alias stays");
-        stub.stop();
-
-        let untagged = [
+        let repointed = [
             ("qwen3.8:27b-nvfp4", "qwen"),
+            ("qwen3.8:latest", "mimo"),
             ("mimo-v2.6:9b-nvfp4", "mimo"),
         ];
-        let _stub = restub(
-            &address,
-            &models,
-            &capabilities,
-            &["qwen3.9:32b"],
-            Some(&untagged),
-        )
-        .await;
-        discovery.discovered(&sources).await;
-        discovery.settle().await;
-        let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
-        assert!(
-            !listing.models.iter().any(|id| id == "qwen3.8:latest"),
-            "a removed alias stops routing"
-        );
+        let steps = [
+            (Some(&tags[..]), true, "still tagged"),
+            (None, true, "tags unknown"),
+            (Some(&repointed[..]), false, "re-pointed at other weights"),
+        ];
+        for (step_tags, routes, step) in steps {
+            let stub = restub(
+                &address,
+                &models,
+                &capabilities,
+                &["qwen3.9:32b"],
+                step_tags,
+            )
+            .await;
+            discovery.discovered(&sources).await;
+            discovery.settle().await;
+            let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+            assert_eq!(
+                listing.models.iter().any(|id| id == "qwen3.8:latest"),
+                routes,
+                "{step}"
+            );
+            stub.stop();
+        }
     }
 
     #[tokio::test]
