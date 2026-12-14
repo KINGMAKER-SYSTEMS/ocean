@@ -546,6 +546,15 @@ impl LocalModelDiscovery {
             .collect()
     }
 
+    /// Fetch a new listing after a model mutation, even while the cache is fresh.
+    pub(super) async fn refresh_now(&self, source: &LocalModelSource) {
+        let asked_at = Instant::now();
+        let refresh =
+            fetch_tool_capable_models(&self.client, source, &self.capabilities, self.background)
+                .await;
+        store(&self.entries, source, refresh, asked_at, self.offline_after);
+    }
+
     /// Every `every` until `shutdown`, refresh each source `mesh_peers` names
     /// whose listing is due, as a picker read would.
     async fn keep_warm<F, Fut>(&self, mesh_peers: F, every: Duration, shutdown: CancellationToken)
@@ -1247,6 +1256,10 @@ async fn show_capabilities(
         None => Capabilities::NoEndpoint,
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/local_model_discovery/refresh.rs"]
+mod refresh_tests;
 
 #[cfg(test)]
 pub(super) mod tests {

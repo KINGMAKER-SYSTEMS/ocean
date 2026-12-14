@@ -144,7 +144,7 @@ or:
 cargo run -p ocean-cli -- --url http://127.0.0.1:4781 health
 ```
 
-### Model selection
+### Model selection and downloads
 
 The daemon resolves model selection in this order (`resolve_model_selection` in `crates/ocean-providers/src/lib.rs`):
 
@@ -155,6 +155,18 @@ The daemon resolves model selection in this order (`resolve_model_selection` in 
    > `no model selected — set OCEAN_MODEL or pick one via POST /v1/model (the daemon never defaults to a model for you)`
 
 So a cold start with no model anywhere fails fast rather than silently picking one. Set `OCEAN_MODEL`, or pick a model via `POST /v1/model` (which persists the selection so it flows back in as `OCEAN_MODEL` next time).
+
+Send `{"endpoint":"local","name":"qwen3:8b"}` to `POST /v1/models/pull`.
+Use `local` or a configured Ollama mesh peer name as the endpoint. Model names
+can also use the `hf.co/` form. Omit `context` or set it to null. Any other
+value returns 400. A running job on the endpoint returns 409.
+
+A successful start returns 202 with `{"ok":true,"job":"<id>"}`. Poll
+`GET /v1/models/pull/{id}` for `pulling`, `done`, or `failed` and the total
+and completed bytes. The response includes tool capability, a warning when the
+model cannot call tools, an error on failure, and a reserved nullable
+`long_context_model` field. Unknown jobs and jobs finished at least an hour ago
+return 404. Job history resets when the daemon restarts.
 
 Do not copy the model inventory into operational docs: it changes independently of this guide. `ocean-providers::known_models` and `resolve_model_selection` are authoritative, and clients should use the daemon's model catalog/readiness routes. Unknown model IDs use the OpenAI-compatible provider only when `OCEAN_OPENAI_BASE_URL` is set; otherwise they are rejected.
 
@@ -759,10 +771,12 @@ GET    /v1/fs/file                        read a home-sandboxed file
 GET    /v1/browser/screencast             SSE stream of the agent browser's screencast
 POST   /v1/browser/input                  forward pointer/keyboard input to the agent browser
 
-# Model selection
+# Model selection and downloads
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
 GET    /v1/models                         available models plus non-secret provider account readiness
+POST   /v1/models/pull                    start a background Ollama download, 202 with job ID
+GET    /v1/models/pull/{id}                read Ollama download progress and outcome
 
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories
