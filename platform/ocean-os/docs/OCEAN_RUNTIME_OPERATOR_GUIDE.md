@@ -763,6 +763,8 @@ POST   /v1/browser/input                  forward pointer/keyboard input to the 
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
 GET    /v1/models                         available models plus non-secret provider account readiness
+POST   /v1/models/pull                    download an Ollama model { endpoint: "local"|<mesh peer>, name, context: "max"|<tokens>|null } -> 202 { job }; 409 while that endpoint pulls
+GET    /v1/models/pull/{id}               pull job { state: pulling|creating|done|failed, completed_bytes, total_bytes, model, long_context_model, tools, warning, error }
 
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories

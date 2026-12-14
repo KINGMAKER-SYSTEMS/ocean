@@ -123,6 +123,17 @@ target.
   `oQ4e` quantization and 1M serving context; validate them with the focused
   `local_model_discovery` and model-catalog tests.
 
+- `POST /v1/models/pull` (`model_pull.rs`, #1004) pulls onto Ollama endpoints
+  only (`local` or a mesh peer whose base answers `/api/tags`), one job per
+  endpoint, jobs kept in memory for an hour. With a `context` the model does
+  not already serve, it makes `<base>:long-context` via `/api/create` with
+  `num_ctx` (trained max for `"max"`, else capped at it); a name holding other
+  weights (Modelfile `FROM` differs) becomes `<base>-2:long-context`. A model
+  without the `tools` capability finishes with a warning and no copy. The job
+  ends with `LocalModelDiscovery::refresh_now` for that endpoint. Not an agent
+  tool. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon
+  model_pull`.
+
 - `AgentEvent::NativeUsage` is internal accounting, intentionally filtered from
   SSE; Agent includes the latest CLI snapshot in failed-turn token figures.
 

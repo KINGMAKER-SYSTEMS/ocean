@@ -382,6 +382,17 @@ impl LocalModelDiscovery {
             .collect()
     }
 
+    /// Re-list `source` now, whatever the age of its cached listing, and keep
+    /// what it answers. Used after something changed the endpoint's models
+    /// (a pull), so the next picker read shows them without waiting for the
+    /// listing to expire. Uses the background budget: nobody waits on it.
+    pub(super) async fn refresh_now(&self, source: &LocalModelSource) {
+        let refresh =
+            fetch_tool_capable_models(&self.client, source, &self.capabilities, self.background)
+                .await;
+        store(&self.entries, source, refresh, self.offline_after);
+    }
+
     /// Every `every` until `shutdown`, refresh each source `mesh_peers` names
     /// whose listing is due, as a picker read would.
     async fn keep_warm<F, Fut>(&self, mesh_peers: F, every: Duration, shutdown: CancellationToken)
