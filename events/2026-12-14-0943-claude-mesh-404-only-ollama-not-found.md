@@ -27,7 +27,8 @@ take main, that would refuse these working models.
 - Ollama's own answer names this model as not found
   (`{"error":"model '…' not found"}`). The model is missing and is excluded,
   as in #1052. The message (`error`, or `error.message` when wrapped) must
-  be Ollama's own wording, `model '<id>' not found`. A proxy's generic
+  be Ollama's own wording, `model '<id>' not found`, with either quote and
+  `:latest` implied. A proxy's generic
   `{"error":"Not Found"}` does not count, and neither does a route-level
   not-found that happens to contain a short id.
 - Any other 404 means there is no capability information for the model, for
@@ -35,7 +36,8 @@ take main, that would refuse these working models.
   Once the endpoint is decided, the model is listed unverified: neither routed
   nor refused. It lends and borrows no tools verdict through its weights, on
   verified and unverified refreshes alike, and no Ollama tag of it (`foo` or
-  `foo:latest`) is promoted beside a routed model. The listing still verifies, so a non-mesh source with such a
+  `foo:latest`) is promoted beside a routed model. An unverified refresh with
+  that answer moves a model the older listing routed to unverified too. The listing still verifies, so a non-mesh source with such a
   model keeps serving its proven models and their runtime state, and is not
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
@@ -55,6 +57,11 @@ rather than refused. The model is listed only because that endpoint's own
 `/api/tags` membership as the evidence would refuse the Studio fast route's
 MLX models again, which `/api/tags` does not carry.
 
+A further review suggested matching a renamed model, such as a mesh route
+id the backend knows by another name. Discovery asks `/api/show` about the
+id the endpoint's own `/v1/models` listed, so the backend's not-found names
+that id.
+
 ## Validation
 
 - `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 41
@@ -68,14 +75,16 @@ MLX models again, which `/api/tags` does not carry.
   unverified, and the last two are refused. A 403
   keeps the refresh unverified, and a later no-tools answer takes a model out
   of the unverified ones. On an unverified refresh, a no-information model
-  borrows no verdict from a sibling without tools on its weights. Each new
-  assertion failed with its fix undone. #1052's
+  borrows no verdict from a sibling without tools on its weights, and a model
+  the older listing routed moves to unverified. Ollama's not-found is
+  recognised in either quote and with `:latest`, and a route's own
+  not-found is not. Each new assertion failed with its fix undone. #1052's
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
 - `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
   of two runs, and none of the failures are in discovery. This host's `/tmp`
-  is a nearly full tmpfs. On the final head, run there, 1310 passed and 23
+  is a nearly full tmpfs. On the final head, run there, 1309 passed and 24
   that write temp files failed on space; rerun with `TMPDIR` on disk, those
-  23 passed. A full run with `TMPDIR` on disk on the previous head passed
+  24 passed. A full run with `TMPDIR` on disk on the previous head passed
   1329. Its other four are home-boundary tests that need a temp dir outside
   home, and they passed in the `/tmp` run.
 - `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.

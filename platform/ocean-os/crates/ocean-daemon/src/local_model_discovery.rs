@@ -251,6 +251,8 @@ impl Listing {
         let calls_tools = served.tools();
         let mut kept: HashSet<String> = HashSet::new();
         let mut without_tools: HashSet<&String> = HashSet::new();
+        // Neither routed nor refused, whatever the older listing said.
+        let mut without_information: Vec<&String> = Vec::new();
         let mut moved: Vec<(String, String)> = Vec::new();
         for (id, model) in &served.models {
             let tools = calls_tools.get(id.as_str()).copied().flatten();
@@ -265,13 +267,15 @@ impl Listing {
             }
             if tools == Some(false) {
                 without_tools.insert(id);
+            } else if model.no_information {
+                without_information.push(id);
             }
             kept.insert(id.clone());
         }
         if !served.tags_answered {
             let weights: HashSet<&String> = kept
                 .iter()
-                .filter(|id| !without_tools.contains(id))
+                .filter(|id| !without_tools.contains(id) && !without_information.contains(id))
                 .filter_map(|id| self.ollama_tags.get(id))
                 .collect();
             let aliases: Vec<String> = self
@@ -282,10 +286,12 @@ impl Listing {
                 .collect();
             kept.extend(aliases);
         }
-        self.models
-            .retain(|id| kept.contains(id) && !without_tools.contains(id));
-        self.ollama_tags
-            .retain(|id, _| kept.contains(id) && !without_tools.contains(id));
+        self.models.retain(|id| {
+            kept.contains(id) && !without_tools.contains(id) && !without_information.contains(&id)
+        });
+        self.ollama_tags.retain(|id, _| {
+            kept.contains(id) && !without_tools.contains(id) && !without_information.contains(&id)
+        });
         self.served_quants.retain(|id, _| kept.contains(id));
         self.reported_digests.retain(|id, _| kept.contains(id));
         self.local.retain(|id, _| kept.contains(id));
@@ -294,6 +300,11 @@ impl Listing {
             .retain(|id| kept.contains(id) && !moved.iter().any(|(moved, _)| moved == id));
         self.unverified
             .retain(|id| kept.contains(id) && !without_tools.contains(id));
+        for id in without_information {
+            if !self.unverified.contains(id) {
+                self.unverified.push(id.clone());
+            }
+        }
         // What was learned of the old weights does not describe new ones.
         for (id, digest) in moved {
             self.served_quants.remove(&id);
@@ -455,6 +466,9 @@ struct ServedModel {
     context: Option<u32>,
     /// Its size on disk, when `/api/tags` reported it.
     size: Option<u64>,
+    /// Its lookup said there is no capability information for it: listed
+    /// unverified, not routed on an older verdict.
+    no_information: bool,
 }
 
 /// What one refresh learned about an endpoint.
@@ -1054,6 +1068,7 @@ async fn fetch_tool_capable_models(
                     quantization: None,
                     context: None,
                     size: tag.size,
+                    no_information: false,
                 };
                 (tag.name.clone(), alias)
             })
@@ -1083,6 +1098,7 @@ async fn fetch_tool_capable_models(
                     .iter()
                     .find(|tag| tag.name == *id)
                     .and_then(|tag| tag.size),
+                no_information: without_information.contains(id),
             };
             served.insert(id.clone(), model);
         }
@@ -1458,6 +1474,22 @@ async fn enrich_llama_cpp(
     }
 }
 
+/// Whether an error is Ollama's own not-found for `model`
+/// (`model 'foo' not found`, either quote, `:latest` implied), so a
+/// route-level not-found cannot match a short id.
+fn ollama_names_missing(error: &str, model: &str) -> bool {
+    let base = |name: &str| name.strip_suffix(":latest").unwrap_or(name).to_string();
+    ['\'', '"'].into_iter().any(|quote| {
+        let open = format!("model {quote}");
+        error.match_indices(&open).any(|(start, _)| {
+            let rest = &error[start + open.len()..];
+            rest.find(quote).is_some_and(|end| {
+                rest[end + 1..].starts_with(" not found") && base(&rest[..end]) == base(model)
+            })
+        })
+    })
+}
+
 async fn show_capabilities(
     client: &reqwest::Client,
     timeout: Duration,
@@ -1502,14 +1534,9 @@ async fn show_capabilities(
         }
         let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
         let error = body.as_ref().and_then(|body| body.get("error"));
-        // Ollama's own wording, so a route-level not-found cannot match a
-        // short id.
         let names_missing_model = error
             .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
-            .is_some_and(|error| {
-                error.contains(&format!("model '{model}' not found"))
-                    || error.contains(&format!("model \"{model}\" not found"))
-            });
+            .is_some_and(|error| ollama_names_missing(error, model));
         return if names_missing_model {
             Capabilities::NotFound
         } else {
@@ -2468,6 +2495,7 @@ pub(super) mod tests {
             quantization: None,
             context: None,
             size: None,
+            no_information: false,
         };
         listing.retain_served(&Served {
             models: BTreeMap::from([
@@ -2478,6 +2506,39 @@ pub(super) mod tests {
         });
         assert_eq!(listing.models, ["shown"]);
         assert!(listing.unverified.is_empty(), "refused, not unverified");
+
+        // An unverified answer that a routed model now has no capability
+        // information lists it unverified, as a verified one would.
+        let mut listing = Listing {
+            models: vec!["shown".into(), "mlx-model".into()],
+            ..Listing::default()
+        };
+        listing.retain_served(&Served {
+            models: BTreeMap::from([
+                ("shown".to_string(), model(None)),
+                (
+                    "mlx-model".to_string(),
+                    ServedModel {
+                        no_information: true,
+                        ..model(None)
+                    },
+                ),
+            ]),
+            tags_answered: true,
+        });
+        assert_eq!(listing.models, ["shown"], "a failed lookup keeps its route");
+        assert_eq!(listing.unverified, ["mlx-model"]);
+
+        // Ollama's not-found, in its spellings; not a route's own.
+        assert!(ollama_names_missing("model 'foo' not found", "foo"));
+        assert!(ollama_names_missing(
+            "model \"foo:latest\" not found, try pulling it first",
+            "foo"
+        ));
+        assert!(ollama_names_missing("model 'foo' not found", "foo:latest"));
+        assert!(!ollama_names_missing("model 'bar' not found", "foo"));
+        assert!(!ollama_names_missing("path /api/show not found", "show"));
+        assert!(!ollama_names_missing("model 'foo:7b' not found", "foo"));
     }
 
     #[tokio::test]
@@ -2999,6 +3060,7 @@ pub(super) mod tests {
             quantization: quantization.map(str::to_string),
             context: quantization.map(|_| 32768),
             size,
+            no_information: false,
         };
 
         // Re-pulled, with `/api/tags` answering: the model takes its own new
@@ -3081,6 +3143,7 @@ pub(super) mod tests {
             quantization: None,
             context: Some(8192),
             size: None,
+            no_information: false,
         };
         let served = Served {
             models: BTreeMap::from([
@@ -3157,6 +3220,7 @@ pub(super) mod tests {
                         quantization: None,
                         context: None,
                         size: None,
+                        no_information: false,
                     };
                     ((*id).to_string(), model)
                 })
