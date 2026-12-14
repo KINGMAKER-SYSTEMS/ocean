@@ -2739,15 +2739,18 @@ async fn a_local_route_cuts_an_oversized_batch_to_fit_its_window() {
         size <= 8_000 - DENSE_REPLY as usize - 400,
         "{size}: {last:#?}"
     );
-    // The instruction and all three results are still there, each cut and
-    // saying so.
+    // The instruction and all three results are still there, each keeping
+    // its head and tail and noting the cut.
     assert_eq!(user_texts(last), vec![DENSE_PROMPT.to_string()]);
     assert_eq!(tool_results(last), 3);
     for message in &last.messages {
         if let Message::ToolResult(result) = message {
             let text = result.content[0].as_text().unwrap();
-            assert!(text.starts_with("xxxx"), "{text}");
-            assert!(text.contains("of 12000 bytes are shown"), "{text}");
+            assert!(text.starts_with("xxxx") && text.ends_with("xxxx"), "{text}");
+            assert!(
+                text.contains("of this tool result's 12000 bytes were cut here"),
+                "{text}"
+            );
         }
     }
 }

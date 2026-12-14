@@ -38,9 +38,22 @@ after three retries.
 On a local route (`ollama`, `llama-cpp`, `mesh`), when the trimmed request is
 still over its budget, the request's tool-result text is now cut to the
 largest per-part byte cap that fits. So the longest results are cut first and
-short ones stay whole. Each cut part keeps its head and ends with a note: how
-many bytes were shown, and to run the tool again on a smaller range for the
-rest. Nothing else in the request changes, so the instruction and every
+short ones stay whole.
+
+- **The count is what the route sends.** Thinking is not replayed to these
+  servers, so it is left out. An image counts as 1,024 tokens instead of its
+  base64 length, which for one screenshot can exceed a whole window.
+- **A cut keeps head and tail.** Each cut part keeps three quarters of the
+  cap from its head and a quarter from its tail, where a result's own
+  continuation footer sits. A note in the middle says how many of its bytes
+  were cut. The note gives no advice to re-run the tool, which would be wrong
+  for `bash`.
+- **A part is never cut into something longer.** It is left alone when the
+  note would not make it shorter.
+- **Cutting only when it helps.** When even the most cut results would not
+  fit, the overage is not in the results, and the request is sent as it was.
+
+Nothing else in the request changes, so the instruction and every
 call/result pair stay. The transcript keeps every result whole; only that
 request is cut. Other providers send the batch as before.
 
@@ -50,25 +63,48 @@ Run on this box with one crate built (`ocean-runtime`):
 
 - Unit tests in `agent_loop.rs`:
   - `fitting_cuts_the_longest_results_first_and_keeps_everything_else`: a
-    40,000-byte and a 400-byte result over a 5,000-token budget. The request
-    fits, the long result keeps its head and notes the cut, the short one and
-    the instruction are untouched, and the call keeps both ids.
-  - `fitting_leaves_a_request_within_budget_alone_and_cuts_to_notes_at_worst`:
-    a request within budget is unchanged. When even empty results cannot
-    fit, each result is cut to its note (on a multi-byte character boundary)
-    and nothing else changes.
+    40,000-byte result ending in a continuation footer and a 400-byte result,
+    over a 5,000-token budget. The request fits. The long result keeps its
+    head and its footer, with the cut noted in the middle. The short result
+    and the instruction are untouched, and the call keeps both ids.
+  - `fitting_leaves_alone_what_fits_and_what_cutting_cannot_fit`: a request
+    within budget is unchanged. So is one whose overage is in the
+    instruction, where cutting the result to nothing would still not fit.
+  - `fitting_counts_what_a_local_route_sends`: a 16 KB screenshot, 4 KB of
+    thinking and an 8,000-byte read, against a 6,000-token budget. By the
+    plain estimate the request is over budget and cutting the read would make
+    it fit. By what is sent it fits whole, and nothing is cut.
+  - `a_cut_never_lengthens_a_result_and_keeps_whole_characters`:
+    - a 17-byte result, and one over the cap by less than the note, are left
+      alone;
+    - two-byte characters are cut between, never inside;
+    - a cap of zero leaves only the note.
 - End-to-end in `tests/agent_loop_e2e.rs`: one round asks for three 12,000-byte
   reads at once on an 8,000-token window.
   - `a_local_route_cuts_an_oversized_batch_to_fit_its_window` (`mesh`): the
     request after the batch fits window less reply and margin. It keeps the
-    instruction and all three results, each starting with its own text and
-    noting "of 12000 bytes are shown". The transcript keeps all 12,000 bytes
-    of each.
+    instruction and all three results, each keeping its head and tail and
+    noting the cut. The transcript keeps all 12,000 bytes of each.
   - `a_cloud_route_sends_an_oversized_batch_as_before` (`glm`): every result
     is sent whole.
-- Mutation: switching the fitting off fails the local test, while the cloud
-  test still passes.
-- `cargo test -p ocean-runtime --no-fail-fast`: everything passes except the
+- Mutations, each failing its test:
+  - fitting switched off: the local end-to-end test fails, and the cloud
+    test still passes;
+  - counting the plain estimate instead of what is sent;
+  - cutting even when nothing fits;
+  - allowing a cut to lengthen a part;
+  - keeping only the head.
+- Review: an independent reviewer read head `1fae0c2c`. It found the budget
+  matching the trim's own, and no fault with Kimi declarations, calibration,
+  overrides or the projected path. It reported three defects, each fixed
+  above:
+  - the count included images and thinking that are never sent;
+  - the fallback cut every result even when that could not fit;
+  - the head-only cut dropped each result's footer and advised re-running
+    `bash`.
+- `cargo test -p ocean-runtime --no-fail-fast` (before the last test resize,
+  which touched only `fitting_counts_what_a_local_route_sends`, rerun on its
+  own): everything passes except the
   five unrelated tests recorded in
   `events/2026-12-14-1348-claude-keep-instruction-every-provider.md`.
 - `cargo fmt --all -- --check`: clean. `cargo clippy -p ocean-runtime
