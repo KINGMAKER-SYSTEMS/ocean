@@ -212,6 +212,18 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   is a fixed `RetryReason` vocabulary classified from the error type — never
   provider body text, which is attacker-influenced, unbounded, and fans out to
   every connected client.
+  The retry warning in the log carries that `reason`, `Error::failure_kind`
+  (`connect timeout`, `connect`, `timeout`, `body`, `decode`, `status`, `stream
+  dropped`, ...) and `Error::http_status`, so an operator can tell an
+  unreachable endpoint from a stalled one or a 5xx; still never the error text.
+  Request retries cover the send phase; a stall or a stream cut mid-reply is
+  retried by the runtime's round retry, which logs the same fields.
+- An HTTP error's text includes its request URL, and a URL can carry a
+  credential (the Google provider sends its key as `key=`). `Error::Http`
+  holds an `HttpError` whose field is private, so it is built only through
+  `Error::from(reqwest::Error)`, which keeps the scheme, host and path and
+  drops the query, fragment and user info. It derefs to the `reqwest::Error`
+  and keeps its cause chain as the error source.
   Providers use `StreamOptions::retry_config` when supplied and otherwise retain
   the process-wide `OCEAN_RETRY_*` policy.
 - Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
