@@ -16,21 +16,23 @@ ready indefinitely; picking one failed at the peer. `Unverified` now carries
 what the endpoint serves now: its `/v1/models` ids and each `/api/tags` alias
 sharing a listed model's weights, with each one's digest and, where its own
 lookup completed, whether it calls tools; and whether `/api/tags` answered.
-The discovery entry keeps that until a verified listing asked later, and an
-unverified answer asked before the newest verified listing is ignored. The
-last good listing is then served (and counted on `/metrics`) only for what is
-still served: a model this refresh found without tools (itself, or the
-weights it is tagged on) stops routing; a model on new weights routes only
-once those weights are shown to call tools, without the old weights'
-quantization and context; while `/api/tags` is unknown, the last known aliases
-of a kept model stay. Nothing is deleted, so a model listed again routes again
-at once.
+The discovery entry keeps that until a verified listing asked later; an
+unverified answer asked before something newer already landed is ignored and
+does not mark the refresh failed. The last good listing is then served (and
+counted on `/metrics`) only for what is still served: a model this refresh
+found without tools (itself, or the weights it is tagged on) stops routing; a
+model whose lookup has not completed is unknown and routes on; a model on new
+weights loses the old weights' quantization and context; while `/api/tags` is
+unknown, the last known aliases of a kept model that calls tools stay. Nothing
+is deleted, so a model listed again routes again at once.
 
 Validation from `platform/ocean-os`:
 
 - `cargo fmt -p ocean-daemon`, `cargo check -p ocean-daemon --tests`.
 - `cargo clippy -p ocean-daemon --tests`: no finding in changed lines.
-- New tests in `local_model_discovery::tests` (run by CI's daemon test step):
+- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`:
+  29 passed, serially and three times in parallel.
+- New tests in `local_model_discovery::tests`:
   `a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified`,
   `an_alias_routes_while_unverified_while_its_weights_call_tools`,
   `a_model_on_new_weights_routes_once_its_own_lookup_shows_tools`,

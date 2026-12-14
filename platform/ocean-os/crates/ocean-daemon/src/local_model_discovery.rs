@@ -137,9 +137,10 @@ struct Listing {
 impl Listing {
     /// Keep only what the endpoint serves now. A model this refresh found no
     /// longer calls tools (itself, or the weights it is tagged on) stops
-    /// routing. A model on new weights stays only once those weights are shown
-    /// to call tools, and loses what was learned of the old ones. While
-    /// `/api/tags` is unknown, the last known aliases of a kept model stay.
+    /// routing; one whose lookup has not completed is unknown, not absent, and
+    /// routes on. A model on new weights loses what was learned of the old
+    /// ones. While `/api/tags` is unknown, the last known aliases of a kept
+    /// model that still calls tools stay.
     fn retain_served(&mut self, served: &Served) {
         let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
         for model in served.models.values() {
@@ -159,24 +160,20 @@ impl Listing {
                 .reported_digests
                 .get(id)
                 .or_else(|| self.ollama_tags.get(id));
-            match (&model.digest, checked) {
-                (Some(now), Some(was)) if now != was => {
-                    if tools == Some(true) {
-                        moved.push((id.clone(), now.clone()));
-                        kept.insert(id.clone());
-                    }
-                }
-                _ => {
-                    if tools == Some(false) {
-                        without_tools.insert(id);
-                    }
-                    kept.insert(id.clone());
+            if let (Some(now), Some(was)) = (&model.digest, checked) {
+                if now != was {
+                    moved.push((id.clone(), now.clone()));
                 }
             }
+            if tools == Some(false) {
+                without_tools.insert(id);
+            }
+            kept.insert(id.clone());
         }
         if !served.tags_answered {
             let weights: HashSet<&String> = kept
                 .iter()
+                .filter(|id| !without_tools.contains(id))
                 .filter_map(|id| self.ollama_tags.get(id))
                 .collect();
             let aliases: Vec<String> = self
@@ -661,8 +658,18 @@ fn store(
         verified_asked_at: None,
         reported_silent: false,
     });
-    entry.checked_at = now;
-    entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    // An unverified answer asked before something newer already landed says
+    // nothing about the endpoint as it is now.
+    let stale = matches!(refresh, Refresh::Unverified(_))
+        && (entry.verified_asked_at.is_some_and(|at| at > asked_at)
+            || entry
+                .listed_unverified
+                .as_ref()
+                .is_some_and(|(at, _)| *at > asked_at));
+    if !stale {
+        entry.checked_at = now;
+        entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    }
     let mesh = source.provider == ProviderId::Mesh;
     if !matches!(refresh, Refresh::Unreachable) {
         if mesh && entry.reported_silent {
@@ -700,12 +707,7 @@ fn store(
             }
         }
         Refresh::Unverified(served) => {
-            let newer = entry.verified_asked_at.is_some_and(|at| at > asked_at)
-                || entry
-                    .listed_unverified
-                    .as_ref()
-                    .is_some_and(|(at, _)| *at > asked_at);
-            if !newer {
+            if !stale {
                 entry.listed_unverified = Some((asked_at, served));
             }
             tracing::debug!(
@@ -2058,6 +2060,10 @@ pub(super) mod tests {
             offline_after,
         );
         assert_eq!(serving(&entries), ["a", "b"], "a stale answer is ignored");
+        assert!(
+            !entries.lock().unwrap()[&key(&peer)].refresh_failed,
+            "and does not mark the verified listing's refresh failed"
+        );
 
         let later = late + Duration::from_millis(1);
         store(
@@ -2075,8 +2081,9 @@ pub(super) mod tests {
         // While another model keeps every refresh unverified, a model re-pulled
         // onto new weights is asked again. On weights that call tools it routes
         // on, with its alias on the same weights and without the old weights'
-        // quantization; once its own lookup shows no tools it leaves, even
-        // with no digest to compare.
+        // quantization; while its own lookup runs late it is unknown and
+        // routes on; once its lookup shows no tools it and its alias stop,
+        // even with no digest to compare.
         let tags = [
             ("qwen3.8:27b-nvfp4", "qwen"),
             ("qwen3.8:latest", "qwen"),
@@ -2124,17 +2131,36 @@ pub(super) mod tests {
             ("qwen3.8:latest", "qwen2"),
             ("mimo-v2.6:9b-nvfp4", "mimo"),
         ];
+        let late = [
+            ("qwen3.8:27b-nvfp4", "qwen4"),
+            ("qwen3.8:latest", "qwen4"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+        ];
         let steps = [
             (
                 Some(&repulled[..]),
                 &tools,
+                &["qwen3.9:32b"][..],
                 true,
                 "new weights that call tools",
             ),
-            (None, &no_tools, false, "no tools, no digest to compare"),
+            (
+                Some(&late[..]),
+                &tools,
+                &["qwen3.9:32b", "qwen3.8:27b-nvfp4"][..],
+                true,
+                "new weights whose lookup runs late",
+            ),
+            (
+                None,
+                &no_tools,
+                &["qwen3.9:32b"][..],
+                false,
+                "no tools, no digest to compare",
+            ),
         ];
-        for (step_tags, capabilities, routes, step) in steps {
-            let stub = restub(&address, &models, capabilities, &["qwen3.9:32b"], step_tags).await;
+        for (step_tags, capabilities, unreachable, routes, step) in steps {
+            let stub = restub(&address, &models, capabilities, unreachable, step_tags).await;
             discovery.discovered(&sources).await;
             discovery.settle().await;
             let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
