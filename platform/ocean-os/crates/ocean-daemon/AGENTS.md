@@ -336,7 +336,9 @@ target.
   to `/v1/models` as `<provider>/<wire id>` routes, plus legacy entries only
   for bare ids that resolve back to that endpoint. Ollama backends are
   narrowed to models whose `/api/show` capabilities include `tools`; a
-  backend with no capability endpoint lists what it serves. Native
+  backend with no capability endpoint lists what it serves. A successful or
+  cached capability lookup makes another model’s 404 conclusive for the
+  current refresh. Recheck the missing model on the next refresh. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
   `/api/show` supplies the backend's served quantization for picker labels;
