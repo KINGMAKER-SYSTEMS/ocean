@@ -15,6 +15,11 @@ This child contract governs current architecture, operations, cross-repository r
 
 ## Local Contracts
 
+- Local Ollama preloading (`POST /v1/models/load`) is documented beside model
+  selection in `OCEAN_RUNTIME_OPERATOR_GUIDE.md` and `ARCHITECTURE.md`; it is a
+  human-menu operation requiring daemon bearer auth plus `X-Ocean-Operator`
+  from the runtime config directory's `operator.key`; it does not mutate the selected model.
+
 - Start from source, manifests, tests, workflows, and deployment scripts. Do not promote an old plan or handoff into current truth.
 - `README.md` classifies current contracts, references, plans, and history.
 - [`ocean.toml.example`](ocean.toml.example) documents opt-in `web_search`
