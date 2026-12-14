@@ -213,6 +213,10 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         "provider_accounts": provider_accounts,
         "native_cli_status": native_status,
         "native_cli_sandbox": native_sandbox,
+        // This daemon enforces an agent package's `fallback` allowlist (#952).
+        // AgentsWorld refuses to run Foreman through a daemon that does not say so,
+        // because an older build silently ignores the key.
+        "agent_fallback": true,
     }))
 }
 
