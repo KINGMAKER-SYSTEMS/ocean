@@ -336,8 +336,8 @@ impl Component for SessionComponentTray {
             meter.push(Span::styled(
                 format!(
                     "  {}/{}",
-                    compact_tokens(usage.used_tokens),
-                    compact_tokens(usage.context_window)
+                    compact_tokens(usage.used_tokens, TokenUnits::Decimal),
+                    compact_tokens(usage.context_window, TokenUnits::Decimal)
                 ),
                 Style::default().fg(context_color(pct)),
             ));
@@ -470,11 +470,26 @@ fn mix_rgb(start: (u8, u8, u8), end: (u8, u8, u8), t: f32) -> Color {
     )
 }
 
-fn compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.1}m", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 1_000 {
-        format!("{:.0}k", tokens as f64 / 1_000.0)
+pub(in crate::shell) enum TokenUnits {
+    Decimal,
+    Binary,
+}
+
+pub(in crate::shell) fn compact_tokens(tokens: u64, units: TokenUnits) -> String {
+    let (kilo, k, m) = match units {
+        TokenUnits::Decimal => (1_000, 'k', 'm'),
+        TokenUnits::Binary => (1_024, 'K', 'M'),
+    };
+    let mega = kilo * kilo;
+    if tokens >= mega {
+        let value = format!("{:.1}", tokens as f64 / mega as f64);
+        let value = match units {
+            TokenUnits::Decimal => &value,
+            TokenUnits::Binary => value.strip_suffix(".0").unwrap_or(&value),
+        };
+        format!("{value}{m}")
+    } else if tokens >= kilo {
+        format!("{:.0}{k}", tokens as f64 / kilo as f64)
     } else {
         tokens.to_string()
     }
@@ -654,8 +669,8 @@ mod tests {
 
         assert_eq!(context_meter_width(12), 3);
         assert_eq!(context_meter_width(80), 10);
-        assert_eq!(compact_tokens(999), "999");
-        assert_eq!(compact_tokens(128_000), "128k");
+        assert_eq!(compact_tokens(999, TokenUnits::Decimal), "999");
+        assert_eq!(compact_tokens(128_000, TokenUnits::Decimal), "128k");
         assert_eq!(context_color(74), theme::CYAN);
         assert_eq!(context_color(75), theme::YELLOW);
         assert_eq!(context_color(90), theme::RED);

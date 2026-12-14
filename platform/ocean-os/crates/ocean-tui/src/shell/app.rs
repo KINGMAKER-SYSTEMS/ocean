@@ -40,7 +40,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
-    client::{catalog_thinking_level, DaemonClient, ModelEntry, TurnSubmitError},
+    client::{catalog_thinking_level, DaemonClient, LocalState, ModelEntry, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
@@ -50,7 +50,7 @@ use super::{
         graph::GraphComponent,
         pty_pane::PtyComponent,
         session_rail::SessionRailComponent,
-        session_tray::SessionComponentTray,
+        session_tray::{compact_tokens, SessionComponentTray, TokenUnits},
         session_usage::SessionUsageComponent,
         workflow_graph::WorkflowGraphComponent,
     },
@@ -567,6 +567,7 @@ pub struct App {
     /// Typed per-source health (daemon probe · SSE transport) — degraded
     /// conditions render in the bottom row; recovery renders nothing.
     health: status::Health,
+    installed_update_notice: Option<String>,
     /// True while a `/login` OAuth flow is running off-thread. A second
     /// `/login` while set is rejected with a busy status instead of racing a
     /// second callback server / browser launch.
@@ -814,6 +815,7 @@ impl App {
             status: String::new(),
             status_at: Instant::now(),
             health: status::Health::default(),
+            installed_update_notice: None,
             login_in_flight: false,
             compacting_session: None,
             compact_refresh_required: false,
@@ -992,12 +994,37 @@ impl App {
             let guard = Arc::new(daemon_boot::AutostartGuard::new());
 
             self.health_task = Some(tokio::spawn(async move {
+                use super::installed_update::{CheckSchedule, RunningBuild};
+
                 let mut healthy = false;
+                let running = tokio::task::spawn_blocking(RunningBuild::detect)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new);
+                let mut update_schedule = CheckSchedule::default();
+                let mut last_notice = None;
                 // Short initial delay so the splash can render before the
                 // first probe runs.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 loop {
-                    match tokio::time::timeout(Duration::from_secs(3), client.health()).await {
+                    let probe = tokio::time::timeout(Duration::from_secs(3), client.health()).await;
+                    if let Some(running) = running
+                        .as_ref()
+                        .filter(|_| update_schedule.due(Instant::now()))
+                    {
+                        let running = Arc::clone(running);
+                        let daemon = probe.as_ref().ok().and_then(|result| result.as_ref().ok());
+                        let daemon = daemon.cloned();
+                        let notice =
+                            tokio::task::spawn_blocking(move || running.notice(daemon.as_ref()))
+                                .await;
+                        if let Some(notice) = notice.ok().filter(|notice| *notice != last_notice) {
+                            last_notice.clone_from(&notice);
+                            let _ = tx.send(Action::InstalledUpdateNotice(notice));
+                        }
+                    }
+                    match probe {
                         Ok(Ok(_)) => {
                             if !healthy {
                                 // Typed recovery: clears ONLY the daemon source;
@@ -2107,6 +2134,9 @@ impl App {
             // remains degraded. Recovery renders nothing.
             Action::HealthDegraded { source, condition } => {
                 self.health.degrade(*source, condition.clone())
+            }
+            Action::InstalledUpdateNotice(notice) => {
+                self.installed_update_notice.clone_from(notice);
             }
             Action::HealthRecovered(source) => {
                 self.health.recover(*source);
@@ -5640,8 +5670,7 @@ impl App {
         }
 
         // Flatten to display rows: a provider header before each provider run
-        // (entries arrive ready-first, registry order within — see
-        // `order_models`). `None` = header row, `Some(i)` = entry row.
+        // (entries arrive ready-first — see `order_models`). `None` = header row, `Some(i)` = entry row.
         let mut rows: Vec<Option<usize>> = Vec::new();
         let mut last: Option<(&str, bool)> = None;
         for (i, e) in self.models_entries.iter().enumerate() {
@@ -5715,24 +5744,36 @@ impl App {
                     let marker = if selected { g("▎", "|") } else { " " };
                     let dot = if active { g("● ", "* ") } else { "  " };
                     let fg = if e.ready { theme::FG } else { theme::COMMENT };
-                    let left = format!("{marker} {dot}{}", e.label);
-                    let right = e.id.clone();
-                    let pad = (inner.width as usize)
-                        .saturating_sub(left.chars().count() + right.chars().count() + 1);
+                    let local = e.local.as_ref().map(local_model_status).unwrap_or_default();
+                    let status_width = local.iter().map(Span::width).sum::<usize>();
+                    let prefix = format!("{marker} {dot}");
+                    let label_width =
+                        usize::from(inner.width).saturating_sub(prefix.width() + status_width);
+                    let label = if local.is_empty() {
+                        e.label.clone()
+                    } else {
+                        super::panel::fit_cells(&e.label, label_width)
+                    };
+                    let left = format!("{prefix}{label}");
+                    let pad = usize::from(inner.width)
+                        .saturating_sub(left.width() + status_width + e.id.width() + 1);
+                    let label_style = Style::default().fg(fg);
+                    let label_style = if selected {
+                        label_style.add_modifier(Modifier::BOLD)
+                    } else {
+                        label_style
+                    };
+                    let mut spans = vec![Span::styled(left, label_style)];
+                    spans.extend(local);
+                    spans.push(Span::raw(
+                        " ".repeat(pad.max(usize::from(status_width > 0))),
+                    ));
+                    spans.push(Span::styled(
+                        e.id.clone(),
+                        Style::default().fg(theme::COMMENT),
+                    ));
                     frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(left, {
-                                let s = Style::default().fg(fg);
-                                if selected {
-                                    s.add_modifier(Modifier::BOLD)
-                                } else {
-                                    s
-                                }
-                            }),
-                            Span::raw(" ".repeat(pad)),
-                            Span::styled(right, Style::default().fg(theme::COMMENT)),
-                        ]))
-                        .style(Style::default().bg(bed)),
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(bed)),
                         Rect::new(inner.x, ry, inner.width, 1),
                     );
                     self.models_hit
@@ -6920,16 +6961,17 @@ impl App {
             return;
         }
 
-        // root: title / body / status — CTRL's exact vertical frame.
+        // root: title / body / optional update notice / status.
         let root = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
+                Constraint::Length(u16::from(self.installed_update_notice.is_some())),
                 Constraint::Length(1),
             ])
             .split(full);
-        let (title_row, body, status_row) = (root[0], root[1], root[2]);
+        let (title_row, body, update_row, status_row) = (root[0], root[1], root[2], root[3]);
 
         // body: [sessions][splitter][center][splitter][tree] — CTRL's columns.
         // Rails collapse to 0 when toggled off from the title bar.
@@ -7043,6 +7085,12 @@ impl App {
         }
 
         self.draw_title(frame, title_row);
+        if let Some(notice) = &self.installed_update_notice {
+            frame.render_widget(
+                Paragraph::new(notice.as_str()).style(Style::default().fg(theme::COMMENT)),
+                update_row,
+            );
+        }
         self.draw_status(frame, status_row);
 
         // Mouse-selection overlay: reverse-video the swept cells and snapshot
@@ -7389,12 +7437,58 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
-/// Order the `/models` picker entries: ready providers' models first (registry
-/// order within), not-ready ones after — so the list opens on what John can
-/// actually use, with the unconfigured rest visible-but-grey below.
+fn local_model_status(local: &LocalState) -> Vec<Span<'static>> {
+    let dim = Style::default().fg(theme::COMMENT);
+    let mut spans = Vec::new();
+    match local.loaded {
+        Some(true) => {
+            spans.push(Span::styled("  ●", Style::default().fg(theme::GREEN)));
+            spans.push(Span::styled(" loaded", dim));
+        }
+        Some(false) => {
+            spans.push(Span::styled("  ○ not loaded", dim));
+            if let Some(bytes) = local.size_bytes {
+                spans.push(Span::styled(
+                    format!(" · {:.0} GB", bytes as f64 / 1e9),
+                    dim,
+                ));
+            }
+        }
+        None => {}
+    }
+    if let Some(tokens) = local.context_window {
+        let separator = if spans.is_empty() { "  " } else { " · " };
+        let context = compact_tokens(u64::from(tokens), TokenUnits::Binary);
+        spans.push(Span::styled(format!("{separator}{context}"), dim));
+    }
+    spans
+}
+
+fn local_model_rank(entry: &ModelEntry) -> u8 {
+    match &entry.local {
+        Some(local)
+            if local
+                .context_window
+                .is_some_and(|tokens| tokens < 32 * 1024) =>
+        {
+            2
+        }
+        Some(local) if local.loaded == Some(true) => 0,
+        _ => 1,
+    }
+}
+
+/// Keep ready models first and preserve the catalog's group order.
+/// Sort each Local group by serving state and label.
 fn order_models(entries: Vec<ModelEntry>) -> Vec<ModelEntry> {
     let (ready, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.ready);
-    ready.into_iter().chain(rest).collect()
+    let mut ordered: Vec<_> = ready.into_iter().chain(rest).collect();
+    for group in ordered.chunk_by_mut(|a, b| a.group == b.group && a.ready == b.ready) {
+        if group[0].group == "Local" {
+            group.sort_by_cached_key(|entry| (local_model_rank(entry), entry.label.to_lowercase()));
+        }
+    }
+    ordered
 }
 
 /// Footer label for the per-turn thinking level (`None` = daemon default).
@@ -8633,6 +8727,7 @@ mod tests {
             label: id.into(),
             ready,
             group: String::new(),
+            local: None,
             effort_levels: Vec::new(),
         }
     }
@@ -8651,6 +8746,78 @@ mod tests {
             ids,
             vec!["deepseek-v4-pro", "gpt-5.5", "glm-4.6", "gemini-2.0-flash"]
         );
+    }
+
+    #[test]
+    fn models_picker_renders_and_orders_local_state() {
+        let mut app = offline_app();
+        app.models_open = true;
+        let response: crate::shell::client::ModelsResponse =
+            serde_json::from_value(serde_json::json!({
+                "current": {"model": "cloud"},
+                "models": [],
+                "picker": [
+                    {"group": "Local", "models": [
+                        {"id": "short", "provider": "ollama", "label": "A short",
+                         "local": {"loaded": true, "context_window": 8192}},
+                        {"id": "unknown", "provider": "ollama", "label": "B unknown",
+                         "local": {"loaded": null, "context_window": 262144}},
+                        {"id": "cold", "provider": "ollama", "label": "a cold",
+                         "local": {"loaded": false, "size_bytes": 36_000_000_000u64,
+                                   "context_window": 1048576}},
+                        {"id": "hot", "provider": "ollama", "label": "Z hot",
+                         "local": {"loaded": true, "context_window": 1048576,
+                                   "endpoint": "local", "expires_at": null}},
+                        {"id": "edge", "provider": "ollama", "label": "Y edge",
+                         "local": {"loaded": true, "context_window": 32768}},
+                        {"id": "legacy", "provider": "ollama", "label": "C legacy"}
+                    ]},
+                    {"group": "Cloud", "models": [
+                        {"id": "cloud", "provider": "cloud", "label": "Cloud model"}
+                    ]}
+                ]
+            }))
+            .expect("picker payload");
+        let (current, entries) = response.into_choices();
+        app.dispatch(Action::ModelsLoaded { current, entries });
+
+        let screen = render_app_to_string(&mut app, 100, 40);
+        let rows: Vec<_> = screen
+            .lines()
+            .filter(|line| {
+                line.contains("edge")
+                    || line.contains("hot")
+                    || line.contains("cold")
+                    || line.contains("unknown")
+                    || line.contains("legacy")
+                    || line.contains("short")
+            })
+            .collect();
+        let expected = [
+            "Y edge  ● loaded · 32K",
+            "Z hot  ● loaded · 1M",
+            "a cold  ○ not loaded · 36 GB · 1M",
+            "B unknown  256K",
+            "C legacy",
+            "A short  ● loaded · 8K",
+        ];
+        assert_eq!(rows.len(), expected.len(), "{screen}");
+        for (row, expected) in rows.iter().zip(expected) {
+            assert!(row.contains(expected), "expected {expected} in {row}");
+        }
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.draw_models(frame))
+            .expect("draw models");
+        let cells = &terminal.backend().buffer().content;
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == "●" && c.fg == theme::GREEN));
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == "○" && c.fg == theme::COMMENT));
     }
 
     #[test]
@@ -8741,6 +8908,7 @@ mod tests {
                 label: "Kimi K3".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["max".into()],
             },
             ModelEntry {
@@ -8749,6 +8917,7 @@ mod tests {
                 label: "GLM 4.6".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![],
             },
         ];
@@ -8795,6 +8964,7 @@ mod tests {
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8803,6 +8973,7 @@ mod tests {
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -8859,6 +9030,7 @@ mod tests {
             label: "GLM 4.6".into(),
             ready: true,
             group: String::new(),
+            local: None,
             effort_levels: vec![],
         }];
         app.thinking_override = Some(ThinkingLevel::High);
@@ -8882,6 +9054,7 @@ mod tests {
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8890,6 +9063,7 @@ mod tests {
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -10022,6 +10196,25 @@ mod tests {
         };
         assert_eq!(buffer, "sk-live-123", "printable chars land, newline drops");
         assert!(app.providers_open, "popup stays open");
+    }
+
+    #[test]
+    fn installed_update_notice_renders_once_without_interrupting_typing() {
+        let mut app = offline_app();
+        let notice = "Ocean 0.2.4 is installed. Restart Ocean to use it.";
+        app.on_crossterm(key_event(KeyCode::Char('a')));
+        app.dispatch(Action::InstalledUpdateNotice(Some(notice.into())));
+        assert_eq!(
+            render_app_to_string(&mut app, 90, 24)
+                .matches(notice)
+                .count(),
+            1
+        );
+        app.on_crossterm(key_event(KeyCode::Char('b')));
+        assert_eq!(app.chat.composer_text(), "ab");
+
+        app.dispatch(Action::InstalledUpdateNotice(None));
+        assert!(!render_app_to_string(&mut app, 90, 24).contains(notice));
     }
 
     #[test]
