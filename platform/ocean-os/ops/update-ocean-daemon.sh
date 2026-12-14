@@ -501,7 +501,7 @@ fi
 build_prepared() (
   set +e
   cd "$REPO/platform/ocean-os" || exit 21
-  cargo build --locked -p ocean-daemon --release --features legacy-chromium --target-dir "$REPO/platform/ocean-os/target"
+  OCEAN_BUILD_REVISION="$TARGET" cargo build --locked -p ocean-daemon --release --features legacy-chromium --target-dir "$REPO/platform/ocean-os/target"
 )
 BUILD_STATUS=0
 build_prepared > "$BUILD_LOG" 2>&1 || BUILD_STATUS=$?

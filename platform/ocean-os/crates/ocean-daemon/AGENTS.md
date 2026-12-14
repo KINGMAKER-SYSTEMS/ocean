@@ -10,6 +10,11 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Primary responsibilities:** daemon API, health endpoints, turn/event routes, runtime wiring, permission boundary enforcement
 
+- `build.rs` embeds the full `OCEAN_BUILD_REVISION` (falling back to local
+  `git rev-parse HEAD`, then `unknown`) and optional `OCEAN_RELEASE_VERSION`.
+  `/health` exposes these as `revision` and nullable `release`, while retaining
+  `version` and the legacy short `rev` for existing readers.
+
 - `GET /v1/models` exposes qualified xAI ids in `models` and `routes`. Verify
   auth-file readiness, folder-agent selection, and the streamed tool round
   trip with `cargo test --locked -p ocean-daemon --bin ocean-daemon xai_`.

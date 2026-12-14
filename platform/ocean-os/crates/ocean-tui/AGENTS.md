@@ -12,6 +12,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Local Contracts
 
+- `build.rs` embeds the full `OCEAN_BUILD_REVISION` (falling back to local
+  `git rev-parse HEAD`, then `unknown`) and optional `OCEAN_RELEASE_VERSION`.
+  `ocean --version` reports the release or `dev` plus the short revision.
+
 - Project slash commands are daemon catalog metadata, fetched on initial daemon health/recovery and
   workspace changes with workspace/generation fencing. `chat::{slash_matches,
   run_slash}` preserve native precedence and emit explicit root/name/arguments
