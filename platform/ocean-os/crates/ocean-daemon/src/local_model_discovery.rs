@@ -26,8 +26,9 @@
 //! says when a peer stops answering and when it answers again.
 
 use ocean_protocol::local_context::{
-    configured_ollama_context, llama_cpp_context, llama_cpp_props, metadata, ollama_runner_context,
-    ollama_runner_matches, ollama_running_models, served_ollama_quantization, token_count,
+    configured_ollama_context, listed_context, llama_cpp_context, llama_cpp_props, metadata,
+    ollama_runner_context, ollama_runner_matches, ollama_running_models,
+    served_ollama_quantization, token_count,
 };
 use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
@@ -1384,10 +1385,7 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
         size_bytes: info["size_bytes"]
             .as_u64()
             .or_else(|| info["meta"]["size"].as_u64()),
-        context_window: token_count(&info["context_window"])
-            .or_else(|| token_count(&info["context_length"]))
-            .or_else(|| token_count(&info["max_model_len"]))
-            .or_else(|| token_count(&info["num_ctx"])),
+        context_window: listed_context(info),
         expires_at: (loaded == Some(true))
             .then(|| info["expires_at"].as_str().map(str::to_owned))
             .flatten(),
