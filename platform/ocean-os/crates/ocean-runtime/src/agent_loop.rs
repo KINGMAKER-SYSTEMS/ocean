@@ -90,14 +90,27 @@ fn failure_kind(error: &AgentError) -> &'static str {
     }
 }
 
-/// A provider round's error for the log. A provider's own text (an error
-/// body) is attacker-influenced and unbounded, so a provider failure is named
-/// by its kind and status instead; Ocean's own messages are kept.
-fn log_text(error: &AgentError) -> std::borrow::Cow<'_, str> {
-    match error {
-        AgentError::Provider(_) => std::borrow::Cow::Borrowed("provider failure"),
-        other => std::borrow::Cow::Owned(other.to_string()),
+/// A provider round's error for the log: the whole message, Ocean's and
+/// whatever a provider put in it, cut to a bounded length with control
+/// characters escaped, since a provider's text is attacker-influenced.
+fn log_text(error: &AgentError) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut text = String::new();
+    let mut written = 0;
+    for c in error.to_string().chars() {
+        let escaped: Vec<char> = if c.is_control() {
+            c.escape_default().collect()
+        } else {
+            vec![c]
+        };
+        if written + escaped.len() > MAX_CHARS {
+            text.push('…');
+            break;
+        }
+        written += escaped.len();
+        text.extend(escaped);
     }
+    text
 }
 
 fn essential_tool(name: &str) -> bool {
@@ -2491,17 +2504,23 @@ async fn cancelled(config: &AgentConfig) {
 
 #[cfg(test)]
 mod tests {
-    /// A round failure is logged by kind and status, never with the
-    /// provider's body; Ocean's own messages stay readable.
+    /// A round failure is logged with its kind and status, and its message
+    /// bounded with control characters escaped; Ocean's own messages read as
+    /// they are.
     #[test]
-    fn a_round_failure_logs_no_provider_text() {
-        let overloaded = AgentError::Provider(ocean_protocol::Error::ProviderError {
-            status: 529,
-            body: "upstream body".into(),
-        });
+    fn a_round_failure_is_logged_bounded_with_its_kind() {
+        let body = format!("\u{1b}[31mspoofed\nline {}", "x".repeat(2_000));
+        let overloaded =
+            AgentError::Provider(ocean_protocol::Error::ProviderError { status: 529, body });
         assert_eq!(failure_kind(&overloaded), "status");
         assert_eq!(overloaded.http_status(), Some(529));
-        assert!(!log_text(&overloaded).contains("upstream body"));
+        let logged = log_text(&overloaded);
+        assert!(logged.contains("status 529"), "{logged}");
+        assert!(!logged.chars().any(char::is_control), "{logged}");
+        assert!(logged.chars().count() <= 513, "bounded");
+        let unconfigured =
+            AgentError::Provider(ocean_protocol::Error::MissingApiKey("anthropic".into()));
+        assert_eq!(log_text(&unconfigured), unconfigured.to_string());
         let stall = AgentError::IdleTimeout { secs: 120 };
         assert_eq!(failure_kind(&stall), "idle stall");
         assert_eq!(log_text(&stall), stall.to_string());

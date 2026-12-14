@@ -14,8 +14,8 @@ timeout, a refused connection, a 5xx or a cut stream. `ocean_protocol::Error`
 now has `failure_kind` (a fixed vocabulary; a connect timeout is its own kind)
 and `http_status`. The request retry warning logs them with the classified
 `reason`. The runtime's round retry, which is what retries a stall or a stream
-cut mid-reply, logs the same fields; its round-failed and retrying lines no
-longer include a provider's error body (Ocean's own messages stay).
+cut mid-reply, logs the same fields; its round-failed and retrying lines keep
+the error message, cut to 512 characters with control characters escaped.
 
 Validation from `platform/ocean-os`:
 
@@ -23,6 +23,6 @@ Validation from `platform/ocean-os`:
 - `cargo test -p ocean-protocol retry`: 15 passed, including the new
   `a_retry_names_what_failed_without_the_providers_text`.
 - `cargo test -p ocean-runtime --lib
-  agent_loop::tests::a_round_failure_logs_no_provider_text`: passed.
+  agent_loop::tests::a_round_failure_is_logged_bounded_with_its_kind`: passed.
 - `cargo clippy -p ocean-runtime --all-targets`: no finding in the changed
   files (the findings it prints are existing ones elsewhere).

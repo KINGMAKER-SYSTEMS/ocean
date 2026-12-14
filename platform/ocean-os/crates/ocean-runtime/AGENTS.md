@@ -18,9 +18,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit
   `AgentEvent::ProviderRetrying` with their respective scopes.
-  Their log lines name the failure by a fixed `kind` (`idle stall`, `total
-  ceiling`, `timeout`, `connect timeout`, `status`, `stream dropped`, ...) and
-  the HTTP status, never by a provider's own text.
+  The round's failed and retrying log lines add a fixed `kind` (`idle stall`,
+  `total ceiling`, `timeout`, `connect timeout`, `status`, `stream dropped`,
+  ...) and the HTTP status; the error message stays, cut to 512 characters
+  with control characters escaped, as a provider's text is attacker-influenced.
 - Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
   for injected and native providers) and a 1,800-second total ceiling per
   attempt by default. Native CLI rounds instead default to 7,200 seconds;
