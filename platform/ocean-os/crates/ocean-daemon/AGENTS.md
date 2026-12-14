@@ -338,7 +338,10 @@ target.
   narrowed to models whose `/api/show` capabilities include `tools`; a
   backend with no capability endpoint lists what it serves. A successful or
   cached capability lookup makes another model’s 404 conclusive for the
-  current refresh. Recheck the missing model on the next refresh. Native
+  current refresh: Ollama's 404 naming the model as not found excludes it,
+  and any other 404 (a gateway whose backend for that model has no
+  `/api/show`) offers it, as a backend without a capability endpoint offers
+  everything it lists. Recheck both on the next refresh. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
   `/api/show` supplies the backend's served quantization for picker labels;
