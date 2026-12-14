@@ -292,7 +292,8 @@ impl Listing {
         self.configured_contexts.retain(|id, _| kept.contains(id));
         self.without_tools
             .retain(|id| kept.contains(id) && !moved.iter().any(|(moved, _)| moved == id));
-        self.unverified.retain(|id| kept.contains(id));
+        self.unverified
+            .retain(|id| kept.contains(id) && !without_tools.contains(id));
         // What was learned of the old weights does not describe new ones.
         for (id, digest) in moved {
             self.served_quants.remove(&id);
@@ -932,6 +933,10 @@ enum Capabilities {
     /// Ollama's 404 naming the model as not found: missing, if the endpoint
     /// supports capabilities.
     NotFound,
+    /// Any other 404: no capability information for this model (a gateway
+    /// whose backend for it has no `/api/show`). Listed unverified once the
+    /// endpoint is decided.
+    NoInformation,
     /// The backend has no capability endpoint (llama.cpp, a hosted gateway).
     NoEndpoint,
     /// The lookup did not complete; nothing is known.
@@ -1177,10 +1182,11 @@ async fn fetch_tool_capable_models(
                     missing.insert(models[index].0.clone());
                     no_endpoint[index] = true;
                 }
-                Ok((index, Capabilities::NoEndpoint, _)) => {
+                Ok((index, Capabilities::NoInformation, _)) => {
                     without_information.insert(models[index].0.clone());
                     no_endpoint[index] = true;
                 }
+                Ok((index, Capabilities::NoEndpoint, _)) => no_endpoint[index] = true,
                 Ok((index, Capabilities::Failed, fast)) => {
                     no_endpoint[index] = false;
                     if !decided && extra > 0 {
@@ -1471,16 +1477,15 @@ async fn show_capabilities(
         let Ok(body) = response.bytes().await else {
             return Capabilities::Failed;
         };
-        let names_missing_model = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .as_ref()
-            .and_then(|body| body.get("error"))
-            .and_then(serde_json::Value::as_str)
+        let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let error = body.as_ref().and_then(|body| body.get("error"));
+        let names_missing_model = error
+            .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
             .is_some_and(|error| error.contains(model) && error.contains("not found"));
         return if names_missing_model {
             Capabilities::NotFound
         } else {
-            Capabilities::NoEndpoint
+            Capabilities::NoInformation
         };
     }
     if !status.is_success() {
@@ -2252,7 +2257,8 @@ pub(super) mod tests {
                 "/v1/models",
                 get(|| async {
                     Json(json!({"data": [
-                        {"id": "mlx-model"}, {"id": "shown"}, {"id": "gone"}, {"id": "proxied"}
+                        {"id": "mlx-model"}, {"id": "shown"}, {"id": "gone"}, {"id": "proxied"},
+                        {"id": "wrapped"}
                     ]}))
                 }),
             )
@@ -2271,6 +2277,10 @@ pub(super) mod tests {
                         Some("proxied") => (
                             axum::http::StatusCode::NOT_FOUND,
                             Json(json!({"error": "Not Found"})),
+                        ),
+                        Some("wrapped") => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({"error": {"message": "model 'wrapped' not found"}})),
                         ),
                         _ => (
                             axum::http::StatusCode::NOT_FOUND,
@@ -2300,6 +2310,67 @@ pub(super) mod tests {
             );
         }
         server.abort();
+
+        // Only a 404 means no information: a refused lookup leaves the
+        // refresh unverified.
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "shown"}, {"id": "locked"}]})) }),
+            )
+            .route(
+                "/api/show",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["model"] == "shown" {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({"capabilities": ["completion", "tools"]})),
+                        )
+                    } else {
+                        (axum::http::StatusCode::FORBIDDEN, Json(json!({})))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        assert!(matches!(
+            fetch_tool_capable_models(
+                &reqwest::Client::new(),
+                &source(ProviderId::OpenAiCompatible, &base_url),
+                &CapabilityCache::default(),
+                INLINE,
+            )
+            .await,
+            Refresh::Unverified(_)
+        ));
+        server.abort();
+
+        // A later answer that the model has no tools takes it out of the
+        // unverified ones.
+        let mut listing = Listing {
+            models: vec!["shown".into()],
+            unverified: vec!["mlx-model".into()],
+            ..Listing::default()
+        };
+        let model = |tools| ServedModel {
+            digest: None,
+            tools,
+            quantization: None,
+            context: None,
+            size: None,
+        };
+        listing.retain_served(&Served {
+            models: BTreeMap::from([
+                ("shown".to_string(), model(Some(true))),
+                ("mlx-model".to_string(), model(Some(false))),
+            ]),
+            tags_answered: true,
+        });
+        assert_eq!(listing.models, ["shown"]);
+        assert!(listing.unverified.is_empty(), "refused, not unverified");
     }
 
     #[tokio::test]
