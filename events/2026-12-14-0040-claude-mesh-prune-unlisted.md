@@ -19,9 +19,9 @@ lookup completed, whether it calls tools; and whether `/api/tags` answered.
 The discovery entry keeps that until a verified listing. Concurrent refreshes
 can land out of order: a verified listing replaces the last one only if it was
 asked later, and an unverified answer filters only if asked after the verified
-listing it filters. An answer shows the endpoint answered, and silence that it
-did not, as each lands; whether the refresh failed is set by silence or by the
-answer asked last. The last good listing is then served (and
+listing it filters. An answer shows the endpoint answered as it lands; whether
+the refresh failed is set only by an answer or a timeout asked no earlier than
+the newest answer that landed. The last good listing is then served (and
 counted on `/metrics`) only for what is still served: a model this refresh
 found without tools (itself, or the weights it is tagged on) stops routing and
 leaves the tag groups; a model whose lookup has not completed is unknown and
@@ -37,7 +37,11 @@ Validation from `platform/ocean-os`:
 - `cargo fmt -p ocean-daemon`, `cargo check -p ocean-daemon --tests`.
 - `cargo clippy -p ocean-daemon --tests`: no finding in changed lines.
 - `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`:
-  30 passed, serially and three times in parallel.
+  30 passed, serially and three times in parallel. On this 4-core box the
+  first run right after a rebuild sometimes fails the tests that restart a
+  stub on the same port; origin/main's own
+  `a_busy_mesh_peer_keeps_its_models_ready` fails the same way there, and
+  every later run (and CI) passes.
 - New tests in `local_model_discovery::tests`:
   `a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified`,
   `an_alias_routes_while_unverified_while_its_weights_call_tools`,
