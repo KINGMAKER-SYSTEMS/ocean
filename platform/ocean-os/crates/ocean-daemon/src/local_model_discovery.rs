@@ -33,7 +33,7 @@ use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -115,6 +115,30 @@ struct Listing {
 }
 
 impl Listing {
+    /// Drop every model the endpoint no longer lists. An Ollama alias tag
+    /// stays while a listed model shares its weights.
+    fn retain_listed(&mut self, listed: &BTreeSet<String>) {
+        let shared: HashSet<&str> = self
+            .ollama_tags
+            .iter()
+            .filter(|(name, _)| listed.contains(name.as_str()))
+            .map(|(_, digest)| digest.as_str())
+            .collect();
+        let aliases: HashSet<String> = self
+            .ollama_tags
+            .iter()
+            .filter(|(_, digest)| shared.contains(digest.as_str()))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let kept = |id: &String| listed.contains(id) || aliases.contains(id);
+        self.models.retain(kept);
+        self.ollama_tags.retain(|id, _| kept(id));
+        self.served_quants.retain(|id, _| kept(id));
+        self.reported_digests.retain(|id, _| kept(id));
+        self.local.retain(|id, _| kept(id));
+        self.configured_contexts.retain(|id, _| kept(id));
+    }
+
     fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
         DiscoveredLocalModels {
             provider: source.provider.as_str().into(),
@@ -192,9 +216,11 @@ enum Refresh {
     /// The endpoint answered and every listed model was checked: the
     /// tool-capable models it serves.
     Listed(Listing),
-    /// The endpoint answered its listing, but not every capability lookup
-    /// completed. Nothing is proven absent; the last good listing stands.
-    Unverified,
+    /// The endpoint answered its listing (these model ids), but not every
+    /// capability lookup completed. A listed model is not proven absent, so
+    /// the last good listing stands for it; one the endpoint no longer lists
+    /// is gone and is dropped.
+    Unverified(BTreeSet<String>),
     /// The endpoint's listing could not be read.
     Unreachable,
 }
@@ -562,11 +588,16 @@ fn store(
     }
     match refresh {
         Refresh::Listed(models) => entry.last_good = Some((now, models)),
-        Refresh::Unverified => tracing::debug!(
-            provider = source.provider.as_str(),
-            base_url = %source.base_url,
-            "local model discovery left models unverified; keeping the last good listing"
-        ),
+        Refresh::Unverified(listed) => {
+            if let Some((_, last)) = entry.last_good.as_mut() {
+                last.retain_listed(&listed);
+            }
+            tracing::debug!(
+                provider = source.provider.as_str(),
+                base_url = %source.base_url,
+                "local model discovery left models unverified; keeping the last good listing for the models still listed"
+            );
+        }
         Refresh::Unreachable => tracing::debug!(
             provider = source.provider.as_str(),
             base_url = %source.base_url,
@@ -648,6 +679,12 @@ async fn fetch_tool_capable_models(
             models.push((model.id, model.created));
         }
     }
+    let listed = || {
+        models
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<BTreeSet<_>>()
+    };
     let unfiltered = || Listing {
         models: models.iter().map(|(id, _)| id.clone()).collect(),
         local: local.clone(),
@@ -720,7 +757,7 @@ async fn fetch_tool_capable_models(
         if capabilities.iter().all(Option::is_none) {
             match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
                 Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
-                Capabilities::Failed => return Some(Refresh::Unverified),
+                Capabilities::Failed => return Some(Refresh::Unverified(listed())),
                 Capabilities::Known(known) => {
                     remember(0, &known);
                     capabilities[0] = Some(known);
@@ -781,7 +818,7 @@ async fn fetch_tool_capable_models(
         }
         Ok(Some(early)) => return early,
         Ok(None) => {}
-        Err(_) => return Refresh::Unverified,
+        Err(_) => return Refresh::Unverified(listed()),
     }
     // A listing is only a proof of what the endpoint serves once every model
     // has been asked. A model whose lookup did not complete is unknown, not
@@ -791,7 +828,7 @@ async fn fetch_tool_capable_models(
     // last good listing stands and the endpoint is asked again shortly; what
     // was learned is cached, so the next refresh asks only about the rest.
     if capabilities.iter().any(Option::is_none) {
-        return Refresh::Unverified;
+        return Refresh::Unverified(listed());
     }
     for (index, known) in capabilities.iter().enumerate() {
         let known = known.as_ref().expect("checked above");
@@ -1950,6 +1987,65 @@ pub(super) mod tests {
             1,
             "only the unseen model is asked"
         );
+    }
+
+    #[tokio::test]
+    async fn a_model_the_peer_stops_listing_leaves_even_while_another_is_unverified() {
+        // The Studio swapped its backend: it no longer lists one model, and a
+        // new one's lookup does not complete. The refresh is unverified, yet
+        // the dropped model must not keep routing to a backend that is gone.
+        let first = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let address = first.address();
+        let sources = [source(ProviderId::Mesh, &first.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].models.iter().any(|id| id == "qwen3.8:27b-nvfp4"));
+        first.stop();
+
+        let mut models: Vec<&str> = OLLAMA_MODELS
+            .iter()
+            .copied()
+            .filter(|id| *id != "qwen3.8:27b-nvfp4")
+            .collect();
+        models.push("qwen3.9:32b");
+        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
+        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
+        let mut swapped = None;
+        for _ in 0..40 {
+            if tokio::net::TcpListener::bind(&address).await.is_ok() {
+                swapped = Some(
+                    stub_endpoint_on(
+                        &address,
+                        &models,
+                        Some(&capabilities),
+                        &[],
+                        &[],
+                        &["qwen3.9:32b"],
+                        None,
+                    )
+                    .await,
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _swapped = swapped.expect("the stub address is free again");
+
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let (listing, reachable) = discovery.usable(&sources[0]).expect("still listed");
+        let expected: Vec<String> = up[0]
+            .models
+            .iter()
+            .filter(|id| *id != "qwen3.8:27b-nvfp4")
+            .cloned()
+            .collect();
+        assert_eq!(listing.models, expected, "the unlisted model is gone");
+        assert!(reachable, "the peer still answers");
     }
 
     #[tokio::test]

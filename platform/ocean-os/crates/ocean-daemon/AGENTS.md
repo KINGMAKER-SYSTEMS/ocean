@@ -312,7 +312,10 @@ target.
   Unreachable means the listing has not answered for 60 s (`OFFLINE_AFTER`):
   a busy peer whose capability lookups run past the refresh budget, or whose
   listing misses a refresh while it loads a model, keeps its last good
-  listing and stays ready. A mesh peer with a listing is refreshed in the
+  listing and stays ready. The last good listing stands only for models the
+  endpoint still lists: a refresh whose lookups do not all complete still
+  drops every model missing from the fresh `/v1/models`, so a model a peer
+  stopped serving does not keep routing. A mesh peer with a listing is refreshed in the
   background (one refresh per peer at a time, 10 s per request, 20 s per
   refresh) and its listing is served at once, so the picker never waits on
   a peer reached through a relay; a peer that misses the inline budget on
