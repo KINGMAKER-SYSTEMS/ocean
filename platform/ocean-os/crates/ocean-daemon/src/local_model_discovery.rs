@@ -99,9 +99,26 @@ struct Entry {
     /// When the endpoint last answered its listing.
     last_answered: Option<Instant>,
     last_good: Option<(Instant, Listing)>,
+    /// What the endpoint listed in its latest answer when that answer could
+    /// not be fully verified; `None` once a listing is verified. The last good
+    /// listing is served only for these models, so a model the endpoint
+    /// stopped listing stops routing, and comes back when it is listed again.
+    listed_unverified: Option<BTreeSet<String>>,
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
+}
+
+impl Entry {
+    /// The last good listing, less any model the endpoint no longer lists.
+    fn serving(&self) -> Option<(Instant, Listing)> {
+        let (listed_at, listing) = self.last_good.as_ref()?;
+        let mut listing = listing.clone();
+        if let Some(listed) = &self.listed_unverified {
+            listing.retain_listed(listed);
+        }
+        Some((*listed_at, listing))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -115,28 +132,14 @@ struct Listing {
 }
 
 impl Listing {
-    /// Drop every model the endpoint no longer lists. An Ollama alias tag
-    /// stays while a listed model shares its weights.
+    /// Keep only the models the endpoint lists now.
     fn retain_listed(&mut self, listed: &BTreeSet<String>) {
-        let shared: HashSet<&str> = self
-            .ollama_tags
-            .iter()
-            .filter(|(name, _)| listed.contains(name.as_str()))
-            .map(|(_, digest)| digest.as_str())
-            .collect();
-        let aliases: HashSet<String> = self
-            .ollama_tags
-            .iter()
-            .filter(|(_, digest)| shared.contains(digest.as_str()))
-            .map(|(name, _)| name.clone())
-            .collect();
-        let kept = |id: &String| listed.contains(id) || aliases.contains(id);
-        self.models.retain(kept);
-        self.ollama_tags.retain(|id, _| kept(id));
-        self.served_quants.retain(|id, _| kept(id));
-        self.reported_digests.retain(|id, _| kept(id));
-        self.local.retain(|id, _| kept(id));
-        self.configured_contexts.retain(|id, _| kept(id));
+        self.models.retain(|id| listed.contains(id));
+        self.ollama_tags.retain(|id, _| listed.contains(id));
+        self.served_quants.retain(|id, _| listed.contains(id));
+        self.reported_digests.retain(|id, _| listed.contains(id));
+        self.local.retain(|id, _| listed.contains(id));
+        self.configured_contexts.retain(|id, _| listed.contains(id));
     }
 
     fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
@@ -446,15 +449,9 @@ impl LocalModelDiscovery {
                 MeshPeerHealth {
                     name: peer.name.clone(),
                     up: since_answer.is_some_and(|since| since <= self.offline_after),
-                    models: entry.and_then(|entry| entry.last_good.as_ref()).map_or(
-                        0,
-                        |(_, listing)| {
-                            listing
-                                .clone()
-                                .discovered(&source, true)
-                                .picker_model_count()
-                        },
-                    ),
+                    models: entry.and_then(Entry::serving).map_or(0, |(_, listing)| {
+                        listing.discovered(&source, true).picker_model_count()
+                    }),
                     since_answer,
                 }
             })
@@ -520,14 +517,13 @@ impl LocalModelDiscovery {
     fn usable(&self, source: &LocalModelSource) -> Option<(Listing, bool)> {
         let entries = self.entries.lock().expect("discovery cache poisoned");
         let entry = entries.get(&key(source))?;
-        let (listed_at, models) = entry.last_good.as_ref()?;
+        let (listed_at, mut listing) = entry.serving()?;
         let keep =
             source.provider == ProviderId::Mesh || listed_at.elapsed() <= self.keep_last_good_for;
         let reachable = entry
             .last_answered
             .is_some_and(|at| at.elapsed() <= self.offline_after);
         keep.then(|| {
-            let mut listing = models.clone();
             if entry.refresh_failed || !reachable {
                 for (id, state) in &mut listing.local {
                     state.loaded = None;
@@ -558,6 +554,7 @@ fn store(
         refresh_failed: false,
         last_answered: None,
         last_good: None,
+        listed_unverified: None,
         reported_silent: false,
     });
     entry.checked_at = now;
@@ -587,11 +584,12 @@ fn store(
         }
     }
     match refresh {
-        Refresh::Listed(models) => entry.last_good = Some((now, models)),
+        Refresh::Listed(models) => {
+            entry.last_good = Some((now, models));
+            entry.listed_unverified = None;
+        }
         Refresh::Unverified(listed) => {
-            if let Some((_, last)) = entry.last_good.as_mut() {
-                last.retain_listed(&listed);
-            }
+            entry.listed_unverified = Some(listed);
             tracing::debug!(
                 provider = source.provider.as_str(),
                 base_url = %source.base_url,
@@ -1989,11 +1987,37 @@ pub(super) mod tests {
         );
     }
 
+    /// A stub on `address` once the previous one has let it go.
+    async fn restub(
+        address: &str,
+        models: &[&str],
+        capabilities: &[(&str, &[&str])],
+        unreachable: &[&str],
+    ) -> StubEndpoint {
+        for _ in 0..40 {
+            if tokio::net::TcpListener::bind(address).await.is_ok() {
+                return stub_endpoint_on(
+                    address,
+                    models,
+                    Some(capabilities),
+                    &[],
+                    &[],
+                    unreachable,
+                    None,
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the stub address is never free again");
+    }
+
     #[tokio::test]
-    async fn a_model_the_peer_stops_listing_leaves_even_while_another_is_unverified() {
+    async fn a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified() {
         // The Studio swapped its backend: it no longer lists one model, and a
-        // new one's lookup does not complete. The refresh is unverified, yet
-        // the dropped model must not keep routing to a backend that is gone.
+        // new one's lookup does not complete, so every refresh is unverified.
+        // The dropped model must not keep routing to a backend that is gone,
+        // and must come back once it is listed again.
         let first = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         let address = first.address();
         let sources = [source(ProviderId::Mesh, &first.base_url)];
@@ -2006,46 +2030,38 @@ pub(super) mod tests {
         assert!(up[0].models.iter().any(|id| id == "qwen3.8:27b-nvfp4"));
         first.stop();
 
-        let mut models: Vec<&str> = OLLAMA_MODELS
+        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
+        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
+        let mut swapped: Vec<&str> = OLLAMA_MODELS
             .iter()
             .copied()
             .filter(|id| *id != "qwen3.8:27b-nvfp4")
             .collect();
-        models.push("qwen3.9:32b");
-        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
-        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
-        let mut swapped = None;
-        for _ in 0..40 {
-            if tokio::net::TcpListener::bind(&address).await.is_ok() {
-                swapped = Some(
-                    stub_endpoint_on(
-                        &address,
-                        &models,
-                        Some(&capabilities),
-                        &[],
-                        &[],
-                        &["qwen3.9:32b"],
-                        None,
-                    )
-                    .await,
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let _swapped = swapped.expect("the stub address is free again");
-
+        swapped.push("qwen3.9:32b");
+        let stub = restub(&address, &swapped, &capabilities, &["qwen3.9:32b"]).await;
         discovery.discovered(&sources).await;
         discovery.settle().await;
         let (listing, reachable) = discovery.usable(&sources[0]).expect("still listed");
-        let expected: Vec<String> = up[0]
+        let without: Vec<String> = up[0]
             .models
             .iter()
             .filter(|id| *id != "qwen3.8:27b-nvfp4")
             .cloned()
             .collect();
-        assert_eq!(listing.models, expected, "the unlisted model is gone");
+        assert_eq!(listing.models, without, "the unlisted model stops routing");
         assert!(reachable, "the peer still answers");
+        stub.stop();
+
+        let mut restored = OLLAMA_MODELS.to_vec();
+        restored.push("qwen3.9:32b");
+        let _stub = restub(&address, &restored, &capabilities, &["qwen3.9:32b"]).await;
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+        assert_eq!(
+            listing.models, up[0].models,
+            "listed again, it routes again while the other lookup still runs late"
+        );
     }
 
     #[tokio::test]

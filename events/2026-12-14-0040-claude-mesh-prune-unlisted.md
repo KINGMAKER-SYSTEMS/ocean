@@ -13,12 +13,13 @@ peer's last good listing never expires. When a peer swapped its backend so
 that it listed fewer models and one new model's `/api/show` failed, every
 refresh stayed unverified and the daemon kept offering the dropped models as
 ready indefinitely; picking one failed at the peer. `Unverified` now carries
-the ids the endpoint listed, and the last good listing keeps only those (plus
-Ollama alias tags sharing a kept model's weights). Nothing new is admitted
-without verification, as before.
+the ids the endpoint listed; the discovery entry keeps them until the next
+verified listing, and the last good listing is served (and counted on
+`/metrics`) only for those ids. Nothing is deleted, so a model listed again
+routes again at once; nothing new is admitted without verification.
 
 Validation from `platform/ocean-os`:
 
 - `cargo fmt -p ocean-daemon`, `cargo check -p ocean-daemon --tests`.
-- New test `local_model_discovery::tests::a_model_the_peer_stops_listing_leaves_even_while_another_is_unverified`
+- New test `local_model_discovery::tests::a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified`
   (run by CI's daemon test step).
