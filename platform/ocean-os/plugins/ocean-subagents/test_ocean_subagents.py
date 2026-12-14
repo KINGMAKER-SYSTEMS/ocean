@@ -1,6 +1,9 @@
 import importlib.util
+import fcntl
 import json
 import os
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1918,6 +1921,106 @@ for i in range(int(sys.argv[4])):
     store.put({"run_id": run_id, "request_id": "r", "status": "running"})
     store.update(run_id, status="running", note=str(i))
 """
+
+
+class OfflineMigrationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name)
+        self.path = self.state / "runs.json"
+        self.run = {
+            "run_id": "run-1",
+            "session_id": "stored-session",
+            "request_id": "untracked-request",
+            "status": "cancelling",
+            "error": "elapsed-time ceiling reached; cancellation requested",
+            "permission_id": "old-permission",
+        }
+        self.finished = {"run_id": "run-2", "status": "completed", "output": "retained"}
+        self.original = json.dumps(
+            {"schema_version": 1, "runs": {"run-1": self.run, "run-2": self.finished}},
+            indent=2,
+        ).encode()
+        self.path.write_bytes(self.original)
+        self.port = socket.socket()
+        self.addCleanup(self.port.close)
+        self.port.bind(("127.0.0.1", 0))
+        self.env = dict(
+            os.environ,
+            OCEAN_DAEMON_URL=f"http://127.0.0.1:{self.port.getsockname()[1]}",
+            OCEAN_SUBAGENT_STATE_DIR=str(self.state),
+        )
+        self.plugin = [sys.executable, str(ROOT / "ocean-subagents.py")]
+
+    def migrate(self):
+        return subprocess.run(
+            [*self.plugin, "--migrate-legacy-state"],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+
+    def assert_refused(self, message):
+        before = sorted(self.state.iterdir())
+        result = self.migrate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(sorted(self.state.iterdir()), before)
+
+    def test_migration_preserves_legacy_runs_and_clears_active_list(self):
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backups = list(self.state.glob("runs.json.schema-1.*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), self.original)
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        store = module.JsonStore(self.state)
+        self.assertEqual(store.dispatches(), [])
+        self.assertEqual(store.get("run-2"), self.finished)
+        run = store.get("run-1")
+        self.assertEqual(run["status"], "lost")
+        self.assertEqual(run["request_id"], self.run["request_id"])
+        self.assertEqual(run["session_id"], self.run["session_id"])
+        self.assertIn(self.run["error"], run["error"])
+        self.assertIsNone(run["permission_id"])
+        self.assertTrue(run["finished_at"])
+
+        reply = subprocess.run(
+            self.plugin, env=self.env, capture_output=True, text=True, timeout=10, check=True,
+            input=json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "invoke_tool",
+                "params": {"name": "list", "args": {"active_only": True}},
+            }) + "\n",
+        )
+        self.assertEqual(json.loads(reply.stdout)["result"], {"runs": []})
+        converted = self.path.read_bytes()
+        retry = self.migrate()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.path.read_bytes(), converted)
+        self.assertEqual(list(self.state.glob("*.bak")), backups)
+
+    def test_migration_refuses_listening_daemon_port(self):
+        self.port.listen()
+        self.assert_refused("daemon port is listening")
+
+    def test_migration_refuses_held_state_lock(self):
+        with (self.state / "runs.json.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_refused("state lock is held")
+
+    def test_migration_refuses_another_plugin_process(self):
+        legacy = self.state / "ocean-subagents.py"
+        legacy.write_text("import sys\nprint('ready', flush=True)\nsys.stdin.read()\n")
+        with subprocess.Popen(
+            [sys.executable, str(legacy)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, text=True,
+        ) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "ready")
+                self.assert_refused("another ocean-subagents.py process is running")
+            finally:
+                holder.stdin.close()
+                holder.wait(timeout=5)
 
 
 class SharedCustodyTests(unittest.TestCase):

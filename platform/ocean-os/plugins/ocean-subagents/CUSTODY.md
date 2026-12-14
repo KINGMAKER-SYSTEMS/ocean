@@ -9,6 +9,20 @@ prerequisite (generic plugin quiescence and retirement of the old launch path,
 below) that is outside this plugin and not yet built. Reviewing or publishing
 this draft does not discharge it.
 
+## Offline schema-1 upgrade
+
+The supported operator sequence is to stop the daemon and prevent its
+supervisor from restarting it, run `ocean-subagents.py --migrate-legacy-state`
+from the new checkout, install the new plugin, then start the daemon. The
+command checks the configured daemon port and scans for other
+`ocean-subagents.py` processes without signaling them. It holds the exclusive
+`runs.json.lock` used by state transactions while backing up and converting the
+file. The backup is byte-exact and mode 0600. Conversion keeps the runs, starts
+an empty dispatch journal, and atomically replaces `runs.json`. Every
+nonterminal run settles as `lost` because the stopped daemon's request
+registry is volatile. The producer fence described below is still required
+for online adoption.
+
 ## WK03 review-repair status
 
 The candidate plugin now writes schema-2 dispatch holds, publishes an accepted
