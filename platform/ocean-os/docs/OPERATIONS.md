@@ -135,6 +135,56 @@ login and whether it is ready or resting. Failover only uses the logins in this
 daemon's own provider setup. `OCEAN_CODEX_BASE_URL` points the Codex route at
 another server, for a local stand-in when testing this.
 
+### Login hub
+
+A login hub lets hosts without their own provider logins borrow the logins of
+one Ocean daemon. The hub is the mini's daemon by default; it needs its own
+provider logins and never relays through another hub. It must be reachable from the other hosts on the private network or tailnet,
+never from the public Internet. Exposing a daemon off loopback needs explicit
+operator approval (see the trust boundary in
+[OCEAN_RUNTIME_OPERATOR_GUIDE.md](OCEAN_RUNTIME_OPERATOR_GUIDE.md)).
+
+A supervised hub is not supported yet. The shipped LaunchAgent leaves
+`OCEAN_BIND` unset, so its daemon listens only on `127.0.0.1:4780` and other
+hosts cannot reach it. Setting `OCEAN_BIND` to a tailnet address replaces that
+loopback listener, which `ops/install-ocean-daemon.sh` and
+`ops/update-ocean-daemon.sh` need for their `/health` and `/ready` checks. Until
+the daemon can listen on both, run the hub as an operator-started daemon outside
+launchd, in place of the supervised daemon on that host, with the approved
+`OCEAN_BIND` on its tailnet address and the caller-facing hostname in
+`OCEAN_ALLOWED_HOSTS`. Hosts that use the hub can stay supervised.
+
+On every other host set:
+
+- `OCEAN_LOGIN_HUB_URL` — the hub daemon's base URL, for example
+  `http://mini:4780` (not a model-server `/v1` URL).
+- `OCEAN_LOGIN_HUB_KEY` — the hub daemon's operator bearer key. Blank or absent
+  uses the owner-only `operator.key` in this daemon's config directory.
+
+Supervised daemons read both from `~/.config/ocean-rs/mesh.env`
+([launcher setup](../ops/README.md#login-hub)).
+
+Only the model call is relayed, through the hub's
+`POST /v1/hub/model-stream`. The agent loop, code, files, tools and tests stay
+on the job's machine; the hub never runs the job, and provider credentials
+never leave the hub.
+
+A host with its own login for a provider keeps using it; the hub is used only
+when no local login exists, so a local login is chosen before the hub is
+considered rather than as an outage fallback. The hub is probed with
+`GET /health` (two-second timeout, cached 15 seconds). When it is unreachable,
+the hub-backed provider is not ready and is excluded from fallback. The turn
+can still continue on another locally credentialed catalog route when the
+agent's fallback policy allows it; otherwise it fails as provider not ready.
+
+Exceptions, which always run their CLI locally with their own login on the
+job's machine and never use the hub: Codex (`openai-codex`), Grok, Cursor and
+Antigravity native CLIs.
+
+Manual fleet acceptance: with the Claude and Google logins removed from
+`rt-server-2`, an agent job on `rt-server-2` completes one turn on Claude and
+one on Gemini through the mini's daemon.
+
 ## Permissions
 
 Mutating tools are gated unless the operator explicitly enables a trusted mode.

@@ -126,13 +126,18 @@ export OCEAN_MESH_PEERS=studio=http://100.x.y.z:11434/v1
 ```
 
 For the supervised daemon, put the line in `~/.config/ocean-rs/mesh.env`
-(owned by you, `chmod 600`). The launcher reads only `OCEAN_MESH_PEERS` from
-it, and a value in the plist wins. A value added only to the plist is lost when
+(owned by you, `chmod 600`). The launcher reads only `OCEAN_MESH_PEERS`,
+`OCEAN_LOGIN_HUB_URL` and `OCEAN_LOGIN_HUB_KEY` from it, and a value already
+set in the plist or caller environment wins, even when empty. A value added only to the plist is lost when
 the installer re-renders it; the file is not.
 
+This replaces only the `OCEAN_MESH_PEERS` line and keeps the other settings:
+
 ```sh
-printf 'OCEAN_MESH_PEERS=studio=http://100.x.y.z:11434/v1\n' > ~/.config/ocean-rs/mesh.env
-chmod 600 ~/.config/ocean-rs/mesh.env
+f=~/.config/ocean-rs/mesh.env; mkdir -p "${f%/*}"; touch "$f"
+(umask 077; { grep -Ev '^[[:space:]]*(export[[:space:]]+)?OCEAN_MESH_PEERS=' "$f"
+  echo 'OCEAN_MESH_PEERS=studio=http://100.x.y.z:11434/v1'; } > "$f.new")
+mv "$f.new" "$f"; chmod 600 "$f"
 ```
 
 - Each peer is discovered like a local endpoint, so its tool-capable models
@@ -150,6 +155,28 @@ chmod 600 ~/.config/ocean-rs/mesh.env
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` keys for mesh routes look like
   `"mesh/<model>@<peer>"`.
 - A malformed entry stops the daemon at boot and names the entry.
+
+### Login hub
+
+To borrow provider logins from the hub daemon (the mini by default), add the
+hub settings to the same `~/.config/ocean-rs/mesh.env`. `OCEAN_LOGIN_HUB_KEY` is
+a credential, so this makes the file owner-only before the key is written, then
+replaces only the hub lines and keeps any `OCEAN_MESH_PEERS` line:
+
+```sh
+f=~/.config/ocean-rs/mesh.env; mkdir -p "${f%/*}"
+(umask 077; touch "$f"); chmod 600 "$f"
+(umask 077; { grep -Ev '^[[:space:]]*(export[[:space:]]+)?OCEAN_LOGIN_HUB_(URL|KEY)=' "$f"
+  echo 'OCEAN_LOGIN_HUB_URL=http://mini:4780'
+  echo 'OCEAN_LOGIN_HUB_KEY=<hub operator key>'; } > "$f.new")
+mv "$f.new" "$f"
+```
+
+The file rules are unchanged: owned by you, not group/other-writable, parsed as
+data and never executed. The launcher skips `OCEAN_LOGIN_HUB_KEY` with a warning
+unless the file is also not group/other-readable; the other keys still load. Restart the supervised daemon to load it. Hub routing,
+unreachable-hub behavior and the providers that must keep a local login are in
+[Login hub](../docs/OPERATIONS.md#login-hub).
 
 ## Run from source
 

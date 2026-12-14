@@ -201,7 +201,13 @@ target.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
-  mesh peers. Startup diagnostics redact malformed hub settings.
+  mesh peers. Startup diagnostics redact malformed hub settings. The
+  supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
+  with the shared loader; already-set values win, and the key loads only from
+  an owner-only (not group/other-readable) file. Operator setup lives in
+  `../../docs/OPERATIONS.md#login-hub`; verify the launcher with
+  `python3 -m unittest ops/test_install_ocean_daemon.py -k LauncherEnvFileContract`
+  from `platform/ocean-os`.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
   `hub_relay.rs` owns `POST /v1/hub/model-stream` (login hub part 2, #970): it
   relays one `HubStreamRequest` through `ocean_protocol::stream_simple` with the
@@ -314,7 +320,10 @@ target.
   Unreachable means the listing has not answered for 60 s (`OFFLINE_AFTER`):
   a busy peer whose capability lookups run past the refresh budget, or whose
   listing misses a refresh while it loads a model, keeps its last good
-  listing and stays ready. A mesh peer with a listing is refreshed in the
+  listing and stays ready. The last good listing is served only for models the
+  endpoint still lists: after a refresh whose lookups do not all complete,
+  a model missing from that `/v1/models` answer stops routing, and routes
+  again once it is listed again. A mesh peer with a listing is refreshed in the
   background (one refresh per peer at a time, 10 s per request, 20 s per
   refresh) and its listing is served at once, so the picker never waits on
   a peer reached through a relay; a peer that misses the inline budget on

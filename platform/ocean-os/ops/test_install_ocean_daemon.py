@@ -462,6 +462,8 @@ class LauncherEnvFileContract(unittest.TestCase):
             binary.write_text("#!/bin/sh\n"
                               "printf 'peers=%s\\n' \"${OCEAN_MESH_PEERS-<unset>}\"\n"
                               "printf 'federation=%s\\n' \"${OCEAN_FEDERATION_URL-<unset>}\"\n"
+                              "printf 'hub_url=%s\\n' \"${OCEAN_LOGIN_HUB_URL-<unset>}\"\n"
+                              "printf 'hub_key=%s\\n' \"${OCEAN_LOGIN_HUB_KEY-<unset>}\"\n"
                               "printf 'other=%s\\n' \"${OCEAN_YOLO_EXTRA-<unset>}\"\n")
             binary.chmod(0o755)
             run_env = {"HOME": str(home), "PATH": "/usr/bin:/bin",
@@ -483,20 +485,53 @@ class LauncherEnvFileContract(unittest.TestCase):
                                 env={"OCEAN_MESH_PEERS": "air=http://100.64.0.2:11434/v1"})
         self.assertEqual(values["peers"], "air=http://100.64.0.2:11434/v1")
 
+    def test_mesh_env_supplies_login_hub_keys_and_already_set_values_win(self):
+        files = {"mesh.env": ("OCEAN_LOGIN_HUB_URL=http://mini.invalid:4780\n"
+                              "OCEAN_LOGIN_HUB_KEY=fixture-file-key\n", 0o600)}
+        for env in ({}, {"OCEAN_LOGIN_HUB_URL": "http://other.invalid:4780",
+                         "OCEAN_LOGIN_HUB_KEY": "fixture-caller-key"},
+                    {"OCEAN_LOGIN_HUB_URL": "", "OCEAN_LOGIN_HUB_KEY": ""}):
+            with self.subTest(env=env):
+                values, _ = self.launch(files, env=env)
+                self.assertEqual(values["hub_url"], env.get(
+                    "OCEAN_LOGIN_HUB_URL", "http://mini.invalid:4780"))
+                self.assertEqual(values["hub_key"], env.get(
+                    "OCEAN_LOGIN_HUB_KEY", "fixture-file-key"))
+
+    def test_hub_key_needs_an_owner_only_mesh_env(self):
+        body = (f"OCEAN_MESH_PEERS={self.PEERS}\n"
+                "OCEAN_LOGIN_HUB_URL=http://mini.invalid:4780\n"
+                "OCEAN_LOGIN_HUB_KEY=fixture-key\n")
+        for mode in (0o644, 0o640, 0o604):
+            with self.subTest(mode=oct(mode)):
+                values, stderr = self.launch({"mesh.env": (body, mode)})
+                self.assertEqual(values["peers"], self.PEERS)
+                self.assertEqual(values["hub_url"], "http://mini.invalid:4780")
+                self.assertEqual(values["hub_key"], "<unset>")
+                self.assertIn("skipped OCEAN_LOGIN_HUB_KEY: group/other-readable", stderr)
+                self.assertNotIn("fixture-key", stderr)
+
     def test_each_file_reads_only_its_own_keys(self):
         values, stderr = self.launch({
             "mesh.env": ("OCEAN_FEDERATION_URL=https://example.invalid\nOCEAN_YOLO_EXTRA=1\n", 0o600),
-            "federation.env": (f"OCEAN_MESH_PEERS={self.PEERS}\nOCEAN_FEDERATION_URL=https://bedrock.invalid\n", 0o600),
+            "federation.env": (f"OCEAN_MESH_PEERS={self.PEERS}\nOCEAN_FEDERATION_URL=https://bedrock.invalid\n"
+                               "OCEAN_LOGIN_HUB_URL=http://mini.invalid:4780\nOCEAN_LOGIN_HUB_KEY=fixture-key\n", 0o600),
         })
         self.assertEqual(values["peers"], "<unset>")
         self.assertEqual(values["federation"], "https://bedrock.invalid")
         self.assertEqual(values["other"], "<unset>")
-        self.assertIn("not OCEAN_MESH_PEERS=value", stderr)
+        self.assertEqual(values["hub_url"], "<unset>")
+        self.assertEqual(values["hub_key"], "<unset>")
+        self.assertIn("not OCEAN_MESH_PEERS or OCEAN_LOGIN_HUB_URL or OCEAN_LOGIN_HUB_KEY=value", stderr)
         self.assertIn("not OCEAN_FEDERATION_*=value", stderr)
 
     def test_a_group_writable_mesh_env_is_ignored(self):
-        values, stderr = self.launch({"mesh.env": (f"OCEAN_MESH_PEERS={self.PEERS}\n", 0o620)})
+        values, stderr = self.launch({"mesh.env": (f"OCEAN_MESH_PEERS={self.PEERS}\n"
+                                               "OCEAN_LOGIN_HUB_URL=http://mini.invalid:4780\n"
+                                               "OCEAN_LOGIN_HUB_KEY=fixture-key\n", 0o620)})
         self.assertEqual(values["peers"], "<unset>")
+        self.assertEqual(values["hub_url"], "<unset>")
+        self.assertEqual(values["hub_key"], "<unset>")
         self.assertIn("group/other-writable", stderr)
 
 

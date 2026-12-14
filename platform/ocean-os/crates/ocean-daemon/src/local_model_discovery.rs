@@ -99,9 +99,32 @@ struct Entry {
     /// When the endpoint last answered its listing.
     last_answered: Option<Instant>,
     last_good: Option<(Instant, Listing)>,
+    /// What the endpoint listed in its latest answer when that answer could
+    /// not be fully verified; `None` once a listing is verified. The last good
+    /// listing is served only for these models, so a model the endpoint
+    /// stopped listing stops routing, and comes back when it is listed again.
+    listed_unverified: Option<(Instant, Served)>,
+    /// When the refresh behind `last_good` was asked: a verified listing
+    /// asked before it is older news and ignored.
+    good_asked_at: Option<Instant>,
+    /// When the refresh behind the newest answer was asked: an answer or a
+    /// silence asked before it leaves the refresh state alone.
+    answer_asked_at: Option<Instant>,
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
+}
+
+impl Entry {
+    /// The last good listing, less any model the endpoint no longer lists.
+    fn serving(&self) -> Option<(Instant, Listing)> {
+        let (listed_at, listing) = self.last_good.as_ref()?;
+        let mut listing = listing.clone();
+        if let Some((_, served)) = &self.listed_unverified {
+            listing.retain_served(served);
+        }
+        Some((*listed_at, listing))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -115,6 +138,98 @@ struct Listing {
 }
 
 impl Listing {
+    /// Keep only what the endpoint serves now. A model this refresh found no
+    /// longer calls tools (itself, or the weights it is tagged on) stops
+    /// routing; one whose lookup has not completed is unknown, not absent, and
+    /// routes on. A model on new weights forgets what was learned of the old
+    /// ones; what this refresh learned of a kept model replaces the old. While
+    /// `/api/tags` is unknown, the last known aliases of a kept model that
+    /// still calls tools stay.
+    fn retain_served(&mut self, served: &Served) {
+        let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
+        for model in served.models.values() {
+            if let (Some(digest), Some(tools)) = (&model.digest, model.tools) {
+                *weights_call_tools.entry(digest.as_str()).or_insert(tools) |= tools;
+            }
+        }
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut without_tools: HashSet<&String> = HashSet::new();
+        let mut moved: Vec<(String, String)> = Vec::new();
+        for (id, model) in &served.models {
+            let tools = model.tools.or_else(|| {
+                let digest = model.digest.as_deref()?;
+                weights_call_tools.get(digest).copied()
+            });
+            let checked = self
+                .reported_digests
+                .get(id)
+                .or_else(|| self.ollama_tags.get(id));
+            if let (Some(now), Some(was)) = (&model.digest, checked) {
+                if now != was {
+                    moved.push((id.clone(), now.clone()));
+                }
+            }
+            if tools == Some(false) {
+                without_tools.insert(id);
+            }
+            kept.insert(id.clone());
+        }
+        if !served.tags_answered {
+            let weights: HashSet<&String> = kept
+                .iter()
+                .filter(|id| !without_tools.contains(id))
+                .filter_map(|id| self.ollama_tags.get(id))
+                .collect();
+            let aliases: Vec<String> = self
+                .ollama_tags
+                .iter()
+                .filter(|(_, digest)| weights.contains(digest))
+                .map(|(name, _)| name.clone())
+                .collect();
+            kept.extend(aliases);
+        }
+        self.models
+            .retain(|id| kept.contains(id) && !without_tools.contains(id));
+        self.ollama_tags
+            .retain(|id, _| kept.contains(id) && !without_tools.contains(id));
+        self.served_quants.retain(|id, _| kept.contains(id));
+        self.reported_digests.retain(|id, _| kept.contains(id));
+        self.local.retain(|id, _| kept.contains(id));
+        self.configured_contexts.retain(|id, _| kept.contains(id));
+        // What was learned of the old weights does not describe new ones.
+        for (id, digest) in moved {
+            self.served_quants.remove(&id);
+            self.configured_contexts.remove(&id);
+            if let Some(state) = self.local.get_mut(&id) {
+                *state = LocalModelState::default();
+            }
+            if let Some(tagged) = self.ollama_tags.get_mut(&id) {
+                tagged.clone_from(&digest);
+            }
+            if let Some(reported) = self.reported_digests.get_mut(&id) {
+                *reported = digest;
+            }
+        }
+        // What this refresh did learn holds whether or not the weights moved
+        // (`/api/tags` may not have said).
+        for (id, model) in &served.models {
+            if !kept.contains(id) {
+                continue;
+            }
+            if let Some(quantization) = &model.quantization {
+                self.served_quants.insert(id.clone(), quantization.clone());
+            }
+            if let Some(context) = model.context {
+                self.configured_contexts.insert(id.clone(), context);
+                self.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            if let Some(size) = model.size {
+                self.local.entry(id.clone()).or_default().size_bytes = Some(size);
+            }
+        }
+        self.share_quants();
+    }
+
     fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
         DiscoveredLocalModels {
             provider: source.provider.as_str().into(),
@@ -170,6 +285,13 @@ impl Listing {
     }
 
     fn finish(mut self) -> Self {
+        self.share_quants();
+        self
+    }
+
+    /// An alias without a quantization of its own takes its sibling's on the
+    /// same weights.
+    fn share_quants(&mut self) {
         let reported = self.served_quants.clone();
         for (tag, digest) in &self.ollama_tags {
             if self.reported_digests.get(tag) != Some(digest) || reported.contains_key(tag) {
@@ -183,8 +305,33 @@ impl Listing {
                 self.served_quants.insert(tag.clone(), quant.clone());
             }
         }
-        self
     }
+}
+
+/// What an endpoint serves now, from a refresh that could not verify every
+/// model.
+struct Served {
+    /// Each model it serves (every `/v1/models` id, and each `/api/tags`
+    /// alias sharing a listed model's weights), with what this refresh knows
+    /// of it.
+    models: BTreeMap<String, ServedModel>,
+    /// Whether `/api/tags` answered. Without it, an alias `/v1/models` leaves
+    /// out cannot be told from a removed tag.
+    tags_answered: bool,
+}
+
+/// One model an endpoint serves, as an unverified refresh saw it.
+struct ServedModel {
+    /// The weights digest `/api/tags` reported for it.
+    digest: Option<String>,
+    /// Whether it calls tools, when its capabilities are known for these
+    /// weights.
+    tools: Option<bool>,
+    /// Its quantization and context, when its lookup completed.
+    quantization: Option<String>,
+    context: Option<u32>,
+    /// Its size on disk, when `/api/tags` reported it.
+    size: Option<u64>,
 }
 
 /// What one refresh learned about an endpoint.
@@ -193,8 +340,9 @@ enum Refresh {
     /// tool-capable models it serves.
     Listed(Listing),
     /// The endpoint answered its listing, but not every capability lookup
-    /// completed. Nothing is proven absent; the last good listing stands.
-    Unverified,
+    /// completed. A model it still serves is not proven absent, so the last
+    /// good listing stands for it; one it no longer serves stops routing.
+    Unverified(Served),
     /// The endpoint's listing could not be read.
     Unreachable,
 }
@@ -210,6 +358,14 @@ struct ShowMetadata {
     capabilities: Vec<String>,
     context: Option<u32>,
     quantization: Option<String>,
+}
+
+impl ShowMetadata {
+    fn calls_tools(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability == "tools")
+    }
 }
 
 /// Cached, time-bounded model discovery keyed by provider and base URL.
@@ -358,16 +514,24 @@ impl LocalModelDiscovery {
             let capabilities = self.capabilities.clone();
             let budget = self.inline;
             refreshes.spawn(async move {
+                let asked_at = Instant::now();
                 (
                     index,
+                    asked_at,
                     fetch_tool_capable_models(&client, &source, &capabilities, budget).await,
                 )
             });
         }
         while let Some(joined) = refreshes.join_next().await {
-            if let Ok((index, refresh)) = joined {
+            if let Ok((index, asked_at, refresh)) = joined {
                 let missed = !matches!(refresh, Refresh::Listed(_));
-                store(&self.entries, &sources[index], refresh, self.offline_after);
+                store(
+                    &self.entries,
+                    &sources[index],
+                    refresh,
+                    asked_at,
+                    self.offline_after,
+                );
                 if missed && sources[index].provider == ProviderId::Mesh {
                     self.refresh_in_background(&sources[index]);
                 }
@@ -420,15 +584,9 @@ impl LocalModelDiscovery {
                 MeshPeerHealth {
                     name: peer.name.clone(),
                     up: since_answer.is_some_and(|since| since <= self.offline_after),
-                    models: entry.and_then(|entry| entry.last_good.as_ref()).map_or(
-                        0,
-                        |(_, listing)| {
-                            listing
-                                .clone()
-                                .discovered(&source, true)
-                                .picker_model_count()
-                        },
-                    ),
+                    models: entry.and_then(Entry::serving).map_or(0, |(_, listing)| {
+                        listing.discovered(&source, true).picker_model_count()
+                    }),
                     since_answer,
                 }
             })
@@ -484,8 +642,9 @@ impl LocalModelDiscovery {
         let source = source.clone();
         tokio::spawn(async move {
             let _in_flight = in_flight;
+            let asked_at = Instant::now();
             let refresh = fetch_tool_capable_models(&client, &source, &capabilities, budget).await;
-            store(&entries, &source, refresh, offline_after);
+            store(&entries, &source, refresh, asked_at, offline_after);
         });
     }
 
@@ -494,14 +653,13 @@ impl LocalModelDiscovery {
     fn usable(&self, source: &LocalModelSource) -> Option<(Listing, bool)> {
         let entries = self.entries.lock().expect("discovery cache poisoned");
         let entry = entries.get(&key(source))?;
-        let (listed_at, models) = entry.last_good.as_ref()?;
+        let (listed_at, mut listing) = entry.serving()?;
         let keep =
             source.provider == ProviderId::Mesh || listed_at.elapsed() <= self.keep_last_good_for;
         let reachable = entry
             .last_answered
             .is_some_and(|at| at.elapsed() <= self.offline_after);
         keep.then(|| {
-            let mut listing = models.clone();
             if entry.refresh_failed || !reachable {
                 for (id, state) in &mut listing.local {
                     state.loaded = None;
@@ -515,13 +673,14 @@ impl LocalModelDiscovery {
 }
 
 /// Record what one refresh of `source` learned.
-/// Record what a refresh of `source` learned. A mesh peer silent past
-/// `offline_after` (since its last answer, or since it was first asked) is
-/// logged once, and again when it next answers.
+/// Record what a refresh of `source`, asked at `asked_at`, learned. A mesh
+/// peer silent past `offline_after` (since its last answer, or since it was
+/// first asked) is logged once, and again when it next answers.
 fn store(
     entries: &Mutex<HashMap<SourceKey, Entry>>,
     source: &LocalModelSource,
     refresh: Refresh,
+    asked_at: Instant,
     offline_after: Duration,
 ) {
     let now = Instant::now();
@@ -532,12 +691,25 @@ fn store(
         refresh_failed: false,
         last_answered: None,
         last_good: None,
+        listed_unverified: None,
+        good_asked_at: None,
+        answer_asked_at: None,
         reported_silent: false,
     });
-    entry.checked_at = now;
-    entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    // Concurrent refreshes can land out of order. An answer that lands shows
+    // the endpoint answered then. Whether the refresh failed is set by what
+    // was asked no earlier than the newest answer that landed: a timeout asked
+    // before it, or an answer asked before it, is older news.
+    let answered = !matches!(refresh, Refresh::Unreachable);
+    if entry.answer_asked_at.is_none_or(|at| at <= asked_at) {
+        if answered {
+            entry.answer_asked_at = Some(asked_at);
+        }
+        entry.checked_at = now;
+        entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
+    }
     let mesh = source.provider == ProviderId::Mesh;
-    if !matches!(refresh, Refresh::Unreachable) {
+    if answered {
         if mesh && entry.reported_silent {
             tracing::info!(
                 base_url = %source.base_url,
@@ -561,12 +733,37 @@ fn store(
         }
     }
     match refresh {
-        Refresh::Listed(models) => entry.last_good = Some((now, models)),
-        Refresh::Unverified => tracing::debug!(
-            provider = source.provider.as_str(),
-            base_url = %source.base_url,
-            "local model discovery left models unverified; keeping the last good listing"
-        ),
+        // A verified listing is the best account of the endpoint asked so
+        // far unless a later-asked one already landed; an unverified answer
+        // asked after it still filters it.
+        Refresh::Listed(models) => {
+            if entry.good_asked_at.is_none_or(|at| at <= asked_at) {
+                entry.last_good = Some((now, models));
+                entry.good_asked_at = Some(asked_at);
+                if entry
+                    .listed_unverified
+                    .as_ref()
+                    .is_some_and(|(at, _)| *at <= asked_at)
+                {
+                    entry.listed_unverified = None;
+                }
+            }
+        }
+        Refresh::Unverified(served) => {
+            let newer = entry.good_asked_at.is_none_or(|at| at < asked_at)
+                && entry
+                    .listed_unverified
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at <= asked_at);
+            if newer {
+                entry.listed_unverified = Some((asked_at, served));
+            }
+            tracing::debug!(
+                provider = source.provider.as_str(),
+                base_url = %source.base_url,
+                "local model discovery left models unverified; keeping the last good listing for the models still listed"
+            );
+        }
         Refresh::Unreachable => tracing::debug!(
             provider = source.provider.as_str(),
             base_url = %source.base_url,
@@ -677,13 +874,55 @@ async fn fetch_tool_capable_models(
     let tags = tokio::time::timeout(remaining, ollama_tags(client, budget.request, root, bearer))
         .await
         .ok()
-        .flatten()
-        .unwrap_or_default();
+        .flatten();
+    let tags_answered = tags.is_some();
+    let tags = tags.unwrap_or_default();
     let tag_digests: BTreeMap<_, _> = tags
         .iter()
         .filter(|tag| !tag.digest.is_empty())
         .map(|tag| (tag.name.as_str(), tag.digest.as_str()))
         .collect();
+    // What the endpoint serves now: each model it lists, and each Ollama tag
+    // that shares weights with one (an alias its `/v1/models` may leave out).
+    let listed_now = |capabilities: &[Option<ShowMetadata>]| {
+        let shared: HashSet<&str> = models
+            .iter()
+            .filter_map(|(id, _)| tag_digests.get(id.as_str()).copied())
+            .collect();
+        let mut served: BTreeMap<String, ServedModel> = tags
+            .iter()
+            .filter(|tag| shared.contains(tag.digest.as_str()))
+            .map(|tag| {
+                let alias = ServedModel {
+                    digest: Some(tag.digest.clone()),
+                    tools: None,
+                    quantization: None,
+                    context: None,
+                    size: tag.size,
+                };
+                (tag.name.clone(), alias)
+            })
+            .collect();
+        for ((id, _), known) in models.iter().zip(capabilities) {
+            let model = ServedModel {
+                digest: tag_digests
+                    .get(id.as_str())
+                    .map(|digest| (*digest).to_string()),
+                tools: known.as_ref().map(ShowMetadata::calls_tools),
+                quantization: known.as_ref().and_then(|known| known.quantization.clone()),
+                context: known.as_ref().and_then(|known| known.context),
+                size: tags
+                    .iter()
+                    .find(|tag| tag.name == *id)
+                    .and_then(|tag| tag.size),
+            };
+            served.insert(id.clone(), model);
+        }
+        Served {
+            models: served,
+            tags_answered,
+        }
+    };
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
         (
@@ -720,7 +959,9 @@ async fn fetch_tool_capable_models(
         if capabilities.iter().all(Option::is_none) {
             match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
                 Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
-                Capabilities::Failed => return Some(Refresh::Unverified),
+                Capabilities::Failed => {
+                    return Some(Refresh::Unverified(listed_now(&capabilities)))
+                }
                 Capabilities::Known(known) => {
                     remember(0, &known);
                     capabilities[0] = Some(known);
@@ -781,7 +1022,7 @@ async fn fetch_tool_capable_models(
         }
         Ok(Some(early)) => return early,
         Ok(None) => {}
-        Err(_) => return Refresh::Unverified,
+        Err(_) => return Refresh::Unverified(listed_now(&capabilities)),
     }
     // A listing is only a proof of what the endpoint serves once every model
     // has been asked. A model whose lookup did not complete is unknown, not
@@ -791,7 +1032,7 @@ async fn fetch_tool_capable_models(
     // last good listing stands and the endpoint is asked again shortly; what
     // was learned is cached, so the next refresh asks only about the rest.
     if capabilities.iter().any(Option::is_none) {
-        return Refresh::Unverified;
+        return Refresh::Unverified(listed_now(&capabilities));
     }
     for (index, known) in capabilities.iter().enumerate() {
         let known = known.as_ref().expect("checked above");
@@ -803,6 +1044,7 @@ async fn fetch_tool_capable_models(
     };
     for ((id, _), known) in models.into_iter().zip(capabilities) {
         let Some(known) = known else { continue };
+        let calls_tools = known.calls_tools();
         if let Some(quantization) = known.quantization {
             listing.served_quants.insert(id.clone(), quantization);
         }
@@ -815,11 +1057,7 @@ async fn fetch_tool_capable_models(
             listing.configured_contexts.insert(id.clone(), context);
             listing.local.entry(id.clone()).or_default().context_window = Some(context);
         }
-        if known
-            .capabilities
-            .iter()
-            .any(|capability| capability == "tools")
-        {
+        if calls_tools {
             listing.models.push(id);
         }
     }
@@ -1837,6 +2075,322 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn a_model_on_new_weights_takes_what_this_refresh_learned() {
+        let ids = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(id, value)| ((*id).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let old = || Listing {
+            models: vec!["qwen".into(), "qwen:latest".into()],
+            ollama_tags: ids(&[("qwen", "old"), ("qwen:latest", "old")]),
+            served_quants: ids(&[("qwen", "Q4_K_M"), ("qwen:latest", "Q4_K_M")]),
+            reported_digests: ids(&[("qwen", "old"), ("qwen:latest", "old")]),
+            local: BTreeMap::from([(
+                "qwen".to_string(),
+                LocalModelState {
+                    loaded: Some(true),
+                    size_bytes: Some(1),
+                    context_window: Some(8192),
+                    expires_at: Some("soon".into()),
+                },
+            )]),
+            configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
+        };
+        let model = |digest: Option<&str>, tools, quantization: Option<&str>, size| ServedModel {
+            digest: digest.map(str::to_string),
+            tools,
+            quantization: quantization.map(str::to_string),
+            context: quantization.map(|_| 32768),
+            size,
+        };
+
+        // Re-pulled, with `/api/tags` answering: the model takes its own new
+        // facts, and its alias on the same weights shares its quantization.
+        let mut listing = old();
+        listing.retain_served(&Served {
+            models: BTreeMap::from([
+                (
+                    "qwen".to_string(),
+                    model(Some("new"), Some(true), Some("Q8_0"), Some(2)),
+                ),
+                (
+                    "qwen:latest".to_string(),
+                    model(Some("new"), None, None, Some(2)),
+                ),
+            ]),
+            tags_answered: true,
+        });
+        assert_eq!(listing.models, ["qwen", "qwen:latest"]);
+        assert_eq!(listing.served_quants["qwen"], "Q8_0");
+        assert_eq!(
+            listing.served_quants["qwen:latest"], "Q8_0",
+            "the alias shares it"
+        );
+        assert_eq!(listing.configured_contexts["qwen"], 32768);
+        let state = &listing.local["qwen"];
+        assert_eq!(state.size_bytes, Some(2), "the new weights' size");
+        assert_eq!(state.context_window, Some(32768));
+        assert_eq!(state.loaded, None, "the old weights' runner says nothing");
+        assert_eq!(state.expires_at, None);
+        assert_eq!(listing.ollama_tags["qwen:latest"], "new");
+
+        // `/api/tags` silent: no digest to compare, but the model's own lookup
+        // still replaces what was known.
+        let mut listing = old();
+        listing.retain_served(&Served {
+            models: BTreeMap::from([(
+                "qwen".to_string(),
+                model(None, Some(true), Some("Q8_0"), None),
+            )]),
+            tags_answered: false,
+        });
+        assert_eq!(listing.served_quants["qwen"], "Q8_0");
+        assert_eq!(listing.configured_contexts["qwen"], 32768);
+        assert_eq!(
+            listing.local["qwen"].size_bytes,
+            Some(1),
+            "kept: nothing newer"
+        );
+        assert!(
+            listing.models.iter().any(|id| id == "qwen:latest"),
+            "its alias stays"
+        );
+    }
+
+    #[test]
+    fn answers_apply_in_the_order_they_were_asked() {
+        let entries = Mutex::new(HashMap::new());
+        let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
+        let offline_after = Duration::from_secs(60);
+        let served = |ids: &[&str]| Served {
+            models: ids
+                .iter()
+                .map(|id| {
+                    let model = ServedModel {
+                        digest: None,
+                        tools: None,
+                        quantization: None,
+                        context: None,
+                        size: None,
+                    };
+                    ((*id).to_string(), model)
+                })
+                .collect(),
+            tags_answered: true,
+        };
+        let listing = |ids: &[&str]| Listing {
+            models: ids.iter().map(|id| (*id).to_string()).collect(),
+            ..Listing::default()
+        };
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        // (what lands, when it was asked, what routes, refresh failed, step)
+        let steps = [
+            (
+                Refresh::Listed(listing(&["a", "b"])),
+                10,
+                &["a", "b"][..],
+                false,
+                "verified",
+            ),
+            (
+                Refresh::Unverified(served(&["a"])),
+                5,
+                &["a", "b"],
+                false,
+                "older: ignored",
+            ),
+            (
+                Refresh::Unverified(served(&["a", "c"])),
+                30,
+                &["a"],
+                true,
+                "newer: filters",
+            ),
+            (
+                Refresh::Listed(listing(&["a", "c"])),
+                20,
+                &["a", "c"],
+                true,
+                "newer listing",
+            ),
+            (
+                Refresh::Listed(listing(&["b"])),
+                15,
+                &["a", "c"],
+                true,
+                "older listing",
+            ),
+            (
+                Refresh::Listed(listing(&["a"])),
+                40,
+                &["a"],
+                false,
+                "newest listing",
+            ),
+            (Refresh::Unreachable, 60, &["a"], true, "newer silence"),
+            (
+                Refresh::Listed(listing(&["a", "d"])),
+                50,
+                &["a", "d"],
+                false,
+                "an answer landing after it",
+            ),
+            (
+                Refresh::Unreachable,
+                45,
+                &["a", "d"],
+                false,
+                "older silence",
+            ),
+        ];
+        for (refresh, asked, expected, refresh_failed, step) in steps {
+            let silence = matches!(refresh, Refresh::Unreachable);
+            let landed = Instant::now();
+            store(&entries, &peer, refresh, at(asked), offline_after);
+            let entry = &entries.lock().unwrap()[&key(&peer)];
+            let (_, listing) = entry.serving().expect("listed");
+            assert_eq!(listing.models, expected, "{step}");
+            assert_eq!(
+                entry.refresh_failed, refresh_failed,
+                "{step}: refresh failed"
+            );
+            assert!(
+                entry.last_answered.is_some_and(|at| at >= landed) != silence,
+                "{step}: an answer shows the endpoint answered as it lands"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_on_new_weights_routes_once_its_own_lookup_shows_tools() {
+        // While another model keeps every refresh unverified, a model re-pulled
+        // onto new weights is asked again. On weights that call tools it routes
+        // on, with its alias on the same weights and without the old weights'
+        // quantization; while its own lookup runs late it is unknown and
+        // routes on; once its lookup shows no tools it and its alias stop,
+        // even with no digest to compare.
+        let tags = [
+            ("qwen3.8:27b-nvfp4", "qwen"),
+            ("qwen3.8:latest", "qwen"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+        ];
+        let first = stub_endpoint_on(
+            "127.0.0.1:0",
+            &OLLAMA_MODELS,
+            Some(&OLLAMA_CAPABILITIES),
+            &[("qwen3.8:27b-nvfp4", "Q4_K_M")],
+            &[],
+            &[],
+            Some(&tags),
+        )
+        .await;
+        let address = first.address();
+        let sources = [source(ProviderId::Mesh, &first.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].models.iter().any(|id| id == "qwen3.8:latest"));
+        let (listing, _) = discovery.usable(&sources[0]).expect("listed");
+        assert!(listing.served_quants.contains_key("qwen3.8:27b-nvfp4"));
+        first.stop();
+
+        let mut models = OLLAMA_MODELS.to_vec();
+        models.push("qwen3.9:32b");
+        let mut tools = OLLAMA_CAPABILITIES.to_vec();
+        tools.push(("qwen3.9:32b", &["completion", "tools"]));
+        let no_tools: Vec<(&str, &[&str])> = tools
+            .iter()
+            .map(|(id, caps)| {
+                if *id == "qwen3.8:27b-nvfp4" {
+                    (*id, &["completion"][..])
+                } else {
+                    (*id, *caps)
+                }
+            })
+            .collect();
+        let repulled = [
+            ("qwen3.8:27b-nvfp4", "qwen2"),
+            ("qwen3.8:latest", "qwen2"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+        ];
+        let late = [
+            ("qwen3.8:27b-nvfp4", "qwen4"),
+            ("qwen3.8:latest", "qwen4"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+        ];
+        let new_quant = [("qwen3.8:27b-nvfp4", "Q8_0")];
+        let steps = [
+            (
+                Some(&repulled[..]),
+                &tools,
+                &["qwen3.9:32b"][..],
+                true,
+                Some("Q8_0"),
+                "new weights that call tools",
+            ),
+            (
+                Some(&late[..]),
+                &tools,
+                &["qwen3.9:32b", "qwen3.8:27b-nvfp4"][..],
+                true,
+                None,
+                "new weights whose lookup runs late",
+            ),
+            (
+                None,
+                &no_tools,
+                &["qwen3.9:32b"][..],
+                false,
+                None,
+                "no tools, no digest to compare",
+            ),
+        ];
+        for (step_tags, capabilities, unreachable, routes, quant, step) in steps {
+            let stub = restub(
+                &address,
+                &models,
+                capabilities,
+                unreachable,
+                step_tags,
+                &new_quant,
+            )
+            .await;
+            discovery.discovered(&sources).await;
+            discovery.settle().await;
+            let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+            for id in ["qwen3.8:27b-nvfp4", "qwen3.8:latest"] {
+                assert_eq!(
+                    listing.models.iter().any(|model| model == id),
+                    routes,
+                    "{step}: {id}"
+                );
+            }
+            if routes {
+                assert_eq!(
+                    listing
+                        .served_quants
+                        .get("qwen3.8:27b-nvfp4")
+                        .map(String::as_str),
+                    quant,
+                    "{step}: the new weights' quantization, or none, not the old"
+                );
+            } else {
+                assert!(
+                    !listing.ollama_tags.contains_key("qwen3.8:27b-nvfp4"),
+                    "{step}: a model without tools leaves the tag groups"
+                );
+            }
+            stub.stop();
+        }
+    }
+
     #[tokio::test]
     async fn a_peer_is_reported_silent_only_past_the_offline_window() {
         let entries = Mutex::new(HashMap::new());
@@ -1846,29 +2400,54 @@ pub(super) mod tests {
             entries.lock().unwrap()[&key(&peer)].reported_silent
         };
 
-        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        store(
+            &entries,
+            &peer,
+            Refresh::Unreachable,
+            Instant::now(),
+            offline_after,
+        );
         assert!(
             !reported(&entries),
             "a first ask that misses its budget is not yet silence"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
-        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        store(
+            &entries,
+            &peer,
+            Refresh::Unreachable,
+            Instant::now(),
+            offline_after,
+        );
         assert!(reported(&entries), "never answered within the window");
 
         store(
             &entries,
             &peer,
             Refresh::Listed(Listing::default()),
+            Instant::now(),
             offline_after,
         );
         assert!(!reported(&entries), "it answers again");
-        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        store(
+            &entries,
+            &peer,
+            Refresh::Unreachable,
+            Instant::now(),
+            offline_after,
+        );
         assert!(
             !reported(&entries),
             "one miss after an answer is not silence"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
-        store(&entries, &peer, Refresh::Unreachable, offline_after);
+        store(
+            &entries,
+            &peer,
+            Refresh::Unreachable,
+            Instant::now(),
+            offline_after,
+        );
         assert!(reported(&entries));
     }
 
@@ -1952,6 +2531,176 @@ pub(super) mod tests {
             1,
             "only the unseen model is asked"
         );
+    }
+
+    /// A stub on `address` once the previous one has let it go.
+    async fn restub(
+        address: &str,
+        models: &[&str],
+        capabilities: &[(&str, &[&str])],
+        unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
+        quants: &[(&str, &str)],
+    ) -> StubEndpoint {
+        for _ in 0..40 {
+            if tokio::net::TcpListener::bind(address).await.is_ok() {
+                return stub_endpoint_on(
+                    address,
+                    models,
+                    Some(capabilities),
+                    quants,
+                    &[],
+                    unreachable,
+                    tags,
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the stub address is never free again");
+    }
+
+    #[tokio::test]
+    async fn a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified() {
+        // The Studio swapped its backend: it no longer lists one model, and a
+        // new one's lookup does not complete, so every refresh is unverified.
+        // The dropped model must not keep routing to a backend that is gone,
+        // and must come back once it is listed again.
+        let first = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
+        let address = first.address();
+        let sources = [source(ProviderId::Mesh, &first.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].models.iter().any(|id| id == "qwen3.8:27b-nvfp4"));
+        first.stop();
+
+        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
+        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
+        let mut swapped: Vec<&str> = OLLAMA_MODELS
+            .iter()
+            .copied()
+            .filter(|id| *id != "qwen3.8:27b-nvfp4")
+            .collect();
+        swapped.push("qwen3.9:32b");
+        let stub = restub(
+            &address,
+            &swapped,
+            &capabilities,
+            &["qwen3.9:32b"],
+            None,
+            &[],
+        )
+        .await;
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let (listing, reachable) = discovery.usable(&sources[0]).expect("still listed");
+        let without: Vec<String> = up[0]
+            .models
+            .iter()
+            .filter(|id| *id != "qwen3.8:27b-nvfp4")
+            .cloned()
+            .collect();
+        assert_eq!(listing.models, without, "the unlisted model stops routing");
+        assert!(reachable, "the peer still answers");
+        stub.stop();
+
+        let mut restored = OLLAMA_MODELS.to_vec();
+        restored.push("qwen3.9:32b");
+        let _stub = restub(
+            &address,
+            &restored,
+            &capabilities,
+            &["qwen3.9:32b"],
+            None,
+            &[],
+        )
+        .await;
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+        assert_eq!(
+            listing.models, up[0].models,
+            "listed again, it routes again while the other lookup still runs late"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alias_routes_while_unverified_while_its_weights_call_tools() {
+        // `/v1/models` leaves out an alias that `/api/tags` reports with a
+        // listed model's weights, and it routes from a verified listing. While
+        // a new model's lookup keeps every refresh unverified, the alias stays
+        // while the peer still tags it, and while `/api/tags` does not answer;
+        // re-pointed at weights that do not call tools, it stops routing.
+        let tags = [
+            ("qwen3.8:27b-nvfp4", "qwen"),
+            ("qwen3.8:latest", "qwen"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+            ("embeddinggemma-2:740m", "gemma"),
+        ];
+        let first = stub_endpoint_on(
+            "127.0.0.1:0",
+            &OLLAMA_MODELS,
+            Some(&OLLAMA_CAPABILITIES),
+            &[],
+            &[],
+            &[],
+            Some(&tags),
+        )
+        .await;
+        let address = first.address();
+        let sources = [source(ProviderId::Mesh, &first.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].models.iter().any(|id| id == "qwen3.8:latest"));
+        first.stop();
+
+        let mut models = OLLAMA_MODELS.to_vec();
+        models.push("qwen3.9:32b");
+        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
+        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
+        let repointed = [
+            ("qwen3.8:27b-nvfp4", "qwen"),
+            ("qwen3.8:latest", "gemma"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+            ("embeddinggemma-2:740m", "gemma"),
+        ];
+        let steps = [
+            (Some(&tags[..]), true, "still tagged"),
+            (None, true, "tags unknown"),
+            (
+                Some(&repointed[..]),
+                false,
+                "re-pointed at weights without tools",
+            ),
+        ];
+        for (step_tags, routes, step) in steps {
+            let stub = restub(
+                &address,
+                &models,
+                &capabilities,
+                &["qwen3.9:32b"],
+                step_tags,
+                &[],
+            )
+            .await;
+            discovery.discovered(&sources).await;
+            discovery.settle().await;
+            let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+            assert_eq!(
+                listing.models.iter().any(|id| id == "qwen3.8:latest"),
+                routes,
+                "{step}"
+            );
+            stub.stop();
+        }
     }
 
     #[tokio::test]
