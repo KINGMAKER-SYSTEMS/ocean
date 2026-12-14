@@ -32,7 +32,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   a 15-second per-URL cache. An unavailable hub is excluded from fallback,
   and its selected turn can use another locally credentialed catalog route
   subject to the agent's fallback policy. Verify with
-  `cargo test -p ocean-providers hub`.
+  `cargo test -p ocean-providers hub`. Only the model call is relayed; job
+  execution stays local. Codex (`openai-codex`), Grok, Cursor and Antigravity
+  native CLIs never use the hub and need their own local login. Operator
+  setup is in `../../docs/OPERATIONS.md#login-hub`.
 
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named

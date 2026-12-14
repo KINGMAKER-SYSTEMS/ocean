@@ -60,14 +60,17 @@ fi
 #                               win. Without it every credentialed room sits in
 #                               `recovering`.
 #   ~/.config/ocean-rs/mesh.env -> optional KEY=VALUE file with only
-#                               OCEAN_MESH_PEERS (models served on other tailnet
-#                               machines; see ops/README.md). Same rules as
-#                               federation.env. It survives a reinstall, which
+#                               OCEAN_MESH_PEERS, OCEAN_LOGIN_HUB_URL and
+#                               OCEAN_LOGIN_HUB_KEY (remote models/login hub;
+#                               see ops/README.md). Same rules as
+#                               federation.env, and OCEAN_LOGIN_HUB_KEY also
+#                               needs owner-only (no group/other read). It survives a reinstall, which
 #                               re-renders the plist and drops any value added there.
 export OCEAN_YOLO="${OCEAN_YOLO:-1}"
-# load_env_file FILE KEY_PATTERN KEY_LABEL: export the KEY_PATTERN keys of FILE.
+# load_env_file FILE KEY_PATTERN KEY_LABEL [SECRET_PATTERN]: export the
+# KEY_PATTERN keys of FILE. SECRET_PATTERN keys load only from owner-only files.
 load_env_file() {
-  local file="$1" keys="$2" label="$3" mode line key value
+  local file="$1" keys="$2" label="$3" secret_re="${4:+^(${4})$}" mode line key value
   local blank_re='^[[:space:]]*(#|$)'
   local pair_re="^(${keys})=(.*)$"
   local dq_re='^"(.*)"$' sq_re="^'(.*)'$"
@@ -101,11 +104,15 @@ load_env_file() {
     value="${BASH_REMATCH[2]}"
     if [[ "$value" =~ $dq_re || "$value" =~ $sq_re ]]; then value="${BASH_REMATCH[1]}"; fi
     [[ -n "${!key+x}" ]] && continue
+    if [[ -n "$secret_re" && "$key" =~ $secret_re ]] && (( 8#$mode & 8#044 )); then
+      echo "WARNING: $file: skipped $key: group/other-readable (mode $mode); chmod 600 it." >&2
+      continue
+    fi
     export "$key=$value"
   done < "$file"
 }
 load_env_file "${HOME:-}/.config/ocean-rs/federation.env" 'OCEAN_FEDERATION_[A-Z0-9_]+' 'OCEAN_FEDERATION_*'
-load_env_file "${HOME:-}/.config/ocean-rs/mesh.env" 'OCEAN_MESH_PEERS' 'OCEAN_MESH_PEERS'
+load_env_file "${HOME:-}/.config/ocean-rs/mesh.env" 'OCEAN_MESH_PEERS|OCEAN_LOGIN_HUB_URL|OCEAN_LOGIN_HUB_KEY' 'OCEAN_MESH_PEERS or OCEAN_LOGIN_HUB_URL or OCEAN_LOGIN_HUB_KEY' 'OCEAN_LOGIN_HUB_KEY'
 FEDERATION_STATE=off
 if [[ -n "${OCEAN_FEDERATION_URL:-}" ]]; then FEDERATION_STATE=on; fi
 
