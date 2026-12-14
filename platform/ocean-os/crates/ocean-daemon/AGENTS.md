@@ -118,6 +118,14 @@ target.
 
 ## Local Contracts
 
+- `src/model_load.rs` owns authenticated local-only `POST /v1/models/load`:
+  requires `X-Ocean-Operator` before provider I/O and rejects malformed listing IDs or running
+  model entries with 502 (empty arrays remain valid). Listed `ollama/<id>`
+  preloading, not model selection or agent tooling. Reuses
+  `model_pull::safe_error` for bounded redacted diagnostics. Discovery's test
+  endpoint has a holdable `GenerateStub`; verify with
+  `cargo test -p ocean-daemon model_load` and the `router_contract` filter.
+
 - Local model discovery fixtures model both native Ollama/oMLX metadata and
   OpenAI-only relays. Keep the Qwen4 Studio fixtures pinned to the reported
   `oQ4e` quantization and 1M serving context; validate them with the focused
@@ -1214,6 +1222,9 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - Manual daemon health check when route/startup behavior changes: `curl http://127.0.0.1:4780/health`
 
 ## Child devlog Index
+
+- `tests/model_load/local.rs` — local preload admission, background completion,
+  failure tracing and redaction fixtures → `src/model_load.rs`.
 
 - `src/extension_registry/` — internal A3a local registry transactions, recovery, retention and in-file synthetic fixtures → `src/extension_registry/AGENTS.md`
 - `tests/windows-portability/` — isolated source-inclusion cross-build for the actual Windows registry reader and unsupported supervisor → `tests/windows-portability/AGENTS.md`

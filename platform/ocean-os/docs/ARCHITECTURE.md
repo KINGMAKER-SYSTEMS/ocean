@@ -176,13 +176,21 @@ The daemon also exposes current route families for:
 - optional call placement/webhooks/demo and daemon-owned voice endpoints;
 - health, readiness, metrics, cancellation, and permission decisions.
 
+Beside `GET/POST /v1/model`, authenticated `POST /v1/models/load` accepts a
+configured `ollama/<id>` route, verifies its listing and snapshots `/api/ps`,
+then returns 202 with `state: loading`, `endpoint: local`, and `loaded_before`.
+A subscriber-preserving background task sends only `{model: <id>}` to Ollama's
+`/api/generate` with a long timeout; complete JSON/NDJSON results log success,
+and failures log bounded, credential-redacted diagnostics. This local-only
+human menu API is neither an agent tool nor a model-selection mutation.
+
 Beside `GET/POST /v1/model`, `POST /v1/models/pull` starts a daemon-owned
 background Ollama download and `GET /v1/models/pull/{id}` reads its progress.
 Both routes share the model selection routes' middleware. The daemon holds one
 active job per endpoint and refreshes model discovery before publishing the job's
 final state. Finished jobs stay in memory for one hour.
 
-The canonical `app_router` currently registers 157 explicit method/path pairs, 61 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
+The canonical `app_router` currently registers 158 explicit method/path pairs, 61 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
 
 ## Clients
 

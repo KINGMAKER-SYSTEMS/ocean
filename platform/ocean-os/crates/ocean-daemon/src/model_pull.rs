@@ -489,7 +489,7 @@ async fn ollama_error(mut response: reqwest::Response) -> String {
 }
 
 /// Keep Ollama's explanation while removing credentials before storing it.
-fn safe_error(error: &str) -> String {
+pub(super) fn safe_error(error: &str) -> String {
     static REDACT: OnceLock<regex::Regex> = OnceLock::new();
     let redact = REDACT.get_or_init(|| {
         regex::Regex::new(concat!(
