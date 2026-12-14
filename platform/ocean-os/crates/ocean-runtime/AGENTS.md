@@ -16,7 +16,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - `AgentRun.model_rounds` counts completed provider rounds, including reserved
   synthesis, rather than transcript rows.
-- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight GLM tool loops when it fits the trimming margin.
+- Report budget exhaustion as `max_turns` and stream and checkpoint an assistant step-limit note. Retain any reply from the reserved synthesis round. Preserve the recent user instruction in tight tool loops on every provider when it fits the trimming margin, reserving its room by trimming again so the request stays inside the budget: a local model's small window otherwise trims the turn's own prompt first.
 - Bound tool execution after permission resolves. A deadline produces an ordinary tool error so the session can continue. Bash, component waits and offshore dispatch preserve their own timeouts plus cleanup grace.
 - Provider request retries and runtime round retries emit
   `AgentEvent::ProviderRetrying` with their respective scopes.
