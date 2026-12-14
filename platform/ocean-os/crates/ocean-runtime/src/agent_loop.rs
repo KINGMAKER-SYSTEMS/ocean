@@ -777,7 +777,7 @@ pub async fn run_agent_with_history(
                 }
             }
         }
-        let trimmed_messages = match &projected {
+        let mut trimmed_messages = match &projected {
             Some(_) => kept
                 .iter()
                 .map(|&index| provider_history[index].clone())
@@ -804,6 +804,12 @@ pub async fn run_agent_with_history(
                     }))
                     .collect()
             };
+        local_trim.fit_tool_results(
+            &mut trimmed_messages,
+            &system_prompt,
+            trim_window,
+            trim_reply,
+        );
         let request_estimate =
             local_trim.request_estimate(&system_prompt, tools_estimate, &trimmed_messages);
         let ctx = Context {
@@ -2353,6 +2359,32 @@ impl LocalTrim {
             + messages.iter().map(estimate_tokens_json).sum::<usize>()
     }
 
+    /// Cuts the request's tool-result text, on a local route, when the trim
+    /// still leaves the request over its budget. That happens when the newest
+    /// round's own results are larger than the budget: the trim keeps that
+    /// call and its results whole rather than send an unpaired result. A local
+    /// server does not refuse such a request; it drops the oldest messages to
+    /// fit its window, the turn's instruction first, so the model either
+    /// answers without its task or the chat template fails for want of a user
+    /// message. The transcript keeps every result whole; only this request is
+    /// cut.
+    fn fit_tool_results(
+        &self,
+        messages: &mut [Message],
+        system_prompt: &str,
+        window: u32,
+        reply: u32,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let budget = (window as usize)
+            .saturating_sub(reply as usize)
+            .saturating_sub(estimate_tokens_json(&system_prompt))
+            .saturating_sub(window as usize / 20);
+        fit_tool_results(messages, budget);
+    }
+
     /// Records the server's count for a request estimated at `estimated`.
     /// `total_tokens` is the whole context, prompt plus reply, on every
     /// provider; zero means the server did not say, and a total no larger
@@ -2365,6 +2397,87 @@ impl LocalTrim {
         let density = (prompt / estimated as f64).clamp(1.0, Self::MAX_DENSITY);
         self.density = self.density.max(density);
     }
+}
+
+/// Cuts the text of tool results so `messages` fits `budget` estimated tokens,
+/// and returns the byte cap it applied to each tool-result text part, if any.
+///
+/// The cap is the largest that fits, so the longest results are cut first and
+/// short ones are left whole. Each cut part keeps its head and says how much
+/// was shown and how to see the rest. Messages that are not tool results are
+/// never changed, so the turn's instruction and every call/result pair stay.
+/// When even empty results do not fit, every result is cut to its note.
+fn fit_tool_results(messages: &mut [Message], budget: usize) -> Option<usize> {
+    let size = |messages: &[Message]| messages.iter().map(estimate_tokens_json).sum::<usize>();
+    if size(messages) <= budget {
+        return None;
+    }
+    let longest = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .flat_map(|result| result.content.iter())
+        .filter_map(Content::as_text)
+        .map(str::len)
+        .max()?;
+    let cut = |cap: usize| -> Vec<Message> {
+        messages
+            .iter()
+            .map(|message| match message {
+                Message::ToolResult(result) => {
+                    let mut result = result.clone();
+                    for part in &mut result.content {
+                        if let Content::Text { text } = part {
+                            cut_text(text, cap);
+                        }
+                    }
+                    Message::ToolResult(result)
+                }
+                other => other.clone(),
+            })
+            .collect()
+    };
+    // The largest cap in [0, longest) whose cut request fits; 0 if none does.
+    let (mut fits, mut over) = (0, longest);
+    while fits + 1 < over {
+        let cap = fits + (over - fits) / 2;
+        if size(&cut(cap)) <= budget {
+            fits = cap;
+        } else {
+            over = cap;
+        }
+    }
+    let fitted = cut(fits);
+    tracing::info!(
+        cap = fits,
+        before = size(messages),
+        after = size(&fitted),
+        budget,
+        "cut tool results to fit the context window"
+    );
+    for (message, fitted) in messages.iter_mut().zip(fitted) {
+        *message = fitted;
+    }
+    Some(fits)
+}
+
+/// Keeps the first `cap` bytes of `text` (at a char boundary) and notes the cut.
+fn cut_text(text: &mut String, cap: usize) {
+    if text.len() <= cap {
+        return;
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let total = text.len();
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n\n[cut to fit the model's context window: the first {end} of {total} bytes are \
+         shown; run the tool again on a smaller range to see the rest]"
+    ));
 }
 
 /// Trim the message history to fit the model's context window before sending.
@@ -2812,6 +2925,82 @@ mod tests {
         // An absurd count is capped.
         trim.observe(10_000, &usage(90_000, 0));
         assert_eq!(trim.budget(&model, 0).0, 32_768 / 3);
+    }
+
+    fn call_with(ids: &[&str]) -> Message {
+        Message::Assistant(ocean_protocol::AssistantMessage {
+            content: ids
+                .iter()
+                .map(|id| Content::ToolCall {
+                    id: (*id).into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({}),
+                    thought_signature: None,
+                })
+                .collect(),
+            api: String::new(),
+            provider: String::new(),
+            model: String::new(),
+            usage: ocean_protocol::Usage::default(),
+            stop_reason: ocean_protocol::StopReason::ToolUse,
+            error_message: None,
+            timestamp: 0,
+        })
+    }
+
+    fn texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| match message {
+                Message::ToolResult(result) => {
+                    result.content.iter().filter_map(Content::as_text).collect()
+                }
+                Message::User { content, .. } => {
+                    content.iter().filter_map(Content::as_text).collect()
+                }
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fitting_cuts_the_longest_results_first_and_keeps_everything_else() {
+        let prompt = user("read both");
+        let mut messages = vec![
+            prompt.clone(),
+            call_with(&["big", "small"]),
+            tool_result("big", &"a".repeat(40_000)),
+            tool_result("small", &"b".repeat(400)),
+        ];
+        let size = |messages: &[Message]| messages.iter().map(estimate_tokens_json).sum::<usize>();
+        assert!(size(&messages) > 5_000);
+
+        let cap = fit_tool_results(&mut messages, 5_000).expect("over budget, so cut");
+        assert!(size(&messages) <= 5_000, "{}", size(&messages));
+        assert!((400..40_000).contains(&cap), "{cap}");
+        let texts = texts(&messages);
+        assert_eq!(texts[0], "read both");
+        assert!(texts[2].starts_with(&"a".repeat(cap)));
+        assert!(texts[2].contains(&format!("the first {cap} of 40000 bytes are shown")));
+        assert_eq!(texts[3], "b".repeat(400));
+        assert!(matches!(&messages[1], Message::Assistant(a) if a.content.len() == 2));
+    }
+
+    #[test]
+    fn fitting_leaves_a_request_within_budget_alone_and_cuts_to_notes_at_worst() {
+        let mut fits = vec![user("hi"), call_with(&["one"]), tool_result("one", "ok")];
+        let before = fits.clone();
+        assert_eq!(fit_tool_results(&mut fits, 1_000), None);
+        assert_eq!(texts(&fits), texts(&before));
+
+        let mut hopeless = vec![
+            user(&"u".repeat(8_000)),
+            call_with(&["one"]),
+            tool_result("one", &"é".repeat(5_000)),
+        ];
+        assert_eq!(fit_tool_results(&mut hopeless, 100), Some(0));
+        assert!(texts(&hopeless)[2].starts_with("\n\n[cut to fit"));
+        assert_eq!(texts(&hopeless)[0], "u".repeat(8_000));
     }
 
     #[test]
