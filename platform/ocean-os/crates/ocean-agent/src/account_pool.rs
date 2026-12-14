@@ -1,21 +1,20 @@
 //! Failover between one operator's own logins for the same provider.
 //!
-//! Someone with two Codex plans wants the second to carry on when the first
-//! runs out. [`ocean_providers::provider_accounts`] lists the logins in
-//! priority order; this module wraps one turn's provider calls so a request
-//! refused with HTTP 429 moves to the next login before it produced anything,
-//! with the same model and context. Because a 429 arrives before any output,
-//! the switch is safe at every round of a turn, not only the first.
+//! [`ocean_providers::provider_accounts`] lists logins in priority order. A
+//! request refused before streaming with a rate limit or credential rejection
+//! moves to the next login with the same model and context. The switch is safe
+//! at any round of a turn because the refused request produced no output.
 //!
-//! A refused login cools down until the reset the provider gave (or a short
-//! default). By default every later turn tries the logins in priority order
-//! again. With `OCEAN_ACCOUNT_SPREAD=1`, each turn instead reserves the next
-//! ready login in a daemon-wide per-provider rotation and keeps that starting
-//! login for all of its rounds.
-//! Every switch is announced on the turn's event stream as
-//! [`AgentEvent::AccountSwitched`] and logged, so a spent plan never hides.
+//! A rate-limited login cools down until the provider's reset (or a short
+//! default). A rejected credential stays out of rotation for the daemon's
+//! lifetime. Replacing it makes the login eligible again.
+//!
+//! By default each turn starts in priority order. With `OCEAN_ACCOUNT_SPREAD=1`,
+//! a turn instead reserves the next ready login in a daemon-wide per-provider
+//! rotation and keeps that starting login across rounds. Each switch emits an
+//! [`AgentEvent::AccountSwitched`] event and a log entry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -26,6 +25,7 @@ use ocean_protocol::types::AuthMethod;
 use ocean_protocol::{AssistantMessageEventStream, Context, Model, StreamOptions};
 use ocean_providers::{CredentialKind, ProviderAccount};
 use ocean_runtime::types::AgentEvent;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::WeakUnboundedSender;
 
 /// Cooldown for a burst rate limit (429 without a spent-plan marker).
@@ -38,15 +38,16 @@ const MAX_COOLDOWN: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 /// Request header carrying the ChatGPT account id for Codex logins.
 const CHATGPT_ACCOUNT_HEADER: &str = "chatgpt-account-id";
 
-/// Daemon-wide memory of which logins are cooling down. Keys are a provider id
-/// and an account label; no credential material is stored.
-#[derive(Debug, Default)]
+/// Daemon-wide memory of cooling and rejected logins. Rejections follow the
+/// credential, so replacing a token under the same label restores eligibility.
+#[derive(Default)]
 pub(crate) struct AccountCooldowns {
     until: Mutex<HashMap<(String, String), Instant>>,
     next_start: Mutex<HashMap<String, usize>>,
+    rejected: Mutex<HashSet<(String, [u8; 32])>>,
 }
 
-/// The daemon-wide cooldown memory shared by every turn.
+/// The daemon-wide account state shared by every turn.
 pub(crate) fn shared_cooldowns() -> std::sync::Arc<AccountCooldowns> {
     static SHARED: std::sync::OnceLock<std::sync::Arc<AccountCooldowns>> =
         std::sync::OnceLock::new();
@@ -56,6 +57,14 @@ pub(crate) fn shared_cooldowns() -> std::sync::Arc<AccountCooldowns> {
 /// Logins resting after a limit right now, daemon-wide, soonest back first.
 pub fn cooling_accounts() -> Vec<CoolingAccount> {
     shared_cooldowns().cooling(Instant::now())
+}
+
+/// Whether the provider rejected this exact credential during a pooled turn.
+pub fn account_is_rejected(provider: &str, account: &ProviderAccount) -> bool {
+    shared_cooldowns().is_rejected(
+        provider,
+        Sha256::digest(account.credential.secret.expose()).into(),
+    )
 }
 
 /// Non-secret view of one cooling login, for status surfaces.
@@ -71,6 +80,20 @@ impl AccountCooldowns {
         self.until
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn is_rejected(&self, provider: &str, fingerprint: [u8; 32]) -> bool {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&(provider.to_owned(), fingerprint))
+    }
+
+    fn note_rejected(&self, provider: &str, fingerprint: [u8; 32]) {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((provider.to_owned(), fingerprint));
     }
 
     fn cooling_for(&self, provider: &str, account: &str, now: Instant) -> Option<Duration> {
@@ -112,8 +135,9 @@ impl AccountCooldowns {
         let selected = (0..accounts.len())
             .map(|offset| (cursor + offset) % accounts.len())
             .find(|&index| {
-                self.cooling_for(provider, &accounts[index].label, now)
-                    .is_none()
+                let account = &accounts[index];
+                !self.is_rejected(provider, account.fingerprint)
+                    && self.cooling_for(provider, &account.label, now).is_none()
             })
             .unwrap_or(0);
         next_starts.insert(provider.to_string(), (selected + 1) % accounts.len());
@@ -143,19 +167,20 @@ impl AccountCooldowns {
 struct PoolAccount {
     label: String,
     secret: String,
+    fingerprint: [u8; 32],
     auth: AuthMethod,
     account_id: Option<String>,
 }
 
 /// Provider wrapper for one turn: every request walks the logins from the
-/// turn's fixed start, skipping cooling ones, and moves on only on HTTP 429.
+/// turn's fixed start, skipping cooling and rejected credentials.
 pub(crate) struct AccountPoolProvider {
     provider: String,
     accounts: Vec<PoolAccount>,
     cooldowns: std::sync::Arc<AccountCooldowns>,
     events: Option<WeakUnboundedSender<AgentEvent>>,
     session_id: Option<String>,
-    /// The "preferred login is still resting" notice is said once per turn.
+    /// Announce a skipped preferred login once per turn.
     announced_skip: AtomicBool,
     start_index: usize,
     now: fn() -> Instant,
@@ -197,6 +222,7 @@ impl AccountPoolProvider {
             .map(|account| PoolAccount {
                 label: account.label,
                 secret: account.credential.secret.expose().to_owned(),
+                fingerprint: Sha256::digest(account.credential.secret.expose()).into(),
                 auth: match account.credential.kind {
                     CredentialKind::OAuthBearer => AuthMethod::Bearer,
                     CredentialKind::ApiKey => AuthMethod::ApiKey,
@@ -241,7 +267,7 @@ impl AccountPoolProvider {
             to_account = to,
             reason,
             resets_in_secs,
-            "provider account hit its limit; continuing on the next account"
+            "continuing on the next provider account"
         );
         self.emit(AgentEvent::AccountSwitched {
             session_id: self.session_id.clone(),
@@ -288,6 +314,39 @@ fn limit_reason(limit: &AccountLimit) -> &'static str {
     }
 }
 
+const REJECTED_REASON: &str = "login rejected";
+
+fn credential_rejected(error: &ocean_protocol::Error) -> bool {
+    if error.http_status() == Some(401) {
+        return true;
+    }
+    match error {
+        ocean_protocol::Error::ProviderError {
+            status: 400 | 403,
+            body,
+        } => {
+            let body = body.to_ascii_lowercase();
+            [
+                "token_revoked",
+                "invalid_token",
+                "invalidated oauth token",
+                "oauth token has been invalidated",
+            ]
+            .iter()
+            .any(|marker| body.contains(marker))
+        }
+        ocean_protocol::Error::RetryExhausted { source, .. } => credential_rejected(source),
+        _ => false,
+    }
+}
+
+fn rejected_error() -> ocean_protocol::Error {
+    ocean_protocol::Error::ProviderError {
+        status: 401,
+        body: REJECTED_REASON.into(),
+    }
+}
+
 #[async_trait]
 impl ocean_protocol::Provider for AccountPoolProvider {
     async fn stream(
@@ -297,18 +356,26 @@ impl ocean_protocol::Provider for AccountPoolProvider {
         options: &StreamOptions,
     ) -> ocean_protocol::Result<AssistantMessageEventStream> {
         let now = (self.now)();
+        let rejected = |account: &PoolAccount| {
+            self.cooldowns
+                .is_rejected(&self.provider, account.fingerprint)
+        };
         let ready: Vec<&PoolAccount> = (0..self.accounts.len())
             .map(|offset| &self.accounts[(self.start_index + offset) % self.accounts.len()])
+            .filter(|account| !rejected(account))
             .filter(|account| {
                 self.cooldowns
                     .cooling_for(&self.provider, &account.label, now)
                     .is_none()
             })
             .collect();
-        // Everyone resting: still try the main login, so the refusal reaches
-        // the turn and Ocean's cross-provider failover can take it from there.
+        // If everyone eligible is resting, preserve the existing probe so a
+        // rate limit can reach cross-provider failover.
         let order = if ready.is_empty() {
-            vec![&self.accounts[0]]
+            let Some(account) = self.accounts.iter().find(|account| !rejected(account)) else {
+                return Err(rejected_error());
+            };
+            vec![account]
         } else {
             ready
         };
@@ -316,19 +383,24 @@ impl ocean_protocol::Provider for AccountPoolProvider {
         let preferred = &self.accounts[self.start_index];
         if !std::ptr::eq(order[0], preferred) && !self.announced_skip.swap(true, Ordering::Relaxed)
         {
-            let left = self
-                .cooldowns
-                .cooling_for(&self.provider, &preferred.label, now);
-            self.switched(
-                &preferred.label,
-                &order[0].label,
-                "still resting after its limit",
-                left,
-            );
+            let (reason, resets_in) = if rejected(preferred) {
+                (REJECTED_REASON, None)
+            } else {
+                (
+                    "still resting after its limit",
+                    self.cooldowns
+                        .cooling_for(&self.provider, &preferred.label, now),
+                )
+            };
+            self.switched(&preferred.label, &order[0].label, reason, resets_in);
         }
 
         let mut last_error = None;
         for (index, account) in order.iter().enumerate() {
+            if rejected(account) {
+                last_error.get_or_insert_with(rejected_error);
+                continue;
+            }
             let attempt = self
                 .open(model, context, &self.options_for(options, account))
                 .await;
@@ -336,6 +408,20 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                 Ok(stream) => {
                     self.cooldowns.clear(&self.provider, &account.label);
                     return Ok(stream);
+                }
+                Err(error) if credential_rejected(&error) => {
+                    self.cooldowns
+                        .note_rejected(&self.provider, account.fingerprint);
+                    if let Some(next) = order.iter().skip(index + 1).find(|next| !rejected(next)) {
+                        self.switched(&account.label, &next.label, REJECTED_REASON, None);
+                    } else {
+                        tracing::warn!(
+                            provider = %self.provider,
+                            account = %account.label,
+                            "provider rejected login"
+                        );
+                    }
+                    last_error = Some(rejected_error());
                 }
                 Err(error) => {
                     let Some(limit) = error.account_limit() else {
@@ -655,6 +741,49 @@ mod tests {
         assert_eq!(
             take_seen().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
             ["main-token"]
+        );
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn rejected_credentials_are_skipped_until_replaced() {
+        fn invalidated(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            Err(ocean_protocol::Error::ProviderError {
+                status: 403,
+                body: "OAuth token has been invalidated".into(),
+            })
+        }
+
+        take_seen();
+        test_stub::set(Some(invalidated));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        let (provider, _, _) = pool(cooldowns.clone());
+        let model = model();
+        let context = Context::default();
+        let options = StreamOptions::default();
+        assert!(provider.stream(&model, &context, &options).await.is_err());
+        assert_eq!(take_seen().len(), 2);
+        assert!(provider.stream(&model, &context, &options).await.is_err());
+        assert!(take_seen().is_empty());
+
+        let replacement = AccountPoolProvider::for_turn_with_spread(
+            "openai-codex",
+            vec![account("main", "new-token"), account("2", "two-token")],
+            cooldowns,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        test_stub::set(Some(always_ok));
+        assert!(replacement.stream(&model, &context, &options).await.is_ok());
+        assert_eq!(
+            take_seen(),
+            [("new-token".into(), Some("acct-main".into()))]
         );
         test_stub::set(None);
     }

@@ -494,10 +494,12 @@ transcripts by session id.
 
 - `src/account_pool.rs` wraps a turn's HTTP provider route when
   `ocean_providers::provider_accounts` returns more than one login. A request
-  refused with HTTP 429 moves to the next login with the same model and
-  context; nothing streamed, so this is safe at any round. Refused logins rest
-  in daemon-wide memory until the stated reset (bounded). By default each turn
-  starts in priority order, so the main login takes work back after it resets.
+  refused before streaming with HTTP 429 or a rejected credential moves to
+  the next login with the same model and context. Rate-limited logins rest in
+  daemon-wide memory until a bounded reset. Rejected credentials are skipped
+  for the daemon's lifetime and appear as rejected in login status. A fresh
+  token under the same label is eligible again. Each turn starts in priority
+  order by default.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
