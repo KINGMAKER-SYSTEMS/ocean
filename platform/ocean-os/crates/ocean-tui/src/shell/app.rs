@@ -40,7 +40,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
-    client::{catalog_thinking_level, DaemonClient, ModelEntry, TurnSubmitError},
+    client::{catalog_thinking_level, DaemonClient, LocalState, ModelEntry, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
@@ -50,7 +50,7 @@ use super::{
         graph::GraphComponent,
         pty_pane::PtyComponent,
         session_rail::SessionRailComponent,
-        session_tray::SessionComponentTray,
+        session_tray::{compact_tokens, SessionComponentTray, TokenUnits},
         session_usage::SessionUsageComponent,
         workflow_graph::WorkflowGraphComponent,
     },
@@ -5640,8 +5640,7 @@ impl App {
         }
 
         // Flatten to display rows: a provider header before each provider run
-        // (entries arrive ready-first, registry order within — see
-        // `order_models`). `None` = header row, `Some(i)` = entry row.
+        // (entries arrive ready-first — see `order_models`). `None` = header row, `Some(i)` = entry row.
         let mut rows: Vec<Option<usize>> = Vec::new();
         let mut last: Option<(&str, bool)> = None;
         for (i, e) in self.models_entries.iter().enumerate() {
@@ -5715,24 +5714,36 @@ impl App {
                     let marker = if selected { g("▎", "|") } else { " " };
                     let dot = if active { g("● ", "* ") } else { "  " };
                     let fg = if e.ready { theme::FG } else { theme::COMMENT };
-                    let left = format!("{marker} {dot}{}", e.label);
-                    let right = e.id.clone();
-                    let pad = (inner.width as usize)
-                        .saturating_sub(left.chars().count() + right.chars().count() + 1);
+                    let local = e.local.as_ref().map(local_model_status).unwrap_or_default();
+                    let status_width = local.iter().map(Span::width).sum::<usize>();
+                    let prefix = format!("{marker} {dot}");
+                    let label_width =
+                        usize::from(inner.width).saturating_sub(prefix.width() + status_width);
+                    let label = if local.is_empty() {
+                        e.label.clone()
+                    } else {
+                        super::panel::fit_cells(&e.label, label_width)
+                    };
+                    let left = format!("{prefix}{label}");
+                    let pad = usize::from(inner.width)
+                        .saturating_sub(left.width() + status_width + e.id.width() + 1);
+                    let label_style = Style::default().fg(fg);
+                    let label_style = if selected {
+                        label_style.add_modifier(Modifier::BOLD)
+                    } else {
+                        label_style
+                    };
+                    let mut spans = vec![Span::styled(left, label_style)];
+                    spans.extend(local);
+                    spans.push(Span::raw(
+                        " ".repeat(pad.max(usize::from(status_width > 0))),
+                    ));
+                    spans.push(Span::styled(
+                        e.id.clone(),
+                        Style::default().fg(theme::COMMENT),
+                    ));
                     frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(left, {
-                                let s = Style::default().fg(fg);
-                                if selected {
-                                    s.add_modifier(Modifier::BOLD)
-                                } else {
-                                    s
-                                }
-                            }),
-                            Span::raw(" ".repeat(pad)),
-                            Span::styled(right, Style::default().fg(theme::COMMENT)),
-                        ]))
-                        .style(Style::default().bg(bed)),
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(bed)),
                         Rect::new(inner.x, ry, inner.width, 1),
                     );
                     self.models_hit
@@ -7389,12 +7400,58 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
-/// Order the `/models` picker entries: ready providers' models first (registry
-/// order within), not-ready ones after — so the list opens on what John can
-/// actually use, with the unconfigured rest visible-but-grey below.
+fn local_model_status(local: &LocalState) -> Vec<Span<'static>> {
+    let dim = Style::default().fg(theme::COMMENT);
+    let mut spans = Vec::new();
+    match local.loaded {
+        Some(true) => {
+            spans.push(Span::styled("  ●", Style::default().fg(theme::GREEN)));
+            spans.push(Span::styled(" loaded", dim));
+        }
+        Some(false) => {
+            spans.push(Span::styled("  ○ not loaded", dim));
+            if let Some(bytes) = local.size_bytes {
+                spans.push(Span::styled(
+                    format!(" · {:.0} GB", bytes as f64 / 1e9),
+                    dim,
+                ));
+            }
+        }
+        None => {}
+    }
+    if let Some(tokens) = local.context_window {
+        let separator = if spans.is_empty() { "  " } else { " · " };
+        let context = compact_tokens(u64::from(tokens), TokenUnits::Binary);
+        spans.push(Span::styled(format!("{separator}{context}"), dim));
+    }
+    spans
+}
+
+fn local_model_rank(entry: &ModelEntry) -> u8 {
+    match &entry.local {
+        Some(local)
+            if local
+                .context_window
+                .is_some_and(|tokens| tokens < 32 * 1024) =>
+        {
+            2
+        }
+        Some(local) if local.loaded == Some(true) => 0,
+        _ => 1,
+    }
+}
+
+/// Keep ready models first and preserve the catalog's group order.
+/// Sort each Local group by serving state and label.
 fn order_models(entries: Vec<ModelEntry>) -> Vec<ModelEntry> {
     let (ready, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.ready);
-    ready.into_iter().chain(rest).collect()
+    let mut ordered: Vec<_> = ready.into_iter().chain(rest).collect();
+    for group in ordered.chunk_by_mut(|a, b| a.group == b.group && a.ready == b.ready) {
+        if group[0].group == "Local" {
+            group.sort_by_cached_key(|entry| (local_model_rank(entry), entry.label.to_lowercase()));
+        }
+    }
+    ordered
 }
 
 /// Footer label for the per-turn thinking level (`None` = daemon default).
@@ -8633,6 +8690,7 @@ mod tests {
             label: id.into(),
             ready,
             group: String::new(),
+            local: None,
             effort_levels: Vec::new(),
         }
     }
@@ -8651,6 +8709,78 @@ mod tests {
             ids,
             vec!["deepseek-v4-pro", "gpt-5.5", "glm-4.6", "gemini-2.0-flash"]
         );
+    }
+
+    #[test]
+    fn models_picker_renders_and_orders_local_state() {
+        let mut app = offline_app();
+        app.models_open = true;
+        let response: crate::shell::client::ModelsResponse =
+            serde_json::from_value(serde_json::json!({
+                "current": {"model": "cloud"},
+                "models": [],
+                "picker": [
+                    {"group": "Local", "models": [
+                        {"id": "short", "provider": "ollama", "label": "A short",
+                         "local": {"loaded": true, "context_window": 8192}},
+                        {"id": "unknown", "provider": "ollama", "label": "B unknown",
+                         "local": {"loaded": null, "context_window": 262144}},
+                        {"id": "cold", "provider": "ollama", "label": "a cold",
+                         "local": {"loaded": false, "size_bytes": 36_000_000_000u64,
+                                   "context_window": 1048576}},
+                        {"id": "hot", "provider": "ollama", "label": "Z hot",
+                         "local": {"loaded": true, "context_window": 1048576,
+                                   "endpoint": "local", "expires_at": null}},
+                        {"id": "edge", "provider": "ollama", "label": "Y edge",
+                         "local": {"loaded": true, "context_window": 32768}},
+                        {"id": "legacy", "provider": "ollama", "label": "C legacy"}
+                    ]},
+                    {"group": "Cloud", "models": [
+                        {"id": "cloud", "provider": "cloud", "label": "Cloud model"}
+                    ]}
+                ]
+            }))
+            .expect("picker payload");
+        let (current, entries) = response.into_choices();
+        app.dispatch(Action::ModelsLoaded { current, entries });
+
+        let screen = render_app_to_string(&mut app, 100, 40);
+        let rows: Vec<_> = screen
+            .lines()
+            .filter(|line| {
+                line.contains("edge")
+                    || line.contains("hot")
+                    || line.contains("cold")
+                    || line.contains("unknown")
+                    || line.contains("legacy")
+                    || line.contains("short")
+            })
+            .collect();
+        let expected = [
+            "Y edge  ● loaded · 32K",
+            "Z hot  ● loaded · 1M",
+            "a cold  ○ not loaded · 36 GB · 1M",
+            "B unknown  256K",
+            "C legacy",
+            "A short  ● loaded · 8K",
+        ];
+        assert_eq!(rows.len(), expected.len(), "{screen}");
+        for (row, expected) in rows.iter().zip(expected) {
+            assert!(row.contains(expected), "expected {expected} in {row}");
+        }
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.draw_models(frame))
+            .expect("draw models");
+        let cells = &terminal.backend().buffer().content;
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == "●" && c.fg == theme::GREEN));
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == "○" && c.fg == theme::COMMENT));
     }
 
     #[test]
@@ -8741,6 +8871,7 @@ mod tests {
                 label: "Kimi K3".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["max".into()],
             },
             ModelEntry {
@@ -8749,6 +8880,7 @@ mod tests {
                 label: "GLM 4.6".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![],
             },
         ];
@@ -8795,6 +8927,7 @@ mod tests {
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8803,6 +8936,7 @@ mod tests {
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -8859,6 +8993,7 @@ mod tests {
             label: "GLM 4.6".into(),
             ready: true,
             group: String::new(),
+            local: None,
             effort_levels: vec![],
         }];
         app.thinking_override = Some(ThinkingLevel::High);
@@ -8882,6 +9017,7 @@ mod tests {
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8890,6 +9026,7 @@ mod tests {
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),

@@ -211,7 +211,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-runtime/` — agent loop and permission-gated tool execution → `ocean-runtime/AGENTS.md`
 - `ocean-search/` — standalone bounded typed byte/path search → `ocean-search/AGENTS.md`
 - `ocean-store/` — SQLite durable Rooms, federation, authority decisions, attachments, profiles/resources and retirement → `ocean-store/AGENTS.md`
-- `ocean-tui/` — terminal steering cockpit → `ocean-tui/AGENTS.md`
+- `ocean-tui/` — terminal steering cockpit and local-model picker rendering → `ocean-tui/AGENTS.md`
 - `ocean-walker/` — standalone native filesystem traversal and scan caching → `ocean-walker/AGENTS.md`
 
 - Project skill compatibility: `ocean-daemon/src/longhouse_turn_preparation.rs::skill_roots` reloads runtime-directory
