@@ -1,5 +1,23 @@
 # Ocean OS — Ops
 
+## Automatic patch releases
+
+`auto_release.py` evaluates the exact main commit and job results from its
+latest main-push `ci.yml` run. The decision requires all CI jobs to finish,
+including the scope job and both build jobs. CI's conditional build skips count
+as passing. Use the Auto release workflow's `dry_run` input to preview a tag.
+
+The [workflow handoff patch](patches/1009-auto-release.patch) adds the schedule
+and enables stable-tag dispatch in `release.yml`. The active Ocean immutable
+release tags ruleset allows new tags with the built-in `GITHUB_TOKEN`. If tag
+creation ever requires a bypass, use a maintainer-provisioned GitHub App
+installation token with repository Contents and Actions write permissions
+whose identity is already authorized under the applicable creation rules.
+Keep the immutable tag update and deletion protections in place.
+
+If tag creation succeeds and dispatch is unconfirmed, check existing release
+runs for the tag before using `gh workflow run release.yml --ref <tag>`.
+
 ## Offline coding-agent evaluation
 
 On macOS or Linux, use Python 3.11+, Git, and an Ocean daemon binary built from
