@@ -70,6 +70,8 @@ const SHOW_CONCURRENCY: usize = 8;
 /// Models asked at once, before any capability is known for an endpoint,
 /// to decide whether it has a capability endpoint.
 const FIRST_PROBES: usize = 4;
+/// Further models asked when none of the first probes answered.
+const UNDECIDED_PROBES: usize = 12;
 
 /// Time limits for one refresh: each request, and the whole refresh.
 #[derive(Debug, Clone, Copy)]
@@ -1106,43 +1108,50 @@ async fn fetch_tool_capable_models(
                     )
                 });
             }
-            let mut answers = Vec::new();
-            // A dropped task learned nothing, so it is no evidence of no endpoint.
-            let mut lost = false;
+            // Each answer is kept as it lands, so a refresh that runs out of
+            // time keeps what the quicker probes learned.
+            let mut all_say_none = true;
             while let Some(joined) = probes.join_next().await {
                 match joined {
-                    Ok(answer) => answers.push(answer),
-                    Err(_) => lost = true,
+                    Ok((index, Capabilities::Known(known))) => {
+                        remember(index, &known);
+                        capabilities[index] = Some(known);
+                        all_say_none = false;
+                    }
+                    Ok((index, Capabilities::NoEndpoint)) => no_endpoint[index] = true,
+                    Ok((index, Capabilities::Failed)) => {
+                        ask_last.push(index);
+                        all_say_none = false;
+                    }
+                    // A dropped task learned nothing: no evidence of no endpoint.
+                    Err(_) => all_say_none = false,
                 }
             }
-            let all_say_none = !lost
-                && answers
-                    .iter()
-                    .all(|(_, answer)| matches!(answer, Capabilities::NoEndpoint));
             if all_say_none {
                 return Some(Refresh::Listed(unfiltered()));
             }
-            for (index, answer) in answers {
-                match answer {
-                    Capabilities::Known(known) => {
-                        remember(index, &known);
-                        capabilities[index] = Some(known);
-                    }
-                    Capabilities::NoEndpoint => no_endpoint[index] = true,
-                    Capabilities::Failed => ask_last.push(index),
-                }
-            }
         }
+        // While no lookup has answered, only `UNDECIDED_PROBES` more models are
+        // asked, so an endpoint whose lookups all fail is not swept in full on
+        // every retry.
+        let undecided = capabilities.iter().all(Option::is_none);
         let mut pending = (0..models.len())
             .filter(|index| {
                 capabilities[*index].is_none() && !no_endpoint[*index] && !ask_last.contains(index)
             })
+            .take(if undecided {
+                UNDECIDED_PROBES
+            } else {
+                usize::MAX
+            })
             .chain(ask_last.iter().copied())
             .collect::<Vec<_>>()
             .into_iter();
+        let mut asked = vec![false; models.len()];
         loop {
             let mut lookups = tokio::task::JoinSet::new();
             for index in pending.by_ref().take(SHOW_CONCURRENCY) {
+                asked[index] = true;
                 let client = client.clone();
                 let root = root.to_string();
                 let bearer = bearer.map(str::to_string);
@@ -1171,7 +1180,12 @@ async fn fetch_tool_capable_models(
                 }
             }
         }
-        if capabilities.iter().all(Option::is_none) && no_endpoint.iter().all(|none| *none) {
+        // No answer, and every model asked says there is no capability
+        // endpoint, at its latest lookup.
+        let all_say_none = (0..models.len())
+            .filter(|index| asked[*index] || no_endpoint[*index])
+            .all(|index| no_endpoint[index]);
+        if capabilities.iter().all(Option::is_none) && all_say_none {
             return Some(Refresh::Listed(unfiltered()));
         }
         None
@@ -2159,6 +2173,104 @@ pub(super) mod tests {
         for has_show in [true, false] {
             first_probe_fails_fast(has_show).await;
         }
+    }
+
+    /// An endpoint whose every lookup fails is asked about the first probes,
+    /// `UNDECIDED_PROBES` more and the first probes again, not every model.
+    #[tokio::test]
+    async fn an_endpoint_whose_lookups_all_fail_is_not_swept() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let listing: Vec<_> = (0..40).map(|n| json!({"id": format!("m{n}")})).collect();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move { Json(json!({"data": listing})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let asked = asked.clone();
+                    move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        async { axum::http::StatusCode::BAD_GATEWAY }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Mesh, &base_url);
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await;
+        assert!(matches!(refresh, Refresh::Unverified(_)));
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            FIRST_PROBES + UNDECIDED_PROBES + FIRST_PROBES
+        );
+        server.abort();
+    }
+
+    /// A refresh that runs out of time while one first probe hangs keeps
+    /// what the others answered.
+    #[tokio::test]
+    async fn a_hung_first_probe_loses_no_other_answer() {
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "hung"}, {"id": "a"}, {"id": "b"}]})) }),
+            )
+            .route(
+                "/api/show",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["model"] == "hung" {
+                        std::future::pending::<()>().await;
+                    }
+                    Json(json!({"capabilities": ["tools"]}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Mesh, &base_url);
+        let budget = Budget {
+            request: Duration::from_secs(5),
+            refresh: Duration::from_millis(500),
+        };
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            budget,
+        )
+        .await;
+        let Refresh::Unverified(served) = refresh else {
+            panic!("the hung lookup leaves the refresh unverified");
+        };
+        let tools: Vec<_> = served
+            .tools()
+            .into_iter()
+            .map(|(id, tools)| (id.to_string(), tools))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("a".to_string(), Some(true)),
+                ("b".to_string(), Some(true)),
+                ("hung".to_string(), None)
+            ]
+        );
+        server.abort();
     }
 
     async fn first_probe_fails_fast(has_show: bool) {

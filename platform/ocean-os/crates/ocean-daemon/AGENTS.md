@@ -370,9 +370,10 @@ target.
   An answer that proved nothing serves nothing, and a model the verified
   listing found without tools stays refused. Before any capability is known,
   the first four models are probed at once; all four saying the endpoint has
-  no capability endpoint lists it unfiltered. Otherwise the rest are asked,
-  failed lookups again last: one answer shows it has one, and only every
-  model's latest lookup saying it has none lists it unfiltered. A listed
+  no capability endpoint lists it unfiltered. Otherwise the rest are asked
+  (only twelve more while no lookup has answered), failed lookups again last,
+  each answer kept as it lands: one answer shows it has one, and only every
+  asked model's latest lookup saying it has none lists it unfiltered. A listed
   model neither routed nor found without tools (its lookup did not complete,
   or only the weights it shares are known) is `unverified` on
   `DiscoveredLocalModels`: not routed, yet neither a selection, a bare id nor
