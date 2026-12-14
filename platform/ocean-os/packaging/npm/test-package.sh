@@ -102,22 +102,28 @@ mkdir -p "$manager_dir"
 cp "$PKG_DIR/ocean-update.sh" "$tmp_dir/ocean-update.sh"
 cat > "$manager_dir/bun" <<'FAKE'
 #!/bin/sh
-printf '%s\n' "$@" > "$OCEAN_UPDATE_ARGS"
+case "$1" in
+  pm) printf '%s\n' "${OCEAN_UPDATE_ARGS%/*}" ;;
+  *) printf '%s\n' "$@" > "$OCEAN_UPDATE_ARGS" ;;
+esac
 FAKE
 chmod +x "$manager_dir/bun"
-OCEAN_UPDATE_ARGS="$tmp_dir/bun.args" PATH="$manager_dir:/usr/bin:/bin" \
-  "$tmp_dir/ocean-update.sh" > "$tmp_dir/bun.out"
+HOME="$tmp_dir" OCEAN_UPDATE_ARGS="$tmp_dir/bun.args" PATH="$manager_dir:/usr/bin:/bin" \
+  "$tmp_dir/ocean-update.sh" --no-schedule > "$tmp_dir/bun.out"
 test "$(cat "$tmp_dir/bun.args")" = "$(printf 'add\n-g\n@kingmaker-systems/ocean@latest')"
 grep -q "could not restart daemon (shared helper unavailable)" "$tmp_dir/bun.out"
 
 rm "$manager_dir/bun"
 cat > "$manager_dir/npm" <<'FAKE'
 #!/bin/sh
-printf '%s\n' "$@" > "$OCEAN_UPDATE_ARGS"
+case "$1" in
+  root) printf '%s\n' "${OCEAN_UPDATE_ARGS%/*}" ;;
+  *) printf '%s\n' "$@" > "$OCEAN_UPDATE_ARGS" ;;
+esac
 FAKE
 chmod +x "$manager_dir/npm"
-OCEAN_UPDATE_ARGS="$tmp_dir/npm.args" PATH="$manager_dir:/usr/bin:/bin" \
-  "$tmp_dir/ocean-update.sh" > "$tmp_dir/npm.out"
+HOME="$tmp_dir" OCEAN_UPDATE_ARGS="$tmp_dir/npm.args" PATH="$manager_dir:/usr/bin:/bin" \
+  "$tmp_dir/ocean-update.sh" --no-schedule > "$tmp_dir/npm.out"
 test "$(cat "$tmp_dir/npm.args")" = "$(printf 'install\n-g\n@kingmaker-systems/ocean@latest')"
 grep -q "could not restart daemon (shared helper unavailable)" "$tmp_dir/npm.out"
 

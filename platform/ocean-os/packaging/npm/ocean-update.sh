@@ -4,7 +4,191 @@ set -euo pipefail
 
 PKG="@kingmaker-systems/ocean"
 could_not_restart() { echo "package installed; could not restart daemon ($*)"; exit 0; }
+installed_only() {
+  if "$AUTO" && "$already_current"; then exit 0; fi
+  could_not_restart "$@"
+}
 log() { :; } # The package command emits one outcome line.
+
+AUTO=false
+SCHEDULE=true
+case "${1:-}" in
+  "") ;;
+  --auto) AUTO=true; SCHEDULE=false ;;
+  --no-schedule | --unschedule) SCHEDULE=false ;;
+  *) echo "usage: ocean-update [--auto | --no-schedule | --unschedule]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then
+  echo "usage: ocean-update [--auto | --no-schedule | --unschedule]" >&2
+  exit 2
+fi
+
+umask 077
+KERNEL="$(uname -s)"
+UPDATE_LABEL=dev.risingtides.ocean-update
+SOURCE_LABEL=dev.risingtides.ocean-daemon-update
+DOMAIN="gui/$(id -u)"
+LAUNCH_DIR="$HOME/Library/LaunchAgents"
+UPDATE_PLIST="$LAUNCH_DIR/$UPDATE_LABEL.plist"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+if "$AUTO"; then
+  case "$KERNEL" in
+    Darwin) logfile="$HOME/Library/Logs/ocean-update.log" ;;
+    Linux) logfile="$HOME/.local/state/ocean/update.log" ;;
+    *) echo "Ocean automatic updates require macOS or Linux" >&2; exit 1 ;;
+  esac
+  mkdir -p "${logfile%/*}"
+  exec </dev/null >>"$logfile" 2>&1
+  cd "$HOME"
+  export CI=1 GIT_TERMINAL_PROMPT=0
+fi
+
+source_updater_present() {
+  [[ "$KERNEL" == Darwin ]] &&
+    { [[ -e "$LAUNCH_DIR/$SOURCE_LABEL.plist" ]] ||
+      launchctl print "$DOMAIN/$SOURCE_LABEL" >/dev/null 2>&1; }
+}
+
+unload_launch_agent() {
+  if launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then
+    launchctl bootout "$DOMAIN/$UPDATE_LABEL"
+  fi
+}
+
+remove_schedule() {
+  case "$KERNEL" in
+    Darwin)
+      unload_launch_agent && rm -f "$UPDATE_PLIST"
+      ;;
+    Linux)
+      [[ -e "$UNIT_DIR/ocean-update.timer" || -e "$UNIT_DIR/ocean-update.service" ]] || return 0
+      if [[ -e "$UNIT_DIR/ocean-update.timer" ]]; then
+        systemctl --user disable --now ocean-update.timer || return
+      fi
+      if [[ -e "$UNIT_DIR/ocean-update.service" ]]; then
+        systemctl --user stop ocean-update.service || return
+      fi
+      rm -f "$UNIT_DIR/ocean-update.timer" "$UNIT_DIR/ocean-update.service" &&
+        systemctl --user daemon-reload
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+install_schedule() {
+  [[ -x "$UPDATE_COMMAND" ]] || return 1
+  python3 - "$KERNEL" "$UPDATE_COMMAND" "$UPDATE_PLIST" "$UNIT_DIR" "$UPDATE_LABEL" <<'PY_SCHEDULE' || return
+import json
+import os
+from pathlib import Path
+import plistlib
+import sys
+import tempfile
+
+kernel, command, plist, unit_dir, label = sys.argv[1:]
+home = os.environ["HOME"]
+path = os.environ["PATH"]
+
+def replace(destination, contents):
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(contents)
+            output.close()
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+if kernel == "Darwin":
+    replace(plist, plistlib.dumps(dict(
+        Label=label, ProgramArguments=[command, "--auto"], WorkingDirectory=home,
+        EnvironmentVariables={"PATH": path}, StartInterval=1800, RunAtLoad=True,
+    )))
+elif kernel == "Linux":
+    def quote(value):
+        return json.dumps(value.replace("%", "%%"), ensure_ascii=False)
+
+    directory = Path(unit_dir)
+    replace(directory / "ocean-update.service", f"""[Unit]
+Description=Update Ocean
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment={quote("PATH=" + path)}
+ExecStart=:{quote(command)} --auto
+""".encode())
+    replace(directory / "ocean-update.timer", b"""[Unit]
+Description=Update Ocean every 30 minutes
+[Timer]
+OnCalendar=*-*-* *:00,30:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+""")
+else:
+    sys.exit(1)
+PY_SCHEDULE
+  case "$KERNEL" in
+    Darwin) unload_launch_agent && launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST" ;;
+    Linux) systemctl --user daemon-reload && systemctl --user enable --now ocean-update.timer ;;
+  esac
+}
+
+finish() {
+  local status=$?
+  if [[ -n "${HELD_LOCK:-}" ]]; then
+    rmdir "$HELD_LOCK" 2>/dev/null || true
+  fi
+  # RunAtLoad may start another update immediately. Finish the current update first.
+  if "$SCHEDULE"; then
+    if install_schedule >/dev/null 2>&1; then
+      echo "Ocean updates scheduled every 30 minutes."
+    else
+      echo "Could not schedule Ocean updates; check that your user service manager is available." >&2
+      exit 1
+    fi
+  fi
+  exit "$status"
+}
+
+# Lock the package update and schedule changes across manual and automatic runs.
+# A timer that fires while an update is running can try again at its next tick.
+state_dir="$HOME/.local/state/ocean"
+mkdir -p "$state_dir"
+exec 9>>"$state_dir/update.lock"
+if "$AUTO"; then
+  lock_mode=auto
+else
+  lock_mode=manual
+fi
+if python3 - "$lock_mode" <<'PY_LOCK'
+import fcntl
+import sys
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | (fcntl.LOCK_NB if sys.argv[1] == "auto" else 0))
+except BlockingIOError:
+    sys.exit(2)
+PY_LOCK
+then
+  :
+else
+  status=$?
+  if [[ "$status" == 2 ]]; then exit 0; fi
+  echo "Could not lock the Ocean updater." >&2
+  exit 1
+fi
+
+if [[ "${1:-}" == --unschedule ]]; then
+  if ! remove_schedule >/dev/null 2>&1; then
+    echo "Could not remove the Ocean update schedule." >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 real_path() {
   python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
@@ -15,28 +199,68 @@ if [[ -n "$SCRIPT" ]]; then
   ORIGINAL_BIN="$(real_path "${SCRIPT%/*}/bin/ocean-daemon" 2>/dev/null || true)"
 fi
 if command -v bun >/dev/null 2>&1; then
-  bun add -g "$PKG@latest" >/dev/null 2>&1 || { echo "Ocean package install failed via Bun" >&2; exit 1; }
   MANAGER=bun
+  install=(bun add -g)
 elif command -v npm >/dev/null 2>&1; then
-  npm install -g "$PKG@latest" >/dev/null 2>&1 || { echo "Ocean package install failed via npm" >&2; exit 1; }
   MANAGER=npm
+  install=(npm install -g)
 else
   echo "error: neither bun nor npm found on PATH" >&2
   exit 1
 fi
 
-umask 077
-HELPER="${SCRIPT%/*}/ocean-daemon-update-common.sh"
-[[ -n "$SCRIPT" && -r "$HELPER" ]] || could_not_restart "shared helper unavailable"
-source "$HELPER" >/dev/null 2>&1 || could_not_restart "shared helper unavailable"
-if [[ "$MANAGER" == bun ]]; then
-  GLOBAL_BIN="$(bun pm bin -g 2>/dev/null)" || could_not_restart "Bun bin directory unavailable"
-  INSTALLED_SCRIPT="$(real_path "$GLOBAL_BIN/ocean-update")"
-  PACKAGE_DIR="${INSTALLED_SCRIPT%/*}"
-else
-  GLOBAL_ROOT="$(npm root -g 2>/dev/null)" || could_not_restart "npm package directory unavailable"
-  PACKAGE_DIR="$GLOBAL_ROOT/$PKG"
+package_location() {
+  if [[ "$MANAGER" == bun ]]; then
+    GLOBAL_BIN="$(bun pm bin -g 2>/dev/null)" && [[ "$GLOBAL_BIN" == /* ]] || return 1
+    UPDATE_COMMAND="$GLOBAL_BIN/ocean-update"
+    INSTALLED_SCRIPT="$(real_path "$UPDATE_COMMAND")" || return 1
+    PACKAGE_DIR="${INSTALLED_SCRIPT%/*}"
+  else
+    GLOBAL_ROOT="$(npm root -g 2>/dev/null)" && [[ "$GLOBAL_ROOT" == /* ]] || return 1
+    PACKAGE_DIR="$GLOBAL_ROOT/$PKG"
+    UPDATE_COMMAND="$PACKAGE_DIR/ocean-update.sh"
+  fi
+}
+
+already_current=false
+if "$AUTO" && package_location; then
+  installed_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$PACKAGE_DIR/package.json" 2>/dev/null || true)"
+  if [[ "$MANAGER" == bun ]]; then
+    latest_version="$(bun info "$PKG@latest" --json 2>/dev/null |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || true)"
+  else
+    latest_version="$(npm view "$PKG@latest" version 2>/dev/null || true)"
+  fi
+  if [[ "$installed_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$installed_version" == "$latest_version" ]]; then
+    already_current=true
+  fi
 fi
+
+if ! "$already_current"; then
+  "${install[@]}" "$PKG@latest" </dev/null >/dev/null 2>&1 ||
+    { echo "Ocean package install failed via $MANAGER" >&2; exit 1; }
+fi
+if ! "$already_current" && ! package_location; then
+  if "$SCHEDULE"; then
+    echo "Ocean package installed; could not locate ocean-update to schedule it" >&2
+    exit 1
+  fi
+  could_not_restart "installed package directory unavailable"
+fi
+if "$SCHEDULE"; then
+  trap finish EXIT
+fi
+
+if source_updater_present; then
+  if ! "$AUTO" || ! "$already_current"; then
+    echo "Ocean package update is TUI-only; the source updater manages the daemon."
+  fi
+  exit 0
+fi
+
+HELPER="$PACKAGE_DIR/ocean-daemon-update-common.sh"
+[[ -r "$HELPER" ]] || installed_only "shared helper unavailable"
+source "$HELPER" >/dev/null 2>&1 || installed_only "shared helper unavailable"
 BIN="$(real_path "$PACKAGE_DIR/bin/ocean-daemon")"
 [[ -x "$BIN" ]] || could_not_restart "installed binary unavailable"
 
@@ -53,7 +277,7 @@ if (package["name"] != "@kingmaker-systems/ocean"
     sys.exit(1)
 print(revision, version)
 PY
-) || could_not_restart "installed release revision unavailable"
+) || installed_only "installed release revision unavailable"
 
 BIND="${OCEAN_UPDATE_BIND:-127.0.0.1:4780}"
 [[ "$BIND" =~ ^(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})$ ]] ||
@@ -96,10 +320,14 @@ wait_healthy() {
   return 1
 }
 
-RUNNING="$(health)" || could_not_restart "running daemon health unavailable"
+RUNNING="$(health)" || installed_only "running daemon health unavailable"
 read -r PREVIOUS OLD_VERSION <<< "$RUNNING"
 if [[ "$PREVIOUS" == "$TARGET" ]]; then
-  echo "already current"
+  if ! "$AUTO"; then
+    echo "already current"
+  elif ! "$already_current"; then
+    printf 'updated Ocean package to %s\n' "$NEW_VERSION"
+  fi
   exit 0
 fi
 
@@ -118,9 +346,7 @@ process_stamp() {
   printf '%s\n' "$stamp"
 }
 
-KERNEL="$(uname -s)"
 LABEL="dev.risingtides.ocean-daemon"
-DOMAIN="gui/$(id -u)"
 LIBEXEC="$(real_path "$HOME/.local/libexec/ocean-daemon")"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOCK="$LIBEXEC/.install-lock"
@@ -174,12 +400,14 @@ fi
 busy() { echo "daemon busy, will retry"; exit 0; }
 start_idle_deadline && idle wait >/dev/null || busy
 mkdir -p "$LIBEXEC" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || could_not_restart "daemon update lock is busy"
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+HELD_LOCK="$LOCK"
+trap finish EXIT
 
 same_listener() {
   [[ "$(listener_pid)" == "$PID" && "$(process_stamp "$PID")" == "$STAMP" ]]
 }
 confirm_idle_listener() {
+  if source_updater_present; then could_not_restart "source updater manages the daemon"; fi
   [[ "$(health)" == "$RUNNING" ]] || could_not_restart "running daemon changed during update"
   idle recheck >/dev/null || busy
   local manager

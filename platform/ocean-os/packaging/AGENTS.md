@@ -78,6 +78,9 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   Latest Release pointer based on completion order.
   The GitHub Release remains a draft until npm integrity and latest-tag
   reconciliation have succeeded.
+- `ocean-update` maintains one per-user launchd or systemd schedule. Automatic
+  runs leave schedule management to explicit invocations and defer daemon
+  ownership to the source updater when its LaunchAgent is installed or loaded.
 - Teammate setup and update flow is documented in `npm/README.md`; keep it
   accurate when the workflow or package layout changes, including package
   access settings and daemon restart behavior.
