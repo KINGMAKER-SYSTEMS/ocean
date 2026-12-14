@@ -26,6 +26,7 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 - A run becomes `cancelling` only on the daemon's exact acknowledgement: `ok` exactly `true`, the same `request_id`, and `state: cancelling`. `ok:false` is a refusal and settles from daemon truth; any other answer is an error that writes nothing, from both `cancel` and the watchdog. Cancellation errors, including failed registry reads during refusal reconciliation, never carry a daemon response body into tool replies or watchdog state.
 - Every lifecycle write that follows daemon I/O names the request it observed (`JsonStore.update(run_id, expect_request=...)`); the check and the write happen under the store lock, so a refresh, cancel acknowledgement, or watchdog result for a turn a follow-up has replaced writes nothing. A watchdog only ever cancels the request it was armed for. Daemon I/O stays outside the store lock.
 - Output is scoped to the latest turn. Text remains the default for new and existing runs. An opt-in `structured_v1` run validates its final assistant reply against the closed worker-result v1 schema after daemon completion. It stores the bounded raw reply and validation outcome in the same request-fenced update; accepted follow-ups inherit the format and clear the previous reply and result. Result fields are data only and confer no permissions.
+- `--migrate-legacy-state` is a separate offline command. The daemon and its supervisor must stay stopped, other plugin processes must exit, and migration must hold `runs.json.lock` through backup and replacement.
 - `--check` reads state only; it must never start watchdogs or call the daemon.
 
 ## Work Guidance
@@ -47,12 +48,12 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 ## Review repair — WK03 attempt 3
 
 - Accepted spawn replies include the plugin-local run id, and the watchdog is armed after run publication and dispatch settlement without requiring a lifecycle read.
-- Schema-1 adoption is disabled pending a host producer fence and proven legacy-writer exit; loading legacy state refuses without modifying it. A cooperating lock alone cannot fence older writers.
+- Online schema-1 adoption is disabled pending a host producer fence and proven legacy-writer exit; loading legacy state refuses without modifying it. A cooperating lock alone cannot fence older writers.
 - Regression checks cover returned identifiers and automatic timeout cancellation; current-schema watchdog fixtures include the required dispatch journal.
 
 ## Review repair — WK03 attempt 4
 
-- Schema-1 startup and `--check` fail closed before daemon I/O; host quiescence remains unbuilt, with no migration override or shared-custody rollout claim.
+- Schema-1 startup and `--check` fail closed before daemon I/O. Host quiescence for online adoption remains unbuilt.
 - Accepted spawn and send publish their run and accepted dispatch in one atomic snapshot, so restart cannot retain an extra prepared hold after publication. Unknown acknowledgements remain held and are never replayed.
 - Refusal settlement independently retains only the newest 200 refused records, even with zero runs; unresolved records are never pruned by this budget.
 - Regression coverage includes legacy refusal without state mutation, post-publication process-death injection for spawn and send, capacity release after restart/completion, and refusal-only retention.

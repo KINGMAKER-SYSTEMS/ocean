@@ -15,6 +15,23 @@ A real Ocean tool plugin that lets an Ocean agent start and manage other Ocean a
 
 Every plugin call uses Ocean's existing permission gate. Every child has its own durable Ocean session. The fixed `ocean-subagent-worker` folder agent deliberately excludes the subagent plugin from the child's tool allowlist, preventing recursive fan-out. The daemon keeps every tool when the named agent does not resolve, when its allowlist is empty, or when its allowlist matches no tool that exists (names are exact), and it adds an agent's subprocess-capability tools after narrowing. So `spawn` and `send` first confirm the worker profile resolves, names at least one built-in tool every daemon has, names no subagent tool, and binds no subprocess capability, and refuse otherwise.
 
+## Upgrade schema-1 state
+
+1. Stop Ocean daemon and its supervisor's automatic restarts. Keep the daemon
+   stopped until the upgrade is complete.
+2. From the new checkout, run `plugins/ocean-subagents/install.sh migrate-legacy-state`
+   (equivalent to `python3 plugins/ocean-subagents/ocean-subagents.py --migrate-legacy-state`).
+   Use the daemon's `OCEAN_DAEMON_URL` and the plugin's state environment
+   (`OCEAN_SUBAGENT_STATE_DIR` or `XDG_STATE_HOME`) if customized.
+3. After migration succeeds, run `plugins/ocean-subagents/install.sh`.
+4. Start the daemon with its usual supervisor.
+
+Migration refuses if the daemon port is listening, another
+`ocean-subagents.py` process is running, or the state lock is held. It saves a
+private, timestamped `runs.json.schema-1.*.bak` beside `runs.json`, retains
+the runs, and starts an empty dispatch journal. The stopped daemon has no
+live request registry, so every nonterminal run becomes `lost`.
+
 ## Install
 
 ```bash
@@ -49,7 +66,10 @@ Approve the subagent plugin calls when Ocean asks. Child mutating tools remain s
 
 This is at-least-once local lifecycle metadata around daemon-owned turns. The daemon remains authoritative for execution and session state.
 
-Admission, request fencing and state writes are per plugin process. Two plugin processes sharing one state root can overwrite each other's runs, but lost acknowledgements now retain durable unresolved capacity holds. [`CUSTODY.md`](CUSTODY.md) proposes single-owner custody and durable holds for unknown dispatches; host-side quiescence and legacy-writer retirement remain unbuilt, so shared custody and schema-1 adoption are not enabled.
+Admission is per plugin process. State transactions use a file lock, and lost
+acknowledgements retain durable unresolved capacity holds. [`CUSTODY.md`](CUSTODY.md)
+proposes single-owner custody. Online schema-1 adoption remains disabled pending
+host-side quiescence and legacy-writer retirement.
 
 ## Worker result contract
 

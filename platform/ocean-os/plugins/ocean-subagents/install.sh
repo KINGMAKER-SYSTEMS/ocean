@@ -7,7 +7,11 @@ plugin_dir=${OCEAN_PLUGINS_DIR:-$config_root/plugins}/ocean-subagents
 agents_root=${OCEAN_AGENTS_DIR:-$config_root/agents}
 agent_dir=$agents_root/ocean-subagent-worker
 
+# For schema-1 upgrades: stop the daemon, migrate, install, then start it.
 case "${1:-install}" in
+  migrate-legacy-state)
+    exec python3 "$here/ocean-subagents.py" --migrate-legacy-state
+    ;;
   install)
     mkdir -p "$plugin_dir" "$agent_dir"
     install -m 0644 "$here/plugin.toml" "$plugin_dir/plugin.toml"
@@ -26,7 +30,7 @@ case "${1:-install}" in
     printf 'uninstalled ocean-subagents plugin and fixed worker agent\n'
     ;;
   *)
-    printf 'usage: %s [install|uninstall]\n' "$0" >&2
+    printf 'usage: %s [install|uninstall|migrate-legacy-state]\n' "$0" >&2
     exit 2
     ;;
 esac

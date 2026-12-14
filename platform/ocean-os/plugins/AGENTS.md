@@ -29,4 +29,4 @@ Run the narrow commands in the owning child contract and `cargo xtask docs-check
 
 ## Child devlog Index
 
-- `ocean-subagents/` — permission-gated subagent lifecycle tools over ordinary Ocean child sessions → `ocean-subagents/AGENTS.md`
+- `ocean-subagents/` — permission-gated subagent lifecycle tools and offline state upgrades → `ocean-subagents/AGENTS.md`

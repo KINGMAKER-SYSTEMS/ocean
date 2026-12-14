@@ -11,8 +11,11 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -199,6 +202,10 @@ class DispatchRefused(PluginError):
     def __init__(self, message: str, status: int):
         super().__init__(message)
         self.status = status
+
+
+DEFAULT_DAEMON_URL = "http://127.0.0.1:4780"
+RUNS_LOCK_NAME = "runs.json.lock"
 
 
 def now_iso() -> str:
@@ -474,7 +481,7 @@ class JsonStore:
         self.root = root
         self.path = root / "runs.json"
         self.lock = threading.RLock()
-        self.lock_path = root / "runs.json.lock"
+        self.lock_path = root / RUNS_LOCK_NAME
         self._flock_fd: int | None = None
         self._flock_depth = 0
         self.data: dict[str, Any] = {
@@ -677,24 +684,28 @@ class JsonStore:
     def _write_locked(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         encoded = (json.dumps(self.data, sort_keys=True, indent=2) + "\n").encode()
-        fd, temporary = tempfile.mkstemp(prefix=".runs.", dir=self.root)
+        write_state_file(self.path, encoded)
+
+
+def write_state_file(path: Path, encoded: bytes) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=".runs.", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as output:
+            output.write(encoded)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as output:
-                output.write(encoded)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, self.path)
-            directory_fd = os.open(self.root, os.O_RDONLY)
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            os.fsync(directory_fd)
         finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+            os.close(directory_fd)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 class DaemonClient:
@@ -1705,15 +1716,118 @@ def serve(manager: Subagents) -> int:
     return 0
 
 
+def require_daemon_stopped(url: str) -> None:
+    # A listening port is enough to refuse, even if /health would fail.
+    # Only a refused TCP connection counts as offline.
+    try:
+        endpoint = urllib.parse.urlsplit(url)
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+            raise ValueError
+        port = endpoint.port
+        if port is None:
+            port = 443 if endpoint.scheme == "https" else 80
+        if port == 0:
+            raise ValueError
+        addresses = socket.getaddrinfo(endpoint.hostname, port, type=socket.SOCK_STREAM)
+        for family, kind, protocol, _, address in addresses:
+            with socket.socket(family, kind, protocol) as connection:
+                connection.settimeout(1)
+                try:
+                    connection.connect(address)
+                except ConnectionRefusedError:
+                    continue
+                raise PluginError("Ocean daemon port is listening; stop the daemon before migrating")
+    except (OSError, ValueError) as error:
+        raise PluginError("could not confirm the Ocean daemon port is offline") from error
+
+
+def require_no_other_plugin() -> None:
+    try:
+        processes = subprocess.check_output(
+            ["ps", "-axww", "-o", "pid=", "-o", "comm=", "-o", "command="],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        for line in processes.splitlines():
+            pid, executable, command = line.split(None, 2)
+            if int(pid) == os.getpid():
+                continue
+            name = os.path.basename(executable)
+            # Linux may truncate the executable name to 15 bytes. Limit the
+            # argv check to Python so shell scripts mentioning the path do not
+            # appear to be plugin processes.
+            if name in (b"ocean-subagents", b"ocean-subagents.py") or (
+                re.fullmatch(rb"(?:python|pypy)(?:[0-9.]+)?[a-z]*", name)
+                and re.search(rb"(?:^|[\s/])ocean-subagents\.py(?:\s|$)", command)
+            ):
+                raise PluginError("another ocean-subagents.py process is running; wait for it to exit")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise PluginError("could not inspect running processes for ocean-subagents.py") from error
+
+
+def migrate_legacy_state(root: Path, url: str) -> None:
+    require_daemon_stopped(url)
+    require_no_other_plugin()
+    path = root / "runs.json"
+    if not path.exists():
+        return
+    # Use the same lock as normal state transactions. Legacy writers may ignore
+    # it, so the stopped supervisor and process check are still required.
+    fd = os.open(root / RUNS_LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise PluginError("subagent state lock is held; retry after its owner exits") from error
+        original = path.read_bytes()
+        data = json.loads(original)
+        if not isinstance(data, dict) or not isinstance(data.get("runs"), dict):
+            raise PluginError("unsupported subagent state schema")
+        if data.get("schema_version") == SCHEMA_VERSION and isinstance(data.get("dispatches"), dict):
+            return
+        if data.get("schema_version") != LEGACY_SCHEMA_VERSION:
+            raise PluginError("unsupported subagent state schema")
+        stamp = now_iso()
+        for run in data["runs"].values():
+            if not isinstance(run, dict) or not isinstance(run.get("status"), str):
+                raise PluginError("unsupported legacy subagent run")
+            if run["status"] not in TERMINAL_STATES:
+                run.update(status="lost", permission_id=None, finished_at=stamp, updated_at=stamp)
+                earlier = run.get("error")
+                run["error"] = (f"{LOST_ERROR} Earlier: {earlier}" if earlier else LOST_ERROR)[:2000]
+        data.update(schema_version=SCHEMA_VERSION, dispatches={})
+        encoded = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+        timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = root / f"runs.json.schema-1.{timestamp}.{uuid.uuid4().hex}.bak"
+        write_state_file(backup, original)
+        write_state_file(path, encoded)
+    finally:
+        os.close(fd)
+
+
 def build_manager() -> Subagents:
-    url = os.environ.get("OCEAN_DAEMON_URL", "http://127.0.0.1:4780")
+    url = os.environ.get("OCEAN_DAEMON_URL", DEFAULT_DAEMON_URL)
     return Subagents(DaemonClient(url), JsonStore(state_root()))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="validate startup and print tool names")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate startup and print tool names")
+    mode.add_argument(
+        "--migrate-legacy-state", action="store_true", help="migrate schema-1 runs with the daemon stopped"
+    )
     args = parser.parse_args(argv)
+    if args.migrate_legacy_state:
+        try:
+            migrate_legacy_state(state_root(), os.environ.get("OCEAN_DAEMON_URL", DEFAULT_DAEMON_URL))
+        except PluginError as error:
+            print(f"ocean-subagents migration refused: {error}", file=sys.stderr)
+            return 1
+        except (OSError, ValueError):
+            print("ocean-subagents migration failed while reading or writing state", file=sys.stderr)
+            return 1
+        return 0
     if args.check:
         # Prove the state file is readable without starting watchdogs: a check
         # must never issue a cancellation against a live daemon.
