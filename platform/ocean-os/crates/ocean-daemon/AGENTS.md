@@ -136,7 +136,12 @@ target.
   per-Ollama-root `Slot`, keyed by the parsed `/api/generate` URL (including
   default-port and dot-segment normalization), rejects overlapping valid loads with 409 naming the
   in-flight model, before `/api/ps`; the preload task owns the guard through
-  success or failure. Distinct roots remain independent. Discovery's test
+  success or failure, including an immediate discovery refresh of that source and every configured
+  source resolving to the same normalized Ollama root, so local and mesh
+  `/v1/models` entries reflect running models without cache expiry. Log the
+  preload outcome only after all refresh attempts finish. Refreshes deduplicate
+  by discovery cache key and run at most four concurrently. Distinct roots
+  remain independent. Discovery's test
   endpoint has a holdable `GenerateStub`; verify with
   `cargo test -p ocean-daemon model_load` and the `router_contract` filter.
 

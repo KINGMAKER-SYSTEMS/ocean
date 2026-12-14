@@ -190,7 +190,9 @@ after that, 404/502 behave as locally and `endpoint` is the peer name. Loading o
 a shared peer may evict models other clients use. A process-wide slot per Ollama
 root rejects overlapping valid loads with 409 (`state: loading`, `endpoint`,
 `loading` naming the in-flight model), and is released when preloading ends,
-including on failure. Different roots can load independently.
+including on failure. Before releasing the slot, the task refreshes discovery
+for that source on either outcome, bypassing cache freshness so `/v1/models`
+reflects the current running-model state. Different roots can load independently.
 
 Beside `GET/POST /v1/model`, `POST /v1/models/pull` starts a daemon-owned
 background Ollama download and `GET /v1/models/pull/{id}` reads its progress.

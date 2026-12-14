@@ -781,7 +781,7 @@ fn store(
     }
 }
 
-fn key(source: &LocalModelSource) -> SourceKey {
+pub(super) fn key(source: &LocalModelSource) -> SourceKey {
     (
         source.provider.as_str().to_string(),
         source.base_url.trim().trim_end_matches('/').to_string(),

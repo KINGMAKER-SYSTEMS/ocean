@@ -9,7 +9,7 @@ use ocean_providers::{LocalModelSource, ProviderEnv, ProviderId};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -67,6 +67,7 @@ fn failure(status: StatusCode, error: &str) -> Failure {
 
 struct Endpoint {
     source: LocalModelSource,
+    related_sources: Vec<LocalModelSource>,
     root: String,
     model: String,
     /// `local`, or the configured mesh peer name.
@@ -108,6 +109,7 @@ fn endpoint(
     }
     Ok(Endpoint {
         source,
+        related_sources: Vec::new(),
         root,
         model: model.to_string(),
         name: name.to_string(),
@@ -134,7 +136,7 @@ fn resolve_mesh(env: &ProviderEnv, spec: &str) -> Result<Endpoint, Failure> {
     endpoint(source, model, &peer.name, true)
 }
 
-fn resolve(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
+fn resolve_route(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
     if let Some(spec) = route.strip_prefix("mesh/") {
         return resolve_mesh(env, spec);
     }
@@ -152,6 +154,25 @@ fn resolve(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
         .find(|source| source.provider == ProviderId::Ollama)
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, "no configured Ollama endpoint"))?;
     endpoint(source, model, "local", false)
+}
+
+// Discovery caches provider/base-URL pairs separately, even when admission
+// treats them as one server. Capture all configured aliases from the same env.
+fn resolve(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
+    let mut target = resolve_route(env, route)?;
+    let generate = reqwest::Url::parse(&format!("{}/api/generate", target.root)).unwrap();
+    target.related_sources = ocean_providers::local_model_sources(env)
+        .into_iter()
+        .filter(|source| {
+            source.provider != target.source.provider || source.base_url != target.source.base_url
+        })
+        .filter_map(|source| endpoint(source, &target.model, "", false).ok())
+        .filter(|alias| {
+            reqwest::Url::parse(&format!("{}/api/generate", alias.root)).as_ref() == Ok(&generate)
+        })
+        .map(|alias| alias.source)
+        .collect();
+    Ok(target)
 }
 
 fn request(
@@ -269,7 +290,9 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
     tokio::spawn(
         async move {
             let _slot = slot;
-            match preload(&client, &endpoint).await {
+            let result = preload(&client, &endpoint).await;
+            refresh_sources(std::iter::once(endpoint.source).chain(endpoint.related_sources)).await;
+            match result {
                 Ok(()) => tracing::info!("Ollama preload completed"),
                 Err(error) => tracing::warn!(error = %safe_error(&error), "Ollama preload failed"),
             }
@@ -283,6 +306,27 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
         })),
     )
         .into_response())
+}
+
+// Hold the preload slot until every distinct cache entry has been attempted,
+// without making slow aliases add their entire refresh budgets serially.
+async fn refresh_sources(sources: impl IntoIterator<Item = LocalModelSource>) {
+    let mut seen = HashSet::new();
+    let mut refreshes = tokio::task::JoinSet::new();
+    for source in sources {
+        if !seen.insert(super::local_model_discovery::key(&source)) {
+            continue;
+        }
+        if refreshes.len() == 4 {
+            let _ = refreshes.join_next().await;
+        }
+        refreshes.spawn(async move {
+            super::local_model_discovery::shared()
+                .refresh_now(&source)
+                .await;
+        });
+    }
+    while refreshes.join_next().await.is_some() {}
 }
 
 // Parse every frame, including frames after `done`, so errors cannot look successful.
