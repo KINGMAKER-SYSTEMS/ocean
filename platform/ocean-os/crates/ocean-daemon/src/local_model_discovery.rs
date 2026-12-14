@@ -282,21 +282,13 @@ impl Listing {
                 .ollama_tags
                 .iter()
                 .filter(|(name, digest)| {
-                    weights.contains(digest)
-                        && !without_information
-                            .iter()
-                            .any(|named| same_model(named, name))
+                    weights.contains(digest) && !without_information.contains(name)
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
             kept.extend(aliases);
         }
-        // A model without capability information, under any of its names.
-        let no_information = |id: &str| {
-            without_information
-                .iter()
-                .any(|named| same_model(named, id))
-        };
+        let no_information = |id: &String| without_information.contains(&id);
         self.models
             .retain(|id| kept.contains(id) && !without_tools.contains(id) && !no_information(id));
         self.ollama_tags.retain(|id, _| {
@@ -1047,9 +1039,6 @@ async fn fetch_tool_capable_models(
         .filter(|tag| !tag.digest.is_empty())
         .map(|tag| (tag.name.as_str(), tag.digest.as_str()))
         .collect();
-    // Whether a name is in a set of listed ids, with Ollama's implicit
-    // `:latest` (`foo` and `foo:latest` are one model).
-    let names = |set: &HashSet<String>, name: &str| set.iter().any(|id| same_model(id, name));
     // What the endpoint serves now: each model it lists, and each Ollama tag
     // that shares weights with one (an alias its `/v1/models` may leave out).
     // A model without capability information lends and borrows nothing
@@ -1065,7 +1054,7 @@ async fn fetch_tool_capable_models(
         let mut served: BTreeMap<String, ServedModel> = tags
             .iter()
             .filter(|tag| shared.contains(tag.digest.as_str()))
-            .filter(|tag| !names(missing, &tag.name) && !names(without_information, &tag.name))
+            .filter(|tag| !missing.contains(&tag.name) && !without_information.contains(&tag.name))
             .map(|tag| {
                 let alias = ServedModel {
                     digest: Some(tag.digest.clone()),
@@ -1329,7 +1318,7 @@ async fn fetch_tool_capable_models(
     // information, through an Ollama sibling tag.
     let tags = tags
         .into_iter()
-        .filter(|tag| !names(&missing, &tag.name) && !names(&without_information, &tag.name))
+        .filter(|tag| !missing.contains(&tag.name) && !without_information.contains(&tag.name))
         .collect();
     Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
 }
@@ -1479,21 +1468,16 @@ async fn enrich_llama_cpp(
     }
 }
 
-/// Whether two names are one Ollama model: `foo` is `foo:latest`.
-fn same_model(a: &str, b: &str) -> bool {
-    a.strip_suffix(":latest").unwrap_or(a) == b.strip_suffix(":latest").unwrap_or(b)
-}
-
 /// Whether an error is Ollama's own not-found for `model`
-/// (`model 'foo' not found`, either quote, `:latest` implied), so a
-/// route-level not-found cannot match a short id.
+/// (`model 'foo' not found`, either quote, naming the id it was asked
+/// about), so a route-level not-found cannot match a short id.
 fn ollama_names_missing(error: &str, model: &str) -> bool {
     ['\'', '"'].into_iter().any(|quote| {
         let open = format!("model {quote}");
         error.match_indices(&open).any(|(start, _)| {
             let rest = &error[start + open.len()..];
             rest.find(quote).is_some_and(|end| {
-                rest[end + 1..].starts_with(" not found") && same_model(&rest[..end], model)
+                rest[end + 1..].starts_with(" not found") && &rest[..end] == model
             })
         })
     })
@@ -1530,15 +1514,18 @@ async fn show_capabilities(
         // model is missing. Any other 404 (a gateway whose backend for this
         // model has no `/api/show`, a proxy's own not-found, or a rewritten
         // error) says only that there is no capability information for it. A
-        // body cut off mid-read is a failed lookup.
-        // Ollama's answer is a short line: read no more than that.
+        // body cut off mid-read, or longer than Ollama's short answer, is a
+        // failed lookup: read no more than that.
         const NOT_FOUND_BODY_LIMIT: usize = 4096;
         let mut body = Vec::new();
-        while body.len() <= NOT_FOUND_BODY_LIMIT {
+        loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => body.extend_from_slice(&chunk),
                 Ok(None) => break,
                 Err(_) => return Capabilities::Failed,
+            }
+            if body.len() > NOT_FOUND_BODY_LIMIT {
+                return Capabilities::Failed;
             }
         }
         let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
@@ -2332,8 +2319,7 @@ pub(super) mod tests {
                 get(|| async {
                     Json(json!({"models": [
                         {"name": "shown", "digest": "same-weights"},
-                        {"name": "mlx-model", "digest": "same-weights"},
-                        {"name": "proxied:latest", "digest": "same-weights"}
+                        {"name": "mlx-model", "digest": "same-weights"}
                     ]}))
                 }),
             )
@@ -2400,13 +2386,19 @@ pub(super) mod tests {
             .route(
                 "/api/show",
                 post(|Json(body): Json<serde_json::Value>| async move {
-                    if body["model"] == "shown" {
-                        (
+                    match body["model"].as_str() {
+                        Some("shown") => (
                             axum::http::StatusCode::OK,
                             Json(json!({"capabilities": ["completion", "tools"]})),
-                        )
-                    } else {
-                        (axum::http::StatusCode::FORBIDDEN, Json(json!({})))
+                        ),
+                        Some("big") => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({
+                                "error": "model 'big' not found",
+                                "trace": "x".repeat(8192)
+                            })),
+                        ),
+                        _ => (axum::http::StatusCode::FORBIDDEN, Json(json!({}))),
                     }
                 }),
             );
@@ -2424,6 +2416,18 @@ pub(super) mod tests {
             )
             .await,
             Refresh::Unverified(_)
+        ));
+        // A 404 longer than Ollama's short answer is not read to the end.
+        assert!(matches!(
+            show_capabilities(
+                &reqwest::Client::new(),
+                Duration::from_secs(5),
+                base_url.trim_end_matches("/v1"),
+                None,
+                "big",
+            )
+            .await,
+            Capabilities::Failed
         ));
         server.abort();
 
@@ -2538,17 +2542,14 @@ pub(super) mod tests {
         assert_eq!(listing.models, ["shown"], "a failed lookup keeps its route");
         assert_eq!(listing.unverified, ["mlx-model"]);
 
-        // Nor does an older refusal stand, or an old `:latest` tag on routed
-        // weights route it while `/api/tags` is silent.
-        let digests = |names: &[&str]| -> BTreeMap<String, String> {
-            names
-                .iter()
-                .map(|name| ((*name).to_string(), "same-weights".to_string()))
-                .collect()
-        };
+        // Nor does an older refusal stand, or its old tag on routed weights
+        // route it while `/api/tags` is silent.
         let mut listing = Listing {
-            models: vec!["shown".into(), "mlx-model:latest".into()],
-            ollama_tags: digests(&["shown", "mlx-model:latest"]),
+            models: vec!["shown".into(), "mlx-model".into()],
+            ollama_tags: BTreeMap::from([
+                ("shown".to_string(), "same-weights".to_string()),
+                ("mlx-model".to_string(), "same-weights".to_string()),
+            ]),
             without_tools: vec!["mlx-model".into()],
             ..Listing::default()
         };
@@ -2566,17 +2567,18 @@ pub(super) mod tests {
             tags_answered: false,
         });
         assert_eq!(listing.models, ["shown"]);
-        assert!(!listing.ollama_tags.contains_key("mlx-model:latest"));
+        assert!(!listing.ollama_tags.contains_key("mlx-model"));
         assert!(listing.without_tools.is_empty(), "not refused");
         assert_eq!(listing.unverified, ["mlx-model"]);
 
-        // Ollama's not-found, in its spellings; not a route's own.
+        // Ollama's not-found, in either quote, for the id it was asked about;
+        // not a route's own, and not another tag's.
         assert!(ollama_names_missing("model 'foo' not found", "foo"));
         assert!(ollama_names_missing(
-            "model \"foo:latest\" not found, try pulling it first",
+            "model \"foo\" not found, try pulling it first",
             "foo"
         ));
-        assert!(ollama_names_missing("model 'foo' not found", "foo:latest"));
+        assert!(!ollama_names_missing("model 'foo' not found", "foo:latest"));
         assert!(!ollama_names_missing("model 'bar' not found", "foo"));
         assert!(!ollama_names_missing("path /api/show not found", "show"));
         assert!(!ollama_names_missing("model 'foo:7b' not found", "foo"));

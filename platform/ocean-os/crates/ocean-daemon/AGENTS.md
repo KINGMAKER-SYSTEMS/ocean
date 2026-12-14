@@ -339,20 +339,19 @@ target.
   backend with no capability endpoint lists what it serves. A successful or
   cached capability lookup makes another model’s 404 conclusive for the
   current refresh, but only Ollama's 404 naming that model as not found
-  (`model '<id>' not found`, either quote, `:latest` implied, in its `error`
-  or `error.message`). Any other 404 (a
-  gateway whose backend for that model has no `/api/show`, or a proxy's own
-  not-found) means no capability information: once the endpoint is decided,
-  the model is listed unverified (neither routed nor refused). It lends and
-  borrows no tools verdict through its weights on verified and unverified
-  refreshes alike, and no Ollama tag of it (`foo` or `foo:latest`) is
-  promoted beside a routed model. An unverified refresh with that answer
-  moves a model the older listing routed or refused to unverified too, and
-  drops its old `:latest` tags while `/api/tags` is silent. Selection and
-  the picker treat an unverified `foo` and `foo:latest` as one model. The listing
-  still verifies, for mesh and non-mesh sources alike. Other
-  statuses, such as 401 or 403, still leave the refresh unverified. A 404
-  body cut off mid-read is a failed lookup. Recheck both kinds on the next
+  (`model '<id>' not found` with the exact id asked about, either quote, in
+  its `error` or `error.message`). Any other 404 (a gateway whose backend for
+  that model has no `/api/show`, or a proxy's own not-found) means no
+  capability information: once the endpoint is decided, the model is listed
+  unverified (neither routed nor refused), lends and borrows no tools verdict
+  through its weights on verified and unverified refreshes alike, and its own
+  tag is not promoted beside a routed model. An unverified refresh with that
+  answer moves a model the older listing routed or refused to unverified too.
+  The listing still verifies, for mesh and non-mesh sources alike. Ids are
+  matched exactly: an unverified model is often not an Ollama one, so
+  `foo:latest` is not taken to be `foo`. Other statuses, such as 401 or 403,
+  still leave the refresh unverified. A 404 body cut off mid-read, or longer
+  than about 4 KiB, is a failed lookup. Recheck both kinds on the next
   refresh; a later answer that the model lacks tools refuses it. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.
