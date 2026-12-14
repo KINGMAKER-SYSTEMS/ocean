@@ -52,9 +52,10 @@ Run on this box with one crate built (`ocean-runtime`):
 - Mutation: putting back `provider == "glm"` fails the first test; the
   second still passes, as it should.
 - `cargo test -p ocean-runtime --no-fail-fast`: everything passes except five
-  tests that fail the same way on unchanged main (07f4df8f) on this box:
-  `abrupt_eof_without_terminal_event_is_an_error`, the two
-  `m2a_characterization` bash envelope tests, and the two `capability`
-  default-tool tests, which see the locally installed `ast-grep`.
+  tests this change does not touch. Three fail the same way on unchanged main
+  (07f4df8f) on this box: `abrupt_eof_without_terminal_event_is_an_error` and
+  the two `m2a_characterization` bash envelope tests. The two `capability`
+  default-tool tests list an extra `ast_grep` tool because this box has the
+  `sg` binary installed.
 - `cargo fmt --all -- --check`: clean. `cargo clippy -p ocean-runtime
   --all-targets`: no findings in the changed files.
