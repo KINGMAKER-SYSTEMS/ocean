@@ -493,6 +493,9 @@ pub struct AgentRun {
     pub messages: Vec<Message>,
     pub stopped_at_turn_limit: bool,
     pub stop_reason: &'static str,
+    /// Total provider model rounds executed during this run (including any
+    /// reserved final synthesis round).
+    pub model_rounds: u32,
     /// Real provider token usage, summed across every round of the turn.
     /// `Usage::default()` (all zero) when the provider reported none.
     /// Provider-reported total context consumption for the final provider round.
@@ -1714,6 +1717,7 @@ pub async fn run_agent_with_history(
         messages,
         stopped_at_turn_limit,
         stop_reason: stop_reason.unwrap_or("max_turns"),
+        model_rounds: turn,
         usage: total_usage,
         context_tokens: latest_context_tokens,
     })

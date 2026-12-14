@@ -264,6 +264,7 @@ impl DaemonClient {
             require_named_agent: false,
             // ACP bridge is not an in-browser surface (OCEAN-40).
             client_context: None,
+            max_turns: None,
             advisor: None,
         };
 

@@ -111,7 +111,13 @@ transcripts by session id.
   daemon's request, event, and live session projections. Durable session
   storage keeps a body-free classification.
   See the daemon's `terminal_provider_error` integration test.
-- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and the request's `max_turns` takes precedence.
+- Agent turns default to 200 model rounds. A positive `OCEAN_AGENT_MAX_TURNS` overrides the default, and a positive request `max_turns` takes precedence.
+  Stop hooks run on capped turns, but continuations share the remaining budget
+  and cannot overwrite `max_turns`. Sessions persist cumulative `model_rounds`
+  and `last_turn_model_rounds` independently of history trimming. Verify with
+  `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
+  and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
+  the daemon `agent_turn_max_turns` integration test covers trimmed history.
 - In `ocean.toml`, `[provider_round_timeout_secs]` sets positive total ceilings
   for a provider or exact route, for example `glm = 1800` and
   `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then

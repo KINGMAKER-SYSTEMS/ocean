@@ -216,7 +216,7 @@ target.
   disarm after checked result recording (including an ignored superseded result).
   Cancellation retains its terminal precedence; no agent-bus events are invented.
   Existing Room/agent completion adapters retain their separate contracts.
-- A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
+- A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408, reporting and persisting the request's completed checkpointed `model_rounds` rather than zero; cancelled persistent Room turns read and persist the same checkpointed delta under their session lease. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
   mesh peers. Startup diagnostics redact malformed hub settings. The
@@ -501,9 +501,14 @@ target.
 - Product turns and legacy/call turns (legacy requests pin a session id before
   admission) take the shared non-blocking session operation lease before
   `TurnStarted`, invalidation, or request registration and retain it through
-  persistence plus terminal publication. `AgentRuntime::prompt_with_lease`
-  saves the session's terminal outcome, including `max_turns`, before the
-  daemon publishes completion. The registry's exact terminal
+  persistence plus terminal publication. `POST /v1/agent/turns` threads
+  `AgentTurnRequest::max_turns` into `PromptRequest::max_turns` and publishes
+  `stop_reason` and `model_rounds` on `AgentTurnEvent::TurnFinished`.
+  `AgentRuntime::prompt_with_lease`
+  saves the session's terminal outcome, including `max_turns` and
+  `last_turn_model_rounds`, before the
+  daemon publishes completion. Verify with
+  `cargo test --locked -p ocean-daemon --test agent_turn_max_turns`. The registry's exact terminal
   transition is authoritative for the agent-rail `TurnFinished`: a cancel race
   must publish `Cancelled` with no failure error even when the runtime result
   was res-derived as failed or completed, and an orphan guard that settles a

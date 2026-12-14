@@ -297,6 +297,8 @@ mod tests {
             turn_id,
             status: AgentTurnStatus::Completed,
             error: None,
+            stop_reason: None,
+            model_rounds: None,
             wall_ms: Some(100),
             output_tokens: Some(20),
             input_tokens: Some(40),
