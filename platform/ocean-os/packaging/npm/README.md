@@ -25,10 +25,12 @@ published to GitHub Packages by the tag-triggered release workflow.
 
    ```sh
    bun add -g @kingmaker-systems/ocean
+   ocean-update
    ```
 
 This puts `ocean`, `ocean-daemon`, and `ocean-update` on PATH. The TUI
-discovers `ocean-daemon` as a sibling binary automatically.
+discovers `ocean-daemon` as a sibling binary automatically. The updater sets up
+the schedule described under [Updating](#updating).
 
 ## Moving from the personal package
 
@@ -58,12 +60,29 @@ access before removing an existing working installation.
 ocean-update
 ```
 
-The command reinstalls the package via Bun or npm and compares the
+Run this once after installing the package to set up automatic updates.
+Teammate onboarding runs it for you. The command installs or replaces a single
+per-user schedule: the `dev.risingtides.ocean-update` LaunchAgent on macOS
+(runs at load and every 30 minutes), or the `ocean-update.timer` systemd user
+timer on Linux (runs on the hour and half hour). Linux requires a running
+systemd user manager. The schedule uses the PATH from setup to find Bun or npm.
+
+Scheduled runs use `ocean-update --auto` with no prompts. They log to
+`~/Library/Logs/ocean-update.log` on macOS or
+`~/.local/state/ocean/update.log` on Linux. A current package and daemon
+produce no output. Use `ocean-update --unschedule` to remove the schedule or
+`ocean-update --no-schedule` for a one-time update without changing it.
+
+On Macs with the `dev.risingtides.ocean-daemon-update` source updater,
+package updates are TUI-only. The source updater keeps managing the running
+daemon, including when its LaunchAgent is installed but currently unloaded.
+
+The command updates the package via Bun or npm and compares the
 installed build's full revision with the local daemon's `/health` response.
 A match prints `already current`. Otherwise it waits up to 15 minutes for
 zero executing turns and only terminal requests, then checks again before
 restarting. If work is still active, it prints `daemon busy, will retry`.
-Run `ocean-update` again to retry.
+The next scheduled run retries, or you can run `ocean-update` again.
 
 For an unsupervised daemon, it restarts the verified package sibling
 listening on the daemon port. With the `dev.risingtides.ocean-daemon`

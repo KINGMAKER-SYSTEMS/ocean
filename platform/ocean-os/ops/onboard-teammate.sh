@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Prepare the published package and this host's daemon identity. This does not
-# install/restart a service, configure federation, or authenticate a provider.
+# Prepare the published package and this host's daemon identity, then run its updater.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -87,7 +86,7 @@ fi
 python3 "$FILES" verify-commands "${installed_args[@]}" || fail "Ocean commands must resolve to the @kingmaker-systems/ocean installation just updated. Fix the package manager global bin PATH and rerun; member identity was not changed." 70
 python3 "$FILES" identity "${identity_args[@]}"
 cat <<CHECKLIST
-Package and host identity prepared. No daemon was installed or restarted.
+Package and host identity prepared.
 
 For an unsupervised package installation, start from a directory outside Git:
   cd ~
@@ -95,12 +94,10 @@ For an unsupervised package installation, start from a directory outside Git:
 Then use /login and /model in the TUI. Codex and ChatGPT login choices remain
 separate provider flows where supported by the installed release.
 
-Existing supervised daemons remain managed by ops/install-ocean-daemon.sh from
-clean canonical main, including its intake, migration and recovery gates.
-Package installation does not update that supervised binary.
-
 After the identity implementation (PR41) is present in the running daemon:
   curl -fsS http://127.0.0.1:4780/v1/identity
 Confirm member_id is your configured value; this is not caller authentication.
 Federation and an Ocean MCP executable are separate integration prerequisites.
 CHECKLIST
+
+ocean-update

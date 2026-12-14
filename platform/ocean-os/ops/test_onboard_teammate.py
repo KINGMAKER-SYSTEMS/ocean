@@ -37,8 +37,12 @@ elif name in {"bun", "npm"}:
         print(os.environ.get("OCEAN_FIXTURE_BUN_BIN", root / "bin"))
         sys.exit(0)
     sys.exit(int(os.environ.get("OCEAN_FIXTURE_PACKAGE_EXIT", "0")))
-elif name in {"ocean", "ocean-daemon", "ocean-update"}:
-    sys.exit(92) # Binaries may be located, never executed by preparation.
+elif name == "ocean-update":
+    assert not sys.argv[1:]
+    assert (pathlib.Path(os.environ.get("OCEAN_CONFIG_DIR", root / ".config/ocean-rs"))
+            / "member.toml").is_file()
+elif name in {"ocean", "ocean-daemon"}:
+    sys.exit(92) # Verify provenance without running the TUI or daemon.
 else:
     sys.exit(93) # Any service/network/login operation is a fixture failure.
 '''
@@ -82,12 +86,17 @@ class Onboarding(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_script(self, *extra, success=True):
+        before = len(self.calls())
         result = subprocess.run(["/bin/bash", str(self.ops / "onboard-teammate.sh"), "--model", "openai/gpt-6.1-sol", "--member", "fixture.member", *extra], env=self.env, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         self.assertNotIn("fake_fixture_token123", result.stdout + result.stderr)
         self.assertEqual(self.env.get("HOME"), os.environ.get("HOME"))
-        calls = self.calls()
-        self.assertFalse(any(c[0] in {"launchctl", "curl", "security", "ocean", "ocean-daemon", "ocean-update"} for c in calls), calls)
+        calls = self.calls()[before:]
+        self.assertFalse(any(c[0] in {"launchctl", "curl", "security", "ocean", "ocean-daemon"} for c in calls), calls)
+        updates = [["ocean-update"]] if success and "--dry-run" not in extra else []
+        self.assertEqual([c for c in calls if c[0] == "ocean-update"], updates)
+        if updates:
+            self.assertEqual(calls[-1], ["ocean-update"])
         return result
 
     def calls(self):

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Test package updates with disposable processes and fixture-only supervisors."""
 
+import fcntl
 import json
 import os
+import plistlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "packaging/npm"
 OLD = "2" * 40
 NEW = "1" * 40
 LABEL = "dev.risingtides.ocean-daemon"
+UPDATE_LABEL = "dev.risingtides.ocean-update"
 
 MOCK = r"""
 import json
@@ -34,6 +37,8 @@ pid = int(state["pid"])
 domain = f"gui/{os.getuid()}"
 label = "dev.risingtides.ocean-daemon"
 job = f"{domain}/{label}"
+update_job = f"{domain}/dev.risingtides.ocean-update"
+schedule = home / "scheduled"
 with (home / "calls").open("a") as trace:
     trace.write(json.dumps([name, *args]) + "\n")
 
@@ -44,11 +49,21 @@ def restart():
 if name == "npm":
     if args == ["root", "-g"]:
         print(home / "global")
+    elif args == ["view", "@kingmaker-systems/ocean@latest", "version"]:
+        assert os.environ["CI"] == "1" and sys.stdin.read() == ""
+        print(state["latest"])
     else:
         assert args == ["install", "-g", "@kingmaker-systems/ocean@latest"]
+        assert sys.stdin.read() == ""
+        if state["install_fails"]:
+            print("private registry diagnostic", file=sys.stderr)
+            sys.exit(1)
 elif name == "bun":
     if args == ["pm", "bin", "-g"]:
         print(home / "global-bin")
+    elif args == ["info", "@kingmaker-systems/ocean@latest", "--json"]:
+        assert os.environ["CI"] == "1" and sys.stdin.read() == ""
+        print(json.dumps({"version": state["latest"]}))
     else:
         assert args == ["add", "-g", "@kingmaker-systems/ocean@latest"]
 elif name == "uname":
@@ -93,7 +108,16 @@ elif name == "curl":
     else:
         sys.exit(98)
 elif name == "launchctl":
-    if args == ["print", job]:
+    if args == ["print", update_job]:
+        sys.exit(0 if schedule.exists() else 113)
+    elif args == ["print", f"{job}-update"]:
+        sys.exit(0 if state["source_loaded"] else 113)
+    elif args == ["bootout", update_job]:
+        schedule.unlink()
+    elif args == ["bootstrap", domain, str(home / "Library/LaunchAgents/dev.risingtides.ocean-update.plist")]:
+        assert not schedule.exists()
+        schedule.touch()
+    elif args == ["print", job]:
         if state["manager"] != "launchd" or not running.read_text():
             sys.exit(113)
         print(f"    pid = {pid}")
@@ -108,8 +132,16 @@ elif name == "launchctl":
     else:
         sys.exit(98)
 elif name == "systemctl":
-    assert state["manager"] == "systemd" and args[-1] == "ocean-daemon.service"
-    if args[:-1] == ["--user", "show", "-p", "MainPID", "--value"]:
+    assert state["manager"] == "systemd"
+    if args == ["--user", "enable", "--now", "ocean-update.timer"]:
+        schedule.touch()
+    elif args == ["--user", "disable", "--now", "ocean-update.timer"]:
+        schedule.unlink()
+    elif args in (["--user", "daemon-reload"], ["--user", "stop", "ocean-update.service"]):
+        pass
+    elif args[-1] != "ocean-daemon.service":
+        sys.exit(98)
+    elif args[:-1] == ["--user", "show", "-p", "MainPID", "--value"]:
         print(pid)
     elif args[:-1] == ["--user", "show", "-p", "LoadState", "--value"]:
         print("loaded")
@@ -165,17 +197,21 @@ class PackageUpdater(unittest.TestCase):
                     "OCEAN_UPDATE_HEALTH_TIMEOUT": "2"}
         self.settings = {"manager": "", "pid": self.old_process.pid, "busy": False,
                          "fail": False, "ambiguous": False, "legacy": False, "unlinked": False,
-                         "busy_on_recheck": False}
+                         "busy_on_recheck": False, "source_loaded": False,
+                         "latest": "0.2.3", "install_fails": False}
 
     def stop_fixture(self):
         if self.old_process.poll() is None:
             self.old_process.terminate()
         self.reaper.join(timeout=5)
 
-    def update(self, **settings):
+    def update(self, *flags, **settings):
+        return self.invoke(*(flags or ("--no-schedule",)), **settings)
+
+    def invoke(self, *flags, **settings):
         self.settings.update(settings)
         (self.home / "config").write_text(json.dumps(self.settings))
-        return subprocess.run(["/bin/bash", str(self.script)], env=self.env,
+        return subprocess.run(["/bin/bash", str(self.script), *flags], env=self.env,
                               capture_output=True, text=True, timeout=15)
 
     def calls(self, tool):
@@ -194,6 +230,113 @@ class PackageUpdater(unittest.TestCase):
         plist.parent.mkdir(parents=True)
         plist.touch()
         return current
+
+    def test_launchagent_install_replace_and_remove(self):
+        self.running.write_text(NEW)
+        plist = self.home / "Library/LaunchAgents" / f"{UPDATE_LABEL}.plist"
+        result = self.update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(plist.exists())
+        for _ in range(2):
+            result = self.invoke()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            job = plistlib.loads(plist.read_bytes())
+            self.assertEqual(job["Label"], UPDATE_LABEL)
+            self.assertEqual(job["StartInterval"], 1800)
+            self.assertIs(job["RunAtLoad"], True)
+            self.assertEqual(job["ProgramArguments"], [str(self.script), "--auto"])
+            self.assertEqual(job["EnvironmentVariables"]["PATH"], self.env["PATH"])
+            self.assertEqual(list(plist.parent.iterdir()), [plist])
+        domain = f"gui/{os.getuid()}"
+        self.assertEqual([c for c in self.calls("launchctl") if c[0] == "bootstrap"],
+                         [["bootstrap", domain, str(plist)]] * 2)
+        self.assertEqual([c for c in self.calls("launchctl") if c[0] == "bootout"],
+                         [["bootout", f"{domain}/{UPDATE_LABEL}"]])
+        installs = self.calls("npm")
+        for _ in range(2):
+            result = self.update("--unschedule")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(plist.exists())
+            self.assertFalse((self.home / "scheduled").exists())
+        self.assertEqual(self.calls("npm"), installs)
+
+    def test_systemd_timer_install_replace_and_remove(self):
+        self.running.write_text(NEW)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "xdg config")
+        directory = self.home / "xdg config/systemd/user"
+        timer = directory / "ocean-update.timer"
+        service = directory / "ocean-update.service"
+        for _ in range(2):
+            result = self.invoke(manager="systemd")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(set(directory.iterdir()), {timer, service})
+            self.assertIn("OnCalendar=*-*-* *:00,30:00", timer.read_text())
+            self.assertIn("WantedBy=timers.target", timer.read_text())
+            self.assertIn(f'ExecStart=:"{self.script}" --auto', service.read_text())
+            self.assertIn(f'Environment="PATH={self.env["PATH"]}"', service.read_text())
+        self.assertEqual(self.calls("systemctl"), [
+            ["--user", "daemon-reload"], ["--user", "enable", "--now", "ocean-update.timer"],
+        ] * 2)
+        result = self.update("--unschedule")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertFalse((self.home / "scheduled").exists())
+        self.assertEqual(self.calls("systemctl")[-3:], [
+            ["--user", "disable", "--now", "ocean-update.timer"],
+            ["--user", "stop", "ocean-update.service"], ["--user", "daemon-reload"],
+        ])
+
+    def test_source_daemon_updater_keeps_ownership(self):
+        current = self.supervise()
+        source = self.home / "Library/LaunchAgents" / f"{LABEL}-update.plist"
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                if installed:
+                    source.touch()
+                result = self.invoke(manager="launchd", source_loaded=not installed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("TUI-only", result.stdout)
+                result = self.update("--auto")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertEqual(current.resolve().name, f"ocean-daemon-{OLD}")
+        self.assertEqual(self.calls("curl"), [])
+        self.assertTrue(source.exists())
+        self.assertTrue((source.parent / f"{UPDATE_LABEL}.plist").exists())
+        self.assertIsNone(self.old_process.poll())
+
+    def test_auto_is_quiet_when_current_and_logs_outcomes(self):
+        self.supervise()
+        for manager, path in (("launchd", "Library/Logs/ocean-update.log"),
+                              ("systemd", ".local/state/ocean/update.log")):
+            with self.subTest(manager=manager):
+                self.running.write_text(NEW)
+                result = self.update("--auto", manager=manager)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                logfile = self.home / path
+                self.assertEqual(logfile.read_text(), "")
+                self.assertNotIn(["install", "-g", "@kingmaker-systems/ocean@latest"], self.calls("npm"))
+                self.running.write_text(OLD)
+                self.env["OCEAN_UPDATE_IDLE_MAX_WAIT"] = "1"
+                result = self.update("--auto", busy=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                # Even with a current package, an older daemon still gets checked.
+                self.assertIn("daemon busy, will retry", logfile.read_text())
+                result = self.update("--auto", latest="0.2.4", install_fails=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", ""))
+                self.assertIn("Ocean package install failed via npm", logfile.read_text())
+                self.assertNotIn("private registry diagnostic", logfile.read_text())
+                self.assertFalse((self.home / "scheduled").exists())
+                (self.home / "calls").unlink()
+                self.settings.update(latest="0.2.3", install_fails=False)
+
+    def test_auto_skips_an_update_in_progress(self):
+        lock = self.home / ".local/state/ocean/update.lock"
+        lock.parent.mkdir(parents=True)
+        with lock.open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            result = self.update("--auto")
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            self.assertEqual(self.calls("npm"), [])
 
     def test_idle_restarts_only_the_unsupervised_listener(self):
         with subprocess.Popen(["/bin/sleep", "120"]) as unrelated:
@@ -279,7 +422,8 @@ class PackageUpdater(unittest.TestCase):
         result = self.update()
         self.assertEqual(result.returncode, 0)
         self.assertIn("could not restart daemon (shared helper unavailable)", result.stdout)
-        self.assertEqual(self.calls("npm"), [["install", "-g", "@kingmaker-systems/ocean@latest"]])
+        self.assertEqual(self.calls("npm"), [["install", "-g", "@kingmaker-systems/ocean@latest"],
+                                            ["root", "-g"]])
         self.assertEqual(self.calls("curl"), [])
         self.assertIsNone(self.old_process.poll())
 
@@ -288,7 +432,8 @@ class PackageUpdater(unittest.TestCase):
         result = self.update()
         self.assertEqual(result.returncode, 0)
         self.assertIn("could not restart daemon (shared helper unavailable)", result.stdout)
-        self.assertEqual(self.calls("npm"), [["install", "-g", "@kingmaker-systems/ocean@latest"]])
+        self.assertEqual(self.calls("npm"), [["install", "-g", "@kingmaker-systems/ocean@latest"],
+                                            ["root", "-g"]])
         self.assertEqual(self.calls("curl"), [])
         self.assertIsNone(self.old_process.poll())
 
