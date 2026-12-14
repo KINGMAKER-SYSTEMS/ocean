@@ -98,7 +98,13 @@ fn log_text(error: &AgentError) -> String {
     let mut text = String::new();
     let mut written = 0;
     for c in error.to_string().chars() {
-        let escaped: Vec<char> = if c.is_control() {
+        // Control characters, line and paragraph separators and bidi marks
+        // could forge or reorder a log line.
+        let reorders = matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        let escaped: Vec<char> = if c.is_control() || reorders {
             c.escape_default().collect()
         } else {
             vec![c]
@@ -2509,7 +2515,10 @@ mod tests {
     /// they are.
     #[test]
     fn a_round_failure_is_logged_bounded_with_its_kind() {
-        let body = format!("\u{1b}[31mspoofed\nline {}", "x".repeat(2_000));
+        let body = format!(
+            "\u{1b}[31mspoofed\nline\u{2028}INFO forged \u{202e}desrever {}",
+            "x".repeat(2_000)
+        );
         let overloaded =
             AgentError::Provider(ocean_protocol::Error::ProviderError { status: 529, body });
         assert_eq!(failure_kind(&overloaded), "status");
@@ -2517,6 +2526,7 @@ mod tests {
         let logged = log_text(&overloaded);
         assert!(logged.contains("status 529"), "{logged}");
         assert!(!logged.chars().any(char::is_control), "{logged}");
+        assert!(!logged.contains(['\u{2028}', '\u{202e}']), "{logged}");
         assert!(logged.chars().count() <= 513, "bounded");
         let unconfigured =
             AgentError::Provider(ocean_protocol::Error::MissingApiKey("anthropic".into()));

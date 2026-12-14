@@ -15,7 +15,8 @@ now has `failure_kind` (a fixed vocabulary; a connect timeout is its own kind)
 and `http_status`. The request retry warning logs them with the classified
 `reason`. The runtime's round retry, which is what retries a stall or a stream
 cut mid-reply, logs the same fields; its round-failed and retrying lines keep
-the error message, cut to 512 characters with control characters escaped.
+the error message, cut to 512 characters with control characters, line
+separators and bidi marks escaped.
 
 Validation from `platform/ocean-os`:
 
