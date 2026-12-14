@@ -41,8 +41,12 @@ largest per-part byte cap that fits. So the longest results are cut first and
 short ones stay whole.
 
 - **The count is what the route sends.** Thinking is not replayed to these
-  servers, so it is left out. An image counts as 1,024 tokens instead of its
-  base64 length, which for one screenshot can exceed a whole window.
+  servers, so it is left out. No local route takes image input; the encoder
+  sends a one-line note in place of each image. So an image counts as 24
+  tokens, not its base64 length, which for one screenshot can exceed a whole
+  window. The calibration from #1056 now counts its samples the same way.
+  A sample that counted thinking the server never saw would dilute the
+  server's ratio, and then the fitted request could still overflow.
 - **A cut keeps head and tail.** Each cut part keeps three quarters of the
   cap from its head and a quarter from its tail, where a result's own
   continuation footer sits. A note in the middle says how many of its bytes
@@ -74,6 +78,9 @@ Run on this box with one crate built (`ocean-runtime`):
     thinking and an 8,000-byte read, against a 6,000-token budget. By the
     plain estimate the request is over budget and cutting the read would make
     it fit. By what is sent it fits whole, and nothing is cut.
+  - `local_trim_samples_count_what_is_sent`: a round with 24,000 bytes of
+    thinking and a 48,000-byte read is counted as the read alone. A server
+    count 4/3 of that scales the 32,768 window to about 24,576.
   - `a_cut_never_lengthens_a_result_and_keeps_whole_characters`:
     - a 17-byte result, and one over the cap by less than the note, are left
       alone;
@@ -93,7 +100,9 @@ Run on this box with one crate built (`ocean-runtime`):
   - counting the plain estimate instead of what is sent;
   - cutting even when nothing fits;
   - allowing a cut to lengthen a part;
-  - keeping only the head.
+  - keeping only the head;
+  - calibration samples counting the plain estimate (fails
+    `local_trim_samples_count_what_is_sent`).
 - Review: an independent reviewer read head `1fae0c2c`. It found the budget
   matching the trim's own, and no fault with Kimi declarations, calibration,
   overrides or the projected path. It reported three defects, each fixed
@@ -102,6 +111,16 @@ Run on this box with one crate built (`ocean-runtime`):
   - the fallback cut every result even when that could not fit;
   - the head-only cut dropped each result's footer and advised re-running
     `bash`.
+
+  Its second read, of `b3808de8`, confirmed all three closed and found one
+  new defect, fixed in the next commit: calibration samples still counted
+  thinking and base64, so a reasoning model's ratio could come out diluted
+  while the fit counted sent tokens. It also noted two smaller points:
+  - The 1,024-token image cost always overcounted on local routes, which
+    send a note instead. It is now 24.
+  - "Never lengthens" holds in raw bytes, not in the JSON count, because
+    escaped newlines can add a few characters. The code comment now says
+    so; the search keeps only caps it has checked.
 - `cargo test -p ocean-runtime --no-fail-fast` (before the last test resize,
   which touched only `fitting_counts_what_a_local_route_sends`, rerun on its
   own): everything passes except the

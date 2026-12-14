@@ -2343,8 +2343,8 @@ impl LocalTrim {
         )
     }
 
-    /// The estimated size of a request, as the trim counts it, on a local
-    /// route; zero elsewhere.
+    /// The estimated size of a request as a local route sends it (see
+    /// [`sent_estimate`]); zero elsewhere.
     fn request_estimate(
         &self,
         system_prompt: &str,
@@ -2354,9 +2354,12 @@ impl LocalTrim {
         if !self.enabled {
             return 0;
         }
+        // Counted as `fit_tool_results` counts, so the server's ratio to it
+        // is the one that budget needs: a sample that counted thinking or
+        // image base64 the server never saw would dilute the ratio.
         estimate_tokens_json(&system_prompt)
             + tools_estimate
-            + messages.iter().map(estimate_tokens_json).sum::<usize>()
+            + messages.iter().map(sent_estimate).sum::<usize>()
     }
 
     /// Cuts the request's tool-result text, on a local route, when the trim
@@ -2400,9 +2403,9 @@ impl LocalTrim {
 }
 
 /// What an image costs in [`fit_tool_results`]'s count, in place of its base64
-/// length: a local model without image input gets a one-line note instead, and
-/// one with image input counts a screenshot at about this many tokens.
-const SENT_IMAGE_TOKENS: usize = 1_024;
+/// length. No local route takes image input, so the encoder sends a one-line
+/// note of under 100 bytes in place of each image.
+const SENT_IMAGE_TOKENS: usize = 24;
 
 /// The plain estimate of `message` as a local route sends it. Local routes do
 /// not replay assistant thinking, and an image counts as
@@ -2476,10 +2479,11 @@ fn fit_tool_results(messages: &mut [Message], budget: usize) -> Option<usize> {
         );
         return None;
     }
-    // Size only falls as the cap falls (`cut_text` never lengthens a part), so
-    // this finds the largest cap in [0, longest) whose request fits. `fits`
-    // always names a cap that was checked to fit; `over` one that does not, or
-    // `longest`, which cuts nothing and is over by the check above.
+    // Size falls as the cap falls (`cut_text` never adds raw bytes; the note's
+    // escaped newlines can add a few JSON characters), so this finds the
+    // largest cap in [0, longest) that fits, or one a token's width below it.
+    // `fits` always names a cap that was checked to fit; `over` one that does
+    // not, or `longest`, which cuts nothing and is over by the check above.
     let (mut fits, mut over) = (0, longest);
     while fits + 1 < over {
         let cap = fits + (over - fits) / 2;
@@ -2505,7 +2509,8 @@ fn fit_tool_results(messages: &mut [Message], budget: usize) -> Option<usize> {
 
 /// Keeps about `cap` bytes of `text`, three quarters from its head and a
 /// quarter from its tail (at char boundaries), with a note in place of the
-/// middle. Leaves `text` alone when the note would not make it shorter.
+/// middle. Leaves `text` alone when the note would not make it shorter in
+/// bytes.
 fn cut_text(text: &mut String, cap: usize) {
     let total = text.len();
     let mut head = (cap - cap / 4).min(total);
@@ -3054,6 +3059,50 @@ mod tests {
         let before = texts(&hopeless);
         assert_eq!(fit_tool_results(&mut hopeless, 1_000), None);
         assert_eq!(texts(&hopeless), before);
+    }
+
+    #[test]
+    fn local_trim_samples_count_what_is_sent() {
+        // A round's thinking is not sent to a local route, so a sample must
+        // not count it: the server's ratio to the data it did see stays.
+        let model = Model::openai_compat(
+            "mesh",
+            "local-model",
+            "http://peer.invalid/v1",
+            32_768,
+            2_048,
+        );
+        let mut trim = LocalTrim::for_model(&model);
+        let mut call = call_with(&["read"]);
+        if let Message::Assistant(assistant) = &mut call {
+            assistant.content.insert(
+                0,
+                Content::Thinking {
+                    thinking: "t".repeat(24_000),
+                    thinking_signature: None,
+                },
+            );
+        }
+        let messages = vec![
+            user("read it"),
+            call,
+            tool_result("read", &"r".repeat(48_000)),
+        ];
+        let sent = trim.request_estimate("", 0, &messages);
+        assert!((12_000..12_200).contains(&sent), "{sent}");
+        let server_count = sent * 4 / 3;
+        trim.observe(
+            sent,
+            &ocean_protocol::Usage {
+                input: server_count as u64,
+                output: 10,
+                total_tokens: server_count as u64 + 10,
+                ..Default::default()
+            },
+        );
+        // 32,768 at the 4:3 ratio of the data the server saw.
+        let (window, _) = trim.budget(&model, 0);
+        assert!((24_560..24_600).contains(&window), "{window}");
     }
 
     #[test]
