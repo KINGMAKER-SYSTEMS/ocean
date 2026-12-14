@@ -129,6 +129,29 @@ pub(super) async fn resolve_endpoint(
     })
 }
 
+/// Find native Ollama peers in configuration order, including empty servers.
+pub(super) async fn pull_peers(env: &ProviderEnv) -> Vec<String> {
+    let mut probes = tokio::task::JoinSet::new();
+    for (order, peer) in ocean_providers::mesh_peers(env).into_iter().enumerate() {
+        let client = shared().client.clone();
+        let env = env.clone();
+        probes.spawn(async move {
+            resolve_endpoint(&client, &env, &peer.name)
+                .await
+                .ok()
+                .map(|endpoint| (order, endpoint.name))
+        });
+    }
+    let mut peers = Vec::new();
+    while let Some(result) = probes.join_next().await {
+        if let Ok(Some(peer)) = result {
+            peers.push(peer);
+        }
+    }
+    peers.sort_unstable();
+    peers.into_iter().map(|(_, name)| name).collect()
+}
+
 /// What the caller asked for in `context`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WantedContext {
@@ -146,6 +169,7 @@ pub(super) struct JobView {
     pub(super) model: String,
     pub(super) long_context_model: Option<String>,
     pub(super) tools: Option<bool>,
+    pub(super) context_tokens: Option<u32>,
     pub(super) warning: Option<String>,
     pub(super) error: Option<String>,
 }
@@ -298,6 +322,7 @@ impl PullJobs {
                         model: name.to_string(),
                         long_context_model: None,
                         tools: None,
+                        context_tokens: None,
                         warning: None,
                         error: None,
                     },
@@ -408,7 +433,10 @@ impl Run {
         if configured_ollama_context(&show).is_some_and(|served| served >= target) {
             return Ok(());
         }
-        self.update(|view| view.state = JobState::Creating);
+        self.update(|view| {
+            view.state = JobState::Creating;
+            view.context_tokens = Some(target);
+        });
         let copy = self.copy_name(&show).await?;
         let created = self
             .client

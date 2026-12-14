@@ -324,7 +324,10 @@ target.
   each native `/api/tags` before returning the endpoint and its discovery
   source. It owns the `POST /v1/models/pull` and status
   `GET /v1/models/pull/{id}` routes beside model selection. One job runs per
-  endpoint, and final states are retained in memory for one hour. Optional
+  endpoint, and final states are retained in memory for one hour.
+  `GET /v1/models?pull_peers=true` returns verified Ollama peer names in
+  configuration order, including peers with empty inventories. Pull status
+  includes the effective `context_tokens` once a copy is underway. Optional
   `context` (`max` or tokens) makes a `<base>:long-context` copy through
   `/api/create` for tool-capable models below the target, reusing a name only
   for the same Modelfile `FROM` weights and otherwise numbering `-2`, `-3`. The

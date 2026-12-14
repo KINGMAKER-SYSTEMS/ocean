@@ -65,6 +65,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   models reported loaded on the same endpoint. Accepted loads refresh the
   catalog every three seconds for up to three minutes. Verify with
   `cargo test --locked -p ocean-tui models_picker_`.
+- The Local group's add row opens a download form. It defaults to the first
+  daemon-verified Ollama peer (or this machine) and `max` context. The picker
+  polls the daemon-owned job every two seconds and refreshes the catalog on
+  completion. Test the form, status transitions, and refresh with
+  `cargo test --locked -p ocean-tui models_picker_add`.
 - `/thinking max` carries the additive shared effort value and renders max in
   the footer. Keyboard cycling includes max after xhigh; provider encoders
   normalize values for older wire vocabularies. Setting a level acknowledges it

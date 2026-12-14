@@ -1,5 +1,8 @@
 use super::AppState;
-use axum::{extract::State, Json};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -13,9 +16,18 @@ pub(super) async fn model_get(State(state): State<AppState>) -> Json<serde_json:
     Json(json!({"ok": true, "provider": provider, "model": model}))
 }
 
+#[derive(Default, serde::Deserialize)]
+pub(super) struct ModelsQuery {
+    #[serde(default)]
+    pub(super) pull_peers: bool,
+}
+
 /// List the models the daemon can route to, the currently selected one, and
 /// each credentialed provider's non-secret login readiness in `provider_accounts`.
-pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub(super) async fn models_list(
+    State(state): State<AppState>,
+    Query(query): Query<ModelsQuery>,
+) -> Json<serde_json::Value> {
     let (provider, model) = state.runtime.current_model();
     let env = state.provider_logins.models_provider_env();
     // A client may require readiness before sending the turn that would renew
@@ -89,6 +101,11 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
                 && source.ollama_tags.contains_key(&route.model_id)
         })
     });
+    let pull_peers = if query.pull_peers {
+        Some(super::model_pull::pull_peers(&env).await)
+    } else {
+        None
+    };
     let peers = ocean_providers::mesh_peers(&env);
     let local: std::collections::HashMap<_, _> = discovered
         .iter()
@@ -202,6 +219,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
         "models": models,
         "routes": routes,
         "picker": picker,
+        "pull_peers": pull_peers,
         "provider_accounts": provider_accounts,
         "native_cli_status": native_status,
         "native_cli_sandbox": native_sandbox,

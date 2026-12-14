@@ -24,10 +24,12 @@ async fn only_ollama_endpoints_are_accepted() {
     let base = format!("{root}/ollama/v1");
     env.vars.insert(
         "OCEAN_MESH_PEERS".into(),
-        format!("studio={base},gateway={root}/gateway/v1,compatible={root}/compatible/v1,wrong-base={root}/ollama"),
+        format!("studio={base},gateway={root}/gateway/v1,mini={base},compatible={root}/compatible/v1,wrong-base={root}/ollama"),
     );
     env.vars
         .insert("OCEAN_OLLAMA_BASE_URL".into(), format!("{base}/"));
+
+    assert_eq!(pull_peers(&env).await, ["studio", "mini"]);
 
     let studio = resolve_endpoint(&client, &env, "studio").await.unwrap();
     assert_eq!(studio.name, "studio");
