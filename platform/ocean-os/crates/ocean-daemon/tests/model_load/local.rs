@@ -23,6 +23,79 @@ async fn settled(stub: &StubEndpoint) {
     tokio::time::timeout(Duration::from_secs(2), stub.generate.completed.notified())
         .await
         .unwrap();
+    // The stub signals before the background task consumes its response.
+    let root = stub.base_url.trim_end_matches("/v1");
+    let url = reqwest::Url::parse(&format!("{root}/api/generate")).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while loading().lock().unwrap().contains_key(&url) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn same_endpoint_conflicts_until_preload_finishes_even_on_failure() {
+    for fail in [false, true] {
+        let stub = stub_endpoint(&["first:8b", "second:8b"], None).await;
+        *stub.running.lock().unwrap() = Some(json!({"models": []}));
+        stub.generate.hold.store(true, Ordering::SeqCst);
+        if fail {
+            *stub.generate.response.lock().unwrap() =
+                Some((StatusCode::BAD_GATEWAY, "out of memory".into()));
+        }
+        let configured = env(&stub.base_url);
+        assert_eq!(
+            start(client(), resolve(&configured, "ollama/first:8b").unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        for model in ["first:8b", "second:8b"] {
+            let endpoint = resolve(&configured, &format!("ollama/{model}")).unwrap();
+            let (status, Json(body)) = start(client(), endpoint).await.err().unwrap();
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                body,
+                json!({
+                    "ok": false, "error": "the local endpoint is already loading `first:8b`",
+                    "state": "loading", "endpoint": "local", "loading": "first:8b"
+                })
+            );
+        }
+        // Another Ollama root is independent even while the first is held.
+        let other = stub_endpoint(&["test:8b"], None).await;
+        *other.running.lock().unwrap() = Some(json!({"models": []}));
+        assert_eq!(
+            start(
+                client(),
+                resolve(&env(&other.base_url), "ollama/test:8b").unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::ACCEPTED
+        );
+        settled(&other).await;
+        other.stop();
+
+        stub.generate.release.notify_one();
+        settled(&stub).await;
+        assert_eq!(stub.generate.requests.lock().unwrap().len(), 1);
+        stub.generate.hold.store(false, Ordering::SeqCst);
+        *stub.generate.response.lock().unwrap() = None;
+        assert_eq!(
+            start(client(), resolve(&configured, "ollama/second:8b").unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        settled(&stub).await;
+        stub.stop();
+    }
 }
 
 #[tokio::test]

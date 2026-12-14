@@ -39,6 +39,7 @@ async fn status(env: &ProviderEnv, route: &str) -> StatusCode {
 #[tokio::test]
 async fn loads_a_peer_model_with_the_wire_id_and_prior_running_names() {
     let stub = peer().await;
+    stub.generate.hold.store(true, Ordering::SeqCst);
     let env = peers_env(&format!("studio={}/", stub.base_url));
     let endpoint = resolve(&env, "mesh/test:8b@studio").unwrap();
     assert_eq!(endpoint.name, "studio");
@@ -54,6 +55,28 @@ async fn loads_a_peer_model_with_the_wire_id_and_prior_running_names() {
             "ok": true, "state": "loading", "endpoint": "studio", "loaded_before": ["already:8b"]
         })
     );
+    let endpoint = resolve(&env, "mesh/test:8b@studio").unwrap();
+    let (status, Json(body)) = start(client(), endpoint).await.err().unwrap();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body,
+        json!({
+            "ok": false, "error": "the studio endpoint is already loading `test:8b`",
+            "state": "loading", "endpoint": "studio", "loading": "test:8b"
+        })
+    );
+    // Equivalent URL spellings share admission after reqwest normalizes dot segments.
+    let mut local = ProviderEnv::default();
+    local.vars.insert(
+        "OCEAN_OLLAMA_BASE_URL".into(),
+        stub.base_url.replace("/v1", "/unused/../v1"),
+    );
+    let endpoint = resolve(&local, "ollama/test:8b").unwrap();
+    assert_eq!(
+        start(client(), endpoint).await.err().unwrap().0,
+        StatusCode::CONFLICT
+    );
+    stub.generate.release.notify_one();
     tokio::time::timeout(Duration::from_secs(2), stub.generate.completed.notified())
         .await
         .unwrap();
@@ -221,5 +244,24 @@ async fn malformed_native_tag_entries_are_a_listing_502_and_never_generate() {
             StatusCode::BAD_GATEWAY
         );
         server.abort();
+    }
+}
+
+#[test]
+fn normalized_generate_urls_share_a_slot() {
+    for (explicit, implicit) in [
+        ("http://ollama.example:80", "http://ollama.example"),
+        (
+            "https://ollama.example:443/prefix",
+            "https://ollama.example/prefix",
+        ),
+    ] {
+        let slot = Slot::claim(explicit, "first:8b").unwrap();
+        assert_eq!(
+            Slot::claim(implicit, "second:8b").err().unwrap(),
+            "first:8b"
+        );
+        drop(slot);
+        let _next = Slot::claim(implicit, "second:8b").unwrap();
     }
 }

@@ -8,7 +8,11 @@ use axum::{
 use ocean_providers::{LocalModelSource, ProviderEnv, ProviderId};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 use tracing::instrument::WithSubscriber;
 
 use super::{
@@ -24,6 +28,33 @@ impl FromRef<AppState> for Arc<OperatorIdentity> {
 
 const ONLY_OLLAMA: &str = "loading is only supported for Ollama models";
 type Failure = (StatusCode, Json<Value>);
+
+// Key by the parsed generate URL, matching reqwest normalization across aliases.
+fn loading() -> &'static Mutex<HashMap<reqwest::Url, String>> {
+    static LOADING: OnceLock<Mutex<HashMap<reqwest::Url, String>>> = OnceLock::new();
+    LOADING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct Slot(reqwest::Url);
+
+impl Slot {
+    fn claim(root: &str, model: &str) -> Result<Self, String> {
+        let url = reqwest::Url::parse(&format!("{root}/api/generate"))
+            .expect("Ollama root was validated during endpoint resolution");
+        let mut loading = loading().lock().unwrap();
+        if let Some(model) = loading.get(&url) {
+            return Err(model.clone());
+        }
+        loading.insert(url.clone(), model.to_string());
+        Ok(Self(url))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        loading().lock().unwrap().remove(&self.0);
+    }
+}
 
 #[derive(Deserialize)]
 pub(super) struct LoadRequest {
@@ -213,6 +244,16 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
     if !listed {
         return Err(failure(StatusCode::NOT_FOUND, "unknown Ollama model"));
     }
+    let slot = Slot::claim(&endpoint.root, &endpoint.model).map_err(|model| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!("the {} endpoint is already loading `{model}`", endpoint.name),
+                "state": "loading", "endpoint": endpoint.name, "loading": model
+            })),
+        )
+    })?;
     let running = read_listing(&client, &endpoint, "/api/ps", "models").await?;
     let loaded_before: Vec<_> = running
         .iter()
@@ -227,6 +268,7 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
     let name = endpoint.name.clone();
     tokio::spawn(
         async move {
+            let _slot = slot;
             match preload(&client, &endpoint).await {
                 Ok(()) => tracing::info!("Ollama preload completed"),
                 Err(error) => tracing::warn!(error = %safe_error(&error), "Ollama preload failed"),
