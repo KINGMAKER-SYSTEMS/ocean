@@ -339,11 +339,12 @@ target.
   backend with no capability endpoint lists what it serves. A successful or
   cached capability lookup makes another model’s 404 conclusive for the
   current refresh, but only Ollama's 404 naming that model as not found
-  (its `error`, or `error.message`, carries the id). Any other 404 (a
+  (`model '<id>' not found` in its `error` or `error.message`). Any other 404 (a
   gateway whose backend for that model has no `/api/show`, or a proxy's own
   not-found) means no capability information: once the endpoint is decided,
-  the model is listed unverified (neither routed nor refused) and the
-  listing still verifies, for mesh and non-mesh sources alike. Other
+  the model is listed unverified (neither routed nor refused, and no sibling
+  tag sharing a routed model's weights promotes it) and the listing still
+  verifies, for mesh and non-mesh sources alike. Other
   statuses, such as 401 or 403, still leave the refresh unverified. A 404
   body cut off mid-read is a failed lookup. Recheck both kinds on the next
   refresh; a later answer that the model lacks tools refuses it. Native

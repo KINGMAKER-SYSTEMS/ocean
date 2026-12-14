@@ -1289,10 +1289,11 @@ async fn fetch_tool_capable_models(
             listing.without_tools.push(id);
         }
     }
-    // Do not reintroduce a missing model through an Ollama sibling tag.
+    // Do not reintroduce a missing model, or route one without capability
+    // information, through an Ollama sibling tag.
     let tags = tags
         .into_iter()
-        .filter(|tag| !missing.contains(&tag.name))
+        .filter(|tag| !missing.contains(&tag.name) && !without_information.contains(&tag.name))
         .collect();
     Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
 }
@@ -1479,9 +1480,14 @@ async fn show_capabilities(
         };
         let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
         let error = body.as_ref().and_then(|body| body.get("error"));
+        // Ollama's own wording, so a route-level not-found cannot match a
+        // short id.
         let names_missing_model = error
             .and_then(|error| error.as_str().or_else(|| error.get("message")?.as_str()))
-            .is_some_and(|error| error.contains(model) && error.contains("not found"));
+            .is_some_and(|error| {
+                error.contains(&format!("model '{model}' not found"))
+                    || error.contains(&format!("model \"{model}\" not found"))
+            });
         return if names_missing_model {
             Capabilities::NotFound
         } else {
@@ -2248,8 +2254,9 @@ pub(super) mod tests {
     /// A gateway that shows one backend's models but has no `/api/show` for
     /// another's (the Studio's fast route: a plain 404 for its MLX models,
     /// which serve and call tools) lists those unverified, neither routed
-    /// nor refused, and the listing still verifies; only a model Ollama names
-    /// as not found is refused, not one behind a proxy's own not-found.
+    /// nor refused, even when a tag shares a routed model's weights, and the
+    /// listing still verifies; only a model Ollama names as not found is
+    /// refused, not one behind a proxy's own not-found.
     #[tokio::test]
     async fn only_ollamas_not_found_refuses_a_model() {
         let app = Router::new()
@@ -2258,7 +2265,16 @@ pub(super) mod tests {
                 get(|| async {
                     Json(json!({"data": [
                         {"id": "mlx-model"}, {"id": "shown"}, {"id": "gone"}, {"id": "proxied"},
-                        {"id": "wrapped"}
+                        {"id": "wrapped"}, {"id": "show"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/tags",
+                get(|| async {
+                    Json(json!({"models": [
+                        {"name": "shown", "digest": "same-weights"},
+                        {"name": "mlx-model", "digest": "same-weights"}
                     ]}))
                 }),
             )
@@ -2282,6 +2298,10 @@ pub(super) mod tests {
                             axum::http::StatusCode::NOT_FOUND,
                             Json(json!({"error": {"message": "model 'wrapped' not found"}})),
                         ),
+                        Some("show") => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({"error": "path /api/show not found"})),
+                        ),
                         _ => (
                             axum::http::StatusCode::NOT_FOUND,
                             Json(json!({"detail": "Not Found"})),
@@ -2301,8 +2321,8 @@ pub(super) mod tests {
             assert_eq!(found[0].models, ["shown"], "{provider:?}");
             assert_eq!(
                 found[0].unverified,
-                ["mlx-model", "proxied"],
-                "{provider:?}: neither routed nor refused"
+                ["mlx-model", "proxied", "show"],
+                "{provider:?}: neither routed nor refused, even beside a sibling tag"
             );
             assert!(
                 discovery.usable(&sources[0]).is_some(),

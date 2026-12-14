@@ -27,12 +27,14 @@ take main, that would refuse these working models.
 - Ollama's own answer names this model as not found
   (`{"error":"model '…' not found"}`). The model is missing and is excluded,
   as in #1052. The message (`error`, or `error.message` when wrapped) must
-  carry the model's id, so a proxy's generic `{"error":"Not Found"}` does not
-  count.
+  be Ollama's own wording, `model '<id>' not found`. A proxy's generic
+  `{"error":"Not Found"}` does not count, and neither does a route-level
+  not-found that happens to contain a short id.
 - Any other 404 means there is no capability information for the model, for
   example a gateway whose backend has no `/api/show`, or a rewritten error.
   Once the endpoint is decided, the model is listed unverified: neither routed
-  nor refused. The listing still verifies, so a non-mesh source with such a
+  nor refused, and a sibling tag sharing a routed model's weights does not
+  promote it. The listing still verifies, so a non-mesh source with such a
   model keeps serving its proven models and their runtime state, and is not
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
@@ -43,21 +45,34 @@ With no successful lookup, these 404s still count toward the endpoint-wide
 decision that there is no capability endpoint, as before. The test stub's 404
 for a missing model now carries Ollama's real body.
 
+## Declined review finding
+
+A proxy that rewrites 404 bodies leaves a model it deleted listed unverified
+rather than refused. The model is listed only because that endpoint's own
+`/v1/models` lists it, and Ollama does not list a deleted model. Using
+`/api/tags` membership as the evidence would refuse the Studio fast route's
+MLX models again, which `/api/tags` does not carry.
+
 ## Validation
 
 - `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 41
   passed on two runs. This includes the new
   `only_ollamas_not_found_refuses_a_model`. A gateway shows one model and
   answers a plain 404 for a second, a proxy's `{"error":"Not Found"}` for a
-  third, and Ollama's not-found, bare and wrapped, for two more. For mesh and
-  OpenAI-compatible sources alike, the listing verifies: the first is routed,
-  the second and third are unverified, and the last two are refused. A 403
+  third, a route-level not-found for a model named `show`, and Ollama's
+  not-found, bare and wrapped, for two more. The second shares the first's
+  weights in `/api/tags`. For mesh and OpenAI-compatible sources alike, the
+  listing verifies: the first is routed, the second, third and `show` are
+  unverified, and the last two are refused. A 403
   keeps the refresh unverified, and a later no-tools answer takes a model out
   of the unverified ones. #1052's
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
-- `cargo test -p ocean-daemon --bin ocean-daemon`: 1328 of 1333 passed. The
-  other five write temp files and failed only on this host's full `/tmp`.
-  Rerun with `TMPDIR` on disk, all five passed.
+- `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
+  of two runs, and none of the failures are in discovery. This host's `/tmp`
+  is a nearly full tmpfs: run there, 1314 passed and 19 that write temp files
+  failed on space. Rerun with `TMPDIR` on disk, those 19 passed. A full run
+  with `TMPDIR` on disk passed 1329. Its other four are home-boundary tests
+  that need a temp dir outside home, and they passed in the `/tmp` run.
 - `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.
 - Live: the fast route answers `/api/show` with 200 and tools for
   `bench-inkling2-mini-nvfp4`, and a plain 404 for both `qwen4-uncensored`
