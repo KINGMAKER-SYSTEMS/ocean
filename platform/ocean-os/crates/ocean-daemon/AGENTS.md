@@ -350,8 +350,9 @@ target.
   The listing still verifies, for mesh and non-mesh sources alike. Ids are
   matched exactly: an unverified model is often not an Ollama one, so
   `foo:latest` is not taken to be `foo`. Other statuses, such as 401 or 403,
-  still leave the refresh unverified. A 404 body cut off mid-read, or longer
-  than about 4 KiB, is a failed lookup. Recheck both kinds on the next
+  still leave the refresh unverified. A 404 body cut off mid-read is a failed
+  lookup; one longer than about 4 KiB is not Ollama's short answer and reads
+  as no capability information. Recheck both kinds on the next
   refresh; a later answer that the model lacks tools refuses it. Native
   `/api/tags` digests travel with the cached discovery snapshot so the picker
   can group Ollama aliases while selection still recognizes every served tag.

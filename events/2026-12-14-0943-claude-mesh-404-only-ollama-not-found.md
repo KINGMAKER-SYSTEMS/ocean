@@ -46,8 +46,11 @@ take main, that would refuse these working models.
     the refresh unverified, as before.
   - A later answer that the model lacks tools takes it out of the unverified
     ones.
-- **A body cut off mid-read, or longer than about 4 KiB**: the lookup counts
-  as failed. Ollama's answer is one short line, so no more than that is read.
+- **A body longer than about 4 KiB** is not Ollama's one-line answer (an HTML
+  error page, say), so no more of it is read and it means no capability
+  information. An endpoint whose every lookup is such a page still has no
+  capability endpoint and lists everything it serves.
+- **A body cut off mid-read**: the lookup counts as failed.
 
 With no successful lookup, these 404s still count toward the endpoint-wide
 decision that there is no capability endpoint, as before. The test stub's 404
@@ -89,8 +92,9 @@ about, so exact matching loses nothing there.
   - For mesh and OpenAI-compatible sources alike, the listing verifies: the
     first is routed, the second, third and `show` are unverified, and the
     last two are refused.
-  - A 403 keeps the refresh unverified, and a 404 body over the cap is a
-    failed lookup.
+  - A 403 keeps the refresh unverified. A 404 body over the cap means no
+    information, and an endpoint whose every lookup is a long HTML 404 lists
+    everything it serves.
   - A later no-tools answer takes a model out of the unverified ones.
   - On an unverified refresh, a no-information model borrows no verdict from
     a sibling without tools on its weights. A model the older listing routed

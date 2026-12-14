@@ -1514,8 +1514,9 @@ async fn show_capabilities(
         // model is missing. Any other 404 (a gateway whose backend for this
         // model has no `/api/show`, a proxy's own not-found, or a rewritten
         // error) says only that there is no capability information for it. A
-        // body cut off mid-read, or longer than Ollama's short answer, is a
-        // failed lookup: read no more than that.
+        // body longer than Ollama's short answer is not that answer (an HTML
+        // error page, say), so no more of it is read; a body cut off mid-read
+        // is a failed lookup.
         const NOT_FOUND_BODY_LIMIT: usize = 4096;
         let mut body = Vec::new();
         loop {
@@ -1525,7 +1526,7 @@ async fn show_capabilities(
                 Err(_) => return Capabilities::Failed,
             }
             if body.len() > NOT_FOUND_BODY_LIMIT {
-                return Capabilities::Failed;
+                return Capabilities::NoInformation;
             }
         }
         let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
@@ -2417,7 +2418,9 @@ pub(super) mod tests {
             .await,
             Refresh::Unverified(_)
         ));
-        // A 404 longer than Ollama's short answer is not read to the end.
+        // A 404 longer than Ollama's short answer is not that answer, and is
+        // not read to the end; it still counts toward an endpoint without a
+        // capability endpoint.
         assert!(matches!(
             show_capabilities(
                 &reqwest::Client::new(),
@@ -2427,8 +2430,42 @@ pub(super) mod tests {
                 "big",
             )
             .await,
-            Capabilities::Failed
+            Capabilities::NoInformation
         ));
+        server.abort();
+
+        // A hosted gateway whose every `/api/show` is a long HTML 404 page
+        // has no capability endpoint: it lists everything it serves.
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "hosted-a"}, {"id": "hosted-b"}]})) }),
+            )
+            .route(
+                "/api/show",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::NOT_FOUND,
+                        format!("<html>{}</html>", "x".repeat(8192)),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let Refresh::Listed(listing) = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source(ProviderId::OpenAiCompatible, &base_url),
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await
+        else {
+            panic!("an endpoint without capability information still verifies");
+        };
+        assert_eq!(listing.models, ["hosted-a", "hosted-b"]);
         server.abort();
 
         // On an unverified refresh too, a model without capability
