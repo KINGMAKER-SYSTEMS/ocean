@@ -17,6 +17,7 @@
   "files": [
     "bin/",
     "ocean-update.sh",
+    "ocean-daemon-update-common.sh",
     "README.md",
     "LICENSE",
     "LICENSE-APACHE",

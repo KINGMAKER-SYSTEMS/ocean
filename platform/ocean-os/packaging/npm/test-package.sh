@@ -28,6 +28,7 @@ node -e '
   const fs = require("fs");
   const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
   const expectedVersion = process.argv[2];
+  const expectedRevision = process.env.EXPECTED_REVISION;
   const expectedBins = {
     ocean: "bin/ocean",
     "ocean-daemon": "bin/ocean-daemon",
@@ -36,6 +37,7 @@ node -e '
   const expectedFiles = [
     "bin/",
     "ocean-update.sh",
+    "ocean-daemon-update-common.sh",
     "README.md",
     "LICENSE",
     "LICENSE-APACHE",
@@ -51,6 +53,9 @@ node -e '
     throw new Error("package must link to the canonical monorepo component");
   }
   if (pkg.version !== expectedVersion) throw new Error(`expected version ${expectedVersion}, got ${pkg.version}`);
+  if (expectedRevision && (!/^[0-9a-f]{40}$/.test(expectedRevision) || pkg.oceanRevision !== expectedRevision)) {
+    throw new Error("package revision must match the release build");
+  }
   if (pkg.license !== "MIT OR Apache-2.0") throw new Error(`unexpected package license: ${pkg.license}`);
   if (JSON.stringify(pkg.bin) !== JSON.stringify(expectedBins)) throw new Error("unexpected bin map");
   if (JSON.stringify(pkg.files) !== JSON.stringify(expectedFiles)) throw new Error("unexpected package files allowlist");
@@ -84,22 +89,26 @@ grep -q "livekit-protocol 0.5.2 — protocol/NOTICE" "$inventory"
 grep -q "livekit-protocol 0.7.8 — protocol/NOTICE" "$inventory"
 grep -q "Copyright 2023 LiveKit, Inc." "$inventory"
 
-sh -n "$PKG_DIR/ocean-update.sh"
+bash -n "$PKG_DIR/ocean-update.sh"
+bash -n "$PKG_DIR/ocean-daemon-update-common.sh"
 
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/ocean-npm-smoke.XXXXXX")"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 manager_dir="$tmp_dir/managers"
 mkdir -p "$manager_dir"
+# A standalone copy exercises install routing and fails closed without touching
+# a developer's running daemon.
+cp "$PKG_DIR/ocean-update.sh" "$tmp_dir/ocean-update.sh"
 cat > "$manager_dir/bun" <<'FAKE'
 #!/bin/sh
 printf '%s\n' "$@" > "$OCEAN_UPDATE_ARGS"
 FAKE
 chmod +x "$manager_dir/bun"
 OCEAN_UPDATE_ARGS="$tmp_dir/bun.args" PATH="$manager_dir:/usr/bin:/bin" \
-  "$PKG_DIR/ocean-update.sh" > "$tmp_dir/bun.out"
+  "$tmp_dir/ocean-update.sh" > "$tmp_dir/bun.out"
 test "$(cat "$tmp_dir/bun.args")" = "$(printf 'add\n-g\n@kingmaker-systems/ocean@latest')"
-grep -q "not hot-swapped" "$tmp_dir/bun.out"
+grep -q "could not restart daemon (shared helper unavailable)" "$tmp_dir/bun.out"
 
 rm "$manager_dir/bun"
 cat > "$manager_dir/npm" <<'FAKE'
@@ -108,9 +117,9 @@ printf '%s\n' "$@" > "$OCEAN_UPDATE_ARGS"
 FAKE
 chmod +x "$manager_dir/npm"
 OCEAN_UPDATE_ARGS="$tmp_dir/npm.args" PATH="$manager_dir:/usr/bin:/bin" \
-  "$PKG_DIR/ocean-update.sh" > "$tmp_dir/npm.out"
+  "$tmp_dir/ocean-update.sh" > "$tmp_dir/npm.out"
 test "$(cat "$tmp_dir/npm.args")" = "$(printf 'install\n-g\n@kingmaker-systems/ocean@latest')"
-grep -q "not hot-swapped" "$tmp_dir/npm.out"
+grep -q "could not restart daemon (shared helper unavailable)" "$tmp_dir/npm.out"
 
 pack_json="$({
   cd "$PKG_DIR"
@@ -143,12 +152,13 @@ package/THIRD-PARTY-LICENSES.txt
 package/TRADEMARKS.md
 package/bin/ocean
 package/bin/ocean-daemon
+package/ocean-daemon-update-common.sh
 package/ocean-update.sh
 package/package.json
 FILES
 )"
 if [[ "$actual_files" != "$expected_files" ]]; then
-  echo "error: packed file set differs from the twelve-file contract" >&2
+  echo "error: packed file set differs from the thirteen-file contract" >&2
   diff -u <(printf '%s\n' "$expected_files") <(printf '%s\n' "$actual_files") || true
   exit 1
 fi
@@ -159,6 +169,7 @@ for legal_file in "${legal_files[@]}"; do
   cmp "$SOURCE_ROOT/$legal_file" "$tmp_dir/unpacked/package/$legal_file"
 done
 cmp "$inventory" "$tmp_dir/unpacked/package/THIRD-PARTY-LICENSES.txt"
+cmp "$SOURCE_ROOT/packaging/npm/ocean-daemon-update-common.sh" "$tmp_dir/unpacked/package/ocean-daemon-update-common.sh"
 
 prefix="$tmp_dir/prefix"
 npm install --global --ignore-scripts --no-audit --no-fund --prefix "$prefix" "$archive_path" >/dev/null

@@ -54,6 +54,7 @@ if [[ ! -f "$HELPER" || ! -r "$HELPER" ]]; then
   echo "FATAL: daemon updater helper missing or unreadable: $HELPER" >&2
   exit 69
 fi
+SERVICE_MANAGER=launchd
 source "$HELPER"
 
 mkdir -p "$STATE_DIR"

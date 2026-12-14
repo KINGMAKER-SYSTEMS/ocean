@@ -1,6 +1,4 @@
-# Source from Bash with errexit and pipefail enabled. The caller supplies
-# BIND, IDLE_MAX_WAIT, LIBEXEC, DOMAIN, LABEL, PLIST_DST and the health,
-# unload and bootstrap timeouts, plus log and wait_healthy functions.
+# Shared by the source and package daemon updaters. Source from Bash.
 
 # --- portable timeout ----------------------------------------------------------
 # Stock macOS ships no GNU `timeout`; coreutils provides it, sometimes only as
@@ -19,7 +17,7 @@ if ! command -v timeout >/dev/null; then
     }
   else
     echo "FATAL: timeout (GNU coreutils) or perl is required." >&2
-    exit 69
+    return 69
   fi
 fi
 # --- end portable timeout ------------------------------------------------------
@@ -46,7 +44,7 @@ def get(endpoint):
         raise TimeoutError("idle deadline expired")
     timeout = min(3, remaining)
     response = subprocess.run(
-        ["curl", "-fsS", "-m", str(timeout), "-w", "\n%{http_code}",
+        ["curl", "--noproxy", "*", "-fsS", "-m", str(timeout), "-w", "\n%{http_code}",
          f"http://{bind}/{endpoint}"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         timeout=timeout, check=True,
@@ -121,16 +119,33 @@ sys.exit(1)
 PY_IDLE
 }
 
+publish_artifact() {
+  local source="$1" dest="$2" temporary
+  if [[ ! -e "$dest" ]]; then
+    temporary="$(mktemp "$LIBEXEC/.release.XXXXXX")" || return 1
+    if install -m 0755 "$source" "$temporary"; then
+      # A concurrent updater can publish the same revision. Never overwrite it.
+      python3 -c 'import os, sys; os.link(*sys.argv[1:])' "$temporary" "$dest" 2>/dev/null || true
+    fi
+    rm -f "$temporary"
+  fi
+  [[ -f "$dest" && ! -L "$dest" && -x "$dest" ]] && cmp -s "$source" "$dest"
+}
+
 flip() {
   local to="$1"
   local tmp="$LIBEXEC/.current.$$"
-  ln -s "$to" "$tmp" && mv -f "$tmp" "$LIBEXEC/current"
+  ln -s "$to" "$tmp" || return 1
+  python3 -c 'import os, sys; os.replace(*sys.argv[1:])' "$tmp" "$LIBEXEC/current" || {
+    rm -f "$tmp"
+    return 1
+  }
 }
 
 # Never change persistent launchd overrides. Accept both macOS spellings, and
 # refuse incomplete or unrecognisable observations of the disabled map.
 label_enabled() {
-  timeout "${1:-$BOOTSTRAP_TIMEOUT}" launchctl print-disabled "$DOMAIN" | python3 -c '
+  timeout "${1:-$BOOTSTRAP_TIMEOUT}" launchctl print-disabled "$DOMAIN" 2>/dev/null | python3 -c '
 import re, sys
 block = re.fullmatch(r"\s*disabled services\s*=\s*\{(.*?)\}\s*", sys.stdin.read(), re.S)
 if not block:
@@ -179,7 +194,7 @@ bootstrap_retry() {
       return 1
     fi
     (( (remaining = deadline - SECONDS) > 0 )) || break
-    if timeout "$remaining" launchctl bootstrap "$DOMAIN" "$PLIST_DST"; then
+    if timeout "$remaining" launchctl bootstrap "$DOMAIN" "$PLIST_DST" >/dev/null 2>&1; then
       return 0 # RunAtLoad starts the selected daemon.
     fi
     sleep 1
@@ -188,7 +203,23 @@ bootstrap_retry() {
   return 1
 }
 
+service_enabled() {
+  if [[ "${SERVICE_MANAGER:-launchd}" == systemd ]]; then
+    # Restart the loaded unit without changing persistent enablement.
+    local state
+    state="$(timeout "$BOOTSTRAP_TIMEOUT" systemctl --user show -p LoadState --value ocean-daemon.service 2>/dev/null)" || return 1
+    [[ "$state" == loaded ]]
+  else
+    label_enabled
+  fi
+}
+
 restart_selected() {
+  if [[ "${SERVICE_MANAGER:-launchd}" == systemd ]]; then
+    flip "$1" &&
+      timeout "$UNLOAD_TIMEOUT" systemctl --user restart ocean-daemon.service >/dev/null 2>&1
+    return
+  fi
   # bootout may report an error while removal is in progress or the job is
   # already absent. Only the subsequent named-job print proves absence.
   timeout "$UNLOAD_TIMEOUT" launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
@@ -197,7 +228,7 @@ restart_selected() {
 
 restore_previous() {
   local previous_bin="$1" previous_rev="$2" failed=0
-  if ! label_enabled || ! restart_selected "$previous_bin"; then
+  if ! service_enabled || ! restart_selected "$previous_bin"; then
     log "ERROR: restart failed for the previous artifact"
     failed=1
     # Restore the selection even if launchd recovery could not be proven.
@@ -207,7 +238,7 @@ restore_previous() {
     fi
   fi
   if ! wait_healthy "$previous_rev" "$HEALTH_TIMEOUT"; then
-    log "ERROR: previous revision $previous_rev was not healthy and ready within ${HEALTH_TIMEOUT}s"
+    log "ERROR: previous revision $previous_rev did not pass health verification within ${HEALTH_TIMEOUT}s"
     failed=1
   fi
   return "$failed"
