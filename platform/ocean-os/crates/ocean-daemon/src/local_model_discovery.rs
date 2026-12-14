@@ -116,29 +116,27 @@ struct Entry {
 }
 
 impl Entry {
-    /// The last good listing, less any model the endpoint no longer lists.
-    /// Before any listing is verified, the models the latest answer proved
-    /// call tools, so one model whose lookup keeps failing cannot hide the
-    /// rest. A listed model whose lookup has not completed, and that this
-    /// does not route, is unverified: neither routed nor refused.
+    /// The last good listing, less any model the endpoint no longer lists,
+    /// plus each model the latest unverified answer proved calls tools (by
+    /// its own lookup), so a model whose lookup keeps failing cannot hide
+    /// the rest from a daemon started since, nor a model added since. A
+    /// listed model neither routed nor found without tools is unverified:
+    /// neither routed nor refused.
     fn serving(&self) -> Option<(Instant, Listing)> {
-        let unverified = self.listed_unverified.as_ref();
-        let (listed_at, mut listing) = match (&self.last_good, unverified) {
-            (Some((listed_at, listing)), _) => {
-                let mut listing = listing.clone();
-                if let Some((_, served)) = unverified {
-                    listing.retain_served(served);
-                }
-                (*listed_at, listing)
-            }
-            (None, Some((asked_at, served))) => (*asked_at, Listing::proven(served)),
+        let (listed_at, mut listing) = match (&self.last_good, &self.listed_unverified) {
+            (Some((listed_at, listing)), _) => (*listed_at, listing.clone()),
+            (None, Some((asked_at, _))) => (*asked_at, Listing::default()),
             (None, None) => return None,
         };
-        if let Some((_, served)) = unverified {
+        if let Some((_, served)) = &self.listed_unverified {
+            listing.retain_served(served);
+            listing.absorb(Listing::proven(served));
             listing.unverified = served
                 .tools()
                 .into_iter()
-                .filter(|(id, tools)| tools.is_none() && !listing.models.iter().any(|m| m == id))
+                .filter(|(id, tools)| {
+                    *tools != Some(false) && !listing.models.iter().any(|model| model == id)
+                })
                 .map(|(id, _)| id.to_string())
                 .collect();
         }
@@ -154,8 +152,7 @@ struct Listing {
     reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
-    /// Listed models whose capability lookup has not completed and that
-    /// this listing does not route.
+    /// Listed models this listing neither routes nor found without tools.
     unverified: Vec<String>,
 }
 
@@ -190,8 +187,34 @@ impl Listing {
                 listing.local.entry(id.clone()).or_default().size_bytes = Some(size);
             }
         }
-        listing.share_quants();
         listing
+    }
+
+    /// Add each model `proven` routes that this listing does not, with what
+    /// was learned of it.
+    fn absorb(&mut self, mut proven: Listing) {
+        for id in proven.models {
+            if self.models.contains(&id) {
+                continue;
+            }
+            if let Some(digest) = proven.ollama_tags.remove(&id) {
+                self.ollama_tags.insert(id.clone(), digest);
+            }
+            if let Some(digest) = proven.reported_digests.remove(&id) {
+                self.reported_digests.insert(id.clone(), digest);
+            }
+            if let Some(quantization) = proven.served_quants.remove(&id) {
+                self.served_quants.insert(id.clone(), quantization);
+            }
+            if let Some(context) = proven.configured_contexts.remove(&id) {
+                self.configured_contexts.insert(id.clone(), context);
+            }
+            if let Some(state) = proven.local.remove(&id) {
+                self.local.insert(id.clone(), state);
+            }
+            self.models.push(id);
+        }
+        self.share_quants();
     }
 
     /// Keep only what the endpoint serves now. A model this refresh found no
@@ -2309,6 +2332,61 @@ pub(super) mod tests {
         );
     }
 
+    /// A daemon holding a verified listing routes a model added since, once
+    /// its own lookup proves tools, while another model's lookup still fails.
+    #[test]
+    fn a_model_added_since_the_verified_listing_routes_once_proven() {
+        let entries = Mutex::new(HashMap::new());
+        let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
+        let offline_after = Duration::from_secs(60);
+        let start = Instant::now();
+        let listed = Listing {
+            models: vec!["qwen".into()],
+            ..Listing::default()
+        };
+        store(
+            &entries,
+            &peer,
+            Refresh::Listed(listed),
+            start,
+            offline_after,
+        );
+        let model = |tools| ServedModel {
+            digest: None,
+            tools,
+            quantization: None,
+            context: Some(8192),
+            size: None,
+        };
+        let served = Served {
+            models: BTreeMap::from([
+                ("qwen".to_string(), model(Some(true))),
+                ("glm".to_string(), model(Some(true))),
+                ("mimo".to_string(), model(None)),
+                ("embed".to_string(), model(Some(false))),
+            ]),
+            tags_answered: true,
+        };
+        let later = start + Duration::from_millis(10);
+        store(
+            &entries,
+            &peer,
+            Refresh::Unverified(served),
+            later,
+            offline_after,
+        );
+        let (_, listing) = entries.lock().unwrap()[&key(&peer)]
+            .serving()
+            .expect("listed");
+        assert_eq!(listing.models, ["qwen", "glm"]);
+        assert_eq!(listing.configured_contexts.get("glm"), Some(&8192));
+        assert_eq!(
+            listing.unverified,
+            ["mimo"],
+            "refused: only what calls no tools"
+        );
+    }
+
     #[test]
     fn answers_apply_in_the_order_they_were_asked() {
         let entries = Mutex::new(HashMap::new());
@@ -2695,7 +2773,11 @@ pub(super) mod tests {
             &[],
             &[],
             &["mimo-v2.6:9b-nvfp4"],
-            None,
+            Some(&[
+                ("qwen3.8:27b-nvfp4", "qwen-weights"),
+                ("qwen:latest", "qwen-weights"),
+                ("mimo-v2.6:9b-nvfp4", "mimo-weights"),
+            ]),
         )
         .await;
         let sources = [source(ProviderId::Mesh, &stub.base_url)];
@@ -2715,8 +2797,8 @@ pub(super) mod tests {
         );
         assert_eq!(
             found[0].unverified,
-            ["mimo-v2.6:9b-nvfp4"],
-            "the silent one is neither routed nor refused"
+            ["mimo-v2.6:9b-nvfp4", "qwen:latest"],
+            "the silent one, and an alias known only by its weights, are neither routed nor refused"
         );
         assert!(found[0].reachable, "the peer answered");
     }

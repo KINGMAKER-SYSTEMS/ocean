@@ -1042,7 +1042,12 @@ pub fn discovered_bare_model(
     }
     let mut candidates = Vec::new();
     for source in discovered {
-        if !source.models.iter().any(|model| model == name) {
+        if !source
+            .models
+            .iter()
+            .chain(&source.unverified)
+            .any(|model| model == name)
+        {
             continue;
         }
         let Some((model_id, _)) = discovered_names(env, source, name, name) else {
@@ -1164,6 +1169,9 @@ pub fn local_route_listed(
     } else {
         selection.model.as_str()
     };
+    if source.unverified.iter().any(|model| model == served_id) {
+        return None;
+    }
     Some(source.models.iter().any(|model| model == served_id))
 }
 
@@ -5562,6 +5570,20 @@ mod tests {
             check_local_selection(&env, "mesh/gone:7b@studio", &found),
             LocalSelectionCheck::NotServed { .. }
         ));
+        assert_eq!(
+            local_route_listed(&env, "mesh/mimo-v2.6:9b-nvfp4@studio", &found),
+            None,
+            "the picker keeps its route"
+        );
+        assert_eq!(
+            local_route_listed(&env, "mesh/gone:7b@studio", &found),
+            Some(false)
+        );
+        assert_eq!(
+            discovered_bare_model(&env, "mimo-v2.6:9b-nvfp4", &found),
+            BareLocalModel::NeedsQualifiedId(vec!["mesh/mimo-v2.6:9b-nvfp4@studio".into()]),
+            "a bare id finds it like a listed one"
+        );
     }
 
     #[test]

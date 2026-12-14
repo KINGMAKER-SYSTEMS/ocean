@@ -363,12 +363,13 @@ target.
   listing and stays ready. The last good listing is served only for models the
   endpoint still lists: after a refresh whose lookups do not all complete,
   a model missing from that `/v1/models` answer stops routing, and routes
-  again once it is listed again. Before any listing is verified (a daemon
-  started while one model's lookup keeps failing), the models that answer
-  proved call tools, by their own lookup, are served, so one failing lookup
-  cannot hide the rest. A listed model whose lookup has not completed and
-  that is not routed is `unverified` on `DiscoveredLocalModels`: it is not
-  routed, and a session selecting it is not refused. A mesh peer with a listing is refreshed in the
+  again once it is listed again. A model the latest unverified answer proved
+  calls tools, by its own lookup, routes too, so one failing lookup cannot
+  hide the rest from a daemon started since or a model added since. A listed
+  model neither routed nor found without tools (its lookup did not complete,
+  or only the weights it shares are known) is `unverified` on
+  `DiscoveredLocalModels`: not routed, yet neither a selection, a bare id nor
+  the picker refuses it. A mesh peer with a listing is refreshed in the
   background (one refresh per peer at a time, 10 s per request, 20 s per
   refresh) and its listing is served at once, so the picker never waits on
   a peer reached through a relay; a peer that misses the inline budget on

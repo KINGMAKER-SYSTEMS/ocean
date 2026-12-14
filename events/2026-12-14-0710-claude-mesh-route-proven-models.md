@@ -17,28 +17,34 @@ returned nothing and the peer contributed no routes at all: three of five fleet
 daemons showed `ocean_mesh_peer_models{peer="studio"} 0` while the peer
 answered and ten of its twelve models reported tool support.
 
-Before any listing is verified, `serving` now builds one from the latest
-unverified answer: each model whose own lookup shows it calls tools, with its
-digest, quantization, context and size. A model known only through weights it
-shares, and any model whose lookup did not complete, is not routed, since
-discovery can veto, never invent, a route. Those listed-but-unrouted models
-are carried as `DiscoveredLocalModels::unverified`, and `check_local_selection`
-treats a selection of one as unverified rather than refusing it, so serving a
-partial listing adds no veto. Once a verified listing lands, it is served as
-before. `Served::tools` now holds the own-or-weights tool verdict that
-`retain_served` already used.
+`serving` now adds, to the last good listing or to an empty one, each model
+the latest unverified answer proved calls tools by its own lookup, with its
+digest, quantization, context and size. A daemon started since, and a running
+daemon for a model added since, route the same proven models. A model known
+only through weights it shares, and any model whose lookup did not complete, is
+not routed, since discovery can veto, never invent, a route. Every listed model
+neither routed nor found without tools is carried as
+`DiscoveredLocalModels::unverified`; `check_local_selection` treats a selection
+of one as unverified, `discovered_bare_model` finds it like a listed model, and
+`local_route_listed` leaves its picker route alone, so serving a partial
+listing adds no veto. `Served::tools` now holds the own-or-weights tool verdict
+that `retain_served` already used.
 
 ## Validation
 
-- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 32
+- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 33
   passed, including the new `a_fresh_daemon_routes_what_a_partial_answer_proved`
-  (a peer with one model whose lookup never answers: the proven model routes,
-  the silent one is unverified, the peer is reachable). On this host,
+  (a peer with one model whose lookup never answers and an alias known only by
+  its weights: the proven model routes, both others are unverified, the peer is
+  reachable) and `a_model_added_since_the_verified_listing_routes_once_proven`
+  (a new proven model routes beside the verified listing; only a model without
+  tools is refused). On this host,
   `a_busy_mesh_peer_keeps_its_models_ready` and
   `a_model_on_new_weights_routes_once_its_own_lookup_shows_tools` fail on the
   first run after a rebuild and pass on reruns, as on `main`.
-- `cargo test -p ocean-providers --lib`: passed, including the new
-  `a_mesh_model_whose_lookup_has_not_completed_is_not_refused`;
+- `cargo test -p ocean-providers --lib`: 145 passed, including the new
+  `a_mesh_model_whose_lookup_has_not_completed_is_not_refused` (selection,
+  picker route and bare id);
   `native_cli::tests::a_probe_is_reused_while_fresh` failed once under parallel
   load and passes alone (unrelated).
 - `cargo clippy -p ocean-daemon --all-targets`: no finding in changed lines.
