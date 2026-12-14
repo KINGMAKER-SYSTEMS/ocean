@@ -13,6 +13,7 @@ import time
 import unittest
 
 SOURCE = Path(__file__).with_name("update-ocean-daemon.sh")
+HELPER = SOURCE.parent.parent / "packaging/npm/ocean-daemon-update-common.sh"
 TARGET = "1" * 40
 PREVIOUS = "2" * 40
 
@@ -166,18 +167,24 @@ class UpdaterFixture(unittest.TestCase):
     @contextmanager
     def updater(self, checks, promotion="success", recovery="success",
                 activity=None, idle_wait=5, unload="absent", override="false",
-                supersede_at_promotion=False):
+                supersede_at_promotion=False, repo_mode=False):
         with tempfile.TemporaryDirectory(prefix="ocean-daemon-update-") as tmp:
             home = Path(tmp)
-            script = home / SOURCE.name
+            libexec = home / ".local/libexec/ocean-daemon"
+            component = home / "checkout/platform/ocean-os"
+            script_dir = component / "ops" if repo_mode else libexec / "update"
+            helper_dir = component / "packaging/npm" if repo_mode else script_dir
+            script_dir.mkdir(parents=True)
+            helper_dir.mkdir(parents=True, exist_ok=True)
+            (helper_dir / HELPER.name).write_bytes(HELPER.read_bytes())
+            script = script_dir / SOURCE.name
             script.write_text(re.sub(
                 r"(?<=\$)HOME\b|(?<=\$\{)HOME\b", "OCEAN_UPDATE_FIXTURE_HOME", SOURCE.read_text()
             ))
             repo = home / "dev/ocean"
             (repo / ".git").mkdir(parents=True)
             (repo / "platform/ocean-os").mkdir(parents=True)
-            libexec = home / ".local/libexec/ocean-daemon"
-            libexec.mkdir(parents=True)
+            libexec.mkdir(parents=True, exist_ok=True)
             previous_bin = libexec / f"ocean-daemon-{PREVIOUS}"
             previous_bin.touch(mode=0o755)
             current = libexec / "current"
@@ -233,6 +240,15 @@ class UpdaterFixture(unittest.TestCase):
             self.assertFalse((libexec / "update/.lock").exists())
             return completed
 
+    def test_missing_deployed_helper_fails_before_running_update(self):
+        with self.updater([BUILD_OCEAN, BUILD_SURFACE]) as (home, libexec, command, env):
+            (libexec / "update" / HELPER.name).unlink()
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 69, result.stderr)
+            self.assertIn("daemon updater helper missing or unreadable", result.stderr)
+            self.assertFalse((home / "calls").exists())
+            self.assertFalse((libexec / "update/state.json").exists())
+
     def test_missing_or_incomplete_required_checks_prevent_build(self):
         for checks in ([BUILD_SCOPE], [BUILD_SCOPE, BUILD_OCEAN], [BUILD_SCOPE, BUILD_SURFACE],
                        [BUILD_OCEAN, check("Build Surface", None, "in_progress")]):
@@ -258,7 +274,7 @@ class UpdaterFixture(unittest.TestCase):
         for unload, override in (("absent", "absent"), ("unloading", "false")):
             with self.subTest(unload=unload):
                 result = self.run_update([BUILD_SCOPE, BUILD_OCEAN, BUILD_SURFACE],
-                                         unload=unload, override=override)
+                                         unload=unload, override=override, repo_mode=unload == "unloading")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.status["result"], "installed")
                 self.assertEqual(self.selected, f"ocean-daemon-{TARGET}")
@@ -484,9 +500,6 @@ class PortableTimeout(unittest.TestCase):
     """The updater must run where no GNU `timeout` is installed (stock macOS)."""
 
     def run_block(self, commands, *, tools):
-        text = SOURCE.read_text()
-        start = text.index("# --- portable timeout")
-        end = text.index("# --- end portable timeout")
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp)
             for tool in tools:
@@ -496,7 +509,7 @@ class PortableTimeout(unittest.TestCase):
                 ).stdout.strip()
                 (bin_dir / tool).symlink_to(found)
             return subprocess.run(
-                ["/bin/bash", "-c", text[start:end] + commands],
+                ["/bin/bash", "-c", 'source "$1"\n' + commands, "_", str(HELPER)],
                 env={"PATH": str(bin_dir)}, capture_output=True, text=True, timeout=30,
             )
 
