@@ -934,6 +934,25 @@ pub struct ModelEntry {
     /// those instead.
     #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub local: Option<LocalState>,
+}
+
+/// Local serving metadata is optional even when the endpoint is known.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LocalState {
+    #[serde(default)]
+    pub loaded: Option<bool>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)] // Carried by the picker payload for endpoint and expiry context.
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub endpoint: Option<String>,
 }
 
 /// One heading of the daemon's `picker`: the models of one provider (or all

@@ -50,6 +50,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   request ID from the acknowledgement or scoped turn start. Reconciliation
   and terminal events discard decisions for permissions that have settled.
 - Model and advisor pickers prefer additive `/v1/models.routes` plus `current.route`; legacy catalogs remain compatible and explicit disconnected entries stay unselectable. Qualified selection ids retain auth identity in session creation, PATCH, config GET, revisioned events and fenced snapshots. Bare catalog aliases normalize to their qualified default route when the daemon advertises qualified choices; legacy catalogs keep bare request ids. Alias-aware authority comparisons retain older acknowledgements without equating different auth routes. Footer presentation uses daemon catalog labels; unknown custom ids remain unchanged. Do not compare a qualified pending pin against a provider-less wire id or discard provider authority during config decoding.
+- `/models` uses optional daemon picker metadata for local load state, cold
+  model size, and context capacity. Within the Local group, loaded entries
+  lead and known contexts below 32K go last, with labels ordering each tier.
+  Legacy entries can omit the metadata. Verify with
+  `cargo test --locked -p ocean-tui models_picker_`.
 - `/thinking max` carries the additive shared effort value and renders max in
   the footer. Keyboard cycling includes max after xhigh; provider encoders
   normalize values for older wire vocabularies. Setting a level acknowledges it
