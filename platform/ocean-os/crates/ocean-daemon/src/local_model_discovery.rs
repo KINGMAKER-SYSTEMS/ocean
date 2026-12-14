@@ -547,7 +547,6 @@ impl LocalModelDiscovery {
     }
 
     /// Fetch a new listing after a model mutation, even while the cache is fresh.
-    #[allow(dead_code)] // Used when model pulls are wired.
     pub(super) async fn refresh_now(&self, source: &LocalModelSource) {
         let asked_at = Instant::now();
         let refresh =
