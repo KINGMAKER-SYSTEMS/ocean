@@ -2611,12 +2611,10 @@ async fn an_instruction_past_the_trimming_margin_is_not_brought_back() {
     assert!(user_texts(contexts.last().unwrap()).is_empty());
 }
 
-#[tokio::test]
-async fn a_local_route_trims_to_the_servers_own_count() {
-    // The server counts 1.5 tokens for each estimated one, so a trim to the
-    // plain estimate overfills the window by the third tool round.
-    const WINDOW: u32 = 8_000;
-    const REPLY: u32 = 1_000;
+/// Runs three tool rounds of about 3,000 estimated tokens each on `provider`
+/// against a scripted server that counts 1.5 tokens for each estimated one,
+/// and returns every provider request.
+async fn dense_server_requests(provider_id: &str, window: u32) -> Vec<Context> {
     let provider = Arc::new(
         MockProvider::new(vec![
             bulk_call("bulk-1"),
@@ -2628,31 +2626,64 @@ async fn a_local_route_trims_to_the_servers_own_count() {
     );
     let cfg = AgentConfig::new(
         Model::openai_compat(
-            "mesh",
+            provider_id,
             "local-model",
             "http://peer.invalid/v1",
-            WINDOW,
-            REPLY,
+            window,
+            DENSE_REPLY,
         ),
         "test system",
     )
     .with_session_id("e2e")
     .with_provider(provider.clone())
     .with_tools(vec![Arc::new(BulkTool { bytes: 12_000 })]);
-    let prompt = "Read with bulk three times, then answer with the first codeword.";
 
-    let run = ocean_runtime::run_agent(&cfg, user(prompt), None)
+    let run = ocean_runtime::run_agent(&cfg, user(DENSE_PROMPT), None)
         .await
         .expect("agent run succeeds");
     assert_no_orphan_tool_use(&run.messages);
     let contexts = provider.contexts();
     assert_eq!(contexts.len(), 4);
-    // The first request too small to measure content, and the second, are sent
-    // before any sample. Every later one leaves the reply its room as the
-    // server counts it, and still carries the turn's instruction.
-    for context in &contexts[2..] {
-        let counted = (1.5 * request_estimate(context) as f64).ceil() as u32;
-        assert!(counted <= WINDOW - REPLY, "{counted}: {context:#?}");
-        assert_eq!(user_texts(context), vec![prompt.to_string()]);
+    for context in &contexts {
+        assert_eq!(user_texts(context), vec![DENSE_PROMPT.to_string()]);
     }
+    contexts
+}
+
+const DENSE_REPLY: u32 = 1_000;
+const DENSE_PROMPT: &str = "Read with bulk three times, then answer with the first codeword.";
+
+/// The request's size as the scripted dense server counts it.
+fn dense_count(context: &Context) -> u32 {
+    (1.5 * request_estimate(context) as f64).ceil() as u32
+}
+
+#[tokio::test]
+async fn a_local_route_trims_to_the_servers_own_count() {
+    // A trim to the plain estimate overfills this window by the third round.
+    let contexts = dense_server_requests("mesh", 8_000).await;
+    // The first request, and the second, are sent before any sample. Every
+    // later one leaves the reply its room as the server counts it.
+    for context in &contexts[2..] {
+        let counted = dense_count(context);
+        assert!(counted <= 8_000 - DENSE_REPLY, "{counted}: {context:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_calibrated_local_route_still_keeps_what_fits() {
+    // All three rounds fit this window as the server counts them, so the
+    // calibrated trim keeps them all.
+    let contexts = dense_server_requests("mesh", 16_500).await;
+    let last = contexts.last().unwrap();
+    assert_eq!(tool_results(last), 3, "{last:#?}");
+    assert!(dense_count(last) <= 16_500 - DENSE_REPLY);
+}
+
+#[tokio::test]
+async fn a_cloud_route_ignores_the_servers_count() {
+    // The same dense server behind a cloud provider: the trim keeps the plain
+    // estimate, two rounds of three, as it always has.
+    let contexts = dense_server_requests("glm", 8_000).await;
+    assert_eq!(tool_results(contexts.last().unwrap()), 2);
 }

@@ -40,9 +40,13 @@ many prompt tokens the server counted per estimated token: `total_tokens`
 less `output`, which is the whole prompt on every provider, over the loop's
 estimate of the same request (system prompt, tool schemas, messages). The
 next trim scales the window and the reply reserve by that ratio, and it
-reserves the tool schemas. The ratio starts at 1, never falls within a run,
-ignores requests under 1,024 estimated tokens (mostly template overhead) and
-is capped at 3 per sample. So a local route never trims later than before.
+reserves the tool schemas. The ratio starts at 1 and follows the latest
+trusted sample, so once dense output has been trimmed away the window comes
+back. It never goes below 1, so a local route never trims later than before,
+and it is capped at 3. A sample is skipped when the request is under 1,024
+estimated tokens (where a fixed chat template would dominate), when the
+server reports no total, or when the total is no larger than the reply (a
+partial report).
 Other providers keep the plain estimate: their windows are large, and some
 usage reports (the native CLIs) sum several model calls.
 
@@ -56,18 +60,27 @@ Run on this box with one crate built (`ocean-runtime`):
   - `local_trim_scales_the_budget_by_the_servers_count`: a 32,768 / 2,048
     mesh route with 3,000 tokens of tool schemas trims against (32,768,
     5,048) before a sample and (25,206, 4,575) after a 1.3x sample.
-  - `local_trim_never_loosens_and_ignores_samples_it_cannot_trust`: a lower
-    sample, a sample under 1,024, and an unreported total leave the ratio
-    where it was; a 9x sample is capped at 3.
-- End-to-end in `tests/agent_loop_e2e.rs`:
-  `a_local_route_trims_to_the_servers_own_count` drives the real loop
-  against a scripted `mesh` server whose count is 1.5x the estimate (window
-  8,000, reply 1,000, three tool rounds of about 3,000 estimated tokens).
-  Every request after the first sample fits window less reply as the server
-  counts it, and still carries the turn's instruction.
-- Mutation: switching the calibration off fails the end-to-end test: the
-  requests then fit only the plain estimate, which the scripted server counts
-  1.5x over.
+  - `local_trim_follows_the_latest_trusted_sample`: a sample under 1,024, an
+    unreported total, and a partial report (output 900, total 400) leave the
+    ratio where it was; a later prose sample brings the window back to the
+    plain estimate; a 9x sample is capped at 3.
+- End-to-end in `tests/agent_loop_e2e.rs`, driving the real loop against a
+  scripted server whose count is 1.5x the estimate (reply 1,000, three tool
+  rounds of about 3,000 estimated tokens); every request carries the turn's
+  instruction exactly once:
+  - `a_local_route_trims_to_the_servers_own_count` (`mesh`, window 8,000):
+    every request after the first sample fits window less reply as the
+    server counts it.
+  - `a_calibrated_local_route_still_keeps_what_fits` (`mesh`, window
+    16,500): all three rounds fit as counted, and the last request keeps
+    them all.
+  - `a_cloud_route_ignores_the_servers_count` (`glm`, window 8,000): the
+    trim keeps two rounds of three, as on main.
+- Mutations, each failing what it should:
+  - calibration off: `a_local_route_trims_to_the_servers_own_count`;
+  - calibration on every provider: `a_cloud_route_ignores_the_servers_count`;
+  - the ratio stuck at 3: `a_calibrated_local_route_still_keeps_what_fits`;
+  - no partial-report guard: `local_trim_follows_the_latest_trusted_sample`.
 - The tight-window tests from #1055 still pass with the tool-schema reserve.
 - `cargo test -p ocean-runtime --no-fail-fast`: everything passes except the
   five unrelated tests recorded in
@@ -78,3 +91,18 @@ Run on this box with one crate built (`ocean-runtime`):
   --all-targets`: no findings in the changed files.
 - Live: the eight-file glm@studio turn runs after rollout; this event records
   only the failing runs from before.
+
+## Review
+
+- First head (b84b4230), independent review: no correctness defects.
+  Non-local requests are unchanged byte for byte, the sample is matched to
+  the request it measures (retries reuse the same request), and usage
+  decoding gives the full prompt on the OpenAI-compatible path. It raised:
+  - a single dense round held the ratio high for the rest of the turn, since
+    it never fell; the ratio now follows the latest trusted sample;
+  - no test of a partial usage report (output over total), and no test of a
+    lower bound or of a cloud route behind a dense server; all three added;
+  - Ollama may truncate an over-window prompt and report the truncated count,
+    which would make calibration converge over several rounds instead of
+    one. Not changed: the Studio's servers refuse such a prompt rather than
+    truncate it.
