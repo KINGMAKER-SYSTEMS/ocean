@@ -345,6 +345,11 @@ pub enum Action {
         current: String,
         entries: Vec<crate::shell::client::ModelEntry>,
     },
+    ModelLoadStarted {
+        route: String,
+        result: Result<(), String>,
+    },
+    ModelLoadPolled(Result<crate::shell::client::ModelsResponse, String>),
     /// Image capture/loading completed. Images queue on the composer and are
     /// attached to the next submitted turn through `AgentTurnRequest.images`.
     ClipboardImages(Result<Vec<ocean_agent_sdk::TurnImage>, String>),

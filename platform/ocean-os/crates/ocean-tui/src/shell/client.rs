@@ -959,7 +959,6 @@ pub struct LocalState {
     #[allow(dead_code)] // Carried by the picker payload for endpoint and expiry context.
     pub expires_at: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub endpoint: Option<String>,
 }
 
@@ -1200,13 +1199,77 @@ impl DaemonClient {
     pub async fn models(&self) -> Result<ModelsResponse, String> {
         self.http
             .get(format!("{}/v1/models", self.base))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| e.to_string())?
+            .map_err(|_| "Could not read the model catalog.".to_owned())?
             .json::<ModelsResponse>()
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|_| "The daemon returned an invalid model catalog.".to_owned())
+    }
+
+    /// Preloading uses the local daemon's operator key, kept off proxies and redirects.
+    pub async fn load_model(&self, route: &str) -> Result<(), String> {
+        let dir = ocean_providers::default_config_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from(".ocean-rs"));
+        self.load_model_with_key_file(route, dir.join(ocean_providers::OPERATOR_KEY_FILE))
+            .await
+    }
+
+    async fn load_model_with_key_file(
+        &self,
+        route: &str,
+        key_file: std::path::PathBuf,
+    ) -> Result<(), String> {
+        let url = reqwest::Url::parse(&format!("{}/v1/models/load", self.base))
+            .map_err(|_| "Invalid daemon address.".to_owned())?;
+        let loopback = url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !loopback || !matches!(url.scheme(), "http" | "https") {
+            return Err("Loading requires a local Ocean daemon.".into());
+        }
+        let key =
+            tokio::task::spawn_blocking(move || ocean_providers::read_operator_key(&key_file))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or("Could not read the local Ocean operator key.")?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|_| "Could not create the model load request.")?;
+        let response = client
+            .post(url)
+            .header("x-ocean-operator", key)
+            .json(&serde_json::json!({ "route": route }))
+            .send()
+            .await
+            .map_err(|_| "Could not reach the daemon to load the model.")?;
+
+        use reqwest::StatusCode;
+        // The conflict body can include endpoint-controlled names. Map status
+        // codes to plain messages without copying arbitrary response bodies.
+        let reason = match response.status() {
+            StatusCode::ACCEPTED => return Ok(()),
+            StatusCode::BAD_REQUEST => "Loading is only supported for Ollama models.",
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                "The daemon refused the operator key."
+            }
+            StatusCode::NOT_FOUND => "The model or load endpoint was not found.",
+            StatusCode::CONFLICT => "This endpoint is already loading a model.",
+            StatusCode::SERVICE_UNAVAILABLE => "The daemon could not authorize the model load.",
+            StatusCode::BAD_GATEWAY => "The daemon could not read the Ollama model listing.",
+            _ => "The daemon rejected the model load request.",
+        };
+        Err(reason.to_owned())
     }
 
     /// Read the model actually pinned to a session. The TUI never infers this
@@ -1991,6 +2054,61 @@ mod tests {
             "qwen3.8:27b-nvfp4",
             "openai-compatible/mimo-v2.6:9b-nvfp4"
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn models_picker_preload_posts_qualified_route_with_operator_key() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let key = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(key.path(), "test-operator-key").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            DaemonClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let route = "mesh/glm-4.7-flash@studio";
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line);
+            }
+            assert!(headers.starts_with("POST /v1/models/load HTTP/1.1\r\n"));
+            assert!(headers
+                .lines()
+                .any(|line| line == "x-ocean-operator: test-operator-key"));
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({ "route": route })
+            );
+            socket
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        client
+            .load_model_with_key_file(route, key.path().to_owned())
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

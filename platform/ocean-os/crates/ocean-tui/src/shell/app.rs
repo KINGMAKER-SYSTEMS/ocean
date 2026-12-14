@@ -675,6 +675,12 @@ pub struct App {
     /// `thinking_level` (None = daemon default).
     models_open: bool,
     models_loading: bool,
+    models_load_confirm: Option<(String, String)>,
+    models_load_notice: Option<String>,
+    // A missing deadline means the POST is still awaiting acknowledgement.
+    models_preloads: HashMap<String, Option<Instant>>,
+    models_next_poll: Instant,
+    models_polling: bool,
     models_entries: Vec<ModelEntry>,
     models_current: String,
     models_sel: usize,
@@ -890,6 +896,11 @@ impl App {
             dragging_term: false,
             models_open: false,
             models_loading: false,
+            models_load_confirm: None,
+            models_load_notice: None,
+            models_preloads: HashMap::new(),
+            models_next_poll: Instant::now(),
+            models_polling: false,
             models_entries: Vec::new(),
             models_current: String::new(),
             models_sel: 0,
@@ -1875,7 +1886,7 @@ impl App {
     /// tick for as long as a turn ran or a shell stayed open (~25-40% of a
     /// core on a 4-core host with a long transcript).
     fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
-        let mut dirty = false;
+        let mut dirty = self.models_poll_loads(now);
         if let Some(id) = self
             .space_hold
             .as_ref()
@@ -3739,6 +3750,8 @@ impl App {
             // ModelsLoaded lands.
             Action::OpenModels => {
                 self.models_open = true;
+                self.models_load_confirm = None;
+                self.models_load_notice = None;
                 self.models_loading = true;
                 self.models_thinking_override = Some(self.thinking_override);
                 self.models_hit.clear();
@@ -3775,6 +3788,26 @@ impl App {
                 // cursor on the model it's currently set to.
                 if self.advisor_open {
                     self.seat_advisor_cursor();
+                }
+            }
+            Action::ModelLoadStarted { route, result } => match result {
+                Ok(()) => {
+                    let now = Instant::now();
+                    if !self.models_preloads.values().any(Option::is_some) {
+                        self.models_next_poll = now + Duration::from_secs(3);
+                    }
+                    self.models_preloads
+                        .insert(route.clone(), Some(now + Duration::from_secs(180)));
+                }
+                Err(error) => {
+                    self.models_preloads.remove(route);
+                    self.models_load_notice = Some(error.clone());
+                }
+            },
+            Action::ModelLoadPolled(result) => {
+                self.models_polling = false;
+                if let Ok(response) = result {
+                    self.models_update_loads(response.clone());
                 }
             }
             // `/advisor`: open the per-session advisor picker over the live
@@ -5093,7 +5126,16 @@ impl App {
     /// and staged effort, ←/→ stage a level offered for the HIGHLIGHTED model,
     /// Esc/q discard staged effort. Enter on a not-ready model explains why.
     fn models_key(&mut self, k: crossterm::event::KeyEvent) {
+        if self.models_load_confirm.is_some() {
+            match k.code {
+                KeyCode::Char('y') => self.models_request_load(),
+                KeyCode::Char('n') | KeyCode::Esc => self.models_load_confirm = None,
+                _ => {}
+            }
+            return;
+        }
         match k.code {
+            KeyCode::Char('l') => self.models_request_load(),
             KeyCode::Esc | KeyCode::Char('q') => self.models_close(),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.models_sel = self.models_sel.saturating_sub(1);
@@ -5123,6 +5165,162 @@ impl App {
         }
     }
 
+    fn models_request_load(&mut self) {
+        let confirmed = self.models_load_confirm.take();
+        self.models_load_notice = None;
+        match self.models_load_target() {
+            Err(reason) => self.models_load_notice = Some(reason.into()),
+            Ok((route, warning)) => {
+                if confirmed.as_ref().is_some_and(|(id, _)| id != &route) {
+                    self.models_load_notice =
+                        Some("The highlighted model changed. Press l to review the load.".into());
+                    return;
+                }
+                if let Some(warning) = warning {
+                    if confirmed
+                        .as_ref()
+                        .is_none_or(|(_, prior)| prior != &warning)
+                    {
+                        self.models_load_confirm = Some((route, warning));
+                        return;
+                    }
+                }
+                self.models_preloads.insert(route.clone(), None);
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                tokio::spawn(async move {
+                    let result = client.load_model(&route).await;
+                    let _ = tx.send(Action::ModelLoadStarted { route, result });
+                });
+            }
+        }
+    }
+
+    fn models_load_target(&self) -> Result<(String, Option<String>), &'static str> {
+        if self.models_loading {
+            return Err("The model catalog is still loading.");
+        }
+        let entry = self
+            .models_entries
+            .get(self.models_sel)
+            .ok_or("No model highlighted.")?;
+        if !matches!(entry.provider.as_str(), "ollama" | "mesh") {
+            return Err(
+                if entry.local.is_some()
+                    || matches!(entry.provider.as_str(), "llama-cpp" | "openai-compatible")
+                {
+                    "Loading is only supported for Ollama models."
+                } else {
+                    "Hosted models cannot be loaded here."
+                },
+            );
+        }
+        match entry.local.as_ref().and_then(|local| local.loaded) {
+            Some(true) => return Err("This model is already loaded."),
+            Some(false) => {}
+            None => return Err("Ollama load state is unavailable for this model."),
+        }
+        let endpoint = entry
+            .local
+            .as_ref()
+            .and_then(|local| local.endpoint.as_deref())
+            .filter(|name| !name.is_empty())
+            .ok_or("This model has no known endpoint.")?;
+        let route = model_preload_route(entry);
+        if self.models_preloads.contains_key(&route) {
+            return Err("This model is already loading.");
+        }
+        let mut loaded: Vec<_> = self
+            .models_entries
+            .iter()
+            .filter(|other| other.id != entry.id)
+            .filter(|other| {
+                other.local.as_ref().is_some_and(|local| {
+                    local.loaded == Some(true) && local.endpoint.as_deref() == Some(endpoint)
+                })
+            })
+            .map(model_preload_name)
+            .collect();
+        loaded.sort_unstable();
+        loaded.dedup();
+        let warning = (!loaded.is_empty()).then(|| {
+            let pronoun = if loaded.len() == 1 { "it" } else { "them" };
+            format!(
+                "Load {} on {endpoint}? {endpoint} has {} loaded; Ollama may unload {pronoun}. y/n",
+                model_preload_name(entry),
+                loaded.join(", ")
+            )
+        });
+        Ok((route, warning))
+    }
+
+    fn models_poll_loads(&mut self, now: Instant) -> bool {
+        let before = self.models_preloads.len();
+        self.models_preloads
+            .retain(|_, deadline| deadline.is_none_or(|end| now < end));
+        let expired = self.models_preloads.len() < before;
+        if expired {
+            self.models_load_notice =
+                Some("The model did not report loaded within 3 minutes.".into());
+        }
+        if !self.models_polling
+            && now >= self.models_next_poll
+            && self.models_preloads.values().any(Option::is_some)
+        {
+            self.models_polling = true;
+            self.models_next_poll = now + Duration::from_secs(3);
+            let client = self.client.clone();
+            let tx = self.actions_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(Action::ModelLoadPolled(client.models().await));
+            });
+        }
+        expired && self.models_open
+    }
+
+    fn models_update_loads(&mut self, response: crate::shell::client::ModelsResponse) {
+        let (current, entries) = response.into_choices();
+        for entry in &entries {
+            if entry
+                .local
+                .as_ref()
+                .is_some_and(|local| local.loaded == Some(true))
+            {
+                let route = model_preload_route(entry);
+                if self
+                    .models_preloads
+                    .get(&route)
+                    .is_some_and(Option::is_some)
+                {
+                    self.models_preloads.remove(&route);
+                }
+            }
+        }
+        let highlighted = self
+            .models_entries
+            .get(self.models_sel)
+            .map(|entry| entry.id.clone());
+        let advisor = self
+            .advisor_models()
+            .get(self.advisor_sel.saturating_sub(1))
+            .filter(|_| self.advisor_sel > 0)
+            .map(|entry| entry.id.clone());
+        self.models_entries = order_models(entries);
+        self.models_current = current;
+        self.models_sel = highlighted
+            .and_then(|id| self.models_entries.iter().position(|entry| entry.id == id))
+            .unwrap_or(0);
+        if self.advisor_open {
+            self.advisor_sel = advisor
+                .and_then(|id| {
+                    self.advisor_models()
+                        .iter()
+                        .position(|entry| entry.id == id)
+                })
+                .map_or(0, |idx| idx + 1);
+        }
+    }
+
     /// The highlighted `/models` entry's catalog effort levels. Empty when
     /// nothing is highlighted (still loading) or the route's encoder sends no
     /// effort parameter — either way the cycler offers only `default`.
@@ -5137,6 +5335,9 @@ impl App {
     /// selected row (or double-click) to apply, wheel scrolls the cursor,
     /// click outside the modal closes it.
     fn models_mouse(&mut self, m: crossterm::event::MouseEvent) {
+        if self.models_load_confirm.is_some() {
+            return;
+        }
         let pos = (m.column, m.row);
         match m.kind {
             MouseEventKind::ScrollUp => self.models_sel = self.models_sel.saturating_sub(1),
@@ -5194,6 +5395,7 @@ impl App {
     }
 
     fn models_close(&mut self) {
+        self.models_load_confirm = None;
         self.models_open = false;
         self.models_thinking_override = None;
     }
@@ -5780,8 +5982,25 @@ impl App {
         }
 
         // Scroll the flattened rows so the selected entry stays visible.
-        // The last inner row is the footer (thinking control + keys).
-        let view_h = inner.height.saturating_sub(1) as usize;
+        let footer = self
+            .models_load_confirm
+            .as_ref()
+            .map(|(_, warning)| warning)
+            .or(self.models_load_notice.as_ref())
+            .cloned()
+            .unwrap_or_else(|| {
+                format!(
+                    " thinking: {}  ·  l load",
+                    thinking_label(self.staged_model_thinking())
+                )
+            });
+        let footer = Paragraph::new(footer)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(Style::default().fg(theme::CYAN).bg(theme::SLATE));
+        let footer_h = footer
+            .line_count(inner.width)
+            .min(usize::from(inner.height - 1)) as u16;
+        let view_h = usize::from(inner.height - footer_h);
         let sel_row = rows
             .iter()
             .position(|r| *r == Some(self.models_sel))
@@ -5837,7 +6056,16 @@ impl App {
                     let marker = if selected { g("▎", "|") } else { " " };
                     let dot = if active { g("● ", "* ") } else { "  " };
                     let fg = if e.ready { theme::FG } else { theme::COMMENT };
-                    let local = e.local.as_ref().map(local_model_status).unwrap_or_default();
+                    let local = if e.local.is_some()
+                        && self.models_preloads.contains_key(&model_preload_route(e))
+                    {
+                        vec![Span::styled(
+                            "  ◌ loading…",
+                            Style::default().fg(theme::COMMENT),
+                        )]
+                    } else {
+                        e.local.as_ref().map(local_model_status).unwrap_or_default()
+                    };
                     let status_width = local.iter().map(Span::width).sum::<usize>();
                     let prefix = format!("{marker} {dot}");
                     let label_width =
@@ -5875,17 +6103,14 @@ impl App {
             }
         }
 
-        // Footer: the thinking-level state — functional context only, no
-        // printed key hints.
-        let footer_y = inner.y + inner.height - 1;
-        let footer = format!(
-            " thinking: {}",
-            thinking_label(self.staged_model_thinking())
-        );
         frame.render_widget(
-            Paragraph::new(Span::styled(footer, Style::default().fg(theme::CYAN)))
-                .style(Style::default().bg(theme::SLATE)),
-            Rect::new(inner.x, footer_y, inner.width, 1),
+            footer,
+            Rect::new(
+                inner.x,
+                inner.y + inner.height - footer_h,
+                inner.width,
+                footer_h,
+            ),
         );
     }
     fn draw_permissions(&mut self, frame: &mut ratatui::Frame) {
@@ -7531,6 +7756,27 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+fn model_preload_route(entry: &ModelEntry) -> String {
+    if entry.id.starts_with(&format!("{}/", entry.provider)) {
+        entry.id.clone()
+    } else {
+        format!("{}/{}", entry.provider, entry.id)
+    }
+}
+
+fn model_preload_name(entry: &ModelEntry) -> &str {
+    let id = entry
+        .id
+        .split_once('/')
+        .filter(|(provider, _)| *provider == entry.provider)
+        .map_or(entry.id.as_str(), |(_, id)| id);
+    if entry.provider == "mesh" {
+        id.rsplit_once('@').map_or(id, |(name, _)| name)
+    } else {
+        id
+    }
+}
+
 fn local_model_status(local: &LocalState) -> Vec<Span<'static>> {
     let dim = Style::default().fg(theme::COMMENT);
     let mut spans = Vec::new();
@@ -8912,6 +9158,130 @@ mod tests {
         assert!(cells
             .iter()
             .any(|c| c.symbol() == "○" && c.fg == theme::COMMENT));
+    }
+
+    fn models_preload_fixture() -> App {
+        let mut app = offline_app();
+        app.models_open = true;
+        app.models_entries = serde_json::from_value(serde_json::json!([
+            {"id": "mesh/glm-4.7-flash@studio", "provider": "mesh", "label": "GLM 4.7 Flash · studio",
+             "local": {"endpoint": "studio", "loaded": false, "context_window": 1048576}},
+            {"id": "mesh/qwen4-uncensored@studio", "provider": "mesh", "label": "Qwen4 Uncensored · studio",
+             "local": {"endpoint": "studio", "loaded": true}},
+            {"id": "ollama/other", "provider": "ollama", "label": "Other",
+             "local": {"endpoint": "local", "loaded": true}},
+            {"id": "openai/cloud", "provider": "openai", "label": "Cloud"},
+            {"id": "llama-cpp/model", "provider": "llama-cpp", "label": "Llama",
+             "local": {"endpoint": "local", "loaded": false}},
+            {"id": "mesh/unknown@studio", "provider": "mesh", "label": "Unknown",
+             "local": {"endpoint": "studio", "loaded": null}}
+        ])).unwrap();
+        // State-machine tests handle daemon actions explicitly. Keep spawned
+        // requests away from the local operator key and any listening service.
+        app.client = DaemonClient::new("mock://127.0.0.1").unwrap();
+        app
+    }
+
+    fn models_press(app: &mut App, key: char) {
+        app.models_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char(key),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+
+    #[tokio::test]
+    async fn models_picker_confirms_what_the_endpoint_may_unload() {
+        let mut app = models_preload_fixture();
+        models_press(&mut app, 'l');
+        let expected = "Load glm-4.7-flash on studio? studio has qwen4-uncensored loaded; Ollama may unload it. y/n";
+        assert_eq!(app.models_load_confirm.as_ref().unwrap().1, expected);
+        let screen = render_app_to_string(&mut app, 100, 40);
+        // The confirmation wraps at the picker edge with all its words visible.
+        assert!(screen.contains("Load glm-4.7-flash on studio? studio has qwen4-uncensored"));
+        assert!(screen.contains("loaded; Ollama may unload it. y/n"));
+        assert!(app.models_preloads.is_empty());
+        models_press(&mut app, 'n');
+        assert!(app.models_load_confirm.is_none());
+        assert!(app.models_preloads.is_empty());
+        models_press(&mut app, 'l');
+        models_press(&mut app, 'y');
+        assert!(app
+            .models_preloads
+            .contains_key("mesh/glm-4.7-flash@studio"));
+    }
+
+    #[tokio::test]
+    async fn models_picker_loads_idle_endpoint_and_renders_catalog_progress() {
+        let mut app = models_preload_fixture();
+        app.models_entries.remove(1);
+        let route = "mesh/glm-4.7-flash@studio";
+        assert!(render_app_to_string(&mut app, 100, 40).contains("l load"));
+        models_press(&mut app, 'l');
+        assert!(app.models_load_confirm.is_none());
+        assert!(app.models_preloads.contains_key(route));
+        assert!(render_app_to_string(&mut app, 100, 40).contains("◌ loading…"));
+
+        app.dispatch(Action::ModelLoadStarted {
+            route: route.into(),
+            result: Ok(()),
+        });
+        let first_poll = app.models_next_poll;
+        app.models_poll_loads(first_poll - Duration::from_millis(1));
+        assert!(!app.models_polling);
+        app.models_poll_loads(first_poll);
+        assert!(app.models_polling);
+        assert_eq!(app.models_next_poll, first_poll + Duration::from_secs(3));
+
+        let catalog = serde_json::from_value(serde_json::json!({
+            "current": {"model": "other"},
+            "picker": [{"group": "Local", "models": [
+                {"id": route, "provider": "mesh", "label": "GLM 4.7 Flash · studio",
+                 "local": {"endpoint": "studio", "loaded": true, "context_window": 1048576}}
+            ]}]
+        }))
+        .unwrap();
+        app.dispatch(Action::ModelLoadPolled(Ok(catalog)));
+        assert!(app.models_preloads.is_empty());
+        let screen = render_app_to_string(&mut app, 100, 40);
+        assert!(screen.contains("● loaded · 1M"));
+        assert!(!screen.contains("◌ loading…"));
+        app.models_poll_loads(first_poll + Duration::from_secs(3));
+        assert!(!app.models_polling);
+    }
+
+    #[test]
+    fn models_picker_reports_load_refusals_and_errors() {
+        let mut app = models_preload_fixture();
+        for (index, reason) in [
+            (1, "This model is already loaded."),
+            (3, "Hosted models cannot be loaded here."),
+            (4, "Loading is only supported for Ollama models."),
+            (5, "Ollama load state is unavailable for this model."),
+        ] {
+            app.models_sel = index;
+            models_press(&mut app, 'l');
+            assert!(app.models_preloads.is_empty());
+            assert!(render_app_to_string(&mut app, 100, 40).contains(reason));
+        }
+        let route = "mesh/glm-4.7-flash@studio".to_owned();
+        app.dispatch(Action::ModelLoadStarted {
+            route: route.clone(),
+            result: Ok(()),
+        });
+        let deadline = app.models_preloads[&route].unwrap();
+        assert!(app.models_poll_loads(deadline));
+        assert!(app.models_preloads.is_empty());
+        assert!(!app.models_polling);
+        assert!(render_app_to_string(&mut app, 100, 40).contains("within 3 minutes"));
+
+        let error = "This endpoint is already loading a model.";
+        app.models_preloads.insert(route.clone(), None);
+        app.dispatch(Action::ModelLoadStarted {
+            route,
+            result: Err(error.into()),
+        });
+        assert!(app.models_preloads.is_empty());
+        assert!(render_app_to_string(&mut app, 100, 40).contains(error));
     }
 
     #[test]
