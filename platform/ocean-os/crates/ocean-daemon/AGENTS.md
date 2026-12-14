@@ -251,6 +251,8 @@ target.
   before replacement/logout. Logout retains its operation lease in an owned task through local credential removal and bounded remote revocation even if the HTTP waiter drops. The response exposes `remote_revocation` and a fixed message so local sign-out never implies confirmed remote revocation.
   Status runs custody/native reads off Tokio workers and projects the shared
   runtime resolver's token-free origin separately from stored OAuth facts.
+  Login rows expose ready, resting, or rejected status. Rejected credentials
+  have no reset time.
   Login failure logs and responses contain only fixed classifications/provider
   identifiers; never log callback descriptions or arbitrary error chains.
 
@@ -304,7 +306,7 @@ target.
   thinking level. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon -- model_picker antigravity model_catalog_`.
 - `/v1/models` preserves current/id/provider/label/readiness/provenance, exposes
-  each credentialed provider's token-free login labels and ready/resting state in
+  each credentialed provider's token-free login labels and readiness in
   `provider_accounts`, and additively exposes provider-owned `effort_levels` (an empty list is
   authoritative: that route sends no effort parameter); the route fixture verifies
   canonical metadata and ordering without performing inference. Legacy `models`

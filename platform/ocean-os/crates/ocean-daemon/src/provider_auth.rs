@@ -272,13 +272,21 @@ fn account_statuses(
     ocean_providers::provider_accounts(env, provider)
         .into_iter()
         .map(|account| {
-            let resting = cooling
-                .iter()
-                .find(|row| row.provider == provider.as_str() && row.account == account.label);
+            let (status, resets_in_secs) =
+                if ocean_agent::account_is_rejected(provider.as_str(), &account) {
+                    ("rejected", None)
+                } else if let Some(row) = cooling
+                    .iter()
+                    .find(|row| row.provider == provider.as_str() && row.account == account.label)
+                {
+                    ("resting", Some(row.resets_in_secs))
+                } else {
+                    ("ready", None)
+                };
             json!({
                 "account": account.label,
-                "status": if resting.is_some() { "resting" } else { "ready" },
-                "resets_in_secs": resting.map(|row| row.resets_in_secs),
+                "status": status,
+                "resets_in_secs": resets_in_secs,
             })
         })
         .collect()

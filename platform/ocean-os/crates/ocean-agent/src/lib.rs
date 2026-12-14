@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod account_pool;
-pub use account_pool::{cooling_accounts, CoolingAccount};
+pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
     DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, WebSearchConfig,
@@ -3980,8 +3980,8 @@ impl AgentRuntime {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        // Several logins for this provider: wrap the route so a login that hits
-        // its limit hands the same request to the next one. The pool holds only
+        // Several logins for this provider: wrap the route so a refused login
+        // hands the same request to the next one. The pool holds only
         // a weak sender, so the event channel still closes with the loop.
         if cfg.provider.is_none()
             && snapshot.model.api != "native-cli"
@@ -13729,6 +13729,107 @@ done
         assert_eq!(detail.reroute_reason, None);
 
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[tokio::test]
+    async fn account_pool_revoked_codex_login_completes_turn_on_backup() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            r#"{"openai-codex":{"type":"oauth","access":"fixture-revoked-codex"},
+                "openai-codex#2":{"type":"oauth","access":"fixture-working-codex"}}"#,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let mut env = provider_env(&[
+            ("OCEAN_MODEL", "openai-codex/gpt-6-astra"),
+            (ocean_providers::ENV_CODEX_BASE_URL, &base_url),
+        ]);
+        env.auth_file = Some(auth_file);
+        let initial = resolve_provider_config(&env).unwrap();
+        let runtime = runtime_with_env(dir.path().to_path_buf(), initial, Some(env.clone()));
+        let server = async move {
+            let mut logins = Vec::new();
+            for _ in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut length = 0;
+                let mut revoked = false;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if let Some(value) = line.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if let Some(value) = line.strip_prefix("authorization:") {
+                        revoked = value.trim() == "bearer fixture-revoked-codex";
+                        assert!(revoked || value.trim() == "bearer fixture-working-codex");
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).await.unwrap();
+                logins.push(revoked);
+                let (status, content_type, body) = if revoked {
+                    (
+                        "401 Unauthorized",
+                        "application/json",
+                        r#"{"error":{"code":"token_revoked"}}"#,
+                    )
+                } else {
+                    ("200 OK", "text/event-stream", concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"backup served\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+                    ))
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            logins
+        };
+        let turns = async {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let first = runtime
+                .prompt(
+                    prompt_req("first", None),
+                    PromptControl::yolo(false).with_event_sink(event_tx),
+                )
+                .await;
+            assert!(first.ok);
+            assert!(first.stdout.contains("backup served"));
+            assert!(
+                std::iter::from_fn(|| event_rx.try_recv().ok()).any(|event| matches!(
+                    event,
+                    AgentEvent::AccountSwitched { from, to, reason, resets_in_secs: None, .. }
+                        if from == "main" && to == "2" && reason == "login rejected"
+                ))
+            );
+
+            let provider = ProviderId::OpenAiCodex;
+            let accounts = ocean_providers::provider_accounts(&env, &provider);
+            assert!(account_is_rejected(provider.as_str(), &accounts[0]));
+            assert!(!account_is_rejected(provider.as_str(), &accounts[1]));
+
+            let second = runtime
+                .prompt(prompt_req("second", None), PromptControl::yolo(false))
+                .await;
+            assert!(second.ok);
+        };
+        let (logins, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(server, turns)
+        })
+        .await
+        .unwrap();
+        assert_eq!(logins, [true, false, false]);
     }
 
     #[tokio::test]
