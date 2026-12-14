@@ -368,12 +368,14 @@ target.
   lookup cannot hide the rest from a daemon started since or a model added
   since (local endpoints keep serving nothing until a verified listing).
   An answer that proved nothing serves nothing, and a model the verified
-  listing found without tools stays refused. Before any capability is known,
-  the first four models are probed at once; all four saying the endpoint has
-  no capability endpoint lists it unfiltered. Otherwise the rest are asked
-  (only twelve more while no lookup has answered), failed lookups again last,
-  each answer kept as it lands: one answer shows it has one, and only every
-  asked model's latest lookup saying it has none lists it unfiltered. A listed
+  listing found without tools stays refused until its weights change. Before
+  any capability is known, the first four models are probed at once; all four
+  saying the endpoint has no capability endpoint lists it unfiltered.
+  Otherwise four more are asked while no lookup has answered, and every model
+  still unknown once one has; failed probes are asked again last once anything
+  answered, and each answer is kept as it lands. Only every asked model's
+  latest lookup saying it has none lists it unfiltered. A rate limit (429) or
+  timeout (408) on `/api/show` is a failed lookup, not a missing endpoint. A listed
   model neither routed nor found without tools (its lookup did not complete,
   or only the weights it shares are known) is `unverified` on
   `DiscoveredLocalModels`: not routed, yet neither a selection, a bare id nor
