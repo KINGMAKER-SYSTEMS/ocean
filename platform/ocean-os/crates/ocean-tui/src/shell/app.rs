@@ -567,6 +567,7 @@ pub struct App {
     /// Typed per-source health (daemon probe · SSE transport) — degraded
     /// conditions render in the bottom row; recovery renders nothing.
     health: status::Health,
+    installed_update_notice: Option<String>,
     /// True while a `/login` OAuth flow is running off-thread. A second
     /// `/login` while set is rejected with a busy status instead of racing a
     /// second callback server / browser launch.
@@ -814,6 +815,7 @@ impl App {
             status: String::new(),
             status_at: Instant::now(),
             health: status::Health::default(),
+            installed_update_notice: None,
             login_in_flight: false,
             compacting_session: None,
             compact_refresh_required: false,
@@ -992,12 +994,37 @@ impl App {
             let guard = Arc::new(daemon_boot::AutostartGuard::new());
 
             self.health_task = Some(tokio::spawn(async move {
+                use super::installed_update::{CheckSchedule, RunningBuild};
+
                 let mut healthy = false;
+                let running = tokio::task::spawn_blocking(RunningBuild::detect)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new);
+                let mut update_schedule = CheckSchedule::default();
+                let mut last_notice = None;
                 // Short initial delay so the splash can render before the
                 // first probe runs.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 loop {
-                    match tokio::time::timeout(Duration::from_secs(3), client.health()).await {
+                    let probe = tokio::time::timeout(Duration::from_secs(3), client.health()).await;
+                    if let Some(running) = running
+                        .as_ref()
+                        .filter(|_| update_schedule.due(Instant::now()))
+                    {
+                        let running = Arc::clone(running);
+                        let daemon = probe.as_ref().ok().and_then(|result| result.as_ref().ok());
+                        let daemon = daemon.cloned();
+                        let notice =
+                            tokio::task::spawn_blocking(move || running.notice(daemon.as_ref()))
+                                .await;
+                        if let Some(notice) = notice.ok().filter(|notice| *notice != last_notice) {
+                            last_notice.clone_from(&notice);
+                            let _ = tx.send(Action::InstalledUpdateNotice(notice));
+                        }
+                    }
+                    match probe {
                         Ok(Ok(_)) => {
                             if !healthy {
                                 // Typed recovery: clears ONLY the daemon source;
@@ -2107,6 +2134,9 @@ impl App {
             // remains degraded. Recovery renders nothing.
             Action::HealthDegraded { source, condition } => {
                 self.health.degrade(*source, condition.clone())
+            }
+            Action::InstalledUpdateNotice(notice) => {
+                self.installed_update_notice.clone_from(notice);
             }
             Action::HealthRecovered(source) => {
                 self.health.recover(*source);
@@ -6931,16 +6961,17 @@ impl App {
             return;
         }
 
-        // root: title / body / status — CTRL's exact vertical frame.
+        // root: title / body / optional update notice / status.
         let root = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
+                Constraint::Length(u16::from(self.installed_update_notice.is_some())),
                 Constraint::Length(1),
             ])
             .split(full);
-        let (title_row, body, status_row) = (root[0], root[1], root[2]);
+        let (title_row, body, update_row, status_row) = (root[0], root[1], root[2], root[3]);
 
         // body: [sessions][splitter][center][splitter][tree] — CTRL's columns.
         // Rails collapse to 0 when toggled off from the title bar.
@@ -7054,6 +7085,12 @@ impl App {
         }
 
         self.draw_title(frame, title_row);
+        if let Some(notice) = &self.installed_update_notice {
+            frame.render_widget(
+                Paragraph::new(notice.as_str()).style(Style::default().fg(theme::COMMENT)),
+                update_row,
+            );
+        }
         self.draw_status(frame, status_row);
 
         // Mouse-selection overlay: reverse-video the swept cells and snapshot
@@ -10159,6 +10196,25 @@ mod tests {
         };
         assert_eq!(buffer, "sk-live-123", "printable chars land, newline drops");
         assert!(app.providers_open, "popup stays open");
+    }
+
+    #[test]
+    fn installed_update_notice_renders_once_without_interrupting_typing() {
+        let mut app = offline_app();
+        let notice = "Ocean 0.2.4 is installed. Restart Ocean to use it.";
+        app.on_crossterm(key_event(KeyCode::Char('a')));
+        app.dispatch(Action::InstalledUpdateNotice(Some(notice.into())));
+        assert_eq!(
+            render_app_to_string(&mut app, 90, 24)
+                .matches(notice)
+                .count(),
+            1
+        );
+        app.on_crossterm(key_event(KeyCode::Char('b')));
+        assert_eq!(app.chat.composer_text(), "ab");
+
+        app.dispatch(Action::InstalledUpdateNotice(None));
+        assert!(!render_app_to_string(&mut app, 90, 24).contains(notice));
     }
 
     #[test]
