@@ -56,10 +56,14 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
 - When neither Ollama endpoint reports a context for an Ollama or mesh route
   (an MLX or vLLM server answers both with 404), `local_context` reads the
-  `max_model_len` its `/v1/models` listing gives for exactly the wire id: the
-  longest sequence that server serves. Without it such a route fell to the
-  16,384-token mesh default while the picker labelled it from the same listing.
-  An explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
+  route's `/v1/models` entry for exactly the wire id through `listed_context`.
+  That is the same function, and so the same field order, that daemon
+  discovery labels the route with: `context_window`, `context_length`,
+  `max_model_len` (vLLM's longest served sequence), `num_ctx`. Without it such
+  a route fell to the 16,384-token mesh default while the picker showed the
+  listed context. An `/api/ps` that gets no answer at all (an offline peer)
+  ends the probe, so the listing never adds a timeout to such a turn. An
+  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
   `cargo test --locked -p ocean-protocol --lib local_context`.
 - `local_context` probes native routes and shares Ollama context parsing and
   llama.cpp no-autoload request construction with daemon discovery.

@@ -56,26 +56,33 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
             return Some(window);
         }
     }
-    if let Some(ps) = metadata(client.get(root.join("api/ps").ok()?)).await {
+    // A server that does not answer at all (an offline peer) is asked nothing
+    // more, so the probe costs such a route no more time than before.
+    let ps = client.get(root.join("api/ps").ok()?).send().await.ok()?;
+    if let Some(ps) = json_body(ps).await {
         if let Some(window) = loaded_ollama_context(&ps, &model.id) {
             return Some(window);
         }
     }
-    // An OpenAI-style server behind the route (vLLM, or an MLX server that
-    // follows it) has no Ollama endpoint but lists the longest sequence it serves.
+    // A server that answered without an Ollama endpoint (vLLM, or an MLX server
+    // that follows it) still lists the context it serves.
     let listing = metadata(client.get(root.join("v1/models").ok()?)).await?;
-    listed_serving_context(&listing, &model.id)
-}
-
-/// The `max_model_len` an OpenAI-style `/v1/models` listing reports for exactly
-/// `wire_id`. vLLM-style servers set it to the longest sequence they serve,
-/// which is the serving context; Ollama's listing omits it.
-fn listed_serving_context(listing: &Value, wire_id: &str) -> Option<u32> {
     listing["data"]
         .as_array()?
         .iter()
-        .find(|entry| entry["id"].as_str() == Some(wire_id))
-        .and_then(|entry| token_count(&entry["max_model_len"]))
+        .find(|entry| entry["id"].as_str() == Some(model.id.as_str()))
+        .and_then(listed_context)
+}
+
+/// The serving context one entry of an OpenAI-style `/v1/models` listing
+/// reports: `context_window`, `context_length`, vLLM's `max_model_len` (the
+/// longest sequence it serves) or `num_ctx`, first found. Discovery labels a
+/// route with the same value, so the picker and a session agree.
+pub fn listed_context(entry: &Value) -> Option<u32> {
+    token_count(&entry["context_window"])
+        .or_else(|| token_count(&entry["context_length"]))
+        .or_else(|| token_count(&entry["max_model_len"]))
+        .or_else(|| token_count(&entry["num_ctx"]))
 }
 
 pub fn llama_cpp_props(client: &Client, url: Url, model: &str) -> RequestBuilder {
@@ -129,7 +136,13 @@ pub fn configured_ollama_context(info: &Value) -> Option<u32> {
 }
 
 pub async fn metadata(request: RequestBuilder) -> Option<Value> {
-    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+    json_body(request.send().await.ok()?).await
+}
+
+/// A response's JSON body; `None` for an error status, a body over
+/// [`MAX_METADATA_BYTES`] or one that is not JSON.
+async fn json_body(response: reqwest::Response) -> Option<Value> {
+    let mut response = response.error_for_status().ok()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
@@ -255,6 +268,9 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// A route body that makes the fixture close the connection unanswered.
+    const HANG_UP: &str = "hang up";
+
     /// A local HTTP server that answers each connection's one request from a
     /// fixed table (anything else is a JSON 404) and records the requests.
     struct Fixture {
@@ -295,6 +311,9 @@ mod tests {
                         |(_, body)| ("200 OK", body.as_str()),
                     );
                     log.lock().unwrap().push(request);
+                    if body == HANG_UP {
+                        continue;
+                    }
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -335,12 +354,19 @@ mod tests {
             {"id": "qwen:35b-long", "object": "model", "max_model_len": 2_097_152},
             {"id": "qwen:35b", "object": "model", "max_model_len": 1_048_576},
             {"id": "bench", "object": "model"},
-            {"id": "huge", "object": "model", "max_model_len": 4_294_967_296_u64}
+            {"id": "huge", "object": "model", "max_model_len": 4_294_967_296_u64},
+            // The fields discovery reads, in discovery's order.
+            {"id": "lm", "context_length": 131_072},
+            {"id": "both", "context_window": 65_536, "max_model_len": 1_048_576},
+            {"id": "ctx", "num_ctx": 8_192}
         ]});
         let server = Fixture::serve(vec![("GET /v1/models", listing.to_string())]).await;
         for (provider, id, expected) in [
             ("mesh", "qwen:35b", Some(1_048_576)),
             ("ollama", "qwen:35b", Some(1_048_576)),
+            ("mesh", "lm", Some(131_072)),
+            ("mesh", "both", Some(65_536)),
+            ("mesh", "ctx", Some(8_192)),
             // Only the exact id counts, and only a usable length.
             ("mesh", "QWEN:35b", None),
             ("mesh", "qwen", None),
@@ -367,6 +393,20 @@ mod tests {
         assert!(server.take_requests().is_empty());
         let broken = Fixture::serve(vec![("GET /v1/models", "{\"data\":".into())]).await;
         assert_eq!(broken.context_window("mesh", "qwen:35b").await, None);
+    }
+
+    /// An `/api/ps` that gets no answer at all (an offline or stuck peer) ends
+    /// the probe: the listing would cost every turn another timeout.
+    #[tokio::test]
+    async fn an_unanswered_runner_lookup_ends_the_probe() {
+        let listing = json!({"data": [{"id": "qwen:35b", "max_model_len": 1_048_576}]}).to_string();
+        let server = Fixture::serve(vec![
+            ("GET /api/ps", HANG_UP.into()),
+            ("GET /v1/models", listing),
+        ])
+        .await;
+        assert_eq!(server.context_window("mesh", "qwen:35b").await, None);
+        assert_eq!(server.take_requests(), ["POST /api/show", "GET /api/ps"]);
     }
 
     #[tokio::test]

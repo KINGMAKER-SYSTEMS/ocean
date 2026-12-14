@@ -28,17 +28,33 @@ context windows, measured from `turn_finished.context_usage.context_window`:
 At 16,384 tokens a tool session compacts after a few file reads.
 
 When neither Ollama endpoint gives a context, the probe now reads the
-route's `/v1/models` and takes `max_model_len` for exactly the wire id:
+route's `/v1/models` entry for exactly the wire id:
 
-- Ollama's own reports still come first. Ollama's listing has no
-  `max_model_len`, so an Ollama route behaves as before.
+- It reads the entry through `listed_context`, now in `local_context`.
+  Discovery labels the route with the same function, so the picker and a
+  session read the same fields in the same order: `context_window`,
+  `context_length`, `max_model_len`, then `num_ctx`.
+- Ollama's own reports still come first. Ollama's listing carries none of
+  these fields, so an Ollama route behaves as before.
 - Only the exact id counts, and a missing or out-of-range length gives no
   context, as before.
 - An explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins.
 - The request is bounded like the other two: 750 ms, 1 MiB, no redirects.
 
-A missing `/api/ps` no longer ends the probe early, which is what let the
-listing be read at all.
+An `/api/ps` that answers with an error status no longer ends the probe,
+which is what lets the listing be read at all. One that gets no answer at
+all, as from an offline peer, still ends it, so the listing adds no third
+timeout to such a turn.
+
+## Review
+
+The first review found two problems, both fixed:
+
+- The probe read only `max_model_len`, while discovery reads four fields.
+  A server listing `context_length` would still have fallen to 16,384 under
+  a picker label from the same listing. Both now share one function.
+- An offline peer would have waited through a third 750 ms timeout on every
+  turn. The probe now stops when `/api/ps` gets no answer at all.
 
 ## Validation
 
@@ -47,6 +63,8 @@ listing be read at all.
   - `a_route_without_ollama_endpoints_reads_its_listed_serving_context`:
     - A server that 404s both Ollama endpoints gives 1,048,576 for the
       listed id, on mesh and Ollama routes.
+    - It reads `context_length` and `num_ctx` too, and prefers
+      `context_window` over `max_model_len`, as discovery does.
     - It gives nothing for an id differing in case, a prefix, an entry
       without a length, a length over `u32`, an unlisted id and a broken
       listing.
@@ -56,5 +74,14 @@ listing be read at all.
     - A loaded runner's context wins, and the listing is never requested.
     - A configured `serving_context_length` wins, and neither later
       endpoint is requested.
+  - `an_unanswered_runner_lookup_ends_the_probe`: when the server closes
+    the `/api/ps` connection without answering, the listing is never
+    requested.
+  - Each new assertion was checked to fail with its fix undone. The checks
+    covered: dropping the listing read, letting a failed `/api/ps` end the
+    probe, reading the listing before Ollama's reports, letting an
+    unanswered `/api/ps` fall through, and reading `max_model_len` alone.
+- `cargo test --locked -p ocean-daemon --bin ocean-daemon local_model_discovery`,
+  for discovery now reading listed contexts through `listed_context`.
 - `cargo clippy --locked -p ocean-protocol --all-targets -- -D warnings` and
   `cargo fmt --check`.
