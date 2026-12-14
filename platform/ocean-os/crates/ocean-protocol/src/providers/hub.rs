@@ -33,6 +33,7 @@ impl HubProvider {
             .unwrap_or(DEFAULT_HUB_CONNECT_TIMEOUT_SECS);
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .connect_timeout(Duration::from_secs(connect_timeout))
             .build()
             .expect("hub HTTP client configuration is valid");
@@ -99,11 +100,12 @@ impl Provider for HubProvider {
             .as_deref()
             .filter(|key| !key.is_empty())
             .ok_or_else(|| Error::MissingApiKey("ocean-hub".into()))?;
-        let base_url = options
-            .base_url
-            .as_deref()
-            .unwrap_or(&model.base_url)
-            .trim_end_matches('/');
+        let base_url = if options.hub_upstream_api.is_some() {
+            &model.base_url
+        } else {
+            options.base_url.as_deref().unwrap_or(&model.base_url)
+        }
+        .trim_end_matches('/');
         let request = self
             .client
             .post(format!("{base_url}{HUB_STREAM_PATH}"))
@@ -222,7 +224,11 @@ impl HubStreamRequest {
         Self {
             provider: model.provider.clone(),
             model_id: model.id.clone(),
-            api: model.api.clone(),
+            api: options
+                .hub_upstream_api
+                .as_ref()
+                .unwrap_or(&model.api)
+                .clone(),
             base_url: options
                 .base_url
                 .clone()
@@ -363,8 +369,13 @@ mod tests {
         .expect("encode event");
         let body = format!("{{\"type\":\"start\"}}\n{done}\n");
         let (base_url, request_rx) = server(response("200 OK", body.as_bytes())).await;
+        let options = StreamOptions {
+            base_url: Some("https://api.moonshot.ai/v1".into()),
+            hub_upstream_api: Some("openai-completions".into()),
+            ..options()
+        };
         let mut stream = HubProvider::new()
-            .stream(&model(base_url), &Context::default(), &options())
+            .stream(&model(base_url), &Context::default(), &options)
             .await
             .expect("open stream");
         assert!(matches!(
@@ -379,6 +390,10 @@ mod tests {
         let request =
             String::from_utf8(request_rx.await.expect("captured request")).expect("utf8 request");
         assert!(request.starts_with("POST /v1/hub/model-stream HTTP/1.1\r\n"));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        let payload: HubStreamRequest = serde_json::from_str(body).unwrap();
+        assert_eq!(payload.api, "openai-completions");
+        assert_eq!(payload.base_url, "https://api.moonshot.ai/v1");
         assert!(request
             .to_ascii_lowercase()
             .contains("authorization: bearer operator-key\r\n"));

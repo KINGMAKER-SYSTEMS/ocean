@@ -244,6 +244,9 @@ pub struct StreamOptions {
     pub cancel: Option<tokio_util::sync::CancellationToken>,
     /// Override base URL (used by OpenAI-compatible passthrough providers).
     pub base_url: Option<String>,
+    /// Upstream wire API for a hub-routed model. The override URL belongs to
+    /// this upstream API, while the model URL identifies the hub.
+    pub hub_upstream_api: Option<String>,
     /// Optional custom request headers.
     pub headers: std::collections::BTreeMap<String, String>,
     /// How to present `api_key` on the wire. Defaults to [`AuthMethod::ApiKey`],

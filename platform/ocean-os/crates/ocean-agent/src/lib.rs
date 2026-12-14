@@ -15,8 +15,8 @@ use ocean_core::{
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
-    account_key, resolve_provider_config, resolve_provider_config_from_env, ProviderConfig,
-    ProviderId, ProviderReadiness, RefusalObservation, RefusalStore, SecretString, UnreadyReason,
+    account_key, resolve_provider_config, ProviderConfig, ProviderId, ProviderReadiness,
+    RefusalObservation, RefusalStore, SecretString, UnreadyReason,
 };
 // Re-export the model catalogue (and the env snapshot readiness reads from) so
 // the daemon can serve a picker without taking a direct ocean-providers
@@ -170,11 +170,11 @@ impl ProviderRefusalQuarantine {
     fn fallback_candidates(
         &self,
         env: &ProviderEnv,
-        failed: &ocean_providers::ModelSelection,
+        failed: &ProviderConfig,
         now: Instant,
         fallback: Option<&agentdir::ModelFallback>,
     ) -> Vec<ProviderConfig> {
-        ocean_providers::fallback_candidates_for_matching(env, failed, |selection| {
+        ocean_providers::turn_fallback_candidates(env, failed, |selection| {
             fallback.is_none_or(|policy| policy.allows(selection))
         })
         .into_iter()
@@ -449,6 +449,7 @@ const PLUGINS_DIRNAME: &str = "plugins";
 #[derive(Debug, Clone)]
 struct RuntimeState {
     model: Model,
+    hub_upstream_api: Option<String>,
     api_key: Option<String>,
     backend_name: String,
     provider_config: ProviderConfig,
@@ -992,30 +993,37 @@ impl AgentRuntime {
     /// the refreshed state is written back so `/ready` and later turns see it
     /// too.
     ///
-    /// Only the credential may change here. A resolution that fails, lands on
-    /// a different selection (the alias no longer routes, an `OCEAN_PROVIDER`
-    /// override moved), or finds no credential keeps the stored snapshot
-    /// untouched, so this can never regress a turn that would have run before.
+    /// Credential and hub changes are applied only for the same selection.
+    /// A failed resolution or a missing direct credential retains the stored
+    /// direct snapshot.
     fn refreshed_global_snapshot(&self, env: &ProviderEnv) -> RuntimeState {
         let stored = self.snapshot();
         let mut probe = env.clone();
         let selection = &stored.provider_config.selection;
-        let model_spec = if selection.provider == ProviderId::Xai {
-            stored.backend_name.clone()
-        } else {
-            selection.model.clone()
-        };
+        let model_spec =
+            if stored.provider_config.hub.is_some() || selection.provider == ProviderId::Xai {
+                stored.backend_name.clone()
+            } else {
+                selection.model.clone()
+            };
         probe.vars.insert("OCEAN_MODEL".to_string(), model_spec);
         let fresh = match resolve_provider_config(&probe) {
             Ok(config) if config.selection == stored.provider_config.selection => config,
             _ => return stored,
         };
-        if fresh.credential.is_none() || fresh.credential == stored.provider_config.credential {
+        if fresh == stored.provider_config
+            || (fresh.credential.is_none()
+                && fresh.hub.is_none()
+                && stored.provider_config.hub.is_none())
+        {
             return stored;
         }
         match state_from_provider_config(fresh) {
             Ok(state) => {
-                *self.state.write().expect("runtime state poisoned") = state.clone();
+                let mut current = self.state.write().expect("runtime state poisoned");
+                if current.provider_config == stored.provider_config {
+                    *current = state.clone();
+                }
                 state
             }
             Err(_) => stored,
@@ -1033,11 +1041,7 @@ impl AgentRuntime {
         if let Some(env) = &self.test_env {
             return env.clone();
         }
-        let mut env = ProviderEnv::from_process();
-        if let Some(dir) = self.config_dir.to_str() {
-            env.vars.insert("OCEAN_CONFIG_DIR".into(), dir.into());
-        }
-        env
+        provider_env_for_config_dir(&self.config_dir)
     }
 
     fn provider_now(&self) -> Instant {
@@ -1054,9 +1058,13 @@ impl AgentRuntime {
 
     pub fn provider_readiness(&self) -> ProviderReadiness {
         let refusals = RefusalStore::in_config_dir(&self.config_dir).projection();
-        self.snapshot()
-            .provider_config
-            .readiness_with_refusals(&refusals)
+        let snapshot = self.snapshot();
+        let snapshot = if snapshot.provider_config.hub.is_some() {
+            self.refreshed_global_snapshot(&self.turn_env())
+        } else {
+            snapshot
+        };
+        snapshot.provider_config.readiness_with_refusals(&refusals)
     }
 
     /// The ordered list of **ready fallback providers** for the current model
@@ -1070,8 +1078,13 @@ impl AgentRuntime {
     /// no credentials, only provider/model identifiers.
     /// Observed 401/403 refusals are filtered until expiry or successful service.
     pub fn fallback_providers(&self) -> Vec<String> {
-        let primary = self.snapshot().provider_config.selection;
         let env = self.turn_env();
+        let primary = self.snapshot().provider_config;
+        let primary = if primary.hub.is_some() {
+            self.refreshed_global_snapshot(&env).provider_config
+        } else {
+            primary
+        };
         self.provider_quarantine
             .fallback_candidates(&env, &primary, self.provider_now(), None)
             .into_iter()
@@ -1100,7 +1113,7 @@ impl AgentRuntime {
     /// the new selection doesn't resolve. Antigravity also requires the CLI
     /// to report an active sign-in before the swap.
     pub fn set_model(&self, model_spec: &str) -> anyhow::Result<(String, String)> {
-        let mut env = ProviderEnv::from_process();
+        let mut env = self.turn_env();
         env.vars
             .insert("OCEAN_MODEL".to_string(), model_spec.to_string());
         // If model spec doesn't have a known provider, the env-driven
@@ -1182,6 +1195,11 @@ impl AgentRuntime {
         use futures::StreamExt as _;
 
         let state = self.resolve_state_for_model(model_spec)?;
+        if state.provider_config.hub.is_some() {
+            if let Some(reason) = Self::preflight_error_for(&state) {
+                anyhow::bail!("{reason}");
+            }
+        }
         let model_id = state.model.id.clone();
 
         let ctx = ocean_protocol::Context {
@@ -1200,6 +1218,7 @@ impl AgentRuntime {
                 state.provider_config.selection.provider.clone(),
             )),
             base_url: Some(state.provider_config.selection.base_url.clone()),
+            hub_upstream_api: state.hub_upstream_api.clone(),
             auth: auth_method_for(&state.provider_config),
             ..Default::default()
         };
@@ -1438,6 +1457,7 @@ impl AgentRuntime {
                 CredentialSource::ClaudeCodeCliAuthFile { .. } => "claude_code_cli_auth_file",
                 CredentialSource::ClaudeCodeKeychain => "claude_code_keychain",
                 CredentialSource::CodexCliAuthFile { .. } => "codex_cli_auth_file",
+                CredentialSource::LoginHub => "login_hub",
                 CredentialSource::NotRequired => "not_required",
             };
             tracing::info!(
@@ -1641,7 +1661,7 @@ impl AgentRuntime {
         let primary_model = requested.provider_config.selection.model.clone();
         let candidates = quarantine.fallback_candidates(
             env,
-            &requested.provider_config.selection,
+            &requested.provider_config,
             now,
             control.agent_fallback.as_ref(),
         );
@@ -1767,7 +1787,7 @@ impl AgentRuntime {
                 // Pre-stream availability failure: try ONE ready alternate.
                 let candidates = self.provider_quarantine.fallback_candidates(
                     env,
-                    &state.provider_config.selection,
+                    &state.provider_config,
                     self.provider_now(),
                     control.agent_fallback.as_ref(),
                 );
@@ -2951,6 +2971,7 @@ impl AgentRuntime {
                 snapshot.provider_config.selection.provider.clone(),
             )),
             base_url: Some(snapshot.provider_config.selection.base_url.clone()),
+            hub_upstream_api: snapshot.hub_upstream_api.clone(),
             auth: auth_method_for(&snapshot.provider_config),
             session_id: Some(id.to_string()),
             ..Default::default()
@@ -3866,6 +3887,7 @@ impl AgentRuntime {
             snapshot.provider_config.selection.provider.clone(),
         ));
         cfg.stream_options.base_url = Some(snapshot.provider_config.selection.base_url.clone());
+        cfg.stream_options.hub_upstream_api = snapshot.hub_upstream_api.clone();
         cfg.stream_options.auth = auth_method_for(&snapshot.provider_config);
         cfg.stream_options.cancel = cancel;
         if let Some(account_id) = &snapshot.provider_config.account_id {
@@ -3903,7 +3925,10 @@ impl AgentRuntime {
         // Several logins for this provider: wrap the route so a login that hits
         // its limit hands the same request to the next one. The pool holds only
         // a weak sender, so the event channel still closes with the loop.
-        if cfg.provider.is_none() && snapshot.model.api != "native-cli" {
+        if cfg.provider.is_none()
+            && snapshot.model.api != "native-cli"
+            && snapshot.provider_config.hub.is_none()
+        {
             let provider = &snapshot.provider_config.selection.provider;
             let accounts = ocean_providers::provider_accounts(&self.turn_env(), provider);
             if let Some(pool) = account_pool::AccountPoolProvider::for_turn(
@@ -5586,21 +5611,22 @@ fn load_tools_env(config_dir: &Path) -> HashMap<String, String> {
 ///
 /// This is why the daemon resumes on whatever you last used instead of snapping
 /// back to a hardcoded model on every restart.
-fn build_state_from_env(config_dir: &std::path::Path) -> anyhow::Result<RuntimeState> {
-    // If OCEAN_MODEL is explicitly set, honor it untouched. Otherwise, if we
-    // have a persisted last-used model, inject it as OCEAN_MODEL so the normal
-    // resolution path picks it up. Only with neither do we hit the provider
-    // default.
-    if std::env::var_os("OCEAN_MODEL").is_none() {
+fn provider_env_for_config_dir(config_dir: &Path) -> ProviderEnv {
+    let mut env = ProviderEnv::from_process();
+    if let Some(dir) = config_dir.to_str() {
+        env.vars.insert("OCEAN_CONFIG_DIR".into(), dir.into());
+    }
+    env
+}
+
+fn build_state_from_env(config_dir: &Path) -> anyhow::Result<RuntimeState> {
+    let mut env = provider_env_for_config_dir(config_dir);
+    if !env.vars.contains_key("OCEAN_MODEL") {
         if let Some(last) = load_last_model(config_dir) {
-            let mut env = ProviderEnv::from_process();
-            env.vars.insert("OCEAN_MODEL".to_string(), last);
-            let provider_config = resolve_provider_config(&env)?;
-            return state_from_provider_config(provider_config);
+            env.vars.insert("OCEAN_MODEL".into(), last);
         }
     }
-    let provider_config = resolve_provider_config_from_env()?;
-    state_from_provider_config(provider_config)
+    state_from_provider_config(resolve_provider_config(&env)?)
 }
 
 /// Returns the provider of the REQUESTED route for a turn whose failover
@@ -5644,6 +5670,11 @@ fn reroute_event_route(model: &str, provider: &str, other_model: &str) -> String
 /// Build a runtime state from an already-resolved provider config.
 fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result<RuntimeState> {
     let model = model_from_provider_config(&provider_config)?;
+    let hub_upstream_api = provider_config
+        .hub
+        .as_ref()
+        .map(|_| model_from_selection(&provider_config.selection).map(|upstream| upstream.api))
+        .transpose()?;
     let api_key = provider_config
         .credential
         .as_ref()
@@ -5659,6 +5690,7 @@ fn state_from_provider_config(provider_config: ProviderConfig) -> anyhow::Result
     );
     Ok(RuntimeState {
         model,
+        hub_upstream_api,
         api_key,
         backend_name,
         provider_config,
@@ -5800,7 +5832,16 @@ async fn approve_sandboxed_native_cli(
 }
 
 fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> {
-    let selection = &config.selection;
+    let mut model = model_from_selection(&config.selection)?;
+    if let Some(hub) = &config.hub {
+        model.api = "ocean-hub".into();
+        model.provider = config.selection.provider.as_str().into();
+        model.base_url.clone_from(&hub.base_url);
+    }
+    Ok(model)
+}
+
+fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::Result<Model> {
     match selection.provider {
         ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => {
             let mut model = Model::openai_compat(
@@ -10697,8 +10738,31 @@ done
         );
     }
 
+    #[test]
+    fn hub_route_keeps_upstream_api_and_login_identity() {
+        let mut config = provider_config(ProviderId::ClaudeCode, "claude-code-sonnet-5-5", true);
+        config.selection.base_url = "https://api.anthropic.com".into();
+        config.hub = Some(ocean_providers::HubRoute {
+            base_url: "http://hub.test:4780".into(),
+        });
+        let state = state_from_provider_config(config).unwrap();
+        assert_eq!(state.model.api, "ocean-hub");
+        assert_eq!(state.model.base_url, "http://hub.test:4780");
+        assert_eq!(state.model.provider, "claude-code");
+        assert_eq!(state.model.id, "claude-sonnet-5-5");
+        assert_eq!(
+            state.hub_upstream_api.as_deref(),
+            Some("anthropic-messages")
+        );
+        assert_eq!(
+            state.provider_config.selection.base_url,
+            "https://api.anthropic.com"
+        );
+    }
+
     fn provider_config(provider: ProviderId, model: &str, credential: bool) -> ProviderConfig {
         ProviderConfig {
+            hub: None,
             selection: ocean_providers::ModelSelection {
                 provider,
                 model: model.to_string(),
@@ -11416,6 +11480,7 @@ done
             };
             let selection = ocean_providers::resolve_model_selection(&env).unwrap();
             let config = ProviderConfig {
+                hub: None,
                 selection,
                 credential: None,
                 account_id: None,
@@ -11481,6 +11546,7 @@ done
 
         // OAuth bearer credential (Codex / Claude Code) → Bearer.
         let bearer = ProviderConfig {
+            hub: None,
             selection: ocean_providers::ModelSelection {
                 provider: ProviderId::OpenAiCodex,
                 model: "gpt-5.4".into(),

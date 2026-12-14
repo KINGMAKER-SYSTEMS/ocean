@@ -5,9 +5,18 @@
 //! resolved config into legacy runtime structs at the edge.
 
 mod auth_file;
+mod login_hub;
 mod native_claude;
 mod native_cli;
+mod operator_key;
+pub use login_hub::{
+    parse_login_hub_url, valid_login_hub_key, HubRoute, LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV,
+};
 mod refusals;
+
+#[cfg(unix)]
+pub use operator_key::validate_operator_key_file;
+pub use operator_key::{read_operator_key, OPERATOR_KEY_FILE};
 
 pub use auth_file::{lock_auth_file, AuthFileGuard, AuthFileWriteError, AUTH_FILE_LOCK_WAIT};
 pub use native_claude::{native_claude_refresh, NativeClaudeRefresh};
@@ -1186,6 +1195,7 @@ pub enum CredentialSource {
     ClaudeCodeCliAuthFile {
         path: String,
     },
+    LoginHub,
     NotRequired,
 }
 
@@ -1260,6 +1270,7 @@ pub struct ModelSelection {
 pub struct ProviderConfig {
     pub selection: ModelSelection,
     pub credential: Option<ResolvedCredential>,
+    pub hub: Option<HubRoute>,
     /// ChatGPT account id, present only for the Codex OAuth provider. Sent as
     /// the `chatgpt-account-id` request header. Non-secret.
     pub account_id: Option<String>,
@@ -1298,13 +1309,20 @@ fn provider_readiness(
         config.selection.provider,
         ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity
     );
-    let ok = if native {
+    let ok = if let Some(hub) = &config.hub {
+        credential_present && login_hub::healthy(&hub.base_url)
+    } else if native {
         native_status.is_ready()
     } else {
         credential_present || !config.selection.provider.requires_credential()
     };
     let error = if ok {
         None
+    } else if let Some(hub) = &config.hub {
+        Some(ProviderConfigError::LoginHubUnavailable {
+            url: hub.base_url.clone(),
+            missing_key: !credential_present,
+        })
     } else if native_status == NativeCliStatus::Unauthenticated {
         Some(ProviderConfigError::NativeCliUnauthenticated {
             provider: config.selection.provider.as_str().to_string(),
@@ -1333,13 +1351,21 @@ fn provider_readiness(
         Some(ProviderConfigError::NativeCliUnavailable { .. }) => {
             UnreadyReason::CliUnavailable.into()
         }
+        Some(ProviderConfigError::LoginHubUnavailable { .. }) => {
+            UnreadyReason::LoginHubUnavailable.into()
+        }
         _ => UnreadyDetails::default(),
     };
     ProviderReadiness {
         ok,
         provider: config.selection.provider.clone(),
         model: config.selection.model.clone(),
-        base_url_host: base_url_host(&config.selection.base_url),
+        base_url_host: base_url_host(
+            config
+                .hub
+                .as_ref()
+                .map_or(&config.selection.base_url, |hub| &hub.base_url),
+        ),
         credential_present,
         credential_source,
         credential_kind,
@@ -1382,6 +1408,10 @@ pub enum ProviderConfigError {
     MissingCredential {
         provider: String,
     },
+    LoginHubUnavailable {
+        url: String,
+        missing_key: bool,
+    },
     NativeCliUnavailable {
         provider: String,
     },
@@ -1411,6 +1441,14 @@ impl fmt::Display for ProviderConfigError {
             }
             Self::MissingCredential { provider } => {
                 write!(f, "missing credential for provider {provider}")
+            }
+            Self::LoginHubUnavailable { url, missing_key } => {
+                let reason = if *missing_key {
+                    "missing operator key"
+                } else {
+                    "health check failed"
+                };
+                write!(f, "login hub {url}: {reason}")
             }
             Self::NativeCliUnavailable { provider } => {
                 write!(f, "native {provider} CLI executable is unavailable")
@@ -1512,15 +1550,18 @@ pub fn resolve_credential_origin(
     resolve_credential(env, provider)
         .map_err(|_| CredentialOriginUnavailable)
         .map(|credential| {
-            credential.map(|credential| match credential.source {
-                CredentialSource::Env { .. } => CredentialOrigin::Env,
-                CredentialSource::OceanAuthFile { .. } => CredentialOrigin::OceanAuthFile,
-                CredentialSource::CodexCliAuthFile { .. } => CredentialOrigin::CodexCliAuthFile,
-                CredentialSource::ClaudeCodeCliAuthFile { .. } => {
-                    CredentialOrigin::ClaudeCodeCliAuthFile
-                }
-                CredentialSource::ClaudeCodeKeychain => CredentialOrigin::ClaudeCodeKeychain,
-                CredentialSource::NotRequired => CredentialOrigin::NotRequired,
+            credential.and_then(|credential| {
+                Some(match credential.source {
+                    CredentialSource::Env { .. } => CredentialOrigin::Env,
+                    CredentialSource::OceanAuthFile { .. } => CredentialOrigin::OceanAuthFile,
+                    CredentialSource::CodexCliAuthFile { .. } => CredentialOrigin::CodexCliAuthFile,
+                    CredentialSource::ClaudeCodeCliAuthFile { .. } => {
+                        CredentialOrigin::ClaudeCodeCliAuthFile
+                    }
+                    CredentialSource::ClaudeCodeKeychain => CredentialOrigin::ClaudeCodeKeychain,
+                    CredentialSource::NotRequired => CredentialOrigin::NotRequired,
+                    CredentialSource::LoginHub => return None,
+                })
             })
         })
 }
@@ -1563,12 +1604,27 @@ fn resolve_openai_realtime_api_key_from_env(env: &ProviderEnv) -> Option<String>
 pub fn resolve_provider_config(env: &ProviderEnv) -> Result<ProviderConfig, ProviderConfigError> {
     let selection = resolve_model_selection(env)?;
     let credential = resolve_credential(env, &selection.provider)?;
+    let (hub, credential) = if credential.is_none() {
+        match login_hub::resolve(env, &selection.provider) {
+            Some((hub, key)) => match provider_accounts(env, &selection.provider)
+                .into_iter()
+                .next()
+            {
+                Some(account) => (None, Some(account.credential)),
+                None => (Some(hub), key),
+            },
+            None => (None, None),
+        }
+    } else {
+        (None, credential)
+    };
     let account_id = if matches!(selection.provider, ProviderId::OpenAiCodex) {
         resolve_codex_account_id(env)
     } else {
         None
     };
     Ok(ProviderConfig {
+        hub,
         selection,
         credential,
         account_id,
@@ -1691,12 +1747,13 @@ pub fn fallback_candidates(
     env: &ProviderEnv,
     exclude_provider: &ProviderId,
 ) -> Vec<ProviderConfig> {
-    fallback_candidates_matching(env, exclude_provider, |_| true)
+    fallback_candidates_matching(env, exclude_provider, false, |_| true)
 }
 
 fn fallback_candidates_matching(
     env: &ProviderEnv,
     exclude_provider: &ProviderId,
+    hub_unavailable: bool,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
     // An unavailable local service must never send its session history to a hosted model.
@@ -1708,7 +1765,16 @@ fn fallback_candidates_matching(
     }
     let refusals = RefusalProjection::for_env(env);
     let mut out: Vec<ProviderConfig> = Vec::new();
-    for alias in fallback_order(env) {
+    let order = fallback_order(env);
+    let additional_local_logins = hub_unavailable
+        .then(|| model_routes().into_iter().map(|route| route.id))
+        .into_iter()
+        .flatten();
+    for (alias, require_credential) in order
+        .into_iter()
+        .map(|alias| (alias, false))
+        .chain(additional_local_logins.map(|alias| (alias, true)))
+    {
         // Resolve this alias as if it were the selected model: same env, so the
         // OCEAN_MODEL override is the only thing that changes.
         let mut alias_env = env.clone();
@@ -1724,16 +1790,18 @@ fn fallback_candidates_matching(
             continue;
         };
         let provider = config.selection.provider.clone();
-        if &provider == exclude_provider || !permits(&config.selection) {
+        if &provider == exclude_provider
+            || (hub_unavailable && config.hub.is_some())
+            || (require_credential && config.credential.is_none())
+            || out.iter().any(|c| c.selection.provider == provider)
+            || !permits(&config.selection)
+        {
             continue;
         }
         if !config.readiness_with_refusals(&refusals).ok {
             // Not ready (e.g. its own credential is missing) — not a usable
             // failover target right now. Skip silently; this is the common,
             // expected case for providers the operator hasn't configured.
-            continue;
-        }
-        if out.iter().any(|c| c.selection.provider == provider) {
             continue;
         }
         out.push(config);
@@ -1771,7 +1839,7 @@ pub fn fallback_candidates_for_matching(
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
     if !is_local_provider(&failed.provider) {
-        return fallback_candidates_matching(env, &failed.provider, permits);
+        return fallback_candidates_matching(env, &failed.provider, false, permits);
     }
     let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
         return Vec::new();
@@ -1798,6 +1866,20 @@ pub fn fallback_candidates_for_matching(
         out.push(config);
     }
     out
+}
+
+/// Resolve fallbacks for a turn, widening the search to other local logins
+/// if the selected hub cannot serve it. Per-agent policy still filters routes.
+pub fn turn_fallback_candidates(
+    env: &ProviderEnv,
+    failed: &ProviderConfig,
+    permits: impl Fn(&ModelSelection) -> bool,
+) -> Vec<ProviderConfig> {
+    if failed.hub.is_some() && !failed.readiness().ok {
+        fallback_candidates_matching(env, &failed.selection.provider, true, permits)
+    } else {
+        fallback_candidates_for_matching(env, &failed.selection, permits)
+    }
 }
 
 /// Resolve the single best ready alternate provider for failover, or `None` when

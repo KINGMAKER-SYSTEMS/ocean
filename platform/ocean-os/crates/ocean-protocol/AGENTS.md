@@ -14,6 +14,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - `providers/hub.rs` owns the credential-free hub relay wire DTOs and the
   `ocean-hub` client. The client sends the operator key only as bearer auth,
+  keeps the destination separate from the upstream API and base URL,
   parses bounded NDJSON events without following redirects, and treats EOF
   before `Done`/`Error` as a dropped stream. Verify with
   `cargo test -p ocean-protocol hub`.
