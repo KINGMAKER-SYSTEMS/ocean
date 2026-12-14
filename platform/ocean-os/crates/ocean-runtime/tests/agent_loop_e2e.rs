@@ -2435,3 +2435,113 @@ async fn ast_edit_uses_the_current_turn_and_exact_operator_approval() {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
+
+/// A tool whose every result is `bytes` long, so a few rounds fill a small
+/// context window.
+struct BulkTool {
+    bytes: usize,
+}
+
+#[async_trait]
+impl AgentTool for BulkTool {
+    fn name(&self) -> &str {
+        "bulk"
+    }
+    fn description(&self) -> &str {
+        "returns a large body"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn requires_permission(&self) -> bool {
+        false
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        Ok(AgentToolResult::text("x".repeat(self.bytes)))
+    }
+}
+
+fn bulk_call(id: &str) -> Turn {
+    vec![done(
+        vec![tool_call(id, "bulk", serde_json::json!({}))],
+        StopReason::ToolUse,
+    )]
+}
+
+/// The user text of every `User` message in one provider request.
+fn user_texts(context: &Context) -> Vec<String> {
+    context
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => {
+                Some(content.iter().filter_map(Content::as_text).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs four tool rounds of ~3k estimated tokens each against an 8k window on a
+/// provider that is not GLM, and returns every provider request.
+async fn tight_window_requests(prompt: &str) -> Vec<Context> {
+    let provider = Arc::new(MockProvider::new(vec![
+        bulk_call("bulk-1"),
+        bulk_call("bulk-2"),
+        bulk_call("bulk-3"),
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = AgentConfig::new(
+        Model::openai_compat(
+            "mesh",
+            "local-model",
+            "http://peer.invalid/v1",
+            8_000,
+            1_000,
+        ),
+        "test system",
+    )
+    .with_session_id("e2e")
+    .with_provider(provider.clone())
+    .with_tools(vec![Arc::new(BulkTool { bytes: 12_000 })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user(prompt), None)
+        .await
+        .expect("agent run succeeds");
+    assert_no_orphan_tool_use(&run.messages);
+    assert_eq!(provider.call_count(), 4);
+    provider.contexts()
+}
+
+#[tokio::test]
+async fn a_tight_window_keeps_the_turns_instruction_on_every_provider() {
+    let prompt = "Read with bulk three times, then answer with the first codeword.";
+    let contexts = tight_window_requests(prompt).await;
+    let last = contexts.last().unwrap();
+
+    // The window cannot hold the whole loop: the oldest tool round was trimmed.
+    let results = |context: &Context| {
+        context
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::ToolResult(_)))
+            .count()
+    };
+    assert_eq!(results(last), 2, "{last:#?}");
+    // But the turn's own instruction is still the first thing the model reads.
+    assert!(
+        matches!(&last.messages[0], Message::User { .. }),
+        "{last:#?}"
+    );
+    for context in &contexts {
+        assert_eq!(user_texts(context), vec![prompt.to_string()]);
+    }
+}
+
+#[tokio::test]
+async fn an_instruction_past_the_trimming_margin_is_not_brought_back() {
+    // window / 20 = 400 estimated tokens, about 1,600 bytes of JSON.
+    let prompt = format!("Read with bulk three times. {}", "context ".repeat(300));
+    let contexts = tight_window_requests(&prompt).await;
+    assert!(user_texts(contexts.last().unwrap()).is_empty());
+}
