@@ -2095,6 +2095,7 @@ pub(super) mod tests {
                     size_bytes: Some(1),
                     context_window: Some(8192),
                     expires_at: Some("soon".into()),
+                    ..Default::default()
                 },
             )]),
             configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
