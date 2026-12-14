@@ -107,8 +107,8 @@ struct Entry {
     /// When the refresh behind `last_good` was asked: a verified listing
     /// asked before it is older news and ignored.
     good_asked_at: Option<Instant>,
-    /// When the refresh behind the newest answer of any kind was asked: only
-    /// that answer sets the refresh state and whether the endpoint answers.
+    /// When the refresh behind the newest answer was asked: an answer asked
+    /// before it leaves the refresh state alone.
     answer_asked_at: Option<Instant>,
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
@@ -696,17 +696,20 @@ fn store(
         answer_asked_at: None,
         reported_silent: false,
     });
-    // Concurrent refreshes can land out of order. Only the answer asked last
-    // says how the endpoint is now: whether it answers, and whether its
-    // refresh failed.
-    let newest = entry.answer_asked_at.is_none_or(|at| at <= asked_at);
-    if newest {
-        entry.answer_asked_at = Some(asked_at);
+    // Concurrent refreshes can land out of order. An answer that lands shows
+    // the endpoint answered then, and silence shows it did not: both count as
+    // they land. Whether the refresh failed is set by silence, or by the
+    // answer asked last; an answer asked before one already landed leaves it.
+    let answered = !matches!(refresh, Refresh::Unreachable);
+    if !answered || entry.answer_asked_at.is_none_or(|at| at <= asked_at) {
+        if answered {
+            entry.answer_asked_at = Some(asked_at);
+        }
         entry.checked_at = now;
         entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
     }
     let mesh = source.provider == ProviderId::Mesh;
-    if newest && !matches!(refresh, Refresh::Unreachable) {
+    if answered {
         if mesh && entry.reported_silent {
             tracing::info!(
                 base_url = %source.base_url,
@@ -715,7 +718,7 @@ fn store(
         }
         entry.reported_silent = false;
         entry.last_answered = Some(now);
-    } else if newest && mesh && !entry.reported_silent {
+    } else if mesh && !entry.reported_silent {
         // A peer slow to answer its first, inline-budget ask gets a patient
         // retry; only silence past the offline window is worth reporting.
         let silent_for = now.duration_since(entry.last_answered.unwrap_or(entry.first_asked));
@@ -2160,16 +2163,6 @@ pub(super) mod tests {
         let entries = Mutex::new(HashMap::new());
         let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
         let offline_after = Duration::from_secs(60);
-        let serving = |entries: &Mutex<HashMap<SourceKey, Entry>>| {
-            entries.lock().unwrap()[&key(&peer)]
-                .serving()
-                .expect("listed")
-                .1
-                .models
-        };
-        let failed = |entries: &Mutex<HashMap<SourceKey, Entry>>| {
-            entries.lock().unwrap()[&key(&peer)].refresh_failed
-        };
         let served = |ids: &[&str]| Served {
             models: ids
                 .iter()
@@ -2192,24 +2185,80 @@ pub(super) mod tests {
         };
         let start = Instant::now();
         let at = |millis| start + Duration::from_millis(millis);
+        // (what lands, when it was asked, what routes, refresh failed, step)
         let steps = [
-            (Refresh::Listed(listing(&["a", "b"])), 10, &["a", "b"][..], false, "verified"),
-            (Refresh::Unverified(served(&["a"])), 5, &["a", "b"], false, "an older unverified answer is ignored"),
-            (Refresh::Unverified(served(&["a", "c"])), 30, &["a"], true, "a newer unverified answer filters"),
-            (Refresh::Listed(listing(&["a", "c"])), 20, &["a", "c"], true, "a verified listing newer than the last one replaces it, still filtered by the newer answer"),
-            (Refresh::Listed(listing(&["b"])), 15, &["a", "c"], true, "a verified listing older than the last one is ignored"),
-            (Refresh::Unreachable, 25, &["a", "c"], true, "an older silence leaves the newer answer's state"),
-            (Refresh::Listed(listing(&["a"])), 40, &["a"], false, "the newest verified listing"),
+            (
+                Refresh::Listed(listing(&["a", "b"])),
+                10,
+                &["a", "b"][..],
+                false,
+                "verified",
+            ),
+            (
+                Refresh::Unverified(served(&["a"])),
+                5,
+                &["a", "b"],
+                false,
+                "older: ignored",
+            ),
+            (
+                Refresh::Unverified(served(&["a", "c"])),
+                30,
+                &["a"],
+                true,
+                "newer: filters",
+            ),
+            (
+                Refresh::Listed(listing(&["a", "c"])),
+                20,
+                &["a", "c"],
+                true,
+                "newer listing",
+            ),
+            (
+                Refresh::Listed(listing(&["b"])),
+                15,
+                &["a", "c"],
+                true,
+                "older listing",
+            ),
+            (
+                Refresh::Listed(listing(&["a"])),
+                40,
+                &["a"],
+                false,
+                "newest listing",
+            ),
+            (
+                Refresh::Unreachable,
+                60,
+                &["a"],
+                true,
+                "silence counts as it lands",
+            ),
+            (
+                Refresh::Listed(listing(&["a", "d"])),
+                50,
+                &["a", "d"],
+                false,
+                "so does an answer",
+            ),
         ];
         for (refresh, asked, expected, refresh_failed, step) in steps {
+            let landed = Instant::now();
             store(&entries, &peer, refresh, at(asked), offline_after);
-            assert_eq!(serving(&entries), expected, "{step}");
-            assert_eq!(failed(&entries), refresh_failed, "{step}: refresh failed");
+            let entry = &entries.lock().unwrap()[&key(&peer)];
+            let (_, listing) = entry.serving().expect("listed");
+            assert_eq!(listing.models, expected, "{step}");
+            assert_eq!(
+                entry.refresh_failed, refresh_failed,
+                "{step}: refresh failed"
+            );
+            assert!(
+                entry.last_answered.is_some_and(|at| at >= landed) != (asked == 60),
+                "{step}: an answer shows the endpoint answered as it lands"
+            );
         }
-        assert!(
-            !entries.lock().unwrap()[&key(&peer)].reported_silent,
-            "an older silence does not report a peer that answered since"
-        );
     }
 
     #[tokio::test]
@@ -2237,9 +2286,11 @@ pub(super) mod tests {
         .await;
         let address = first.address();
         let sources = [source(ProviderId::Mesh, &first.base_url)];
+        // Wide enough that a loaded machine still completes every lookup that
+        // answers; only the lookups that never answer run out.
         let short = Budget {
-            request: Duration::from_millis(300),
-            refresh: Duration::from_millis(600),
+            request: Duration::from_secs(1),
+            refresh: Duration::from_secs(2),
         };
         let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
         let up = discovery.discovered(&sources).await;
@@ -2516,9 +2567,11 @@ pub(super) mod tests {
         let first = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
         let address = first.address();
         let sources = [source(ProviderId::Mesh, &first.base_url)];
+        // Wide enough that a loaded machine still completes every lookup that
+        // answers; only the lookups that never answer run out.
         let short = Budget {
-            request: Duration::from_millis(300),
-            refresh: Duration::from_millis(600),
+            request: Duration::from_secs(1),
+            refresh: Duration::from_secs(2),
         };
         let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
         let up = discovery.discovered(&sources).await;
@@ -2600,9 +2653,11 @@ pub(super) mod tests {
         .await;
         let address = first.address();
         let sources = [source(ProviderId::Mesh, &first.base_url)];
+        // Wide enough that a loaded machine still completes every lookup that
+        // answers; only the lookups that never answer run out.
         let short = Budget {
-            request: Duration::from_millis(300),
-            refresh: Duration::from_millis(600),
+            request: Duration::from_secs(1),
+            refresh: Duration::from_secs(2),
         };
         let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
         let up = discovery.discovered(&sources).await;

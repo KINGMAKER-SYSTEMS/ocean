@@ -18,9 +18,10 @@ sharing a listed model's weights, with each one's digest and, where its own
 lookup completed, whether it calls tools; and whether `/api/tags` answered.
 The discovery entry keeps that until a verified listing. Concurrent refreshes
 can land out of order: a verified listing replaces the last one only if it was
-asked later, an unverified answer filters only if asked after the verified
-listing it filters, and only the answer asked last sets the refresh state and
-whether the endpoint answers. The last good listing is then served (and
+asked later, and an unverified answer filters only if asked after the verified
+listing it filters. An answer shows the endpoint answered, and silence that it
+did not, as each lands; whether the refresh failed is set by silence or by the
+answer asked last. The last good listing is then served (and
 counted on `/metrics`) only for what is still served: a model this refresh
 found without tools (itself, or the weights it is tagged on) stops routing and
 leaves the tag groups; a model whose lookup has not completed is unknown and
