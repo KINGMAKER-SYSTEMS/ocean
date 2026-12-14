@@ -45,9 +45,34 @@ pub struct WorkflowGraphComponent {
     pub host: Option<HostStatus>,
     /// AgentsWorld counts; `None` hides the factory line.
     pub factory: Option<FactoryCounts>,
+    /// Clock-dependent text the compact rail last painted (`clock_text`).
+    painted_clock: Vec<Option<String>>,
+}
+
+/// The compact rail's clock-dependent text: which rows are listed (finished
+/// rows age out) and the elapsed label each shows. Labels count seconds for
+/// the first hour and minutes after, so a long run changes once a minute.
+fn clock_text(rows: &[flow_panel::AgentRow]) -> Vec<Option<String>> {
+    rows.iter()
+        .map(|row| row.elapsed_secs.map(flow_panel::elapsed_label))
+        .collect()
 }
 
 impl WorkflowGraphComponent {
+    /// Whether the compact rail's clock-dependent text at `now` differs from
+    /// what it last painted, i.e. whether the passage of time alone would
+    /// change the screen. Event-driven changes repaint through their actions.
+    pub fn clock_moved(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        !self.expanded
+            && clock_text(&flow_panel::agent_rows(&self.graph.nodes, now)) != self.painted_clock
+    }
+
+    /// Record the clock-dependent text as painted at `now`, as `draw` does.
+    #[cfg(test)]
+    pub fn mark_clock_painted(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        self.painted_clock = clock_text(&flow_panel::agent_rows(&self.graph.nodes, now));
+    }
+
     pub fn state_label(&self) -> String {
         let active = self.graph.active_count();
         let hidden = self.graph.nodes.len().saturating_sub(MAX_RENDER_NODES);
@@ -127,6 +152,7 @@ impl Component for WorkflowGraphComponent {
         );
         if !self.expanded {
             let rows = flow_panel::agent_rows(&self.graph.nodes, chrono::Utc::now());
+            self.painted_clock = clock_text(&rows);
             let lines = flow_panel::lines(
                 &rows,
                 self.host.as_ref(),

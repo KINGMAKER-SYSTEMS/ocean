@@ -2450,9 +2450,9 @@ impl ChatComponent {
         self.mention_query().is_some()
     }
 
-    /// Whether a turn is currently streaming (submit → TurnFinished). The app's
-    /// render loop animates at tick rate only while this (or a live PTY) is
-    /// true, instead of redrawing 60Hz forever.
+    /// Whether a turn is currently streaming (submit → TurnFinished). Busy
+    /// alone never drives repaints: streamed text and tool progress arrive as
+    /// actions, and the busy status row is static text.
     pub fn is_busy(&self) -> bool {
         self.busy
     }

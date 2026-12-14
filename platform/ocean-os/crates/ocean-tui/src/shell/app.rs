@@ -75,6 +75,16 @@ const TERM_H: u16 = 14;
 const STATUS_TTL: Duration = Duration::from_secs(8);
 /// A quick Space tap remains typing; only a deliberate hold opens the mic.
 const DICTATION_HOLD: Duration = Duration::from_millis(1000);
+/// How often the Files tree is re-read and Git status re-polled.
+const TREE_SCAN_EVERY: Duration = Duration::from_secs(1);
+/// Clock-only repaint cadence while dictation owns the composer: its
+/// `VOICE 00:01.2` timer counts tenths and the transcribing spinner turns
+/// eight times a second. 10 fps, not the 30 Hz tick.
+const SPINNER_REPAINT: Duration = Duration::from_millis(100);
+/// Relative ages in the session rail, resume picker and editor header have
+/// minute granularity. With nothing else changing, one repaint per half
+/// minute keeps them honest without a per-surface registry.
+const MINUTES_REPAINT: Duration = Duration::from_secs(30);
 /// Floor for the dock and the main surface so neither can be squeezed to nothing.
 const MIN_TERM_H: u16 = 3;
 const MIN_CENTER_H: u16 = 5;
@@ -115,6 +125,24 @@ fn permission_mode_label(mode: PermissionMode) -> &'static str {
 fn max_term_h(center_h: u16) -> u16 {
     // reserve: 1 crumb + 1 splitter + MIN_CENTER_H surface.
     center_h.saturating_sub(2 + MIN_CENTER_H).max(MIN_TERM_H)
+}
+
+/// Whether a clock-only repaint is due: `now` lies in a later `interval` slot
+/// than the last painted frame, with slots counted from a fixed `origin`.
+///
+/// Phase-locking to a grid keeps the cadence exact under the 30 Hz tick.
+/// Pacing by "at least `interval` since the last frame" would fire one tick
+/// late every time (three 33.3 ms ticks are just short of 100 ms, and the draw
+/// lands after the tick), turning 10 fps into 7.5 fps.
+fn clock_boundary_crossed(
+    origin: Instant,
+    last_frame: Instant,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    let slot =
+        |at: Instant| at.saturating_duration_since(origin).as_nanos() / interval.as_nanos().max(1);
+    slot(now) > slot(last_frame)
 }
 
 /// Largest width one side rail may occupy while preserving the center and the
@@ -723,6 +751,10 @@ pub struct App {
     esc_armed: bool,
     /// Last time the file tree was re-read from disk (throttles the live rescan).
     last_tree_scan: Instant,
+    /// When the last frame was painted; clock-only repaints are paced from it.
+    last_frame_at: Instant,
+    /// Fixed origin for the clock-only repaint grid (`clock_boundary_crossed`).
+    clock_origin: Instant,
     /// Cached git status of the active workspace for the status-line dashboard.
     /// Refreshed in the background at startup and on the throttled tree tick.
     git_status: git::Status,
@@ -896,6 +928,8 @@ impl App {
             buttons: Vec::new(),
             esc_armed: false,
             last_tree_scan: Instant::now(),
+            last_frame_at: Instant::now(),
+            clock_origin: Instant::now(),
             git_status: git::Status::default(),
             git_status_in_flight: false,
             git_status_generation: 0,
@@ -1119,47 +1153,7 @@ impl App {
             match event {
                 Event::Render => {}
                 Event::Tick => {
-                    if let Some(id) = self
-                        .space_hold
-                        .as_ref()
-                        .filter(|hold| !hold.started && hold.pressed_at.elapsed() >= DICTATION_HOLD)
-                        .map(|hold| hold.id)
-                    {
-                        self.dispatch(Action::DictationHoldActivated { id });
-                        dirty = true;
-                    }
-                    if let Some(a) = self.pty.tick() {
-                        self.dispatch(a);
-                        dirty = true;
-                    }
-                    if let Some(a) = self.editor.tick() {
-                        self.dispatch(a);
-                        dirty = true;
-                    }
-                    // Notices are transient: past STATUS_TTL the bottom row
-                    // returns to its minimal (model-only) idle set.
-                    if self.expire_status(Instant::now()) {
-                        dirty = true;
-                    }
-                    // Live-reflect files the agent (or the terminal) creates in
-                    // the Files sidebar without a manual refresh. Throttled to
-                    // ~1s so it's a couple of cheap read_dirs, not per-tick.
-                    if self.last_tree_scan.elapsed() >= Duration::from_millis(1000) {
-                        self.tree.rescan();
-                        self.request_git_status();
-                        self.last_tree_scan = Instant::now();
-                        dirty = true;
-                    }
-                    // Keep animating while a turn is actually streaming or the
-                    // PTY is live, so those repaint at the tick cadence. NOTE:
-                    // this must key off chat.is_busy(), NOT stream_task liveness
-                    // — the SSE task is a self-healing reconnect loop that never
-                    // finishes, and gating on it forced 60Hz full redraws (and
-                    // ~20% CPU) forever once a session was bound.
-                    if self.chat.is_busy()
-                        || self.chat.dictation_is_active()
-                        || self.pty.is_active()
-                    {
+                    if self.on_tick(Instant::now(), chrono::Utc::now()) {
                         dirty = true;
                     }
                 }
@@ -1169,8 +1163,10 @@ impl App {
                 }
             }
             while let Ok(action) = self.actions_rx.try_recv() {
+                if self.action_repaints(&action) {
+                    dirty = true;
+                }
                 self.dispatch(action);
-                dirty = true;
             }
             // Close / switch the full-screen image viewer: clear its pixels and
             // force a repaint so the workbench comes back clean.
@@ -1205,6 +1201,7 @@ impl App {
             if !viewer_static && (immediate || (is_render && dirty)) {
                 terminal.draw(|f| self.draw(f))?;
                 dirty = false;
+                self.last_frame_at = Instant::now();
                 // --- full-screen viewer: place pixels once ---
                 if self.image_view.is_some() && !self.image_placed {
                     if let Some(path) = self.image_view.clone() {
@@ -1865,6 +1862,102 @@ impl App {
             true
         } else {
             false
+        }
+    }
+
+    /// Advance tick-driven state; returns whether the frame must be repainted.
+    ///
+    /// Only a real change marks the frame dirty: PTY output, editor settling,
+    /// an expiring notice, a changed Files listing, FLOW rail text that the
+    /// clock moved, or clock-driven text (`clock_repaint_interval`). A busy
+    /// turn or a live shell alone does not: their changes arrive as actions
+    /// or PTY bytes. Gating on them repainted identical frames at the 30 Hz
+    /// tick for as long as a turn ran or a shell stayed open (~25-40% of a
+    /// core on a 4-core host with a long transcript).
+    fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
+        let mut dirty = false;
+        if let Some(id) = self
+            .space_hold
+            .as_ref()
+            .filter(|hold| {
+                !hold.started && now.saturating_duration_since(hold.pressed_at) >= DICTATION_HOLD
+            })
+            .map(|hold| hold.id)
+        {
+            self.dispatch(Action::DictationHoldActivated { id });
+            dirty = true;
+        }
+        if let Some(a) = self.pty.tick() {
+            self.dispatch(a);
+            dirty = true;
+        }
+        if let Some(a) = self.editor.tick() {
+            self.dispatch(a);
+            dirty = true;
+        }
+        // Notices are transient: past STATUS_TTL the bottom row returns to its
+        // minimal (model-only) idle set.
+        if self.expire_status(now) {
+            dirty = true;
+        }
+        // Live-reflect files the agent (or the terminal) creates in the Files
+        // sidebar without a manual refresh. Throttled to a couple of cheap
+        // read_dirs a second; an unchanged listing does not repaint.
+        if now.saturating_duration_since(self.last_tree_scan) >= TREE_SCAN_EVERY {
+            if self.tree.rescan() {
+                dirty = true;
+            }
+            // Elapsed labels count seconds, then minutes after an hour, and
+            // finished rows age out: check once a second whether the text
+            // would differ rather than repainting on a fixed cadence.
+            if self.flow_rail_visible() && self.workflow_graph.clock_moved(wall) {
+                dirty = true;
+            }
+            self.request_git_status();
+            self.last_tree_scan = now;
+        }
+        dirty
+            || clock_boundary_crossed(
+                self.clock_origin,
+                self.last_frame_at,
+                now,
+                self.clock_repaint_interval(),
+            )
+    }
+
+    /// The longest a frame may stand while on-screen text changes with the
+    /// clock alone, with no input, action or PTY output to mark it dirty.
+    fn clock_repaint_interval(&self) -> Duration {
+        if self.chat.dictation_is_active() {
+            SPINNER_REPAINT
+        } else {
+            MINUTES_REPAINT
+        }
+    }
+
+    /// Whether the right rail is painting the compact FLOW list (live elapsed
+    /// labels, plus the host and factory cards).
+    fn flow_rail_visible(&self) -> bool {
+        self.show_tree && self.right_rail_mode == RightRailMode::Workflow
+    }
+
+    /// Whether dispatching `action` can change what is on screen. Background
+    /// polls that report what is already shown must not force a full repaint;
+    /// everything else conservatively does. Call before `dispatch`.
+    fn action_repaints(&self, action: &Action) -> bool {
+        match action {
+            // Polled on every tree tick; a stale generation is discarded.
+            Action::GitStatusLoaded { generation, status } => {
+                *generation == self.git_status_generation && *status != self.git_status
+            }
+            // Host every 5 s, factory every 30 s; drawn only on the FLOW rail.
+            Action::FlowHost(host) => {
+                self.flow_rail_visible() && host.as_deref() != self.workflow_graph.host.as_ref()
+            }
+            Action::FlowFactory(factory) => {
+                self.flow_rail_visible() && *factory != self.workflow_graph.factory
+            }
+            _ => true,
         }
     }
 
@@ -10416,6 +10509,239 @@ mod tests {
         assert!(!app.git_status_in_flight);
         std::fs::remove_dir_all(original_root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
+    }
+
+    /// Drive `run`'s tick path at its 30 Hz cadence over `span` of virtual
+    /// time (monotonic from `start`, wall clock from `wall`), draining
+    /// background actions the way the loop does, and count the frames it
+    /// would paint. A painted frame records what the FLOW rail showed.
+    fn painted_frames(
+        app: &mut App,
+        start: Instant,
+        wall: chrono::DateTime<chrono::Utc>,
+        span: Duration,
+    ) -> usize {
+        let tick = Duration::from_secs(1) / 30;
+        let mut frames = 0;
+        let mut now = start;
+        while now + tick <= start + span {
+            now += tick;
+            let at = wall + chrono::Duration::from_std(now - start).unwrap();
+            let mut dirty = app.on_tick(now, at);
+            while let Ok(action) = app.actions_rx.try_recv() {
+                dirty |= app.action_repaints(&action);
+                app.dispatch(action);
+            }
+            if dirty {
+                frames += 1;
+                app.last_frame_at = now;
+                app.workflow_graph.mark_clock_painted(at);
+            }
+        }
+        frames
+    }
+
+    /// A workbench on an unchanging workspace whose repaint clock starts at
+    /// `start`, with no notice waiting to expire.
+    fn quiet_app(start: Instant) -> App {
+        let mut app = offline_app();
+        app.status.clear();
+        app.clock_origin = start;
+        app.last_frame_at = start;
+        app.last_tree_scan = start;
+        app
+    }
+
+    #[tokio::test]
+    async fn idle_ticks_repaint_only_for_the_half_minute_age_refresh() {
+        let (start, wall) = (Instant::now(), chrono::Utc::now());
+        let mut app = quiet_app(start);
+        // Every second re-runs the Files rescan and Git poll; an unchanged
+        // workspace must not repaint for them.
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
+        assert_eq!(frames, 0);
+        // Minute-granularity ages ("now", "2m") still refresh twice a minute.
+        let ten = Duration::from_secs(10);
+        let frames = painted_frames(&mut app, start + ten, wall, Duration::from_secs(50));
+        assert_eq!(frames, 1);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_turn_alone_does_not_repaint() {
+        let start = Instant::now();
+        let mut app = quiet_app(start);
+        let sid = AgentSessionId(uuid::Uuid::from_u128(1));
+        app.dispatch(Action::SessionBound(sid));
+        app.dispatch(Action::AgentEvent(Box::new(AgentTurnEvent::TurnStarted {
+            session_id: sid,
+            turn_id: ocean_agent_sdk::AgentTurnId(uuid::Uuid::from_u128(2)),
+            model: None,
+        })));
+        assert!(app.chat.is_busy());
+        app.status.clear();
+        // Was 300 frames: the tick gate repainted an unchanged transcript at
+        // 30 Hz for as long as the turn ran. Streamed text and tool progress
+        // arrive as actions and repaint on their own.
+        let frames = painted_frames(&mut app, start, chrono::Utc::now(), Duration::from_secs(10));
+        assert_eq!(frames, 0);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_shell_alone_does_not_shorten_the_repaint_clock() {
+        let mut app = quiet_app(Instant::now());
+        app.dispatch(Action::Navigate(Nav::Terminal));
+        assert!(app.pty.is_active());
+        // PTY output repaints through `pty.tick()`; a silent shell does not.
+        assert_eq!(app.clock_repaint_interval(), MINUTES_REPAINT);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dictation_repaints_at_spinner_cadence_not_tick_rate() {
+        let start = Instant::now();
+        let mut app = quiet_app(start);
+        app.chat.update(&Action::DictationStart {
+            id: 1,
+            toggle: true,
+        });
+        assert!(app.chat.dictation_is_active());
+        let frames = painted_frames(&mut app, start, chrono::Utc::now(), Duration::from_secs(3));
+        assert!(
+            (27..=30).contains(&frames),
+            "about 10 fps for the 0.1 s timer and spinner, not 30: {frames} in 3 s"
+        );
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    /// `observatory_snapshot` with its execution started (and last active) at
+    /// `started`, so the FLOW rail shows an elapsed label.
+    fn observatory_snapshot_started(
+        phase: ocean_observatory::ExecutionPhase,
+        started: chrono::DateTime<chrono::Utc>,
+    ) -> ocean_observatory::ObservatorySnapshot {
+        let mut snapshot = observatory_snapshot(phase);
+        snapshot.nodes[0].started_at = started.to_rfc3339();
+        snapshot.nodes[0].last_activity_at = started.to_rfc3339();
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn flow_rail_repaints_only_when_its_elapsed_labels_change() {
+        use ocean_observatory::ExecutionPhase::{Finished, Running};
+        let (start, wall) = (Instant::now(), chrono::Utc::now());
+        let mut app = quiet_app(start);
+
+        // Under an hour the label counts seconds (`30m05`): once a second.
+        let started = wall - chrono::Duration::minutes(30);
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            observatory_snapshot_started(Running, started),
+        )));
+        assert!(app.flow_rail_visible());
+        app.workflow_graph.mark_clock_painted(wall);
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
+        assert!((9..=10).contains(&frames), "{frames} frames in 10 s");
+
+        // Past an hour it counts minutes (`2h00`): a long run, or one stuck
+        // queued, must not repaint an unchanged label every second.
+        let (start, wall) = (
+            start + Duration::from_secs(10),
+            wall + chrono::Duration::seconds(10),
+        );
+        let started = wall - chrono::Duration::seconds(2 * 3600 + 15);
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            observatory_snapshot_started(Running, started),
+        )));
+        app.workflow_graph.mark_clock_painted(wall);
+        app.last_frame_at = start;
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(60));
+        assert!(
+            (1..=3).contains(&frames),
+            "the `2h01` flip plus at most the half-minute age refresh: {frames} in 60 s"
+        );
+
+        // A finished execution shows a fixed duration: nothing to tick.
+        let (start, wall) = (
+            start + Duration::from_secs(60),
+            wall + chrono::Duration::seconds(60),
+        );
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            observatory_snapshot_started(Finished, wall),
+        )));
+        app.workflow_graph.mark_clock_painted(wall);
+        app.last_frame_at = start;
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
+        assert_eq!(frames, 0);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[test]
+    fn unchanged_background_polls_do_not_repaint() {
+        let mut app = offline_app();
+        let unchanged = Action::GitStatusLoaded {
+            generation: app.git_status_generation,
+            status: app.git_status.clone(),
+        };
+        assert!(!app.action_repaints(&unchanged));
+        let branch = git::Status {
+            is_repo: true,
+            branch: "main".into(),
+            ..git::Status::default()
+        };
+        assert!(app.action_repaints(&Action::GitStatusLoaded {
+            generation: app.git_status_generation,
+            status: branch.clone(),
+        }));
+        assert!(
+            !app.action_repaints(&Action::GitStatusLoaded {
+                generation: app.git_status_generation + 1,
+                status: branch,
+            }),
+            "a stale generation is discarded, so nothing on screen changes"
+        );
+
+        // Host and factory cards draw only on the FLOW rail.
+        let host = Action::FlowHost(Some(Box::new(flow_host())));
+        assert!(!app.flow_rail_visible());
+        assert!(!app.action_repaints(&host));
+        app.show_tree = true;
+        app.right_rail_mode = RightRailMode::Workflow;
+        assert!(app.action_repaints(&host));
+        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
+        assert!(!app.action_repaints(&host), "same sample, same card");
+        let factory = Action::FlowFactory(Some(crate::shell::flow_panel::FactoryCounts {
+            working: 1,
+            ci_wait: 2,
+            queued: 3,
+            needs_you: 4,
+        }));
+        assert!(app.action_repaints(&factory));
+        assert!(!app.action_repaints(&Action::FlowFactory(None)));
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[test]
+    fn clock_repaints_lock_to_their_interval_grid() {
+        let origin = Instant::now();
+        let at = |ms: u64| origin + Duration::from_millis(ms);
+        let every = Duration::from_millis(100);
+        assert!(!clock_boundary_crossed(origin, at(0), at(99), every));
+        assert!(clock_boundary_crossed(origin, at(0), at(100), every));
+        // A frame drawn late in a slot does not push the next one back.
+        assert!(!clock_boundary_crossed(origin, at(116), at(199), every));
+        assert!(clock_boundary_crossed(origin, at(116), at(200), every));
+        // 30 Hz ticks yield exactly 10 frames a second at a 100 ms interval.
+        let tick = Duration::from_secs(1) / 30;
+        let (mut last, mut frames) = (origin, 0);
+        for n in 1..=300u32 {
+            let now = origin + tick * n;
+            if clock_boundary_crossed(origin, last, now, every) {
+                frames += 1;
+                last = now;
+            }
+        }
+        assert_eq!(frames, 99, "every boundary from 0.1 s to 9.9 s, once");
     }
 
     #[test]
