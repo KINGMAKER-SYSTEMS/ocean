@@ -2,10 +2,11 @@
 //! content that minted them, so a stale edit can be validated / recovered.
 //!
 //! Faithful to oh-my-pi `packages/hashline/src/snapshots.ts` (the in-memory
-//! LRU store). One intentional deviation, documented on the API:
-//!  * `recorded_at` is a monotonic counter, not wall-clock — the workspace
-//!    forbids `Instant::now`/`Date.now` in some contexts and recency ordering
-//!    only needs monotonicity.
+//! LRU store).
+//!
+//! The store uses a monotonic counter for `recorded_at` to order snapshots
+//! by recency. The workspace forbids `Instant::now` and `Date.now` in some
+//! contexts.
 //!
 //! The path-count (30), versions-per-path (4), and 64 MiB text-byte bounds
 //! are enforced together.
