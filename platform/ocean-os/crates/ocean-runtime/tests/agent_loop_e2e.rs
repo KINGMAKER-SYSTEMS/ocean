@@ -2687,3 +2687,80 @@ async fn a_cloud_route_ignores_the_servers_count() {
     let contexts = dense_server_requests("glm", 8_000).await;
     assert_eq!(tool_results(contexts.last().unwrap()), 2);
 }
+
+/// One round asks for three reads at once, whose results alone are larger than
+/// an 8,000-token window, then the model answers. Returns every request.
+async fn one_oversized_batch(provider_id: &str) -> Vec<Context> {
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call("bulk-1", "bulk", serde_json::json!({})),
+                tool_call("bulk-2", "bulk", serde_json::json!({})),
+                tool_call("bulk-3", "bulk", serde_json::json!({})),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = AgentConfig::new(
+        Model::openai_compat(
+            provider_id,
+            "local-model",
+            "http://peer.invalid/v1",
+            8_000,
+            DENSE_REPLY,
+        ),
+        "test system",
+    )
+    .with_session_id("e2e")
+    .with_provider(provider.clone())
+    .with_tools(vec![Arc::new(BulkTool { bytes: 12_000 })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user(DENSE_PROMPT), None)
+        .await
+        .expect("agent run succeeds");
+    assert_no_orphan_tool_use(&run.messages);
+    // The transcript keeps every result whole.
+    for message in &run.messages {
+        if let Message::ToolResult(result) = message {
+            assert_eq!(result.content[0].as_text().map(str::len), Some(12_000));
+        }
+    }
+    provider.contexts()
+}
+
+#[tokio::test]
+async fn a_local_route_cuts_an_oversized_batch_to_fit_its_window() {
+    let contexts = one_oversized_batch("mesh").await;
+    let last = contexts.last().unwrap();
+    // Window less the reply and the 5% margin, as the trim counts it.
+    let size = request_estimate(last);
+    assert!(
+        size <= 8_000 - DENSE_REPLY as usize - 400,
+        "{size}: {last:#?}"
+    );
+    // The instruction and all three results are still there, each keeping
+    // its head and tail and noting the cut.
+    assert_eq!(user_texts(last), vec![DENSE_PROMPT.to_string()]);
+    assert_eq!(tool_results(last), 3);
+    for message in &last.messages {
+        if let Message::ToolResult(result) = message {
+            let text = result.content[0].as_text().unwrap();
+            assert!(text.starts_with("xxxx") && text.ends_with("xxxx"), "{text}");
+            assert!(
+                text.contains("of this tool result's 12000 bytes were cut here"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_route_sends_an_oversized_batch_as_before() {
+    let contexts = one_oversized_batch("glm").await;
+    for message in &contexts.last().unwrap().messages {
+        if let Message::ToolResult(result) = message {
+            assert_eq!(result.content[0].as_text().map(str::len), Some(12_000));
+        }
+    }
+}
