@@ -30,6 +30,10 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    if version_requested(env::args_os().skip(1)) {
+        println!("{}", version_line());
+        return Ok(());
+    }
     let cli = Cli::parse();
     let root = resolve_project_root(cli.project.as_deref());
     shell::run(
@@ -37,6 +41,20 @@ fn main() -> anyhow::Result<()> {
         root.to_string_lossy().into_owned(),
         cli.session.as_deref(),
     )
+}
+
+fn version_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    matches!(args.next(), Some(arg) if arg == "--version" || arg == "-V")
+}
+
+fn version_line() -> String {
+    let revision = env!("OCEAN_BUILD_REVISION");
+    let short = revision.get(..revision.len().min(9)).unwrap_or(revision);
+    let release = match env!("OCEAN_RELEASE_VERSION") {
+        "" => "dev",
+        version => version,
+    };
+    format!("ocean {release} ({short})")
 }
 
 fn resolve_project_root(cli_project: Option<&str>) -> PathBuf {
@@ -84,6 +102,20 @@ mod tests {
     fn session_flag_targets_the_native_workbench() {
         let cli = Cli::try_parse_from(["ocean", "--session", "abc123"]).expect("valid CLI");
         assert_eq!(cli.session.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn version_text_identifies_the_release_and_revision() {
+        let release = match env!("OCEAN_RELEASE_VERSION") {
+            "" => "dev",
+            version => version,
+        };
+        let revision = env!("OCEAN_BUILD_REVISION");
+        let short = revision.get(..revision.len().min(9)).unwrap_or(revision);
+        assert_eq!(version_line(), format!("ocean {release} ({short})"));
+        assert!(version_requested(
+            [std::ffi::OsString::from("--version")].into_iter()
+        ));
     }
 
     #[test]

@@ -2183,16 +2183,28 @@ fn version_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool
     matches!(args.next(), Some(arg) if arg == "--version" || arg == "-V")
 }
 
-/// `ocean-daemon <rev>`: the same `OCEAN_BUILD_REV` that `/health` reports.
+/// `ocean-daemon <rev>`: retained for the supervised updater's artifact check.
 fn version_line() -> String {
-    format!("ocean-daemon {}", env!("OCEAN_BUILD_REV"))
+    format!("ocean-daemon {}", short_revision())
+}
+
+fn short_revision() -> &'static str {
+    let revision = env!("OCEAN_BUILD_REVISION");
+    revision.get(..revision.len().min(12)).unwrap_or(revision)
+}
+
+fn release_version() -> Option<&'static str> {
+    match env!("OCEAN_RELEASE_VERSION") {
+        "" => None,
+        version => Some(version),
+    }
 }
 
 /// `GET /health` wire payload: the shared [`HealthResponse`] flattened together
-/// with a build-provenance `rev` — the short git revision the running daemon was
-/// compiled from, embedded at build time via the `OCEAN_BUILD_REV` build-script
-/// env (`-dirty` suffix when the worktree had uncommitted changes; `unknown`
-/// when git was unavailable). `flatten` keeps the wire shape stable: existing
+/// with build provenance. `rev` retains the legacy short revision used by the
+/// supervised installer, while `revision` carries the full revision embedded
+/// from `OCEAN_BUILD_REVISION` or local git (`unknown` when neither is
+/// available). `flatten` keeps the wire shape stable: existing
 /// clients that deserialize into [`HealthResponse`] still parse (it carries no
 /// `deny_unknown_fields`), and the extra field makes the *deployed* commit
 /// directly verifiable from the wire — the supervised binary's freshness and
@@ -2202,6 +2214,8 @@ struct HealthEnvelope {
     #[serde(flatten)]
     health: HealthResponse,
     rev: String,
+    revision: String,
+    release: Option<String>,
     /// What the room maintenance loop last did, and the configuration it did
     /// it under. It carries the CONFIGURATION and not only the counts because
     /// the failure this card exists to catch is silent by construction: a
@@ -2229,15 +2243,15 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
             // `0` healthy; a climbing value means GC is failing and memory is leaking.
             gc_failures_total: state.gc_failures.load(std::sync::atomic::Ordering::Relaxed),
         },
-        // Build provenance: the commit the running binary was compiled from, set by
-        // build.rs (`-dirty` suffix on uncommitted worktrees; `unknown` when git
-        // could not be run). Lets an operator confirm the supervised daemon is
-        // actually running the main commit they expect.
+        // Build provenance lets an operator confirm the running daemon's exact
+        // commit and optional release identity.
         // Read through the poison-recovering snapshot: a maintenance mutex
         // poisoned by a panicked sweep must never be what takes `/health`
         // down, since this card is how that panic becomes visible.
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
-        rev: env!("OCEAN_BUILD_REV").into(),
+        rev: short_revision().into(),
+        revision: env!("OCEAN_BUILD_REVISION").into(),
+        release: release_version().map(str::to_owned),
     })
 }
 
@@ -2315,7 +2329,7 @@ async fn ready(State(state): State<AppState>) -> Json<serde_json::Value> {
         // also tells the operator which commit the supervised daemon was built from.
         // Object-only (mirrors the failover list above) so the serialize-error
         // fallback shape stays untouched.
-        obj.insert("rev".into(), json!(env!("OCEAN_BUILD_REV")));
+        obj.insert("rev".into(), json!(short_revision()));
     }
     Json(body)
 }
@@ -31105,6 +31119,8 @@ esac
         // time). Reuses the same body bytes — the HealthResponse parse above
         // borrows them, it doesn't consume them.
         let health_json: Value = serde_json::from_slice(&bytes).expect("health body is JSON");
+        assert_eq!(health_json["revision"], env!("OCEAN_BUILD_REVISION"));
+        assert_eq!(health_json["release"], json!(release_version()));
         let rev = health_json
             .get("rev")
             .and_then(|v| v.as_str())
