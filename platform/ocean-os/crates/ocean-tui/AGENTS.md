@@ -161,6 +161,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Work Guidance
 
+- The render loop repaints only on real change. Input paints immediately;
+  actions repaint unless `App::action_repaints` proves they change nothing on
+  screen (unchanged or stale Git status, host or factory polls). The tick
+  (`App::on_tick`) repaints for PTY output, editor settling, notice expiry, a
+  changed Files listing (`Tree::rescan` reports change), or FLOW rail text the
+  clock moved (`clock_moved` compares listed rows and elapsed labels once a
+  second). Never gate repaints on a busy turn or a live shell: both repainted
+  identical frames at 30 Hz for hours (24-40% of a core). Text that changes
+  with the clock alone repaints on a phase-locked grid: 10 fps while dictation
+  owns the composer, every 30 s for minute-granularity ages.
 - Branch status in the footer is polled off-thread at startup and on the
   file-tree refresh cadence. Keep one poll in flight across project switches,
   discard results from prior workspace generations, and run Git with
@@ -524,6 +534,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
 - Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
 - File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
+- Repaint pacing (idle, busy, live shell, dictation, FLOW rail, polls): `cargo test --locked -p ocean-tui --bin ocean-tui repaint`.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`
 - `cargo check --workspace` (`--tests` too when shared enums changed)
