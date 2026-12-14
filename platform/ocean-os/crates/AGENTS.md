@@ -198,7 +198,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-board/` — room transcript card projection → `ocean-board/AGENTS.md`
 - `ocean-agent/` — session/history, alias-safe startup reconciliation, system prompt loading, per-turn serving model, route and host, native CLI fallback compatibility, and folder-agent instructions and fallback policy → `ocean-agent/AGENTS.md`
 - `ocean-core/` — shared protocol types → `ocean-core/AGENTS.md`
-- `ocean-daemon/` — HTTP daemon, process-lifetime session custody, API surface, guarded restart continuation, named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
+- `ocean-daemon/` — HTTP daemon, process-lifetime session custody, API surface, local-model picker state/endpoint projection, guarded restart continuation, named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
 - `ocean-dap/` — bounded debug adapter transport → `ocean-dap/AGENTS.md`
 - `ocean-extension/` — non-executing extension package schema validation → `ocean-extension/AGENTS.md`
 - `ocean-lsp/` — code intelligence over workspace language servers → `ocean-lsp/AGENTS.md`
@@ -211,7 +211,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-runtime/` — agent loop and permission-gated tool execution → `ocean-runtime/AGENTS.md`
 - `ocean-search/` — standalone bounded typed byte/path search → `ocean-search/AGENTS.md`
 - `ocean-store/` — SQLite durable Rooms, federation, authority decisions, attachments, profiles/resources and retirement → `ocean-store/AGENTS.md`
-- `ocean-tui/` — terminal steering cockpit → `ocean-tui/AGENTS.md`
+- `ocean-tui/` — terminal steering cockpit and local-model picker rendering → `ocean-tui/AGENTS.md`
 - `ocean-walker/` — standalone native filesystem traversal and scan caching → `ocean-walker/AGENTS.md`
 
 - Project skill compatibility: `ocean-daemon/src/longhouse_turn_preparation.rs::skill_roots` reloads runtime-directory

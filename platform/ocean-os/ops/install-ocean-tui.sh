@@ -24,8 +24,9 @@ if [[ -n "$(git -C "$REPO" status --porcelain)" ]]; then
   exit 64
 fi
 
-printf '==> building ocean-tui release from %s\n' "$(git -C "$REPO" rev-parse --short=12 HEAD)"
-( cd "$REPO" && cargo build --locked -p ocean-tui --release )
+build_revision="$(git -C "$REPO" rev-parse HEAD)"
+printf '==> building ocean-tui release from %s\n' "${build_revision:0:12}"
+( cd "$REPO" && OCEAN_BUILD_REVISION="$build_revision" cargo build --locked -p ocean-tui --release )
 
 src="$REPO/target/release/ocean-tui"
 [[ -x "$src" ]] || { echo "FATAL: build did not produce $src" >&2; exit 1; }

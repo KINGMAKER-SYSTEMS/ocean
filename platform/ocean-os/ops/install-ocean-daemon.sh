@@ -196,7 +196,7 @@ STAGE="$(mktemp -d "$LIBEXEC/.install.XXXXXX")"
 echo "==> building ocean-daemon $EXPECTED_REV (release, legacy-chromium, locked)"
 # Keep the existing interim production browser configuration. Explicit target-dir
 # prevents inherited CARGO_TARGET_DIR from selecting a stale binary.
-( cd "$REPO" && cargo build --locked -p ocean-daemon --release --features legacy-chromium --target-dir "$REPO/target" )
+( cd "$REPO" && OCEAN_BUILD_REVISION="$SOURCE_SHA" cargo build --locked -p ocean-daemon --release --features legacy-chromium --target-dir "$REPO/target" )
 BUILT_SHA="$(git -C "$REPO" rev-parse HEAD)"
 BUILT_STATUS="$(git -C "$REPO" status --porcelain)"
 if [[ "$SOURCE_SHA" != "$BUILT_SHA" ]] || [[ -n "$BUILT_STATUS" ]]; then
