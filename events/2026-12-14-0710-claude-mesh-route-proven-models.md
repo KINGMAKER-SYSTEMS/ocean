@@ -33,17 +33,23 @@ expire their listing, keep serving nothing before a verified listing.
 
 With nothing cached for an endpoint, the refresh used to probe only the first
 listed model and give up when its lookup failed, so a peer whose first-listed
-model was the failing one proved nothing. A failed probe now decides nothing:
-up to `FIRST_PROBES` (4) models are asked in turn until one answers, and a
-model that failed is not asked again in the same refresh.
+model was the failing one proved nothing. The first `FIRST_PROBES` (4) models
+are now asked at once, each with the full request budget, so hanging lookups
+cannot starve the rest: one answer shows the endpoint has a capability
+endpoint, only all of them saying it has none routes the listing unfiltered,
+and a failed or not-found lookup decides nothing and is not asked again in the
+same refresh. A fresh peer whose answer proved nothing is served nothing, as
+before, so it refuses no selection and is retried inline.
 
 ## Validation
 
-- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 33
+- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 34
   passed, including the new `a_fresh_daemon_routes_what_a_partial_answer_proved`
-  (a peer whose first-listed model's lookup never answers, with an alias known
-  only by its weights: the proven model routes, both others are unverified, the
-  peer is reachable; a local endpoint on the same stub serves nothing) and `a_model_added_since_the_verified_listing_routes_once_proven`
+  (a peer whose two first-listed models' lookups never answer, with an alias
+  known only by its weights: the proven model routes, the others are
+  unverified, the peer is reachable; a local endpoint on the same stub serves
+  nothing), `a_peer_whose_probes_prove_nothing_serves_nothing` (a hung lookup
+  and a not-found model: neither unfiltered nor an empty listing) and `a_model_added_since_the_verified_listing_routes_once_proven`
   (a new proven model routes beside the verified listing; only a model without
   tools is refused). On this host,
   `a_busy_mesh_peer_keeps_its_models_ready` and

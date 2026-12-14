@@ -367,8 +367,10 @@ target.
   answer proved calls tools, by its own lookup, routes too, so one failing
   lookup cannot hide the rest from a daemon started since or a model added
   since (local endpoints keep serving nothing until a verified listing).
-  Before any capability is known, a failed first lookup decides nothing: up
-  to four models are probed in turn until one answers. A listed
+  An answer that proved nothing serves nothing. Before any capability is
+  known, the first four models are probed at once: one answer shows the
+  endpoint has a capability endpoint, only all four saying so show it has
+  none, and a failed or not-found lookup decides nothing. A listed
   model neither routed nor found without tools (its lookup did not complete,
   or only the weights it shares are known) is `unverified` on
   `DiscoveredLocalModels`: not routed, yet neither a selection, a bare id nor

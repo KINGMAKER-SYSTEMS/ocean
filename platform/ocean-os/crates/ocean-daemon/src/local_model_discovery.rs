@@ -67,8 +67,8 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 const KEEP_WARM_EVERY: Duration = Duration::from_secs(10);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
-/// Models asked one at a time, before any capability is known for an
-/// endpoint, until one answers whether it has a capability endpoint.
+/// Models asked at once, before any capability is known for an endpoint,
+/// to decide whether it has a capability endpoint.
 const FIRST_PROBES: usize = 4;
 
 /// Time limits for one refresh: each request, and the whole refresh.
@@ -127,13 +127,21 @@ impl Entry {
     /// model whose lookup keeps failing cannot hide the rest from a daemon
     /// started since, nor a model added since; and a model it lists but
     /// neither routes nor found without tools is unverified: neither routed
-    /// nor refused.
+    /// nor refused. An answer that proved nothing serves nothing.
     fn serving(&self) -> Option<(Instant, Listing)> {
         let proven = self.listed_unverified.as_ref().filter(|_| self.mesh_peer);
         let (listed_at, mut listing) = match (&self.last_good, proven) {
             (Some((listed_at, listing)), _) => (*listed_at, listing.clone()),
-            (None, Some((asked_at, _))) => (*asked_at, Listing::default()),
-            (None, None) => return None,
+            // An answer that proved nothing gives nothing to serve, or refuse.
+            (None, Some((asked_at, served)))
+                if served
+                    .models
+                    .values()
+                    .any(|model| model.tools == Some(true)) =>
+            {
+                (*asked_at, Listing::default())
+            }
+            (None, _) => return None,
         };
         if let Some((_, served)) = &self.listed_unverified {
             listing.retain_served(served);
@@ -1067,29 +1075,35 @@ async fn fetch_tool_capable_models(
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
     let lookups = async {
-        // With nothing cached for this endpoint, one probe decides whether it
-        // has a capability endpoint at all, so a gateway listing hundreds of
-        // models is asked once. A model whose own lookup fails (its backend
-        // down behind a gateway) decides nothing: the next is asked, up to
-        // `FIRST_PROBES`, and one that failed is not asked again this refresh.
+        // With nothing cached for this endpoint, the first `FIRST_PROBES`
+        // models, asked at once, decide whether it has a capability endpoint
+        // at all, so a gateway listing hundreds of models is asked only those.
+        // It has none only when every probe says so. One answer decides it has
+        // one; a model whose own lookup fails (its backend down behind a
+        // gateway) decides nothing, and is not asked again this refresh.
         let mut failed = Vec::new();
         if capabilities.iter().all(Option::is_none) {
-            let mut decided = false;
-            for index in 0..models.len().min(FIRST_PROBES) {
-                match show_capabilities(client, budget.request, root, bearer, &models[index].0)
-                    .await
-                {
-                    Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
-                    Capabilities::Failed => failed.push(index),
+            let probes = models.len().min(FIRST_PROBES);
+            let answers = futures::future::join_all((0..probes).map(|index| {
+                show_capabilities(client, budget.request, root, bearer, &models[index].0)
+            }))
+            .await;
+            let no_endpoint = answers
+                .iter()
+                .all(|answer| matches!(answer, Capabilities::NoEndpoint));
+            if no_endpoint {
+                return Some(Refresh::Listed(unfiltered()));
+            }
+            for (index, answer) in answers.into_iter().enumerate() {
+                match answer {
                     Capabilities::Known(known) => {
                         remember(index, &known);
                         capabilities[index] = Some(known);
-                        decided = true;
-                        break;
                     }
+                    Capabilities::NoEndpoint | Capabilities::Failed => failed.push(index),
                 }
             }
-            if !decided {
+            if capabilities.iter().all(Option::is_none) {
                 return Some(Refresh::Unverified(listed_now(&capabilities)));
             }
         }
@@ -2787,17 +2801,21 @@ pub(super) mod tests {
     /// the peer did prove.
     #[tokio::test]
     async fn a_fresh_daemon_routes_what_a_partial_answer_proved() {
-        // The silent model is listed first, so the first probe fails.
-        let mut models = OLLAMA_MODELS.to_vec();
-        models.rotate_right(1);
-        assert_eq!(models[0], "mimo-v2.6:9b-nvfp4");
+        // Two silent models are listed first: their probes hang for the whole
+        // request budget, which must not starve the others.
+        let models = [
+            "mimo-v2.6:9b-nvfp4",
+            "hf.co/Org/Model_GGUF:Q4_K_M",
+            "qwen3.8:27b-nvfp4",
+            "embeddinggemma-2:740m",
+        ];
         let stub = stub_endpoint_on(
             "127.0.0.1:0",
             &models,
             Some(&OLLAMA_CAPABILITIES),
             &[],
             &[],
-            &["mimo-v2.6:9b-nvfp4"],
+            &["mimo-v2.6:9b-nvfp4", "hf.co/Org/Model_GGUF:Q4_K_M"],
             Some(&[
                 ("qwen3.8:27b-nvfp4", "qwen-weights"),
                 ("qwen:latest", "qwen-weights"),
@@ -2822,8 +2840,12 @@ pub(super) mod tests {
         );
         assert_eq!(
             found[0].unverified,
-            ["mimo-v2.6:9b-nvfp4", "qwen:latest"],
-            "the silent one, and an alias known only by its weights, are neither routed nor refused"
+            [
+                "hf.co/Org/Model_GGUF:Q4_K_M",
+                "mimo-v2.6:9b-nvfp4",
+                "qwen:latest"
+            ],
+            "the silent ones, and an alias known only by its weights, are neither routed nor refused"
         );
         assert!(found[0].reachable, "the peer answered");
 
@@ -2832,6 +2854,37 @@ pub(super) mod tests {
         let discovery = cache(Duration::ZERO).with_budgets(short, short);
         let _ = discovery.discovered(&local).await;
         assert!(discovery.usable(&local[0]).is_none());
+    }
+
+    /// A peer whose first probes prove nothing (one lookup hangs, one model
+    /// is not found) is neither taken to lack a capability endpoint, which
+    /// would route every model it lists, nor served a listing of nothing,
+    /// which would refuse every selection.
+    #[tokio::test]
+    async fn a_peer_whose_probes_prove_nothing_serves_nothing() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["mimo-v2.6:9b-nvfp4", "gone:1b"],
+            Some(&OLLAMA_CAPABILITIES),
+            &[],
+            &[],
+            &["mimo-v2.6:9b-nvfp4"],
+            None,
+        )
+        .await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(short, short);
+        let found = discovery.discovered(&sources).await;
+
+        assert!(
+            found.iter().all(|source| source.models.is_empty()),
+            "nothing routes: {found:?}"
+        );
+        assert!(discovery.usable(&sources[0]).is_none());
     }
 
     /// A stub on `address` once the previous one has let it go.
