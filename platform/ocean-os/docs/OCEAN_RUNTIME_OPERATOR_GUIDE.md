@@ -156,6 +156,22 @@ The daemon resolves model selection in this order (`resolve_model_selection` in 
 
 So a cold start with no model anywhere fails fast rather than silently picking one. Set `OCEAN_MODEL`, or pick a model via `POST /v1/model` (which persists the selection so it flows back in as `OCEAN_MODEL` next time).
 
+For a model already listed by the configured local Ollama endpoint, send
+`{"route":"ollama/qwen3:8b"}` to `POST /v1/models/load` under the same daemon
+bearer authentication as `/v1/model`, **plus** an `X-Ocean-Operator` header
+containing the owner-only `operator.key` from the daemon's runtime config
+directory (`$OCEAN_CONFIG_DIR`, otherwise `$XDG_CONFIG_HOME/ocean-rs`, otherwise
+`$HOME/.config/ocean-rs`). Bearer authentication alone returns
+`503 operator_credential_missing` before contacting Ollama.
+It checks `/v1/models` and `/api/ps`, then
+returns `202 {"ok":true,"state":"loading","endpoint":"local","loaded_before":[...]}`
+without waiting for generation. The background `/api/generate` request contains
+only `{"model":"qwen3:8b"}` (no prompt or keep-alive override); completion or
+failure is logged. A 202 means accepted, not loaded. Unknown/malformed local
+routes or unlisted models return 404; unavailable listing or running-model
+state returns 502; other providers or bases without `/v1` return 400. This is a
+human-menu API, not an agent tool, and never changes the selected model.
+
 Send `{"endpoint":"local","name":"qwen3:8b"}` to `POST /v1/models/pull`.
 Use `local` or a configured Ollama mesh peer name as the endpoint. Model names
 can also use the `hf.co/` form. `context` is optional: omit it or send null for
@@ -782,6 +798,7 @@ POST   /v1/browser/input                  forward pointer/keyboard input to the 
 # Model selection and downloads
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
+POST   /v1/models/load                    preload a listed local Ollama model in the background
 GET    /v1/models                         available models plus non-secret provider account readiness
 POST   /v1/models/pull                    start a background Ollama download, 202 with job ID
 GET    /v1/models/pull/{id}                read Ollama download progress and outcome

@@ -8,8 +8,9 @@ pub enum Error {
     #[error("unsupported provider/api: {0}")]
     UnsupportedProvider(String),
 
+    /// Built only by `Error::from(reqwest::Error)`: see [`HttpError`].
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] HttpError),
 
     #[error("provider stream dropped: {0}")]
     StreamDropped(String),
@@ -34,6 +35,87 @@ pub enum Error {
 
     #[error("{0}")]
     Other(String),
+}
+
+/// A transport failure whose request URL keeps only its scheme, host and
+/// path. An HTTP error's text includes its URL, and a URL can carry a
+/// credential (the Google provider sends its key as `key=` in the query), so
+/// the query, fragment and user info are dropped when it is made. Its field is
+/// private: only `Error::from(reqwest::Error)` builds one, so no call site can
+/// skip that. It reads as the `reqwest::Error` it wraps.
+#[derive(Debug)]
+pub struct HttpError(reqwest::Error);
+
+impl HttpError {
+    fn new(mut error: reqwest::Error) -> Self {
+        if let Some(url) = error.url_mut() {
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
+        Self(error)
+    }
+}
+
+impl std::ops::Deref for HttpError {
+    type Target = reqwest::Error;
+
+    fn deref(&self) -> &reqwest::Error {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for HttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(HttpError::new(error))
+    }
+}
+
+impl Error {
+    /// What failed, in a fixed vocabulary safe to log: never the provider's
+    /// own text, which is attacker-influenced. It tells a stalled endpoint
+    /// from an unreachable one, a refused connection or a cut stream.
+    pub fn failure_kind(&self) -> &'static str {
+        match self {
+            Self::Http(error) if error.is_connect() && error.is_timeout() => "connect timeout",
+            Self::Http(error) if error.is_connect() => "connect",
+            Self::Http(error) if error.is_timeout() => "timeout",
+            Self::Http(error) if error.is_body() => "body",
+            Self::Http(error) if error.is_decode() => "decode",
+            Self::Http(_) => "http",
+            Self::ProviderError { .. } => "status",
+            Self::StreamDropped(_) => "stream dropped",
+            Self::InvalidResponse(_) => "invalid response",
+            Self::RetryExhausted { source, .. } => source.failure_kind(),
+            Self::Json(_) => "json",
+            Self::Io(_) => "io",
+            Self::Cancelled => "cancelled",
+            Self::MissingApiKey(_) | Self::UnsupportedProvider(_) | Self::Other(_) => "other",
+        }
+    }
+
+    /// The HTTP status behind a failure, when there is one.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::ProviderError { status, .. } => Some(*status),
+            Self::Http(error) => error.status().map(|status| status.as_u16()),
+            Self::RetryExhausted { source, .. } => source.http_status(),
+            _ => None,
+        }
+    }
 }
 
 impl Error {
@@ -160,6 +242,43 @@ pub fn quota_reset_secs(body: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// A request URL can carry a credential (Google's `key=`): an HTTP
+    /// error names its endpoint, never the query or user info.
+    #[tokio::test]
+    async fn an_http_error_carries_no_credential_from_its_url() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let url = format!(
+            "http://user:PASSWORD@127.0.0.1:{port}/v1beta/models/m:streamGenerateContent?alt=sse&key=SECRET"
+        );
+        let error = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .expect_err("nothing listens on a closed port");
+        assert!(
+            error.to_string().contains("SECRET"),
+            "reqwest's own text carries it"
+        );
+        let error = Error::from(error);
+        let text = error.to_string();
+        assert!(
+            !text.contains("SECRET") && !text.contains("PASSWORD"),
+            "{text}"
+        );
+        assert!(
+            text.contains("streamGenerateContent"),
+            "the endpoint stays: {text}"
+        );
+        assert_eq!(error.failure_kind(), "connect");
+        let cause = std::error::Error::source(&error).and_then(std::error::Error::source);
+        assert!(
+            cause.is_some(),
+            "the cause (refused, DNS, TLS) stays reachable"
+        );
+    }
+
     use super::*;
 
     #[test]

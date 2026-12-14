@@ -153,6 +153,7 @@ mod longhouse_turn_preparation;
 /// In-process turn counters, Prometheus rendering, and in-flight RAII guard.
 mod metrics;
 mod model_catalog;
+mod model_load;
 mod model_picker;
 // Background Ollama downloads and job status.
 mod model_pull;
@@ -886,6 +887,7 @@ fn app_router(
         .route("/v1/browser/screencast", get(browser_screencast))
         .route("/v1/browser/input", post(browser_input))
         .route("/v1/model", get(model_get).post(model_set))
+        .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
         .route("/v1/models/pull", post(model_pull::pull_start))
         .route("/v1/models/pull/{id}", get(model_pull::pull_status))
@@ -1976,6 +1978,7 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/browser/input",
         "GET /v1/model",
         "POST /v1/model",
+        "POST /v1/models/load",
         "GET /v1/models",
         "POST /v1/models/pull",
         "GET /v1/models/pull/{id}",
@@ -2149,6 +2152,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/browser/input",
             "GET /v1/model",
             "POST /v1/model",
+            "POST /v1/models/load",
             "GET /v1/models",
             "POST /v1/models/pull",
             "GET /v1/models/pull/{id}",
@@ -32232,10 +32236,10 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 155 to 157 for background Ollama download and status (#1024).
+        // 158 includes local background Ollama preloading (#1026).
         assert_eq!(
             banner.len(),
-            157,
+            158,
             "route baseline changed; review the manifest"
         );
 
