@@ -47,9 +47,10 @@ dense output was trimmed out, and a looser trim would let it back in past the
 window. The cost is that one dense round keeps the trim tighter for the rest
 of that run; the next run starts over. A sample is skipped when the server
 reports no total, when the total is no larger than the reply (a partial
-report), or when the request is under 1,024 estimated tokens. A real local
-round clears that last bound on its system prompt and tool schemas alone, so
-it only screens out tiny requests.
+report), or when the request is under 1,024 estimated tokens. A local round
+that offers Ocean's tools clears that last bound on its system prompt and
+tool schemas alone; a smaller request, say with tools off, is simply not
+sampled.
 Other providers keep the plain estimate: their windows are large, and some
 usage reports (the native CLIs) sum several model calls.
 
@@ -121,3 +122,7 @@ Run on this box with one crate built (`ocean-runtime`):
   example the 20,000-token window gets a request of about 20,352 tokens.
   This head returns to the only-rising ratio and keeps the per-run over-trim
   as the safer cost. It also states what the 1,024 gate does.
+- Third head (f239144e): no defects. Both mutations fail the unit test as
+  claimed, and the docs match the code. Its one soft point: "a real local
+  round always clears" the 1,024 gate holds only when Ocean's tools are
+  offered. The wording now says so.

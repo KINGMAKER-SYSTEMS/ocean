@@ -2302,9 +2302,9 @@ struct LocalTrim {
 impl LocalTrim {
     /// The highest ratio trusted from one sample.
     const MAX_DENSITY: f64 = 3.0;
-    /// Smaller requests are mostly a fixed chat template. A real local round
-    /// clears this on its system prompt and tool schemas alone, so it only
-    /// screens out tiny requests.
+    /// Smaller requests are mostly a fixed chat template. A local round that
+    /// offers Ocean's tools clears this on its system prompt and tool schemas
+    /// alone; a smaller request, say with tools off, is simply not sampled.
     const MIN_SAMPLE: usize = 1_024;
 
     fn for_model(model: &ocean_protocol::Model) -> Self {
