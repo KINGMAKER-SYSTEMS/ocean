@@ -510,6 +510,8 @@ mod tests {
             turn_id: AgentTurnId::new_v4(),
             status: AgentTurnStatus::Completed,
             error: None,
+            stop_reason: None,
+            model_rounds: None,
             wall_ms: None,
             output_tokens: None,
             input_tokens: None,

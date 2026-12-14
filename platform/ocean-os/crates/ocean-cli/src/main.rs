@@ -865,6 +865,7 @@ mod tests {
             session_id: None,
             code: Some(if ok { 0 } else { 1 }),
             stop_reason: "unknown".into(),
+            model_rounds: 0,
             wall_ms: 1234,
             stdout: "out".into(),
             terminal_error: None,

@@ -2181,6 +2181,7 @@ mod tests {
             images: None,
             decision_token: None,
             client_context: None,
+            max_turns: None,
             advisor: None,
         };
         let error = client
@@ -2254,6 +2255,7 @@ mod tests {
             images: None,
             decision_token: None,
             client_context: None,
+            max_turns: None,
             advisor: None,
         };
         for _ in 0..2 {
@@ -2371,6 +2373,7 @@ mod tests {
             images: None,
             decision_token: None,
             client_context: None,
+            max_turns: None,
             advisor: None,
         };
         let client2 = client.clone();

@@ -1296,6 +1296,7 @@ impl AgentRuntime {
                 session_id: req.session_id,
                 code: Some(409),
                 stop_reason: "invalid_request".into(),
+                model_rounds: 0,
                 wall_ms: 0,
                 stdout: String::new(),
                 terminal_error: None,
@@ -1331,6 +1332,7 @@ impl AgentRuntime {
             session_id: req.session_id,
             code: Some(503),
             stop_reason: "provider_unavailable".into(),
+            model_rounds: 0,
             wall_ms: start.elapsed().as_millis() as u64,
             stdout: String::new(),
             terminal_error: control.agent_fallback.as_ref().map(|_| error.clone()),
@@ -1369,6 +1371,7 @@ impl AgentRuntime {
                         session_id: req.session_id,
                         code: Some(400),
                         stop_reason: "invalid_request".into(),
+                        model_rounds: 0,
                         wall_ms: start.elapsed().as_millis() as u64,
                         stdout: String::new(),
                         terminal_error: None,
@@ -1476,6 +1479,7 @@ impl AgentRuntime {
                 session_id: req.session_id,
                 code: Some(code),
                 stop_reason: stop_reason.into(),
+                model_rounds: 0,
                 wall_ms: start.elapsed().as_millis() as u64,
                 stdout: String::new(),
                 terminal_error: None,
@@ -1509,6 +1513,7 @@ impl AgentRuntime {
                 session_id: req.session_id,
                 code: Some(409),
                 stop_reason: "invalid_request".into(),
+                model_rounds: 0,
                 wall_ms: start.elapsed().as_millis() as u64,
                 stdout: String::new(),
                 terminal_error: None,
@@ -1564,7 +1569,7 @@ impl AgentRuntime {
             .await;
 
         let response = match result {
-            Ok((session_id, stdout, stderr, usage, stop_reason, activity)) => {
+            Ok((session_id, stdout, stderr, usage, stop_reason, model_rounds, activity)) => {
                 // Bounded view of the tool calls the completed turn made, for
                 // the daemon's post-turn advisor observer (OMP/AD01). Only a
                 // turn that ran has one; every early return above ran no tool.
@@ -1574,6 +1579,7 @@ impl AgentRuntime {
                     session_id: Some(session_id),
                     code: Some(0),
                     stop_reason: stop_reason.into(),
+                    model_rounds,
                     wall_ms: start.elapsed().as_millis() as u64,
                     stdout,
                     terminal_error: None,
@@ -1602,6 +1608,7 @@ impl AgentRuntime {
                     session_id: failure.session_id.or(req.session_id),
                     code: Some(code),
                     stop_reason: stop_reason.into(),
+                    model_rounds: failure.model_rounds,
                     wall_ms: start.elapsed().as_millis() as u64,
                     stdout: failure.stdout,
                     terminal_error: Some(error),
@@ -1953,7 +1960,16 @@ impl AgentRuntime {
         if self.hooks.count_for(HookEvent::Stop) == 0 {
             return turn;
         }
-        let (session_id, mut stdout, mut stderr, mut usage, mut stop_reason, mut activity) = turn;
+        let (
+            session_id,
+            mut stdout,
+            mut stderr,
+            mut usage,
+            mut stop_reason,
+            mut model_rounds,
+            mut activity,
+        ) = turn;
+        let turn_budget = effective_max_turns(req.max_turns);
         let context = ocean_hooks::HookContext::new(req.cwd.clone(), session_id.to_string());
         let mut stop_hook_active = false;
         for _ in 0..=MAX_STOP_HOOK_CONTINUATIONS {
@@ -1969,22 +1985,43 @@ impl AgentRuntime {
                 HookOutcome::Block { reason } if reason.trim().is_empty() => break,
                 HookOutcome::Block { reason } => reason,
             };
+            let remaining = turn_budget.saturating_sub(model_rounds);
+            if stop_reason == "max_turns" || remaining == 0 {
+                tracing::info!(
+                    %session_id,
+                    model_rounds,
+                    turn_budget,
+                    "stop hook blocked turn release, but max_turns budget is exhausted"
+                );
+                stop_reason = "max_turns";
+                break;
+            }
             tracing::info!(
                 %session_id,
                 reason_len = reason.len(),
+                remaining_rounds = remaining,
                 "stop hook blocked turn release; continuing session with hook reason"
             );
             let mut follow = req.clone();
             follow.prompt = reason;
             follow.session_id = Some(session_id);
             follow.create_if_missing = false;
+            follow.max_turns = Some(remaining);
             // Continuations fire the hooks with `stop_hook_active: true`.
             stop_hook_active = true;
             match self
                 .dispatch_turn(follow, control.clone(), state, false)
                 .await
             {
-                Ok((_, cont_stdout, cont_stderr, cont_usage, cont_stop_reason, cont_activity)) => {
+                Ok((
+                    _,
+                    cont_stdout,
+                    cont_stderr,
+                    cont_usage,
+                    cont_stop_reason,
+                    cont_rounds,
+                    cont_activity,
+                )) => {
                     if !stdout.is_empty() && !stdout.ends_with('\n') {
                         stdout.push('\n');
                     }
@@ -1992,6 +2029,7 @@ impl AgentRuntime {
                     stderr.push_str(&cont_stderr);
                     add_continuation_usage(&mut usage, &cont_usage);
                     stop_reason = cont_stop_reason;
+                    model_rounds = model_rounds.saturating_add(cont_rounds);
                     // The advisor reviews what the operator's prompt set in
                     // motion, continuation rounds included.
                     activity.extend(cont_activity);
@@ -2009,13 +2047,22 @@ impl AgentRuntime {
                     stdout.push_str(&failure.stdout);
                     stderr.push_str(&failure.stderr);
                     add_continuation_usage(&mut usage, &failure.usage);
+                    model_rounds = model_rounds.saturating_add(failure.model_rounds);
                     tracing::warn!(%session_id, error = %e, "stop-hook continuation turn failed");
                     stderr.push_str(&format!("stop-hook continuation failed: {e}\n"));
                     break;
                 }
             }
         }
-        (session_id, stdout, stderr, usage, stop_reason, activity)
+        (
+            session_id,
+            stdout,
+            stderr,
+            usage,
+            stop_reason,
+            model_rounds,
+            activity,
+        )
     }
 
     /// Dispatch a single turn to the fake echo path or the real agent loop,
@@ -2618,6 +2665,7 @@ impl AgentRuntime {
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
         session.last_turn_error = None;
+        session.last_turn_model_rounds = None;
     }
 
     /// Startup only, read-only: the unfinished-turn candidates
@@ -2797,6 +2845,7 @@ impl AgentRuntime {
             }
             result.stop_reason.clone()
         });
+        session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
         Ok(())
     }
@@ -2805,6 +2854,16 @@ impl AgentRuntime {
     /// `SessionDetail` projection. Callers already hold the matching lane.
     pub fn session_exists_with_lease(&self, lease: &SessionOperationLease) -> anyhow::Result<bool> {
         Ok(session::load_resumable(&self.config_dir, lease.id)?.is_some())
+    }
+
+    /// Read persisted cumulative model rounds under the session's operation lease.
+    pub fn session_model_rounds_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+    ) -> anyhow::Result<u32> {
+        Ok(session::load_resumable(&self.config_dir, lease.id)?
+            .map(|session| session.model_rounds)
+            .unwrap_or(0))
     }
 
     /// Read a synchronized public snapshot while the caller retains the
@@ -3344,6 +3403,7 @@ impl AgentRuntime {
             }
         }
         session.replace_messages(messages);
+        session.model_rounds = session.model_rounds.saturating_add(1);
         session::save(&self.config_dir, &session)?;
 
         // The fake provider does no real inference; report zero usage. It runs
@@ -3355,6 +3415,7 @@ impl AgentRuntime {
             String::new(),
             TokenUsage::default(),
             "completed",
+            1,
             advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
         ))
     }
@@ -3609,6 +3670,7 @@ impl AgentRuntime {
                 stderr: String::new(),
                 streamed_output: false,
                 usage: TokenUsage::default(),
+                model_rounds: 0,
                 error: anyhow::Error::new(AgentError::Provider(
                     ocean_protocol::Error::ProviderError {
                         status,
@@ -3847,11 +3909,7 @@ impl AgentRuntime {
         let mut cfg = AgentConfig::new(snapshot.model.clone(), system_prompt)
             .with_tools(tools)
             .with_tool_discovery(snapshot.provider_config.selection.provider != ProviderId::Fake)
-            .with_max_turns(
-                req.max_turns
-                    .or_else(|| positive_env_u32("OCEAN_AGENT_MAX_TURNS"))
-                    .unwrap_or(AgentConfig::DEFAULT_MAX_TURNS),
-            )
+            .with_max_turns(effective_max_turns(req.max_turns))
             .with_turn_timeout_secs(round_timeout_secs)
             .with_permission(permission)
             // Stamp the session onto every runtime AgentEvent so the daemon SSE
@@ -3976,6 +4034,8 @@ impl AgentRuntime {
         let mut streamed_output = false;
         let mut round_output_start = (0, 0);
         let mut native_usage = None;
+        let base_model_rounds = session.model_rounds;
+        let mut completed_model_rounds: u32 = 0;
         while let Some(ev) = rx.recv().await {
             if let Some(sink) = event_sink.as_ref() {
                 let _ = sink.send(ev.clone());
@@ -4005,10 +4065,12 @@ impl AgentRuntime {
                 }
                 AgentEvent::AssistantMessage { .. } if !stdout.ends_with('\n') => {
                     streamed_output = true;
+                    completed_model_rounds = completed_model_rounds.saturating_add(1);
                     stdout.push('\n');
                 }
                 AgentEvent::AssistantMessage { .. } => {
                     streamed_output = true;
+                    completed_model_rounds = completed_model_rounds.saturating_add(1);
                 }
                 AgentEvent::ToolExecutionStart {
                     tool_name, args, ..
@@ -4068,6 +4130,7 @@ impl AgentRuntime {
                     } else {
                         session.messages.extend(messages);
                     }
+                    session.model_rounds = base_model_rounds.saturating_add(completed_model_rounds);
                     let checkpoint_span =
                         tracing::info_span!("checkpoint", messages = session.messages.len());
                     let _checkpoint = checkpoint_span.enter();
@@ -4116,6 +4179,7 @@ impl AgentRuntime {
                         &usage_messages,
                         snapshot.model.context_window,
                     ),
+                    model_rounds: completed_model_rounds,
                 }
                 .into());
             }
@@ -4161,7 +4225,16 @@ impl AgentRuntime {
             Some(capped) => advisor_activity::advisor_activity_view(&capped[turn_start..]),
             None => advisor_activity::advisor_activity_view(&session.messages[turn_start..]),
         };
-        Ok((session.id, stdout, stderr, usage, run.stop_reason, activity))
+        debug_assert_eq!(completed_model_rounds, run.model_rounds);
+        Ok((
+            session.id,
+            stdout,
+            stderr,
+            usage,
+            run.stop_reason,
+            run.model_rounds,
+            activity,
+        ))
     }
 }
 
@@ -4174,6 +4247,7 @@ type TurnOutcome = (
     String,
     TokenUsage,
     &'static str,
+    u32,
     advisor_activity::AdvisorActivityView,
 );
 
@@ -4229,6 +4303,7 @@ struct TurnFailure {
     /// failure. Those rounds were billed and checkpointed, so a failed,
     /// cancelled or timed-out turn must not report zero.
     usage: TokenUsage,
+    model_rounds: u32,
 }
 
 /// Fold a stop-hook continuation's usage into the turn it extends. Counters
@@ -4421,6 +4496,7 @@ struct FailedTurnOutput {
     stdout: String,
     stderr: String,
     usage: TokenUsage,
+    model_rounds: u32,
 }
 
 fn take_turn_failure(err: anyhow::Error, output: &mut FailedTurnOutput) -> anyhow::Error {
@@ -4429,6 +4505,7 @@ fn take_turn_failure(err: anyhow::Error, output: &mut FailedTurnOutput) -> anyho
             output.stdout = turn.stdout;
             output.stderr = turn.stderr;
             output.usage = turn.usage;
+            output.model_rounds = turn.model_rounds;
             turn.error
         }
         Err(other) => other,
@@ -4520,6 +4597,13 @@ fn positive_env_u32(name: &str) -> Option<u32> {
         .ok()
         .and_then(|raw| raw.trim().parse().ok())
         .filter(|value| *value > 0)
+}
+
+fn effective_max_turns(requested: Option<u32>) -> u32 {
+    requested
+        .filter(|&n| n > 0)
+        .or_else(|| positive_env_u32("OCEAN_AGENT_MAX_TURNS"))
+        .unwrap_or(AgentConfig::DEFAULT_MAX_TURNS)
 }
 
 #[derive(Clone, Debug)]
@@ -8781,6 +8865,7 @@ mod tests {
 
             assert!(res.ok, "{}", res.stderr);
             assert_eq!(res.stop_reason, status);
+            assert_eq!(res.model_rounds, max_turns as u32);
             assert!(res.stdout.contains(expected_text), "{}", res.stdout);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), max_turns);
             assert_eq!(res.usage.context_is_floor, context_is_floor);
@@ -8790,6 +8875,8 @@ mod tests {
             let detail = runtime.session_detail(session_id).unwrap();
             assert_eq!(detail.last_turn_status.as_deref(), Some(status));
             assert_eq!(detail.last_turn_error, None);
+            assert_eq!(detail.model_rounds, max_turns as u32);
+            assert_eq!(detail.last_turn_model_rounds, Some(max_turns as u32));
             let turn = detail.durable_turn.as_ref().unwrap();
             assert_eq!(Some(turn.request_id), res.request_id);
             assert_eq!(turn.accepted_user_boundary, Some(1));
@@ -8797,6 +8884,143 @@ mod tests {
             let last = detail.transcript.last().unwrap();
             assert_eq!(last.role, "assistant");
             assert!(last.text.contains(expected_text), "{}", last.text);
+        }
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_hook_continuations_share_max_turns_budget() {
+        use ocean_protocol::{AssistantMessageEvent, StopReason};
+        use std::os::unix::fs::PermissionsExt;
+
+        let config_dir = temp_config_dir("stop-hook-max-turns-budget");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let hook_path = config_dir.join("always-block-stop.sh");
+        let hook_log = config_dir.join("hook-hits.log");
+        std::fs::write(
+            &hook_path,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'hit\\n' >> \"$1\"\nprintf '{\"decision\":\"block\",\"reason\":\"keep going\"}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tool_round = scripted_assistant("");
+        tool_round.content = vec![Content::ToolCall {
+            id: "call-hook".into(),
+            name: "ls".into(),
+            arguments: serde_json::json!({ "path": "." }),
+            thought_signature: None,
+        }];
+        tool_round.stop_reason = StopReason::ToolUse;
+        let tool_ev = || {
+            vec![AssistantMessageEvent::Done {
+                reason: StopReason::ToolUse,
+                message: tool_round.clone(),
+            }]
+        };
+        let text_ev = |text: &str| {
+            vec![AssistantMessageEvent::Done {
+                reason: StopReason::Stop,
+                message: scripted_assistant(text),
+            }]
+        };
+
+        let cases = [
+            // Initial run exhausts max_turns=3 (2 tool rounds + 1 synthesis):
+            // Stop hook still runs, but cannot grant a fresh budget or overwrite max_turns.
+            (
+                3u32,
+                3usize,
+                1usize,
+                vec![
+                    tool_ev(),
+                    tool_ev(),
+                    text_ev("initial summary"),
+                    text_ev("extra"),
+                ],
+            ),
+            // Initial run uses 1 round; continuation gets remaining 2 rounds +
+            // at most 1 extra synthesis round = 4 rounds total; Stop hook fires
+            // after both the initial run and the capped continuation.
+            (
+                3u32,
+                4usize,
+                2usize,
+                vec![
+                    text_ev("initial done"),
+                    tool_ev(),
+                    tool_ev(),
+                    text_ev("continuation summary"),
+                    text_ev("must not run"),
+                ],
+            ),
+            // Initial run uses its entire max_turns=1 budget cleanly; a
+            // blocking Stop hook runs, has 0 rounds left, and stops with max_turns.
+            (
+                1u32,
+                1usize,
+                1usize,
+                vec![text_ev("single round"), text_ev("extra")],
+            ),
+        ];
+
+        for (max_turns, expected_rounds, expected_hook_hits, rounds) in cases {
+            let _ = std::fs::remove_file(&hook_log);
+            let mut runtime = runtime(
+                config_dir.clone(),
+                provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
+            );
+            runtime.hooks = ocean_hooks::HooksConfig {
+                stop: vec![ocean_hooks::HookCommand {
+                    command: hook_path.display().to_string(),
+                    args: vec![hook_log.display().to_string()],
+                    timeout_secs: 10,
+                    enabled: true,
+                }],
+            };
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            runtime.test_turn_provider =
+                Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
+                    calls: calls.clone(),
+                    rounds,
+                })));
+            let session_id = SessionId::new_v4();
+            let lease = runtime.try_session_operation(session_id).unwrap();
+            let res = runtime
+                .prompt_with_lease(
+                    PromptRequest {
+                        prompt: "run with hook".into(),
+                        images: None,
+                        request_id: None,
+                        session_id: Some(session_id),
+                        create_if_missing: true,
+                        max_turns: Some(max_turns),
+                        yolo: true,
+                        cwd: config_dir.display().to_string(),
+                        project_id: None,
+                        client_type: None,
+                        decision_token: None,
+                    },
+                    PromptControl::yolo(true),
+                    &lease,
+                )
+                .await;
+
+            assert!(res.ok, "{}", res.stderr);
+            assert_eq!(res.stop_reason, "max_turns");
+            assert_eq!(res.model_rounds, expected_rounds as u32);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                expected_rounds
+            );
+            assert_eq!(
+                std::fs::read_to_string(&hook_log).unwrap().lines().count(),
+                expected_hook_hits
+            );
+            let detail = runtime.session_detail(session_id).unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some("max_turns"));
+            assert_eq!(detail.model_rounds, expected_rounds as u32);
+            assert_eq!(detail.last_turn_model_rounds, Some(expected_rounds as u32));
         }
         let _ = std::fs::remove_dir_all(config_dir);
     }
@@ -13985,6 +14209,7 @@ done
             stderr: String::new(),
             streamed_output: false,
             usage: TokenUsage::default(),
+            model_rounds: 0,
             error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
                 status,
                 body: "synthetic refusal".into(),
@@ -14410,6 +14635,7 @@ done
             stderr: String::new(),
             streamed_output: false,
             usage: TokenUsage::default(),
+            model_rounds: 0,
             error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
                 status: 503,
                 body: "overloaded".into(),
@@ -14429,6 +14655,7 @@ done
             stderr: String::new(),
             streamed_output: true,
             usage: TokenUsage::default(),
+            model_rounds: 0,
             error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
                 status: 503,
                 body: "overloaded".into(),
@@ -14450,6 +14677,7 @@ done
             stderr: String::new(),
             streamed_output: false,
             usage: TokenUsage::default(),
+            model_rounds: 0,
             error: anyhow::Error::new(AgentError::Provider(ocean_protocol::Error::ProviderError {
                 status: 400,
                 body: "bad request".into(),
@@ -14476,6 +14704,7 @@ done
             stderr: String::new(),
             streamed_output: false,
             usage: TokenUsage::default(),
+            model_rounds: 0,
             error: anyhow::Error::new(AgentError::Timeout { secs: 300 }),
         }
         .into();

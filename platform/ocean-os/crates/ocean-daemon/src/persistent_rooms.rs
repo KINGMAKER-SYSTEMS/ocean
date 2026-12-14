@@ -3928,6 +3928,7 @@ fn interrupted_room_result(
         session_id: Some(core_sid(session_id)),
         code: Some(1),
         stop_reason: "interrupted".into(),
+        model_rounds: 0,
         wall_ms: 0,
         stdout: String::new(),
         terminal_error: None,
@@ -3936,6 +3937,21 @@ fn interrupted_room_result(
         usage: Default::default(),
         tool_activity: String::new(),
     }
+}
+
+fn interrupted_room_result_with_rounds(
+    runtime: &ocean_agent::AgentRuntime,
+    lease: &ocean_agent::SessionOperationLease,
+    request_id: Uuid,
+    session_id: AgentSessionId,
+    base_rounds: u32,
+) -> ocean_core::PromptResponse {
+    let mut result = interrupted_room_result(request_id, session_id);
+    result.model_rounds = runtime
+        .session_model_rounds_with_lease(lease)
+        .unwrap_or(base_rounds)
+        .saturating_sub(base_rounds);
+    result
 }
 
 impl RoomTurnFinalizer {
@@ -4434,10 +4450,23 @@ pub(super) async fn spawn_room_agent_turn(
             cancel_room_request(&state, request_id, &cancel).await;
         }
 
+        let base_rounds = state
+            .runtime
+            .session_model_rounds_with_lease(&session_lease)
+            .unwrap_or(0);
         let result = tokio::select! { biased;
-            _ = cancel.cancelled() => interrupted_room_result(request_id, session_id),
-            result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => result,
-        };
+            _ = cancel.cancelled() => None,
+            result = state.runtime.prompt_with_lease(prompt_req, control, &session_lease) => Some(result),
+        }
+        .unwrap_or_else(|| {
+            interrupted_room_result_with_rounds(
+                &state.runtime,
+                &session_lease,
+                request_id,
+                session_id,
+                base_rounds,
+            )
+        });
         if cancel.is_cancelled() || operation_authority.is_current().ok() != Some(true) {
             cancel_room_request(&state, request_id, &cancel).await;
         }
@@ -15374,6 +15403,71 @@ argv = ["status", "--requester", "{requester}"]
             .iter()
             .any(|row| row.author_kind == RoomParticipantKind::Agent
                 && row.kind == RoomMessageKind::Message));
+    }
+
+    #[tokio::test]
+    async fn cancelled_room_turn_preserves_checkpointed_model_rounds() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::tests::isolated_room_fixture_state(&tmp);
+        let session_id = AgentSessionId::new_v4();
+        let cwd = canonical_test_workspace(tmp.path());
+        let core_id = core_sid(session_id);
+        let lease = state.runtime.session_operation(core_id).await;
+        let req = |id, prompt: &str| PromptRequest {
+            prompt: prompt.into(),
+            images: None,
+            request_id: Some(id),
+            session_id: Some(core_id),
+            create_if_missing: true,
+            max_turns: None,
+            yolo: true,
+            cwd: cwd.clone(),
+            project_id: None,
+            client_type: Some("room".into()),
+            decision_token: None,
+        };
+        let run = |prompt| {
+            state.runtime.prompt_with_lease(
+                req(Uuid::new_v4(), prompt),
+                ocean_agent::PromptControl::yolo(true),
+                &lease,
+            )
+        };
+        assert!(run("prior").await.ok);
+        let request_id = Uuid::new_v4();
+        let base = state
+            .runtime
+            .session_model_rounds_with_lease(&lease)
+            .unwrap();
+        assert_eq!(base, 1);
+        assert!(run("round-1").await.ok && run("round-2").await.ok);
+        // The fake runs populated checkpointed rounds and settled their own
+        // request markers. Admit the interrupted marker after those fixtures,
+        // so its finalizer still owns the current unfinished request.
+        let mut durable =
+            DurableTurnGuard::admit(&state.runtime, &lease, &req(request_id, "cancelled")).unwrap();
+        let res = interrupted_room_result_with_rounds(
+            &state.runtime,
+            &lease,
+            request_id,
+            session_id,
+            base,
+        );
+        assert_eq!(
+            (res.stop_reason.as_str(), res.model_rounds),
+            ("interrupted", 2)
+        );
+        durable.finish(&lease, &res);
+        let detail = state.runtime.session_detail(core_id).unwrap();
+        assert_eq!(
+            (
+                detail.model_rounds,
+                detail.last_turn_model_rounds,
+                detail.last_turn_error.as_deref()
+            ),
+            (3, Some(2), Some("interrupted"))
+        );
     }
 
     #[tokio::test]

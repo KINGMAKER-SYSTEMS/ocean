@@ -70,6 +70,13 @@ pub struct Session {
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
+    /// Cumulative provider model rounds executed across this session. Never
+    /// reduced by `MAX_SESSION_MESSAGES` history trimming or compaction.
+    #[serde(default)]
+    pub model_rounds: u32,
+    /// Provider model rounds executed during the most recent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_model_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<ocean_core::DurableSessionTurn>,
     /// Restart continuation (#635) the startup sweep owes this session after
@@ -129,6 +136,8 @@ impl Session {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            model_rounds: 0,
+            last_turn_model_rounds: None,
             durable_turn: None,
             pending_continuation: None,
         }
@@ -1435,6 +1444,8 @@ pub(crate) fn session_detail(session: Session) -> SessionDetail {
         effective_provider: session.effective_provider,
         last_turn_status: session.last_turn_status,
         last_turn_error: session.last_turn_error,
+        model_rounds: session.model_rounds,
+        last_turn_model_rounds: session.last_turn_model_rounds,
         durable_turn: session.durable_turn,
         config_revision: session.config_revision,
         turns: session.messages.len() as u32,
@@ -1753,6 +1764,8 @@ mod history_search_tests {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            model_rounds: 0,
+            last_turn_model_rounds: None,
             durable_turn: None,
             pending_continuation: None,
         }

@@ -12,7 +12,7 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
 
 ## Local Contracts
 
-- Last-turn status and failure classification are additive, optional session detail fields; live detail can include the retained terminal request error.
+- Last-turn status and failure classification are additive, optional session detail fields; live detail can include the retained terminal request error. `SessionDetail.model_rounds` (cumulative) and `SessionDetail.last_turn_model_rounds` (per-turn) plus `PromptResponse.model_rounds` are additive, legacy-default fields reporting the true provider round count even when stored messages are trimmed.
 - `RequestStatus.error` and `last_event.error` carry the terminal cause. Both
   projections are optional and default absent on legacy responses. Terminal
   failures retain the existing `message` field.
