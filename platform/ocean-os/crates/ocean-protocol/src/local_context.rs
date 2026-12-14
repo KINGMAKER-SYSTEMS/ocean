@@ -11,8 +11,9 @@ const MAX_METADATA_BYTES: usize = 1024 * 1024;
 /// Return the serving context for the selected route when the backend reports
 /// one. Training context metadata alone does not describe the loaded runner.
 pub async fn backend_context_window(model: &Model) -> Option<u32> {
-    // A mesh peer is read like Ollama, the server the mesh routes to today;
-    // any other server answers `api/show` with an error and keeps the default.
+    // A mesh peer is read like Ollama first, the server most peers run; a
+    // server without Ollama's endpoints answers them with an error and is read
+    // from its `/v1/models` listing instead.
     if !matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh") {
         return None;
     }
@@ -55,8 +56,26 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
             return Some(window);
         }
     }
-    let ps = metadata(client.get(root.join("api/ps").ok()?)).await?;
-    loaded_ollama_context(&ps, &model.id)
+    if let Some(ps) = metadata(client.get(root.join("api/ps").ok()?)).await {
+        if let Some(window) = loaded_ollama_context(&ps, &model.id) {
+            return Some(window);
+        }
+    }
+    // An OpenAI-style server behind the route (vLLM, or an MLX server that
+    // follows it) has no Ollama endpoint but lists the longest sequence it serves.
+    let listing = metadata(client.get(root.join("v1/models").ok()?)).await?;
+    listed_serving_context(&listing, &model.id)
+}
+
+/// The `max_model_len` an OpenAI-style `/v1/models` listing reports for exactly
+/// `wire_id`. vLLM-style servers set it to the longest sequence they serve,
+/// which is the serving context; Ollama's listing omits it.
+fn listed_serving_context(listing: &Value, wire_id: &str) -> Option<u32> {
+    listing["data"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(wire_id))
+        .and_then(|entry| token_count(&entry["max_model_len"]))
 }
 
 pub fn llama_cpp_props(client: &Client, url: Url, model: &str) -> RequestBuilder {
@@ -234,6 +253,150 @@ mod tests {
         );
         assert_eq!(backend_context_window(&model).await, Some(32_768));
         server.await.unwrap();
+    }
+
+    /// A local HTTP server that answers each connection's one request from a
+    /// fixed table (anything else is a JSON 404) and records the requests.
+    struct Fixture {
+        address: std::net::SocketAddr,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Fixture {
+        async fn serve(routes: Vec<(&'static str, String)>) -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = requests.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let (mut request, mut length) = (String::new(), 0);
+                    loop {
+                        let mut line = String::new();
+                        if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if request.is_empty() {
+                            request = line.rsplit_once(' ').unwrap().0.to_owned();
+                        }
+                    }
+                    socket.read_exact(&mut vec![0; length]).await.unwrap();
+                    let (status, body) = routes.iter().find(|(route, _)| *route == request).map_or(
+                        ("404 Not Found", r#"{"detail":"Not Found"}"#),
+                        |(_, body)| ("200 OK", body.as_str()),
+                    );
+                    log.lock().unwrap().push(request);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+            Self {
+                address,
+                requests,
+                server,
+            }
+        }
+
+        async fn context_window(&self, provider: &str, id: &str) -> Option<u32> {
+            let base = format!("http://{}/v1", self.address);
+            backend_context_window(&Model::openai_compat(provider, id, base, 16_384, 2_048)).await
+        }
+
+        fn take_requests(&self) -> Vec<String> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_route_without_ollama_endpoints_reads_its_listed_serving_context() {
+        let listing = json!({"object": "list", "data": [
+            {"id": "qwen:35b-long", "object": "model", "max_model_len": 2_097_152},
+            {"id": "qwen:35b", "object": "model", "max_model_len": 1_048_576},
+            {"id": "bench", "object": "model"},
+            {"id": "huge", "object": "model", "max_model_len": 4_294_967_296_u64}
+        ]});
+        let server = Fixture::serve(vec![("GET /v1/models", listing.to_string())]).await;
+        for (provider, id, expected) in [
+            ("mesh", "qwen:35b", Some(1_048_576)),
+            ("ollama", "qwen:35b", Some(1_048_576)),
+            // Only the exact id counts, and only a usable length.
+            ("mesh", "QWEN:35b", None),
+            ("mesh", "qwen", None),
+            ("mesh", "bench", None),
+            ("mesh", "huge", None),
+            ("mesh", "missing", None),
+        ] {
+            assert_eq!(
+                server.context_window(provider, id).await,
+                expected,
+                "{provider}/{id}"
+            );
+            assert_eq!(
+                server.take_requests(),
+                ["POST /api/show", "GET /api/ps", "GET /v1/models"],
+                "{provider}/{id}"
+            );
+        }
+        // Not the probe's own business: hosted routes and a broken listing.
+        assert_eq!(
+            server.context_window("openai-compatible", "qwen:35b").await,
+            None
+        );
+        assert!(server.take_requests().is_empty());
+        let broken = Fixture::serve(vec![("GET /v1/models", "{\"data\":".into())]).await;
+        assert_eq!(broken.context_window("mesh", "qwen:35b").await, None);
+    }
+
+    #[tokio::test]
+    async fn ollamas_own_context_reports_come_before_the_listing() {
+        let listing = json!({"data": [{"id": "qwen:35b", "max_model_len": 1_048_576}]}).to_string();
+        let ps = json!({"models": [{"name": "qwen:35b", "context_length": 32_768}]}).to_string();
+        let show = json!({"serving_context_length": 65_536}).to_string();
+
+        let loaded = Fixture::serve(vec![
+            ("GET /api/ps", ps.clone()),
+            ("GET /v1/models", listing.clone()),
+        ])
+        .await;
+        assert_eq!(
+            loaded.context_window("mesh", "qwen:35b").await,
+            Some(32_768)
+        );
+        assert_eq!(loaded.take_requests(), ["POST /api/show", "GET /api/ps"]);
+
+        let configured = Fixture::serve(vec![
+            ("POST /api/show", show),
+            ("GET /api/ps", ps),
+            ("GET /v1/models", listing),
+        ])
+        .await;
+        assert_eq!(
+            configured.context_window("mesh", "qwen:35b").await,
+            Some(65_536)
+        );
+        assert_eq!(configured.take_requests(), ["POST /api/show"]);
     }
 
     #[test]
