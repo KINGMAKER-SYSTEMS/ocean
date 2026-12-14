@@ -65,12 +65,15 @@ Run on this box with one crate built (`ocean-runtime`):
   8,000, reply 1,000, three tool rounds of about 3,000 estimated tokens).
   Every request after the first sample fits window less reply as the server
   counts it, and still carries the turn's instruction.
-- Mutation: switching the calibration off fails the end-to-end test; the
-  third request is about 9,400 counted tokens in an 8,000 window.
+- Mutation: switching the calibration off fails the end-to-end test: the
+  requests then fit only the plain estimate, which the scripted server counts
+  1.5x over.
 - The tight-window tests from #1055 still pass with the tool-schema reserve.
 - `cargo test -p ocean-runtime --no-fail-fast`: everything passes except the
-  five tests that fail the same way on main on this box (recorded in
-  `events/2026-12-14-1348-claude-keep-instruction-every-provider.md`).
+  five unrelated tests recorded in
+  `events/2026-12-14-1348-claude-keep-instruction-every-provider.md`: three
+  that fail the same way on main on this box, and two that list the locally
+  installed `ast-grep`.
 - `cargo fmt --all -- --check`: clean. `cargo clippy -p ocean-runtime
   --all-targets`: no findings in the changed files.
 - Live: the eight-file glm@studio turn runs after rollout; this event records
