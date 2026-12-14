@@ -117,13 +117,32 @@ struct Entry {
 
 impl Entry {
     /// The last good listing, less any model the endpoint no longer lists.
+    /// Before any listing is verified, the models the latest answer proved
+    /// call tools, so one model whose lookup keeps failing cannot hide the
+    /// rest. A listed model whose lookup has not completed, and that this
+    /// does not route, is unverified: neither routed nor refused.
     fn serving(&self) -> Option<(Instant, Listing)> {
-        let (listed_at, listing) = self.last_good.as_ref()?;
-        let mut listing = listing.clone();
-        if let Some((_, served)) = &self.listed_unverified {
-            listing.retain_served(served);
+        let unverified = self.listed_unverified.as_ref();
+        let (listed_at, mut listing) = match (&self.last_good, unverified) {
+            (Some((listed_at, listing)), _) => {
+                let mut listing = listing.clone();
+                if let Some((_, served)) = unverified {
+                    listing.retain_served(served);
+                }
+                (*listed_at, listing)
+            }
+            (None, Some((asked_at, served))) => (*asked_at, Listing::proven(served)),
+            (None, None) => return None,
+        };
+        if let Some((_, served)) = unverified {
+            listing.unverified = served
+                .tools()
+                .into_iter()
+                .filter(|(id, tools)| tools.is_none() && !listing.models.iter().any(|m| m == id))
+                .map(|(id, _)| id.to_string())
+                .collect();
         }
-        Some((*listed_at, listing))
+        Some((listed_at, listing))
     }
 }
 
@@ -135,9 +154,46 @@ struct Listing {
     reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
+    /// Listed models whose capability lookup has not completed and that
+    /// this listing does not route.
+    unverified: Vec<String>,
 }
 
 impl Listing {
+    /// What an unverified answer proved: each model whose own lookup shows
+    /// it calls tools, with what that lookup and `/api/tags` said of it. A
+    /// model known only through weights it shares waits for a verified
+    /// listing, since discovery can veto, never invent, a route.
+    fn proven(served: &Served) -> Self {
+        let mut listing = Listing::default();
+        for (id, model) in &served.models {
+            if model.tools != Some(true) {
+                continue;
+            }
+            listing.models.push(id.clone());
+            if let Some(digest) = &model.digest {
+                listing.reported_digests.insert(id.clone(), digest.clone());
+                if served.tags_answered {
+                    listing.ollama_tags.insert(id.clone(), digest.clone());
+                }
+            }
+            if let Some(quantization) = &model.quantization {
+                listing
+                    .served_quants
+                    .insert(id.clone(), quantization.clone());
+            }
+            if let Some(context) = model.context {
+                listing.configured_contexts.insert(id.clone(), context);
+                listing.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            if let Some(size) = model.size {
+                listing.local.entry(id.clone()).or_default().size_bytes = Some(size);
+            }
+        }
+        listing.share_quants();
+        listing
+    }
+
     /// Keep only what the endpoint serves now. A model this refresh found no
     /// longer calls tools (itself, or the weights it is tagged on) stops
     /// routing; one whose lookup has not completed is unknown, not absent, and
@@ -146,20 +202,12 @@ impl Listing {
     /// `/api/tags` is unknown, the last known aliases of a kept model that
     /// still calls tools stay.
     fn retain_served(&mut self, served: &Served) {
-        let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
-        for model in served.models.values() {
-            if let (Some(digest), Some(tools)) = (&model.digest, model.tools) {
-                *weights_call_tools.entry(digest.as_str()).or_insert(tools) |= tools;
-            }
-        }
+        let calls_tools = served.tools();
         let mut kept: HashSet<String> = HashSet::new();
         let mut without_tools: HashSet<&String> = HashSet::new();
         let mut moved: Vec<(String, String)> = Vec::new();
         for (id, model) in &served.models {
-            let tools = model.tools.or_else(|| {
-                let digest = model.digest.as_deref()?;
-                weights_call_tools.get(digest).copied()
-            });
+            let tools = calls_tools.get(id.as_str()).copied().flatten();
             let checked = self
                 .reported_digests
                 .get(id)
@@ -239,6 +287,7 @@ impl Listing {
             served_quants: self.served_quants,
             local: self.local,
             configured_contexts: self.configured_contexts,
+            unverified: self.unverified,
             reachable,
         }
     }
@@ -318,6 +367,29 @@ struct Served {
     /// Whether `/api/tags` answered. Without it, an alias `/v1/models` leaves
     /// out cannot be told from a removed tag.
     tags_answered: bool,
+}
+
+impl Served {
+    /// Whether each served model calls tools: its own lookup, else what is
+    /// known of the weights it shares; `None` when neither says.
+    fn tools(&self) -> BTreeMap<&str, Option<bool>> {
+        let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
+        for model in self.models.values() {
+            if let (Some(digest), Some(tools)) = (&model.digest, model.tools) {
+                *weights_call_tools.entry(digest.as_str()).or_insert(tools) |= tools;
+            }
+        }
+        self.models
+            .iter()
+            .map(|(id, model)| {
+                let tools = model.tools.or_else(|| {
+                    let digest = model.digest.as_deref()?;
+                    weights_call_tools.get(digest).copied()
+                });
+                (id.as_str(), tools)
+            })
+            .collect()
+    }
 }
 
 /// One model an endpoint serves, as an unverified refresh saw it.
@@ -1999,6 +2071,7 @@ pub(super) mod tests {
                 served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
+                unverified: Vec::new(),
                 reachable: true,
             }],
             "the embedding model and the model without tools are skipped"
@@ -2062,6 +2135,7 @@ pub(super) mod tests {
                 served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
+                unverified: Vec::new(),
                 reachable: true,
             }]
         );
@@ -2172,6 +2246,7 @@ pub(super) mod tests {
                 },
             )]),
             configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
+            unverified: Vec::new(),
         };
         let model = |digest: Option<&str>, tools, quantization: Option<&str>, size| ServedModel {
             digest: digest.map(str::to_string),
@@ -2605,6 +2680,45 @@ pub(super) mod tests {
             1,
             "only the unseen model is asked"
         );
+    }
+
+    /// A peer one of whose models never answers its lookup (the Studio's
+    /// gateway while that model's backend is down): a daemon that starts then
+    /// has no verified listing to fall back on, and must not hide the models
+    /// the peer did prove.
+    #[tokio::test]
+    async fn a_fresh_daemon_routes_what_a_partial_answer_proved() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &OLLAMA_MODELS,
+            Some(&OLLAMA_CAPABILITIES),
+            &[],
+            &[],
+            &["mimo-v2.6:9b-nvfp4"],
+            None,
+        )
+        .await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let found = cache(Duration::ZERO)
+            .with_budgets(short, short)
+            .discovered(&sources)
+            .await;
+
+        assert_eq!(
+            found[0].models,
+            ["qwen3.8:27b-nvfp4"],
+            "the proven model routes"
+        );
+        assert_eq!(
+            found[0].unverified,
+            ["mimo-v2.6:9b-nvfp4"],
+            "the silent one is neither routed nor refused"
+        );
+        assert!(found[0].reachable, "the peer answered");
     }
 
     /// A stub on `address` once the previous one has let it go.
