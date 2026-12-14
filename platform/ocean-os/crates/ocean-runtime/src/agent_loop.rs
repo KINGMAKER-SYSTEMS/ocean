@@ -2283,22 +2283,28 @@ fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
 /// estimated token, and the next trim scales the window and the reply reserve
 /// by that ratio and reserves the tool schemas.
 ///
-/// The ratio follows the latest trusted sample, so once dense output has been
-/// trimmed away the next sample lets the window back out. It never goes below
-/// 1, so a local route never trims later than it did without calibration.
-/// Other providers keep the plain estimate: their windows are large and some of
-/// their usage reports sum several model calls.
+/// Within a run the ratio only rises, and never below 1, so a local route
+/// never trims later than it did without calibration. A lighter later sample
+/// is not trusted to loosen the trim: it may be lighter only because the dense
+/// output was already trimmed out, and a looser trim would let it back in past
+/// the window. The cost is that one dense round keeps the trim tighter for the
+/// rest of that run; the next run starts over. Other providers keep the plain
+/// estimate: their windows are large and some of their usage reports sum
+/// several model calls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LocalTrim {
     enabled: bool,
-    /// Real prompt tokens per estimated token in the latest trusted sample, >= 1.
+    /// Real prompt tokens per estimated token: the highest trusted sample this
+    /// run, >= 1.
     density: f64,
 }
 
 impl LocalTrim {
     /// The highest ratio trusted from one sample.
     const MAX_DENSITY: f64 = 3.0;
-    /// Smaller requests are mostly fixed template overhead, not content.
+    /// Smaller requests are mostly a fixed chat template. A real local round
+    /// clears this on its system prompt and tool schemas alone, so it only
+    /// screens out tiny requests.
     const MIN_SAMPLE: usize = 1_024;
 
     fn for_model(model: &ocean_protocol::Model) -> Self {
@@ -2356,7 +2362,8 @@ impl LocalTrim {
             return;
         }
         let prompt = (usage.total_tokens - usage.output) as f64;
-        self.density = (prompt / estimated as f64).clamp(1.0, Self::MAX_DENSITY);
+        let density = (prompt / estimated as f64).clamp(1.0, Self::MAX_DENSITY);
+        self.density = self.density.max(density);
     }
 }
 
@@ -2780,14 +2787,17 @@ mod tests {
     }
 
     #[test]
-    fn local_trim_follows_the_latest_trusted_sample() {
+    fn local_trim_never_loosens_and_ignores_samples_it_cannot_trust() {
         let model = Model::openai_compat("ollama", "qwen:9b", "", 32_768, 2_048);
         let mut trim = LocalTrim::for_model(&model);
         trim.observe(10_000, &usage(15_000, 0));
         let dense = trim;
         assert_eq!(trim.budget(&model, 0).0, 21_845);
+        // A lighter sample may be lighter only because the dense output was
+        // trimmed out, so it does not loosen the trim.
+        trim.observe(10_000, &usage(8_000, 0));
         // Too small to measure content, an unreported total, and a partial
-        // report whose total is under its reply leave the ratio where it was.
+        // report whose total is under its reply are not samples at all.
         trim.observe(500, &usage(5_000, 0));
         trim.observe(10_000, &ocean_protocol::Usage::default());
         trim.observe(
@@ -2799,10 +2809,6 @@ mod tests {
             },
         );
         assert_eq!(trim, dense);
-        // Once the dense output is gone, prose counts under the estimate and
-        // the window comes back, but never past the plain estimate.
-        trim.observe(10_000, &usage(8_000, 0));
-        assert_eq!(trim.budget(&model, 0), (32_768, 2_048));
         // An absurd count is capped.
         trim.observe(10_000, &usage(90_000, 0));
         assert_eq!(trim.budget(&model, 0).0, 32_768 / 3);
