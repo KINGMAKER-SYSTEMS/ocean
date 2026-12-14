@@ -77,22 +77,21 @@ and directly starts the package's sibling `ocean-daemon`.
 
 ## Publishing a release (maintainers)
 
+Patch releases run automatically every two hours when main passes CI and has
+changes beyond documentation since the latest stable tag. Maintainers can
+dispatch `auto-release.yml` on main with `dry_run` to preview the next tag.
+
 Only stable `vMAJOR.MINOR.PATCH` tags are accepted, and the tagged commit must
-already be contained in `origin/main`. The repository must also keep the active,
-no-bypass **Ocean immutable release tags** tag ruleset (selected by the repository
-variable `OCEAN_RELEASE_TAG_RULESET_ID`) for `refs/tags/v*`, with updates, deletion, and
-non-fast-forward changes blocked. The workflow verifies
-that policy before publishing and fails closed if it is absent or weakened:
+already be contained in `origin/main`. The active, no-bypass **Ocean immutable
+release tags** ruleset (selected by `OCEAN_RELEASE_TAG_RULESET_ID`) allows tag
+creation and blocks updates, deletion, and non-fast-forward changes for
+`refs/tags/v*`. The Auto release workflow uses the repository's
+`GITHUB_TOKEN` with `contents: write` to create the tag and `actions: write`
+to dispatch `release.yml` on that tag.
 
-```sh
-git switch main
-git pull --ff-only
-git tag v0.2.0
-git push origin v0.2.0
-```
-
-The monorepo-root `.github/workflows/release.yml` validates candidates through
-manual dispatch without publishing; stable tags validate and publish. It reads
+The monorepo-root `.github/workflows/release.yml` validates and publishes on
+stable-tag pushes and plain stable-tag dispatches. Branch dispatches validate
+release candidates. It reads
 the exact Rust version from the component's
 `rust-toolchain.toml`, builds `ocean-tui` + `ocean-daemon` with `--locked` on a
 verified macOS arm64 runner, stages them into this package as `bin/ocean` and
