@@ -11,7 +11,7 @@ pub enum Mark {
     Deleted,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub is_repo: bool,
     pub branch: String,
