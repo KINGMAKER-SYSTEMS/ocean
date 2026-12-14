@@ -39,7 +39,8 @@ take main, that would refuse these working models.
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
   answer that the model lacks tools takes it out of the unverified ones.
-- A body cut off mid-read is a failed lookup.
+- A body cut off mid-read is a failed lookup. At most about 4 KiB of the
+  body is read; Ollama's answer is one short line.
 
 With no successful lookup, these 404s still count toward the endpoint-wide
 decision that there is no capability endpoint, as before. The test stub's 404
@@ -69,10 +70,11 @@ MLX models again, which `/api/tags` does not carry.
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
 - `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
   of two runs, and none of the failures are in discovery. This host's `/tmp`
-  is a nearly full tmpfs: run there, 1314 passed and 19 that write temp files
-  failed on space. Rerun with `TMPDIR` on disk, those 19 passed. A full run
-  with `TMPDIR` on disk passed 1329. Its other four are home-boundary tests
-  that need a temp dir outside home, and they passed in the `/tmp` run.
+  is a nearly full tmpfs. On the final head, run there, 1323 passed and 10
+  that write temp files failed on space; rerun with `TMPDIR` on disk, those
+  10 passed. A full run with `TMPDIR` on disk on the previous head passed
+  1329. Its other four are home-boundary tests that need a temp dir outside
+  home, and they passed in the `/tmp` run.
 - `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.
 - Live: the fast route answers `/api/show` with 200 and tools for
   `bench-inkling2-mini-nvfp4`, and a plain 404 for both `qwen4-uncensored`

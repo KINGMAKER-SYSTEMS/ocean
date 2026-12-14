@@ -1457,7 +1457,7 @@ async fn show_capabilities(
     if let Some(bearer) = bearer {
         request = request.bearer_auth(bearer);
     }
-    let Ok(response) = request.send().await else {
+    let Ok(mut response) = request.send().await else {
         return Capabilities::Failed;
     };
     // A rate limit or a timeout says nothing about whether the endpoint has
@@ -1475,9 +1475,16 @@ async fn show_capabilities(
         // model has no `/api/show`, a proxy's own not-found, or a rewritten
         // error) says only that there is no capability information for it. A
         // body cut off mid-read is a failed lookup.
-        let Ok(body) = response.bytes().await else {
-            return Capabilities::Failed;
-        };
+        // Ollama's answer is a short line: read no more than that.
+        const NOT_FOUND_BODY_LIMIT: usize = 4096;
+        let mut body = Vec::new();
+        while body.len() <= NOT_FOUND_BODY_LIMIT {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(_) => return Capabilities::Failed,
+            }
+        }
         let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
         let error = body.as_ref().and_then(|body| body.get("error"));
         // Ollama's own wording, so a route-level not-found cannot match a
