@@ -56,6 +56,11 @@ The first review found two problems, both fixed:
 - An offline peer would have waited through a third 750 ms timeout on every
   turn. The probe now stops when `/api/ps` gets no answer at all.
 
+The second review found one more: the probe read `/v1/models` beside the
+Ollama endpoints, while discovery reads `{base_url}/models`. A base URL that
+does not end in `/v1` would make the two read different URLs. The probe now
+reads the listing from `{base_url}/models` too.
+
 ## Validation
 
 - `cargo test --locked -p ocean-protocol --lib local_context`, with two new
@@ -74,13 +79,17 @@ The first review found two problems, both fixed:
     - A loaded runner's context wins, and the listing is never requested.
     - A configured `serving_context_length` wins, and neither later
       endpoint is requested.
+  - `the_listing_is_read_where_discovery_reads_it`: for base paths `""`,
+    `/`, `/v1`, `/proxy/v1/` and `/openai`, the listing comes from
+    `{base}/models`, and the Ollama endpoints stay beside any `/v1`.
   - `an_unanswered_runner_lookup_ends_the_probe`: when the server closes
     the `/api/ps` connection without answering, the listing is never
     requested.
   - Each new assertion was checked to fail with its fix undone. The checks
     covered: dropping the listing read, letting a failed `/api/ps` end the
     probe, reading the listing before Ollama's reports, letting an
-    unanswered `/api/ps` fall through, and reading `max_model_len` alone.
+    unanswered `/api/ps` fall through, reading `max_model_len` alone, and
+    reading the listing beside the Ollama endpoints.
 - `cargo test --locked -p ocean-daemon --bin ocean-daemon local_model_discovery`,
   for discovery now reading listed contexts through `listed_context`.
 - `cargo clippy --locked -p ocean-protocol --all-targets -- -D warnings` and

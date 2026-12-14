@@ -26,6 +26,10 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
     {
         return None;
     }
+    // The listing is read where discovery reads it, `{base_url}/models`, so the
+    // picker and the session see one answer whatever the route's base path.
+    let mut listing_url = root.clone();
+    listing_url.set_path(&format!("{}/models", root.path().trim_end_matches('/')));
     let path = root.path().trim_end_matches('/');
     let path = path.strip_suffix("/v1").unwrap_or(path);
     root.set_path(&format!("{path}/"));
@@ -66,7 +70,7 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
     }
     // A server that answered without an Ollama endpoint (vLLM, or an MLX server
     // that follows it) still lists the context it serves.
-    let listing = metadata(client.get(root.join("v1/models").ok()?)).await?;
+    let listing = metadata(client.get(listing_url)).await?;
     listing["data"]
         .as_array()?
         .iter()
@@ -333,7 +337,11 @@ mod tests {
         }
 
         async fn context_window(&self, provider: &str, id: &str) -> Option<u32> {
-            let base = format!("http://{}/v1", self.address);
+            self.context_window_at("/v1", provider, id).await
+        }
+
+        async fn context_window_at(&self, path: &str, provider: &str, id: &str) -> Option<u32> {
+            let base = format!("http://{}{path}", self.address);
             backend_context_window(&Model::openai_compat(provider, id, base, 16_384, 2_048)).await
         }
 
@@ -393,6 +401,63 @@ mod tests {
         assert!(server.take_requests().is_empty());
         let broken = Fixture::serve(vec![("GET /v1/models", "{\"data\":".into())]).await;
         assert_eq!(broken.context_window("mesh", "qwen:35b").await, None);
+    }
+
+    /// The listing comes from `{base_url}/models`, the URL discovery labels the
+    /// route from, while the Ollama endpoints stay beside any `/v1`.
+    #[tokio::test]
+    async fn the_listing_is_read_where_discovery_reads_it() {
+        let listing =
+            |window: u32| json!({"data": [{"id": "m", "max_model_len": window}]}).to_string();
+        let server = Fixture::serve(vec![
+            ("GET /models", listing(131_072)),
+            ("GET /v1/models", listing(262_144)),
+            ("GET /proxy/v1/models", listing(1_048_576)),
+            ("GET /openai/models", listing(65_536)),
+        ])
+        .await;
+        for (path, expected, requests) in [
+            (
+                "",
+                131_072,
+                ["POST /api/show", "GET /api/ps", "GET /models"],
+            ),
+            (
+                "/",
+                131_072,
+                ["POST /api/show", "GET /api/ps", "GET /models"],
+            ),
+            (
+                "/v1",
+                262_144,
+                ["POST /api/show", "GET /api/ps", "GET /v1/models"],
+            ),
+            (
+                "/proxy/v1/",
+                1_048_576,
+                [
+                    "POST /proxy/api/show",
+                    "GET /proxy/api/ps",
+                    "GET /proxy/v1/models",
+                ],
+            ),
+            (
+                "/openai",
+                65_536,
+                [
+                    "POST /openai/api/show",
+                    "GET /openai/api/ps",
+                    "GET /openai/models",
+                ],
+            ),
+        ] {
+            assert_eq!(
+                server.context_window_at(path, "mesh", "m").await,
+                Some(expected),
+                "{path}"
+            );
+            assert_eq!(server.take_requests(), requests, "{path}");
+        }
     }
 
     /// An `/api/ps` that gets no answer at all (an offline or stuck peer) ends

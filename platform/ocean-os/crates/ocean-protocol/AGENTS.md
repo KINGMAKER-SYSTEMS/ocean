@@ -56,7 +56,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
 - When neither Ollama endpoint reports a context for an Ollama or mesh route
   (an MLX or vLLM server answers both with 404), `local_context` reads the
-  route's `/v1/models` entry for exactly the wire id through `listed_context`.
+  route's `{base_url}/models` entry for exactly the wire id through `listed_context`.
+  That is the URL discovery reads, whatever the base path.
   That is the same function, and so the same field order, that daemon
   discovery labels the route with: `context_window`, `context_length`,
   `max_model_len` (vLLM's longest served sequence), `num_ctx`. Without it such
