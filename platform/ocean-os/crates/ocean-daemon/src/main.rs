@@ -154,6 +154,8 @@ mod longhouse_turn_preparation;
 mod metrics;
 mod model_catalog;
 mod model_picker;
+// Background Ollama downloads and job status.
+mod model_pull;
 /// Immutable startup model-role loading and pure turn/advisor role resolution.
 mod model_roles;
 /// Read-only Observatory data routes (snapshot, SSE events, replay).
@@ -885,6 +887,8 @@ fn app_router(
         .route("/v1/browser/input", post(browser_input))
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models", get(models_list))
+        .route("/v1/models/pull", post(model_pull::pull_start))
+        .route("/v1/models/pull/{id}", get(model_pull::pull_status))
         // Login hub relay (issue #970): stream a provider model through this
         // daemon's own credential. Operator-gated inside the handler, exactly
         // like the login surface below.
@@ -1973,6 +1977,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/model",
         "POST /v1/model",
         "GET /v1/models",
+        "POST /v1/models/pull",
+        "GET /v1/models/pull/{id}",
         "GET /v1/memory",
         "GET /v1/lsp",
         "POST /v1/debug/{operation}",
@@ -2144,6 +2150,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/model",
             "POST /v1/model",
             "GET /v1/models",
+            "POST /v1/models/pull",
+            "GET /v1/models/pull/{id}",
             "GET /v1/memory",
             "GET /v1/lsp",
             "POST /v1/debug/{operation}",
@@ -18193,6 +18201,15 @@ esac
             };
             assert_eq!(route["label"], format!("{label} · Studio{context}"));
             assert_eq!(route["local"]["loaded"], running);
+            assert_eq!(route["local"]["endpoint"], "studio");
+            let picked = body["picker"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["models"].as_array().unwrap())
+                .find(|entry| entry["id"] == route["id"])
+                .expect("mesh route in picker");
+            assert_eq!(picked["local"], route["local"]);
             assert_eq!(route["local"]["size_bytes"], 36_000_000_000_u64);
             assert_eq!(
                 route["local"]["context_window"],
@@ -18347,7 +18364,7 @@ esac
             assert_eq!(entry.as_object().unwrap().len(), 7);
             assert_eq!(
                 entry["local"],
-                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null})
+                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null, "endpoint": "local"})
             );
         }
         let routes = body["routes"].as_array().expect("routes array");
@@ -32215,10 +32232,10 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 154 -> 155: login hub model-stream relay (#970).
+        // 155 to 157 for background Ollama download and status (#1024).
         assert_eq!(
             banner.len(),
-            155,
+            157,
             "route baseline changed; review the manifest"
         );
 

@@ -32,7 +32,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   a 15-second per-URL cache. An unavailable hub is excluded from fallback,
   and its selected turn can use another locally credentialed catalog route
   subject to the agent's fallback policy. Verify with
-  `cargo test -p ocean-providers hub`.
+  `cargo test -p ocean-providers hub`. Only the model call is relayed; job
+  execution stays local. Codex (`openai-codex`), Grok, Cursor and Antigravity
+  native CLIs never use the hub and need their own local login. Operator
+  setup is in `../../docs/OPERATIONS.md#login-hub`.
 
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named
@@ -90,6 +93,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
   routes to integer context budgets above their reserved output. Missing or invalid
   values preserve the normal route defaults.
+- `LocalModelState::endpoint` is additive catalog metadata: the daemon assigns
+  the mesh peer name or `local` for non-mesh routes alongside serving state.
 - Discovery stays split: this crate names the endpoints that may be asked (`local_model_sources`, configured ones only) and decides how a discovered id routes; the daemon owns the HTTP and cache. A qualified `openai-compatible/<id>` route, and a bare id under an ambient `openai-compatible` pin, is sent verbatim like the local providers' ids. An env OpenAI key beside an `OCEAN_OPENAI_BASE_URL` on another host is that endpoint's key and does not make `openai` routes ready.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
