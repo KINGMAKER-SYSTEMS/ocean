@@ -40,7 +40,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
-    client::{catalog_thinking_level, DaemonClient, ModelEntry, TurnSubmitError},
+    client::{catalog_thinking_level, DaemonClient, LocalState, ModelEntry, TurnSubmitError},
     component::Component,
     components::{
         board::BoardComponent,
@@ -50,7 +50,7 @@ use super::{
         graph::GraphComponent,
         pty_pane::PtyComponent,
         session_rail::SessionRailComponent,
-        session_tray::SessionComponentTray,
+        session_tray::{compact_tokens, SessionComponentTray, TokenUnits},
         session_usage::SessionUsageComponent,
         workflow_graph::WorkflowGraphComponent,
     },
@@ -75,6 +75,16 @@ const TERM_H: u16 = 14;
 const STATUS_TTL: Duration = Duration::from_secs(8);
 /// A quick Space tap remains typing; only a deliberate hold opens the mic.
 const DICTATION_HOLD: Duration = Duration::from_millis(1000);
+/// How often the Files tree is re-read and Git status re-polled.
+const TREE_SCAN_EVERY: Duration = Duration::from_secs(1);
+/// Clock-only repaint cadence while dictation owns the composer: its
+/// `VOICE 00:01.2` timer counts tenths and the transcribing spinner turns
+/// eight times a second. 10 fps, not the 30 Hz tick.
+const SPINNER_REPAINT: Duration = Duration::from_millis(100);
+/// Relative ages in the session rail, resume picker and editor header have
+/// minute granularity. With nothing else changing, one repaint per half
+/// minute keeps them honest without a per-surface registry.
+const MINUTES_REPAINT: Duration = Duration::from_secs(30);
 /// Floor for the dock and the main surface so neither can be squeezed to nothing.
 const MIN_TERM_H: u16 = 3;
 const MIN_CENTER_H: u16 = 5;
@@ -115,6 +125,24 @@ fn permission_mode_label(mode: PermissionMode) -> &'static str {
 fn max_term_h(center_h: u16) -> u16 {
     // reserve: 1 crumb + 1 splitter + MIN_CENTER_H surface.
     center_h.saturating_sub(2 + MIN_CENTER_H).max(MIN_TERM_H)
+}
+
+/// Whether a clock-only repaint is due: `now` lies in a later `interval` slot
+/// than the last painted frame, with slots counted from a fixed `origin`.
+///
+/// Phase-locking to a grid keeps the cadence exact under the 30 Hz tick.
+/// Pacing by "at least `interval` since the last frame" would fire one tick
+/// late every time (three 33.3 ms ticks are just short of 100 ms, and the draw
+/// lands after the tick), turning 10 fps into 7.5 fps.
+fn clock_boundary_crossed(
+    origin: Instant,
+    last_frame: Instant,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    let slot =
+        |at: Instant| at.saturating_duration_since(origin).as_nanos() / interval.as_nanos().max(1);
+    slot(now) > slot(last_frame)
 }
 
 /// Largest width one side rail may occupy while preserving the center and the
@@ -567,6 +595,7 @@ pub struct App {
     /// Typed per-source health (daemon probe · SSE transport) — degraded
     /// conditions render in the bottom row; recovery renders nothing.
     health: status::Health,
+    installed_update_notice: Option<String>,
     /// True while a `/login` OAuth flow is running off-thread. A second
     /// `/login` while set is rejected with a busy status instead of racing a
     /// second callback server / browser launch.
@@ -722,6 +751,10 @@ pub struct App {
     esc_armed: bool,
     /// Last time the file tree was re-read from disk (throttles the live rescan).
     last_tree_scan: Instant,
+    /// When the last frame was painted; clock-only repaints are paced from it.
+    last_frame_at: Instant,
+    /// Fixed origin for the clock-only repaint grid (`clock_boundary_crossed`).
+    clock_origin: Instant,
     /// Cached git status of the active workspace for the status-line dashboard.
     /// Refreshed in the background at startup and on the throttled tree tick.
     git_status: git::Status,
@@ -814,6 +847,7 @@ impl App {
             status: String::new(),
             status_at: Instant::now(),
             health: status::Health::default(),
+            installed_update_notice: None,
             login_in_flight: false,
             compacting_session: None,
             compact_refresh_required: false,
@@ -894,6 +928,8 @@ impl App {
             buttons: Vec::new(),
             esc_armed: false,
             last_tree_scan: Instant::now(),
+            last_frame_at: Instant::now(),
+            clock_origin: Instant::now(),
             git_status: git::Status::default(),
             git_status_in_flight: false,
             git_status_generation: 0,
@@ -992,12 +1028,37 @@ impl App {
             let guard = Arc::new(daemon_boot::AutostartGuard::new());
 
             self.health_task = Some(tokio::spawn(async move {
+                use super::installed_update::{CheckSchedule, RunningBuild};
+
                 let mut healthy = false;
+                let running = tokio::task::spawn_blocking(RunningBuild::detect)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new);
+                let mut update_schedule = CheckSchedule::default();
+                let mut last_notice = None;
                 // Short initial delay so the splash can render before the
                 // first probe runs.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 loop {
-                    match tokio::time::timeout(Duration::from_secs(3), client.health()).await {
+                    let probe = tokio::time::timeout(Duration::from_secs(3), client.health()).await;
+                    if let Some(running) = running
+                        .as_ref()
+                        .filter(|_| update_schedule.due(Instant::now()))
+                    {
+                        let running = Arc::clone(running);
+                        let daemon = probe.as_ref().ok().and_then(|result| result.as_ref().ok());
+                        let daemon = daemon.cloned();
+                        let notice =
+                            tokio::task::spawn_blocking(move || running.notice(daemon.as_ref()))
+                                .await;
+                        if let Some(notice) = notice.ok().filter(|notice| *notice != last_notice) {
+                            last_notice.clone_from(&notice);
+                            let _ = tx.send(Action::InstalledUpdateNotice(notice));
+                        }
+                    }
+                    match probe {
                         Ok(Ok(_)) => {
                             if !healthy {
                                 // Typed recovery: clears ONLY the daemon source;
@@ -1092,47 +1153,7 @@ impl App {
             match event {
                 Event::Render => {}
                 Event::Tick => {
-                    if let Some(id) = self
-                        .space_hold
-                        .as_ref()
-                        .filter(|hold| !hold.started && hold.pressed_at.elapsed() >= DICTATION_HOLD)
-                        .map(|hold| hold.id)
-                    {
-                        self.dispatch(Action::DictationHoldActivated { id });
-                        dirty = true;
-                    }
-                    if let Some(a) = self.pty.tick() {
-                        self.dispatch(a);
-                        dirty = true;
-                    }
-                    if let Some(a) = self.editor.tick() {
-                        self.dispatch(a);
-                        dirty = true;
-                    }
-                    // Notices are transient: past STATUS_TTL the bottom row
-                    // returns to its minimal (model-only) idle set.
-                    if self.expire_status(Instant::now()) {
-                        dirty = true;
-                    }
-                    // Live-reflect files the agent (or the terminal) creates in
-                    // the Files sidebar without a manual refresh. Throttled to
-                    // ~1s so it's a couple of cheap read_dirs, not per-tick.
-                    if self.last_tree_scan.elapsed() >= Duration::from_millis(1000) {
-                        self.tree.rescan();
-                        self.request_git_status();
-                        self.last_tree_scan = Instant::now();
-                        dirty = true;
-                    }
-                    // Keep animating while a turn is actually streaming or the
-                    // PTY is live, so those repaint at the tick cadence. NOTE:
-                    // this must key off chat.is_busy(), NOT stream_task liveness
-                    // — the SSE task is a self-healing reconnect loop that never
-                    // finishes, and gating on it forced 60Hz full redraws (and
-                    // ~20% CPU) forever once a session was bound.
-                    if self.chat.is_busy()
-                        || self.chat.dictation_is_active()
-                        || self.pty.is_active()
-                    {
+                    if self.on_tick(Instant::now(), chrono::Utc::now()) {
                         dirty = true;
                     }
                 }
@@ -1142,8 +1163,10 @@ impl App {
                 }
             }
             while let Ok(action) = self.actions_rx.try_recv() {
+                if self.action_repaints(&action) {
+                    dirty = true;
+                }
                 self.dispatch(action);
-                dirty = true;
             }
             // Close / switch the full-screen image viewer: clear its pixels and
             // force a repaint so the workbench comes back clean.
@@ -1178,6 +1201,7 @@ impl App {
             if !viewer_static && (immediate || (is_render && dirty)) {
                 terminal.draw(|f| self.draw(f))?;
                 dirty = false;
+                self.last_frame_at = Instant::now();
                 // --- full-screen viewer: place pixels once ---
                 if self.image_view.is_some() && !self.image_placed {
                     if let Some(path) = self.image_view.clone() {
@@ -1841,6 +1865,102 @@ impl App {
         }
     }
 
+    /// Advance tick-driven state; returns whether the frame must be repainted.
+    ///
+    /// Only a real change marks the frame dirty: PTY output, editor settling,
+    /// an expiring notice, a changed Files listing, FLOW rail text that the
+    /// clock moved, or clock-driven text (`clock_repaint_interval`). A busy
+    /// turn or a live shell alone does not: their changes arrive as actions
+    /// or PTY bytes. Gating on them repainted identical frames at the 30 Hz
+    /// tick for as long as a turn ran or a shell stayed open (~25-40% of a
+    /// core on a 4-core host with a long transcript).
+    fn on_tick(&mut self, now: Instant, wall: chrono::DateTime<chrono::Utc>) -> bool {
+        let mut dirty = false;
+        if let Some(id) = self
+            .space_hold
+            .as_ref()
+            .filter(|hold| {
+                !hold.started && now.saturating_duration_since(hold.pressed_at) >= DICTATION_HOLD
+            })
+            .map(|hold| hold.id)
+        {
+            self.dispatch(Action::DictationHoldActivated { id });
+            dirty = true;
+        }
+        if let Some(a) = self.pty.tick() {
+            self.dispatch(a);
+            dirty = true;
+        }
+        if let Some(a) = self.editor.tick() {
+            self.dispatch(a);
+            dirty = true;
+        }
+        // Notices are transient: past STATUS_TTL the bottom row returns to its
+        // minimal (model-only) idle set.
+        if self.expire_status(now) {
+            dirty = true;
+        }
+        // Live-reflect files the agent (or the terminal) creates in the Files
+        // sidebar without a manual refresh. Throttled to a couple of cheap
+        // read_dirs a second; an unchanged listing does not repaint.
+        if now.saturating_duration_since(self.last_tree_scan) >= TREE_SCAN_EVERY {
+            if self.tree.rescan() {
+                dirty = true;
+            }
+            // Elapsed labels count seconds, then minutes after an hour, and
+            // finished rows age out: check once a second whether the text
+            // would differ rather than repainting on a fixed cadence.
+            if self.flow_rail_visible() && self.workflow_graph.clock_moved(wall) {
+                dirty = true;
+            }
+            self.request_git_status();
+            self.last_tree_scan = now;
+        }
+        dirty
+            || clock_boundary_crossed(
+                self.clock_origin,
+                self.last_frame_at,
+                now,
+                self.clock_repaint_interval(),
+            )
+    }
+
+    /// The longest a frame may stand while on-screen text changes with the
+    /// clock alone, with no input, action or PTY output to mark it dirty.
+    fn clock_repaint_interval(&self) -> Duration {
+        if self.chat.dictation_is_active() {
+            SPINNER_REPAINT
+        } else {
+            MINUTES_REPAINT
+        }
+    }
+
+    /// Whether the right rail is painting the compact FLOW list (live elapsed
+    /// labels, plus the host and factory cards).
+    fn flow_rail_visible(&self) -> bool {
+        self.show_tree && self.right_rail_mode == RightRailMode::Workflow
+    }
+
+    /// Whether dispatching `action` can change what is on screen. Background
+    /// polls that report what is already shown must not force a full repaint;
+    /// everything else conservatively does. Call before `dispatch`.
+    fn action_repaints(&self, action: &Action) -> bool {
+        match action {
+            // Polled on every tree tick; a stale generation is discarded.
+            Action::GitStatusLoaded { generation, status } => {
+                *generation == self.git_status_generation && *status != self.git_status
+            }
+            // Host every 5 s, factory every 30 s; drawn only on the FLOW rail.
+            Action::FlowHost(host) => {
+                self.flow_rail_visible() && host.as_deref() != self.workflow_graph.host.as_ref()
+            }
+            Action::FlowFactory(factory) => {
+                self.flow_rail_visible() && *factory != self.workflow_graph.factory
+            }
+            _ => true,
+        }
+    }
+
     /// Snapshot the bottom row's inputs. The displayed model prefers the
     /// operator's explicit selection (`/model <id>`, the `/models` picker) so
     /// a pick shows instantly; the chat's turn-derived model is the fallback
@@ -2107,6 +2227,9 @@ impl App {
             // remains degraded. Recovery renders nothing.
             Action::HealthDegraded { source, condition } => {
                 self.health.degrade(*source, condition.clone())
+            }
+            Action::InstalledUpdateNotice(notice) => {
+                self.installed_update_notice.clone_from(notice);
             }
             Action::HealthRecovered(source) => {
                 self.health.recover(*source);
@@ -5640,8 +5763,7 @@ impl App {
         }
 
         // Flatten to display rows: a provider header before each provider run
-        // (entries arrive ready-first, registry order within — see
-        // `order_models`). `None` = header row, `Some(i)` = entry row.
+        // (entries arrive ready-first — see `order_models`). `None` = header row, `Some(i)` = entry row.
         let mut rows: Vec<Option<usize>> = Vec::new();
         let mut last: Option<(&str, bool)> = None;
         for (i, e) in self.models_entries.iter().enumerate() {
@@ -5715,24 +5837,36 @@ impl App {
                     let marker = if selected { g("▎", "|") } else { " " };
                     let dot = if active { g("● ", "* ") } else { "  " };
                     let fg = if e.ready { theme::FG } else { theme::COMMENT };
-                    let left = format!("{marker} {dot}{}", e.label);
-                    let right = e.id.clone();
-                    let pad = (inner.width as usize)
-                        .saturating_sub(left.chars().count() + right.chars().count() + 1);
+                    let local = e.local.as_ref().map(local_model_status).unwrap_or_default();
+                    let status_width = local.iter().map(Span::width).sum::<usize>();
+                    let prefix = format!("{marker} {dot}");
+                    let label_width =
+                        usize::from(inner.width).saturating_sub(prefix.width() + status_width);
+                    let label = if local.is_empty() {
+                        e.label.clone()
+                    } else {
+                        super::panel::fit_cells(&e.label, label_width)
+                    };
+                    let left = format!("{prefix}{label}");
+                    let pad = usize::from(inner.width)
+                        .saturating_sub(left.width() + status_width + e.id.width() + 1);
+                    let label_style = Style::default().fg(fg);
+                    let label_style = if selected {
+                        label_style.add_modifier(Modifier::BOLD)
+                    } else {
+                        label_style
+                    };
+                    let mut spans = vec![Span::styled(left, label_style)];
+                    spans.extend(local);
+                    spans.push(Span::raw(
+                        " ".repeat(pad.max(usize::from(status_width > 0))),
+                    ));
+                    spans.push(Span::styled(
+                        e.id.clone(),
+                        Style::default().fg(theme::COMMENT),
+                    ));
                     frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(left, {
-                                let s = Style::default().fg(fg);
-                                if selected {
-                                    s.add_modifier(Modifier::BOLD)
-                                } else {
-                                    s
-                                }
-                            }),
-                            Span::raw(" ".repeat(pad)),
-                            Span::styled(right, Style::default().fg(theme::COMMENT)),
-                        ]))
-                        .style(Style::default().bg(bed)),
+                        Paragraph::new(Line::from(spans)).style(Style::default().bg(bed)),
                         Rect::new(inner.x, ry, inner.width, 1),
                     );
                     self.models_hit
@@ -6920,16 +7054,17 @@ impl App {
             return;
         }
 
-        // root: title / body / status — CTRL's exact vertical frame.
+        // root: title / body / optional update notice / status.
         let root = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
+                Constraint::Length(u16::from(self.installed_update_notice.is_some())),
                 Constraint::Length(1),
             ])
             .split(full);
-        let (title_row, body, status_row) = (root[0], root[1], root[2]);
+        let (title_row, body, update_row, status_row) = (root[0], root[1], root[2], root[3]);
 
         // body: [sessions][splitter][center][splitter][tree] — CTRL's columns.
         // Rails collapse to 0 when toggled off from the title bar.
@@ -7043,6 +7178,12 @@ impl App {
         }
 
         self.draw_title(frame, title_row);
+        if let Some(notice) = &self.installed_update_notice {
+            frame.render_widget(
+                Paragraph::new(notice.as_str()).style(Style::default().fg(theme::COMMENT)),
+                update_row,
+            );
+        }
         self.draw_status(frame, status_row);
 
         // Mouse-selection overlay: reverse-video the swept cells and snapshot
@@ -7389,12 +7530,58 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
-/// Order the `/models` picker entries: ready providers' models first (registry
-/// order within), not-ready ones after — so the list opens on what John can
-/// actually use, with the unconfigured rest visible-but-grey below.
+fn local_model_status(local: &LocalState) -> Vec<Span<'static>> {
+    let dim = Style::default().fg(theme::COMMENT);
+    let mut spans = Vec::new();
+    match local.loaded {
+        Some(true) => {
+            spans.push(Span::styled("  ●", Style::default().fg(theme::GREEN)));
+            spans.push(Span::styled(" loaded", dim));
+        }
+        Some(false) => {
+            spans.push(Span::styled("  ○ not loaded", dim));
+            if let Some(bytes) = local.size_bytes {
+                spans.push(Span::styled(
+                    format!(" · {:.0} GB", bytes as f64 / 1e9),
+                    dim,
+                ));
+            }
+        }
+        None => {}
+    }
+    if let Some(tokens) = local.context_window {
+        let separator = if spans.is_empty() { "  " } else { " · " };
+        let context = compact_tokens(u64::from(tokens), TokenUnits::Binary);
+        spans.push(Span::styled(format!("{separator}{context}"), dim));
+    }
+    spans
+}
+
+fn local_model_rank(entry: &ModelEntry) -> u8 {
+    match &entry.local {
+        Some(local)
+            if local
+                .context_window
+                .is_some_and(|tokens| tokens < 32 * 1024) =>
+        {
+            2
+        }
+        Some(local) if local.loaded == Some(true) => 0,
+        _ => 1,
+    }
+}
+
+/// Keep ready models first and preserve the catalog's group order.
+/// Sort each Local group by serving state and label.
 fn order_models(entries: Vec<ModelEntry>) -> Vec<ModelEntry> {
     let (ready, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.ready);
-    ready.into_iter().chain(rest).collect()
+    let mut ordered: Vec<_> = ready.into_iter().chain(rest).collect();
+    for group in ordered.chunk_by_mut(|a, b| a.group == b.group && a.ready == b.ready) {
+        if group[0].group == "Local" {
+            group.sort_by_cached_key(|entry| (local_model_rank(entry), entry.label.to_lowercase()));
+        }
+    }
+    ordered
 }
 
 /// Footer label for the per-turn thinking level (`None` = daemon default).
@@ -8633,6 +8820,7 @@ mod tests {
             label: id.into(),
             ready,
             group: String::new(),
+            local: None,
             effort_levels: Vec::new(),
         }
     }
@@ -8651,6 +8839,78 @@ mod tests {
             ids,
             vec!["deepseek-v4-pro", "gpt-5.5", "glm-4.6", "gemini-2.0-flash"]
         );
+    }
+
+    #[test]
+    fn models_picker_renders_and_orders_local_state() {
+        let mut app = offline_app();
+        app.models_open = true;
+        let response: crate::shell::client::ModelsResponse =
+            serde_json::from_value(serde_json::json!({
+                "current": {"model": "cloud"},
+                "models": [],
+                "picker": [
+                    {"group": "Local", "models": [
+                        {"id": "short", "provider": "ollama", "label": "A short",
+                         "local": {"loaded": true, "context_window": 8192}},
+                        {"id": "unknown", "provider": "ollama", "label": "B unknown",
+                         "local": {"loaded": null, "context_window": 262144}},
+                        {"id": "cold", "provider": "ollama", "label": "a cold",
+                         "local": {"loaded": false, "size_bytes": 36_000_000_000u64,
+                                   "context_window": 1048576}},
+                        {"id": "hot", "provider": "ollama", "label": "Z hot",
+                         "local": {"loaded": true, "context_window": 1048576,
+                                   "endpoint": "local", "expires_at": null}},
+                        {"id": "edge", "provider": "ollama", "label": "Y edge",
+                         "local": {"loaded": true, "context_window": 32768}},
+                        {"id": "legacy", "provider": "ollama", "label": "C legacy"}
+                    ]},
+                    {"group": "Cloud", "models": [
+                        {"id": "cloud", "provider": "cloud", "label": "Cloud model"}
+                    ]}
+                ]
+            }))
+            .expect("picker payload");
+        let (current, entries) = response.into_choices();
+        app.dispatch(Action::ModelsLoaded { current, entries });
+
+        let screen = render_app_to_string(&mut app, 100, 40);
+        let rows: Vec<_> = screen
+            .lines()
+            .filter(|line| {
+                line.contains("edge")
+                    || line.contains("hot")
+                    || line.contains("cold")
+                    || line.contains("unknown")
+                    || line.contains("legacy")
+                    || line.contains("short")
+            })
+            .collect();
+        let expected = [
+            "Y edge  ● loaded · 32K",
+            "Z hot  ● loaded · 1M",
+            "a cold  ○ not loaded · 36 GB · 1M",
+            "B unknown  256K",
+            "C legacy",
+            "A short  ● loaded · 8K",
+        ];
+        assert_eq!(rows.len(), expected.len(), "{screen}");
+        for (row, expected) in rows.iter().zip(expected) {
+            assert!(row.contains(expected), "expected {expected} in {row}");
+        }
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| app.draw_models(frame))
+            .expect("draw models");
+        let cells = &terminal.backend().buffer().content;
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == "●" && c.fg == theme::GREEN));
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == "○" && c.fg == theme::COMMENT));
     }
 
     #[test]
@@ -8741,6 +9001,7 @@ mod tests {
                 label: "Kimi K3".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["max".into()],
             },
             ModelEntry {
@@ -8749,6 +9010,7 @@ mod tests {
                 label: "GLM 4.6".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![],
             },
         ];
@@ -8795,6 +9057,7 @@ mod tests {
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8803,6 +9066,7 @@ mod tests {
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -8859,6 +9123,7 @@ mod tests {
             label: "GLM 4.6".into(),
             ready: true,
             group: String::new(),
+            local: None,
             effort_levels: vec![],
         }];
         app.thinking_override = Some(ThinkingLevel::High);
@@ -8882,6 +9147,7 @@ mod tests {
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
             },
             ModelEntry {
@@ -8890,6 +9156,7 @@ mod tests {
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
                 group: String::new(),
+                local: None,
                 effort_levels: vec![
                     "off".into(),
                     "low".into(),
@@ -10025,6 +10292,25 @@ mod tests {
     }
 
     #[test]
+    fn installed_update_notice_renders_once_without_interrupting_typing() {
+        let mut app = offline_app();
+        let notice = "Ocean 0.2.4 is installed. Restart Ocean to use it.";
+        app.on_crossterm(key_event(KeyCode::Char('a')));
+        app.dispatch(Action::InstalledUpdateNotice(Some(notice.into())));
+        assert_eq!(
+            render_app_to_string(&mut app, 90, 24)
+                .matches(notice)
+                .count(),
+            1
+        );
+        app.on_crossterm(key_event(KeyCode::Char('b')));
+        assert_eq!(app.chat.composer_text(), "ab");
+
+        app.dispatch(Action::InstalledUpdateNotice(None));
+        assert!(!render_app_to_string(&mut app, 90, 24).contains(notice));
+    }
+
+    #[test]
     fn bottom_bar_composes_buttons_plus_model_and_clicks_route() {
         for width in [40u16, 80, 120] {
             let mut app = offline_app();
@@ -10223,6 +10509,239 @@ mod tests {
         assert!(!app.git_status_in_flight);
         std::fs::remove_dir_all(original_root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
+    }
+
+    /// Drive `run`'s tick path at its 30 Hz cadence over `span` of virtual
+    /// time (monotonic from `start`, wall clock from `wall`), draining
+    /// background actions the way the loop does, and count the frames it
+    /// would paint. A painted frame records what the FLOW rail showed.
+    fn painted_frames(
+        app: &mut App,
+        start: Instant,
+        wall: chrono::DateTime<chrono::Utc>,
+        span: Duration,
+    ) -> usize {
+        let tick = Duration::from_secs(1) / 30;
+        let mut frames = 0;
+        let mut now = start;
+        while now + tick <= start + span {
+            now += tick;
+            let at = wall + chrono::Duration::from_std(now - start).unwrap();
+            let mut dirty = app.on_tick(now, at);
+            while let Ok(action) = app.actions_rx.try_recv() {
+                dirty |= app.action_repaints(&action);
+                app.dispatch(action);
+            }
+            if dirty {
+                frames += 1;
+                app.last_frame_at = now;
+                app.workflow_graph.mark_clock_painted(at);
+            }
+        }
+        frames
+    }
+
+    /// A workbench on an unchanging workspace whose repaint clock starts at
+    /// `start`, with no notice waiting to expire.
+    fn quiet_app(start: Instant) -> App {
+        let mut app = offline_app();
+        app.status.clear();
+        app.clock_origin = start;
+        app.last_frame_at = start;
+        app.last_tree_scan = start;
+        app
+    }
+
+    #[tokio::test]
+    async fn idle_ticks_repaint_only_for_the_half_minute_age_refresh() {
+        let (start, wall) = (Instant::now(), chrono::Utc::now());
+        let mut app = quiet_app(start);
+        // Every second re-runs the Files rescan and Git poll; an unchanged
+        // workspace must not repaint for them.
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
+        assert_eq!(frames, 0);
+        // Minute-granularity ages ("now", "2m") still refresh twice a minute.
+        let ten = Duration::from_secs(10);
+        let frames = painted_frames(&mut app, start + ten, wall, Duration::from_secs(50));
+        assert_eq!(frames, 1);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_busy_turn_alone_does_not_repaint() {
+        let start = Instant::now();
+        let mut app = quiet_app(start);
+        let sid = AgentSessionId(uuid::Uuid::from_u128(1));
+        app.dispatch(Action::SessionBound(sid));
+        app.dispatch(Action::AgentEvent(Box::new(AgentTurnEvent::TurnStarted {
+            session_id: sid,
+            turn_id: ocean_agent_sdk::AgentTurnId(uuid::Uuid::from_u128(2)),
+            model: None,
+        })));
+        assert!(app.chat.is_busy());
+        app.status.clear();
+        // Was 300 frames: the tick gate repainted an unchanged transcript at
+        // 30 Hz for as long as the turn ran. Streamed text and tool progress
+        // arrive as actions and repaint on their own.
+        let frames = painted_frames(&mut app, start, chrono::Utc::now(), Duration::from_secs(10));
+        assert_eq!(frames, 0);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_shell_alone_does_not_shorten_the_repaint_clock() {
+        let mut app = quiet_app(Instant::now());
+        app.dispatch(Action::Navigate(Nav::Terminal));
+        assert!(app.pty.is_active());
+        // PTY output repaints through `pty.tick()`; a silent shell does not.
+        assert_eq!(app.clock_repaint_interval(), MINUTES_REPAINT);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dictation_repaints_at_spinner_cadence_not_tick_rate() {
+        let start = Instant::now();
+        let mut app = quiet_app(start);
+        app.chat.update(&Action::DictationStart {
+            id: 1,
+            toggle: true,
+        });
+        assert!(app.chat.dictation_is_active());
+        let frames = painted_frames(&mut app, start, chrono::Utc::now(), Duration::from_secs(3));
+        assert!(
+            (27..=30).contains(&frames),
+            "about 10 fps for the 0.1 s timer and spinner, not 30: {frames} in 3 s"
+        );
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    /// `observatory_snapshot` with its execution started (and last active) at
+    /// `started`, so the FLOW rail shows an elapsed label.
+    fn observatory_snapshot_started(
+        phase: ocean_observatory::ExecutionPhase,
+        started: chrono::DateTime<chrono::Utc>,
+    ) -> ocean_observatory::ObservatorySnapshot {
+        let mut snapshot = observatory_snapshot(phase);
+        snapshot.nodes[0].started_at = started.to_rfc3339();
+        snapshot.nodes[0].last_activity_at = started.to_rfc3339();
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn flow_rail_repaints_only_when_its_elapsed_labels_change() {
+        use ocean_observatory::ExecutionPhase::{Finished, Running};
+        let (start, wall) = (Instant::now(), chrono::Utc::now());
+        let mut app = quiet_app(start);
+
+        // Under an hour the label counts seconds (`30m05`): once a second.
+        let started = wall - chrono::Duration::minutes(30);
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            observatory_snapshot_started(Running, started),
+        )));
+        assert!(app.flow_rail_visible());
+        app.workflow_graph.mark_clock_painted(wall);
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
+        assert!((9..=10).contains(&frames), "{frames} frames in 10 s");
+
+        // Past an hour it counts minutes (`2h00`): a long run, or one stuck
+        // queued, must not repaint an unchanged label every second.
+        let (start, wall) = (
+            start + Duration::from_secs(10),
+            wall + chrono::Duration::seconds(10),
+        );
+        let started = wall - chrono::Duration::seconds(2 * 3600 + 15);
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            observatory_snapshot_started(Running, started),
+        )));
+        app.workflow_graph.mark_clock_painted(wall);
+        app.last_frame_at = start;
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(60));
+        assert!(
+            (1..=3).contains(&frames),
+            "the `2h01` flip plus at most the half-minute age refresh: {frames} in 60 s"
+        );
+
+        // A finished execution shows a fixed duration: nothing to tick.
+        let (start, wall) = (
+            start + Duration::from_secs(60),
+            wall + chrono::Duration::seconds(60),
+        );
+        app.dispatch(Action::ObservatorySnapshot(Box::new(
+            observatory_snapshot_started(Finished, wall),
+        )));
+        app.workflow_graph.mark_clock_painted(wall);
+        app.last_frame_at = start;
+        let frames = painted_frames(&mut app, start, wall, Duration::from_secs(10));
+        assert_eq!(frames, 0);
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[test]
+    fn unchanged_background_polls_do_not_repaint() {
+        let mut app = offline_app();
+        let unchanged = Action::GitStatusLoaded {
+            generation: app.git_status_generation,
+            status: app.git_status.clone(),
+        };
+        assert!(!app.action_repaints(&unchanged));
+        let branch = git::Status {
+            is_repo: true,
+            branch: "main".into(),
+            ..git::Status::default()
+        };
+        assert!(app.action_repaints(&Action::GitStatusLoaded {
+            generation: app.git_status_generation,
+            status: branch.clone(),
+        }));
+        assert!(
+            !app.action_repaints(&Action::GitStatusLoaded {
+                generation: app.git_status_generation + 1,
+                status: branch,
+            }),
+            "a stale generation is discarded, so nothing on screen changes"
+        );
+
+        // Host and factory cards draw only on the FLOW rail.
+        let host = Action::FlowHost(Some(Box::new(flow_host())));
+        assert!(!app.flow_rail_visible());
+        assert!(!app.action_repaints(&host));
+        app.show_tree = true;
+        app.right_rail_mode = RightRailMode::Workflow;
+        assert!(app.action_repaints(&host));
+        app.dispatch(Action::FlowHost(Some(Box::new(flow_host()))));
+        assert!(!app.action_repaints(&host), "same sample, same card");
+        let factory = Action::FlowFactory(Some(crate::shell::flow_panel::FactoryCounts {
+            working: 1,
+            ci_wait: 2,
+            queued: 3,
+            needs_you: 4,
+        }));
+        assert!(app.action_repaints(&factory));
+        assert!(!app.action_repaints(&Action::FlowFactory(None)));
+        std::fs::remove_dir_all(&app.workspace_root).unwrap();
+    }
+
+    #[test]
+    fn clock_repaints_lock_to_their_interval_grid() {
+        let origin = Instant::now();
+        let at = |ms: u64| origin + Duration::from_millis(ms);
+        let every = Duration::from_millis(100);
+        assert!(!clock_boundary_crossed(origin, at(0), at(99), every));
+        assert!(clock_boundary_crossed(origin, at(0), at(100), every));
+        // A frame drawn late in a slot does not push the next one back.
+        assert!(!clock_boundary_crossed(origin, at(116), at(199), every));
+        assert!(clock_boundary_crossed(origin, at(116), at(200), every));
+        // 30 Hz ticks yield exactly 10 frames a second at a 100 ms interval.
+        let tick = Duration::from_secs(1) / 30;
+        let (mut last, mut frames) = (origin, 0);
+        for n in 1..=300u32 {
+            let now = origin + tick * n;
+            if clock_boundary_crossed(origin, last, now, every) {
+                frames += 1;
+                last = now;
+            }
+        }
+        assert_eq!(frames, 99, "every boundary from 0.1 s to 9.9 s, once");
     }
 
     #[test]

@@ -1269,6 +1269,15 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    #[derive(Default)]
+    pub(crate) struct GenerateStub {
+        pub(crate) requests: Mutex<Vec<(serde_json::Value, Option<String>)>>,
+        pub(crate) hold: std::sync::atomic::AtomicBool,
+        pub(crate) release: tokio::sync::Notify,
+        pub(crate) completed: tokio::sync::Notify,
+        pub(crate) response: Mutex<Option<(axum::http::StatusCode, String)>>,
+    }
+
     /// A stub endpoint. `capabilities` maps a model id to what `/api/show`
     /// reports; `None` serves no `/api/show` at all (the llama.cpp shape).
     pub(crate) struct StubEndpoint {
@@ -1278,6 +1287,7 @@ pub(super) mod tests {
         /// How long `/v1/models` takes to answer, in milliseconds.
         pub(crate) listing_delay_ms: Arc<AtomicU64>,
         pub(crate) running: Arc<Mutex<Option<serde_json::Value>>>,
+        pub(crate) generate: Arc<GenerateStub>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -1475,6 +1485,54 @@ pub(super) mod tests {
                     .ok_or(axum::http::StatusCode::NOT_FOUND)
             }),
         );
+        let generate = Arc::new(GenerateStub::default());
+        let generation = generate.clone();
+        let loaded = running.clone();
+        app = app.route(
+            "/api/generate",
+            post(
+                move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let generation = generation.clone();
+                    let loaded = loaded.clone();
+                    async move {
+                        generation.requests.lock().unwrap().push((
+                            body.clone(),
+                            headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_string),
+                        ));
+                        if generation.hold.load(Ordering::SeqCst) {
+                            generation.release.notified().await;
+                        }
+                        let response =
+                            generation
+                                .response
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    (
+                                        axum::http::StatusCode::OK,
+                                        json!({"done": true}).to_string(),
+                                    )
+                                });
+                        if response.0.is_success()
+                            && super::super::model_load::completion(&response.1).is_ok()
+                        {
+                            let mut running = loaded.lock().unwrap();
+                            let running = running.get_or_insert_with(|| json!({"models": []}));
+                            running["models"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({"name": body["model"]}));
+                        }
+                        generation.completed.notify_one();
+                        response
+                    }
+                },
+            ),
+        );
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .expect("bind stub endpoint");
@@ -1488,6 +1546,7 @@ pub(super) mod tests {
             show_requests,
             listing_delay_ms,
             running,
+            generate,
             server,
         }
     }
@@ -1519,6 +1578,7 @@ pub(super) mod tests {
                 show_requests: Arc::new(AtomicUsize::new(0)),
                 listing_delay_ms: Arc::new(AtomicU64::new(0)),
                 running: Arc::new(Mutex::new(None)),
+                generate: Arc::new(GenerateStub::default()),
                 server,
             }
         }

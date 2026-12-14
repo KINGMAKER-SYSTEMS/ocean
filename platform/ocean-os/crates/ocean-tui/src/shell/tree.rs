@@ -2,6 +2,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
     pub depth: usize,
@@ -63,14 +64,20 @@ impl Tree {
     /// path) AND the current selection by PATH — so a file appearing above the
     /// cursor doesn't yank the selection to a different entry. Used to live-
     /// reflect files the agent (or a terminal) creates without a manual refresh.
-    pub fn rescan(&mut self) {
-        let sel_path = self.entries.get(self.selected).map(|e| e.path.clone());
+    ///
+    /// Returns whether the listing or the selection changed. The app polls this
+    /// every second, so an unchanged directory must not force a repaint.
+    pub fn rescan(&mut self) -> bool {
+        let before = std::mem::take(&mut self.entries);
+        let selected_before = self.selected;
+        let sel_path = before.get(self.selected).map(|e| e.path.clone());
         self.rebuild();
         if let Some(p) = sel_path {
             if let Some(i) = self.entries.iter().position(|e| e.path == p) {
                 self.selected = i;
             }
         }
+        self.entries != before || self.selected != selected_before
     }
 
     fn walk(&self, dir: &Path, depth: usize, out: &mut Vec<Entry>) {
@@ -206,7 +213,7 @@ mod tests {
         tree.selected = 1;
         let selected = tree.selected_entry().unwrap().path.clone();
         fs::write(dir.path().join("aardvark.txt"), "new").unwrap();
-        tree.rescan();
+        assert!(tree.rescan(), "a new file changes the listing");
         assert_eq!(
             names(&tree),
             [
@@ -218,5 +225,23 @@ mod tests {
         );
         assert_eq!(tree.selected_entry().unwrap().path, selected);
         assert!(Path::new(&selected).exists());
+    }
+
+    #[test]
+    fn rescan_reports_change_only_when_the_listing_or_selection_moves() {
+        let (dir, mut tree) = fixture();
+        assert!(!tree.rescan(), "an unchanged directory is not a change");
+        assert!(!tree.rescan(), "repeated polls stay quiet");
+
+        // Writing into an existing file changes no row.
+        fs::write(dir.path().join("alpha.txt"), "rewritten").unwrap();
+        assert!(!tree.rescan());
+
+        // Removing the selected (last) row clamps the selection: a change.
+        tree.selected = 2;
+        fs::remove_file(dir.path().join("zulu.txt")).unwrap();
+        assert!(tree.rescan());
+        assert_eq!(tree.selected, 1);
+        assert!(!tree.rescan());
     }
 }

@@ -216,6 +216,7 @@ pub enum Action {
     /// A health source recovered. Clears only that source; success is never
     /// rendered as text.
     HealthRecovered(HealthSource),
+    InstalledUpdateNotice(Option<String>),
     /// Navigate the workbench to a pane/center surface — emitted by the `/`
     /// palette so chat never reaches into the app's private Focus/Center.
     Navigate(Nav),

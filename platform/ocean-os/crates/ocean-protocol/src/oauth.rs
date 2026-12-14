@@ -75,7 +75,7 @@ async fn refresh_token_request(
     let client = reqwest::Client::builder()
         .timeout(REFRESH_TIMEOUT)
         .build()
-        .map_err(Error::Http)?;
+        .map_err(Error::from)?;
     let request = client.post(endpoint);
     let resp = if let Some(resource) = resource {
         request
@@ -97,7 +97,7 @@ async fn refresh_token_request(
             .send()
             .await
     }
-    .map_err(Error::Http)?;
+    .map_err(Error::from)?;
     let status = resp.status();
     if !status.is_success() {
         return Err(Error::ProviderError {

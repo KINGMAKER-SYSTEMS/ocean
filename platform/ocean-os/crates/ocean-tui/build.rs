@@ -5,14 +5,32 @@ use std::process::Command;
 fn main() {
     println!("cargo::rerun-if-env-changed=OCEAN_BUILD_REVISION");
     println!("cargo::rerun-if-env-changed=OCEAN_RELEASE_VERSION");
+    println!("cargo::rerun-if-env-changed=GITHUB_REF_TYPE");
+    println!("cargo::rerun-if-env-changed=GITHUB_REF_NAME");
     for path in git_rerun_paths() {
         println!("cargo::rerun-if-changed={path}");
     }
     println!("cargo::rustc-env=OCEAN_BUILD_REVISION={}", build_revision());
     println!(
         "cargo::rustc-env=OCEAN_RELEASE_VERSION={}",
-        std::env::var("OCEAN_RELEASE_VERSION").unwrap_or_default()
+        std::env::var("OCEAN_RELEASE_VERSION")
+            .ok()
+            .or_else(tagged_release)
+            .unwrap_or_default()
     );
+}
+
+// The npm release job builds before staging the tagged package version.
+fn tagged_release() -> Option<String> {
+    if std::env::var("GITHUB_REF_TYPE").ok()?.as_str() != "tag" {
+        return None;
+    }
+    Some(
+        std::env::var("GITHUB_REF_NAME")
+            .ok()?
+            .strip_prefix('v')?
+            .to_owned(),
+    )
 }
 
 fn build_revision() -> String {

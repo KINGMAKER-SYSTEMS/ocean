@@ -77,6 +77,44 @@ const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
 const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
 
+/// What failed in a provider round, in a fixed vocabulary safe to log.
+fn failure_kind(error: &AgentError) -> &'static str {
+    match error {
+        AgentError::Provider(error) => error.failure_kind(),
+        AgentError::IdleTimeout { .. } => "idle stall",
+        AgentError::Timeout { .. } | AgentError::NativeTimeout { .. } => "total ceiling",
+        AgentError::Cancelled => "cancelled",
+        AgentError::MaxTurns(_) => "max turns",
+        AgentError::Tool { .. } => "tool",
+        AgentError::Other(_) => "other",
+    }
+}
+
+/// A provider round's error for the log: the whole message, Ocean's and
+/// whatever a provider put in it, cut to a bounded length with everything
+/// outside printable ASCII (and every backslash) escaped, since a provider's text is
+/// attacker-influenced and could forge, reorder or hide part of a line.
+fn log_text(error: &AgentError) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut text = String::new();
+    let mut written = 0;
+    for c in error.to_string().chars() {
+        // A backslash is escaped too, so every one in the output is ours.
+        let escaped: Vec<char> = if c == '\\' || !(' '..='~').contains(&c) {
+            c.escape_default().collect()
+        } else {
+            vec![c]
+        };
+        if written + escaped.len() > MAX_CHARS {
+            text.push('…');
+            break;
+        }
+        written += escaped.len();
+        text.extend(escaped);
+    }
+    text
+}
+
 fn essential_tool(name: &str) -> bool {
     matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
 }
@@ -1021,7 +1059,9 @@ pub async fn run_agent_with_history(
                         };
                     if !retryable {
                         tracing::error!(
-                            error = %e,
+                            error = %log_text(&e),
+                            kind = failure_kind(&e),
+                            status = e.http_status(),
                             attempt,
                             final_answer_round,
                             "provider round failed"
@@ -1034,7 +1074,9 @@ pub async fn run_agent_with_history(
                     let delay =
                         std::time::Duration::from_millis(ROUND_RETRY_BASE_MS << (attempt - 1));
                     tracing::warn!(
-                        error = %e,
+                        error = %log_text(&e),
+                        kind = failure_kind(&e),
+                        status = e.http_status(),
                         attempt,
                         final_answer_round,
                         delay_ms = delay.as_millis() as u64,
@@ -2464,6 +2506,43 @@ async fn cancelled(config: &AgentConfig) {
 
 #[cfg(test)]
 mod tests {
+    /// A round failure is logged with its kind and status, and its message
+    /// bounded with control characters escaped; Ocean's own messages read as
+    /// they are.
+    #[test]
+    fn a_round_failure_is_logged_bounded_with_its_kind() {
+        let body = format!(
+            "\u{1b}[31mspoofed\nline\u{2028}INFO forged \u{202e}desrever\u{200b}\u{061c} {}",
+            "x".repeat(2_000)
+        );
+        let overloaded =
+            AgentError::Provider(ocean_protocol::Error::ProviderError { status: 529, body });
+        assert_eq!(failure_kind(&overloaded), "status");
+        assert_eq!(overloaded.http_status(), Some(529));
+        let logged = log_text(&overloaded);
+        assert!(logged.contains("status 529"), "{logged}");
+        assert!(
+            logged.chars().all(|c| (' '..='~').contains(&c) || c == '…'),
+            "{logged}"
+        );
+        assert!(logged.chars().count() <= 513, "bounded");
+        let imitation = AgentError::Provider(ocean_protocol::Error::ProviderError {
+            status: 529,
+            body: "ok\\nINFO forged".into(),
+        });
+        assert!(
+            log_text(&imitation).contains("ok\\\\nINFO"),
+            "a literal backslash cannot pass for an escape: {}",
+            log_text(&imitation)
+        );
+        let unconfigured =
+            AgentError::Provider(ocean_protocol::Error::MissingApiKey("anthropic".into()));
+        assert_eq!(log_text(&unconfigured), unconfigured.to_string());
+        let stall = AgentError::IdleTimeout { secs: 120 };
+        assert_eq!(failure_kind(&stall), "idle stall");
+        assert_eq!(log_text(&stall), stall.to_string());
+    }
+
     use super::*;
 
     struct CountingPolicy {

@@ -145,7 +145,7 @@ impl Provider for HubProvider {
                 let Some(chunk) = next else { break };
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
-                    Err(error) => { yield Err(Error::Http(error)); return; }
+                    Err(error) => { yield Err(Error::from(error)); return; }
                 };
                 pending.extend_from_slice(&chunk);
                 while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {

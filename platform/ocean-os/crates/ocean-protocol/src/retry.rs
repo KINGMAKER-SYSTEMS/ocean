@@ -296,6 +296,8 @@ where
             Attempt::Fatal(e) => return Err(e),
             Attempt::Retry { error, retry_after } => {
                 let reason = RetryReason::classify(&error);
+                let kind = error.failure_kind();
+                let status = error.http_status();
                 last_err = Some(error);
                 let _ = &last_err;
                 if attempt >= cfg.max_attempts {
@@ -306,7 +308,14 @@ where
                     .saturating_mul(1u32 << attempt.min(6))
                     .min(cfg.max_delay);
                 let delay = retry_after.map(|d| d.min(cfg.max_delay)).unwrap_or(backoff);
-                tracing::warn!(?delay, attempt, "retrying after transient error");
+                tracing::warn!(
+                    ?delay,
+                    attempt,
+                    reason = reason.as_str(),
+                    kind,
+                    status,
+                    "retrying after transient error"
+                );
                 // Before the sleep, not after: the whole point is to tell the
                 // operator *while* we are waiting, not once the wait is over.
                 if let Some(obs) = observer {
@@ -590,6 +599,27 @@ mod tests {
         .await;
 
         assert_eq!(seen.lock().unwrap()[0].delay_ms, 40);
+    }
+
+    /// The logged failure is a fixed vocabulary too, with the status when one
+    /// exists, so an operator can tell why a provider call was retried.
+    #[test]
+    fn a_retry_names_what_failed_without_the_providers_text() {
+        let overloaded = Error::ProviderError {
+            status: 503,
+            body: "upstream said <script>".into(),
+        };
+        assert_eq!(overloaded.failure_kind(), "status");
+        assert_eq!(overloaded.http_status(), Some(503));
+        let cut = Error::StreamDropped("connection reset by peer".into());
+        assert_eq!(cut.failure_kind(), "stream dropped");
+        assert_eq!(cut.http_status(), None);
+        let exhausted = Error::RetryExhausted {
+            attempts: 3,
+            source: Box::new(overloaded),
+        };
+        assert_eq!(exhausted.failure_kind(), "status");
+        assert_eq!(exhausted.http_status(), Some(503));
     }
 
     /// The reported reason is a fixed phrase derived from the error class, never
