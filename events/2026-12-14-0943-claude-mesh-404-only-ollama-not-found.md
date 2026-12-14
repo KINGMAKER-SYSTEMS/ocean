@@ -33,8 +33,9 @@ take main, that would refuse these working models.
 - Any other 404 means there is no capability information for the model, for
   example a gateway whose backend has no `/api/show`, or a rewritten error.
   Once the endpoint is decided, the model is listed unverified: neither routed
-  nor refused, and a sibling tag sharing a routed model's weights does not
-  promote it. The listing still verifies, so a non-mesh source with such a
+  nor refused. It lends and borrows no tools verdict through its weights, on
+  verified and unverified refreshes alike, and no Ollama tag of it (`foo` or
+  `foo:latest`) is promoted beside a routed model. The listing still verifies, so a non-mesh source with such a
   model keeps serving its proven models and their runtime state, and is not
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
@@ -61,18 +62,20 @@ MLX models again, which `/api/tags` does not carry.
   `only_ollamas_not_found_refuses_a_model`. A gateway shows one model and
   answers a plain 404 for a second, a proxy's `{"error":"Not Found"}` for a
   third, a route-level not-found for a model named `show`, and Ollama's
-  not-found, bare and wrapped, for two more. The second shares the first's
-  weights in `/api/tags`. For mesh and OpenAI-compatible sources alike, the
+  not-found, bare and wrapped, for two more. In `/api/tags`, the second and a
+  `:latest` tag of the third share the first's weights. For mesh and OpenAI-compatible sources alike, the
   listing verifies: the first is routed, the second, third and `show` are
   unverified, and the last two are refused. A 403
   keeps the refresh unverified, and a later no-tools answer takes a model out
-  of the unverified ones. #1052's
+  of the unverified ones. On an unverified refresh, a no-information model
+  borrows no verdict from a sibling without tools on its weights. Each new
+  assertion failed with its fix undone. #1052's
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
 - `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
   of two runs, and none of the failures are in discovery. This host's `/tmp`
-  is a nearly full tmpfs. On the final head, run there, 1323 passed and 10
+  is a nearly full tmpfs. On the final head, run there, 1310 passed and 23
   that write temp files failed on space; rerun with `TMPDIR` on disk, those
-  10 passed. A full run with `TMPDIR` on disk on the previous head passed
+  23 passed. A full run with `TMPDIR` on disk on the previous head passed
   1329. Its other four are home-boundary tests that need a temp dir outside
   home, and they passed in the `/tmp` run.
 - `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.

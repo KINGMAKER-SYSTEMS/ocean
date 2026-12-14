@@ -1022,17 +1022,31 @@ async fn fetch_tool_capable_models(
         .filter(|tag| !tag.digest.is_empty())
         .map(|tag| (tag.name.as_str(), tag.digest.as_str()))
         .collect();
+    // Whether a name is in a set of listed ids, with Ollama's implicit
+    // `:latest` (`foo` and `foo:latest` are one model).
+    let names = |set: &HashSet<String>, name: &str| {
+        set.contains(name)
+            || name
+                .strip_suffix(":latest")
+                .is_some_and(|base| set.contains(base))
+            || set.contains(&format!("{name}:latest"))
+    };
     // What the endpoint serves now: each model it lists, and each Ollama tag
     // that shares weights with one (an alias its `/v1/models` may leave out).
-    let listed_now = |capabilities: &[Option<ShowMetadata>], missing: &HashSet<String>| {
+    // A model without capability information lends and borrows nothing
+    // through its weights, as on a verified refresh.
+    let listed_now = |capabilities: &[Option<ShowMetadata>],
+                      missing: &HashSet<String>,
+                      without_information: &HashSet<String>| {
         let shared: HashSet<&str> = models
             .iter()
-            .filter(|(id, _)| !missing.contains(id))
+            .filter(|(id, _)| !missing.contains(id) && !without_information.contains(id))
             .filter_map(|(id, _)| tag_digests.get(id.as_str()).copied())
             .collect();
         let mut served: BTreeMap<String, ServedModel> = tags
             .iter()
             .filter(|tag| shared.contains(tag.digest.as_str()))
+            .filter(|tag| !names(missing, &tag.name) && !names(without_information, &tag.name))
             .map(|tag| {
                 let alias = ServedModel {
                     digest: Some(tag.digest.clone()),
@@ -1060,6 +1074,7 @@ async fn fetch_tool_capable_models(
             let model = ServedModel {
                 digest: tag_digests
                     .get(id.as_str())
+                    .filter(|_| !without_information.contains(id))
                     .map(|digest| (*digest).to_string()),
                 tools: known.as_ref().map(ShowMetadata::calls_tools),
                 quantization: known.as_ref().and_then(|known| known.quantization.clone()),
@@ -1250,7 +1265,7 @@ async fn fetch_tool_capable_models(
             known.is_none() && !missing.contains(id) && !without_information.contains(id)
         })
     {
-        return Refresh::Unverified(listed_now(&capabilities, &missing));
+        return Refresh::Unverified(listed_now(&capabilities, &missing, &without_information));
     }
     for (index, known) in capabilities.iter().enumerate() {
         if let Some(known) = known {
@@ -1293,7 +1308,7 @@ async fn fetch_tool_capable_models(
     // information, through an Ollama sibling tag.
     let tags = tags
         .into_iter()
-        .filter(|tag| !missing.contains(&tag.name) && !without_information.contains(&tag.name))
+        .filter(|tag| !names(&missing, &tag.name) && !names(&without_information, &tag.name))
         .collect();
     Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
 }
@@ -2281,7 +2296,8 @@ pub(super) mod tests {
                 get(|| async {
                     Json(json!({"models": [
                         {"name": "shown", "digest": "same-weights"},
-                        {"name": "mlx-model", "digest": "same-weights"}
+                        {"name": "mlx-model", "digest": "same-weights"},
+                        {"name": "proxied:latest", "digest": "same-weights"}
                     ]}))
                 }),
             )
@@ -2373,6 +2389,70 @@ pub(super) mod tests {
             .await,
             Refresh::Unverified(_)
         ));
+        server.abort();
+
+        // On an unverified refresh too, a model without capability
+        // information borrows no verdict from a sibling on its weights.
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data": [
+                        {"id": "shown"}, {"id": "plain"}, {"id": "mlx-model"}, {"id": "broken"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/tags",
+                get(|| async {
+                    Json(json!({"models": [
+                        {"name": "plain", "digest": "plain-weights"},
+                        {"name": "mlx-model", "digest": "plain-weights"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/show",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    match body["model"].as_str() {
+                        Some("shown") => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({"capabilities": ["completion", "tools"]})),
+                        ),
+                        Some("plain") => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({"capabilities": ["completion"]})),
+                        ),
+                        Some("broken") => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({})),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({"detail": "Not Found"})),
+                        ),
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let Refresh::Unverified(served) = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source(ProviderId::Mesh, &base_url),
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await
+        else {
+            panic!("the failed lookup leaves the refresh unverified");
+        };
+        let tools = served.tools();
+        assert_eq!(tools["plain"], Some(false));
+        assert_eq!(tools["mlx-model"], None, "not refused through its weights");
+        assert_eq!(tools["shown"], Some(true));
         server.abort();
 
         // A later answer that the model has no tools takes it out of the
