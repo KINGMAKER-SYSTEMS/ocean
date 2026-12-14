@@ -17546,9 +17546,10 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            8,
-            "legacy keys plus auth routes, picker, account status, native status and native sandbox"
+            9,
+            "legacy keys plus auth routes, picker, account status, native status, native sandbox and agent fallback"
         );
+        assert_eq!(top["agent_fallback"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
             .as_object()
@@ -18307,6 +18308,7 @@ esac
         assert_eq!(
             response_keys,
             [
+                "agent_fallback",
                 "current",
                 "models",
                 "native_cli_sandbox",
