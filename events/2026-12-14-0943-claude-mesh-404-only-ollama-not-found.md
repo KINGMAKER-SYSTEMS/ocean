@@ -38,7 +38,9 @@ take main, that would refuse these working models.
   verified and unverified refreshes alike, and no Ollama tag of it (`foo` or
   `foo:latest`) is promoted beside a routed model. An unverified refresh with
   that answer moves a model the older listing routed or refused to unverified
-  too, and drops its old `:latest` tags while `/api/tags` is silent. The listing still verifies, so a non-mesh source with such a
+  too, and drops its old `:latest` tags while `/api/tags` is silent.
+  `ocean-providers` treats an unverified `foo` and `foo:latest` as one model,
+  so selecting either is unverified and the picker hides neither. The listing still verifies, so a non-mesh source with such a
   model keeps serving its proven models and their runtime state, and is not
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
@@ -61,7 +63,8 @@ MLX models again, which `/api/tags` does not carry.
 A further review suggested matching a renamed model, such as a mesh route
 id the backend knows by another name. Discovery asks `/api/show` about the
 id the endpoint's own `/v1/models` listed, so the backend's not-found names
-that id.
+that id. Another review raised rewritten 404 bodies again (an HTML page
+from a proxy in front of Ollama); the reasoning above stands.
 
 ## Validation
 
@@ -84,12 +87,17 @@ that id.
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
 - `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
   of two runs, and none of the failures are in discovery. This host's `/tmp`
-  is a nearly full tmpfs. On the final head, run there, 1307 passed and 26
+  is a nearly full tmpfs. On the final head, run there, 1302 passed and 31
   that write temp files failed on space; rerun with `TMPDIR` on disk, those
-  26 passed. A full run with `TMPDIR` on disk on the previous head passed
+  31 passed. A full run with `TMPDIR` on disk on the previous head passed
   1329. Its other four are home-boundary tests that need a temp dir outside
   home, and they passed in the `/tmp` run.
-- `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.
+- `cargo test -p ocean-providers`: 145 and 6 passed. The extended
+  `a_mesh_model_whose_lookup_has_not_completed_is_not_refused` checks that an
+  unverified `mlx-model` selected as `mlx-model:latest` is unverified and
+  keeps its route, while `mlx-model:7b` is not served.
+- `cargo clippy -p ocean-daemon -p ocean-providers --all-targets`: nothing on
+  the changed lines.
 - Live: the fast route answers `/api/show` with 200 and tools for
   `bench-inkling2-mini-nvfp4`, and a plain 404 for both `qwen4-uncensored`
   models. The pinned tool turn above passed.

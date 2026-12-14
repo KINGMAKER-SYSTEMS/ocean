@@ -1126,7 +1126,11 @@ pub fn check_local_selection(
     };
     if operator_named || source.models.iter().any(|model| model == served_id) {
         LocalSelectionCheck::Served
-    } else if source.unverified.iter().any(|model| model == served_id) {
+    } else if source
+        .unverified
+        .iter()
+        .any(|model| same_ollama_model(model, served_id))
+    {
         LocalSelectionCheck::Unverified
     } else {
         LocalSelectionCheck::NotServed {
@@ -1169,10 +1173,20 @@ pub fn local_route_listed(
     } else {
         selection.model.as_str()
     };
-    if source.unverified.iter().any(|model| model == served_id) {
+    if source
+        .unverified
+        .iter()
+        .any(|model| same_ollama_model(model, served_id))
+    {
         return None;
     }
     Some(source.models.iter().any(|model| model == served_id))
+}
+
+/// Whether two model names are one Ollama model: `foo` is `foo:latest`. An
+/// unverified model is neither routed nor refused under either name.
+fn same_ollama_model(a: &str, b: &str) -> bool {
+    a.strip_suffix(":latest").unwrap_or(a) == b.strip_suffix(":latest").unwrap_or(b)
 }
 
 /// An env OpenAI key on a daemon whose `OCEAN_OPENAI_BASE_URL` names another
@@ -5584,6 +5598,21 @@ mod tests {
             BareLocalModel::NeedsQualifiedId(vec!["mesh/mimo-v2.6:9b-nvfp4@studio".into()]),
             "a bare id finds it like a listed one"
         );
+
+        // Ollama's implied `:latest` names the same unverified model.
+        found[0].unverified = vec!["mlx-model".into()];
+        assert_eq!(
+            check_local_selection(&env, "mesh/mlx-model:latest@studio", &found),
+            LocalSelectionCheck::Unverified
+        );
+        assert_eq!(
+            local_route_listed(&env, "mesh/mlx-model:latest@studio", &found),
+            None
+        );
+        assert!(matches!(
+            check_local_selection(&env, "mesh/mlx-model:7b@studio", &found),
+            LocalSelectionCheck::NotServed { .. }
+        ));
     }
 
     #[test]
