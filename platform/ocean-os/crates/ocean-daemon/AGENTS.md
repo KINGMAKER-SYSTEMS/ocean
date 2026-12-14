@@ -201,7 +201,13 @@ target.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
-  mesh peers. Startup diagnostics redact malformed hub settings.
+  mesh peers. Startup diagnostics redact malformed hub settings. The
+  supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
+  with the shared loader; already-set values win, and the key loads only from
+  an owner-only (not group/other-readable) file. Operator setup lives in
+  `../../docs/OPERATIONS.md#login-hub`; verify the launcher with
+  `python3 -m unittest ops/test_install_ocean_daemon.py -k LauncherEnvFileContract`
+  from `platform/ocean-os`.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
   `hub_relay.rs` owns `POST /v1/hub/model-stream` (login hub part 2, #970): it
   relays one `HubStreamRequest` through `ocean_protocol::stream_simple` with the
