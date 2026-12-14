@@ -18179,6 +18179,15 @@ esac
             };
             assert_eq!(route["label"], format!("{label} · Studio{context}"));
             assert_eq!(route["local"]["loaded"], running);
+            assert_eq!(route["local"]["endpoint"], "studio");
+            let picked = body["picker"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["models"].as_array().unwrap())
+                .find(|entry| entry["id"] == route["id"])
+                .expect("mesh route in picker");
+            assert_eq!(picked["local"], route["local"]);
             assert_eq!(route["local"]["size_bytes"], 36_000_000_000_u64);
             assert_eq!(
                 route["local"]["context_window"],
@@ -18333,7 +18342,7 @@ esac
             assert_eq!(entry.as_object().unwrap().len(), 7);
             assert_eq!(
                 entry["local"],
-                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null})
+                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null, "endpoint": "local"})
             );
         }
         let routes = body["routes"].as_array().expect("routes array");

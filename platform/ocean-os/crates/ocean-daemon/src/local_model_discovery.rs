@@ -882,6 +882,7 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
         _ => None,
     };
     let state = LocalModelState {
+        endpoint: None,
         loaded,
         size_bytes: info["size_bytes"]
             .as_u64()
@@ -1468,6 +1469,7 @@ pub(super) mod tests {
                 size_bytes: Some(36_000_000_000),
                 context_window: Some(32768),
                 expires_at: Some("2026-12-12T12:00:00Z".into()),
+                ..Default::default()
             }
         );
         assert_eq!(warm.local[models[1]].loaded, Some(false));

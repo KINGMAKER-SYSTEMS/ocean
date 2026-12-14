@@ -298,8 +298,10 @@ target.
   can carry one alias's reported quantization to its sibling tags. Preserve
   show-reported quantization and context for every model with metadata, even
   when only a tool-capable sibling makes those shared weights picker-visible.
-  `/v1/models` attaches `local` metadata to both picker lists for Ollama,
-  llama.cpp, mesh, and OpenAI-compatible routes. The existing discovery budget
+  `/v1/models` attaches the same `local` metadata to `models`, `routes`, and
+  grouped `picker` entries for Ollama, llama.cpp, mesh, and OpenAI-compatible
+  routes. `local.endpoint` is the mesh peer name or `local` for non-mesh routes;
+  hosted entries omit `local`. Verify with the `model_catalog::tests` filter. The existing discovery budget
   covers serving-state probes, including a fresh `/api/ps` per Ollama refresh.
   Unknown load state is null. Tool capability and reachability still determine
   readiness. Use `cargo test --locked -p ocean-daemon --bin ocean-daemon local_model_discovery::tests`

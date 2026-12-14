@@ -90,6 +90,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 - `OCEAN_LOCAL_CONTEXT_WINDOWS` maps exact provider-qualified local or compatible
   routes to integer context budgets above their reserved output. Missing or invalid
   values preserve the normal route defaults.
+- `LocalModelState::endpoint` is additive catalog metadata: the daemon assigns
+  the mesh peer name or `local` for non-mesh routes alongside serving state.
 - Discovery stays split: this crate names the endpoints that may be asked (`local_model_sources`, configured ones only) and decides how a discovered id routes; the daemon owns the HTTP and cache. A qualified `openai-compatible/<id>` route, and a bare id under an ambient `openai-compatible` pin, is sent verbatim like the local providers' ids. An env OpenAI key beside an `OCEAN_OPENAI_BASE_URL` on another host is that endpoint's key and does not make `openai` routes ready.
 - Discovered Ollama routes group tags by endpoint, digest, and configured
   serving context, preferring
