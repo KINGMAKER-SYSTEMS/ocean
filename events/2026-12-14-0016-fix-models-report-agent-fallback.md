@@ -11,5 +11,5 @@ is missing, so Foreman was down on a daemon that already had the feature. The
 two tests that pin the response's top-level keys now expect the ninth key, and
 the daemon devlog records it.
 Validation: `cargo fmt -p ocean-daemon -- --check` exit 0; `cargo test --locked
--p ocean-daemon model_catalog_list` 2 passed, 0 failed.
+-p ocean-daemon model_catalog_list` 4 passed, 0 failed.
 _________________________________________________________________________________
