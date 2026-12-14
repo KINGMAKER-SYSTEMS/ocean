@@ -212,6 +212,10 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   is a fixed `RetryReason` vocabulary classified from the error type — never
   provider body text, which is attacker-influenced, unbounded, and fans out to
   every connected client.
+  The retry warning in the log carries that `reason`, a fixed failure `kind`
+  (`timeout`, `connect`, `body`, `decode`, `status`, `stream dropped`, ...) and
+  the HTTP status when one exists, so an operator can tell a stalled endpoint
+  from a refused connection or a cut stream; still never the error text.
   Providers use `StreamOptions::retry_config` when supplied and otherwise retain
   the process-wide `OCEAN_RETRY_*` policy.
 - Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
