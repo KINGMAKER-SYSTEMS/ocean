@@ -67,6 +67,10 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 const KEEP_WARM_EVERY: Duration = Duration::from_secs(10);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
+/// Models asked at once while no lookup on an endpoint has answered.
+const FIRST_PROBES: usize = 4;
+/// Further models asked, one per failed lookup, while none has answered.
+const UNDECIDED_PROBES: usize = 4;
 
 /// Time limits for one refresh: each request, and the whole refresh.
 #[derive(Debug, Clone, Copy)]
@@ -113,17 +117,51 @@ struct Entry {
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
+    /// A mesh peer also serves what an unverified answer proved.
+    mesh_peer: bool,
 }
 
 impl Entry {
     /// The last good listing, less any model the endpoint no longer lists.
+    /// A mesh peer, whose listing never expires, also serves each model the
+    /// latest unverified answer proved calls tools (by its own lookup), so a
+    /// model whose lookup keeps failing cannot hide the rest from a daemon
+    /// started since, nor a model added since; and a model it lists but
+    /// neither routes nor found without tools (here, or in the verified
+    /// listing) is unverified: neither routed nor refused. An answer that
+    /// proved nothing serves nothing.
     fn serving(&self) -> Option<(Instant, Listing)> {
-        let (listed_at, listing) = self.last_good.as_ref()?;
-        let mut listing = listing.clone();
+        let proven = self.listed_unverified.as_ref().filter(|_| self.mesh_peer);
+        let (listed_at, mut listing) = match (&self.last_good, proven) {
+            (Some((listed_at, listing)), _) => (*listed_at, listing.clone()),
+            // An answer that proved nothing gives nothing to serve, or refuse.
+            (None, Some((asked_at, served)))
+                if served
+                    .models
+                    .values()
+                    .any(|model| model.tools == Some(true)) =>
+            {
+                (*asked_at, Listing::default())
+            }
+            (None, _) => return None,
+        };
         if let Some((_, served)) = &self.listed_unverified {
             listing.retain_served(served);
         }
-        Some((*listed_at, listing))
+        if let Some((_, served)) = proven {
+            listing.absorb(Listing::proven(served));
+            listing.unverified = served
+                .tools()
+                .into_iter()
+                .filter(|(id, tools)| {
+                    *tools != Some(false)
+                        && !listing.models.iter().any(|model| model == id)
+                        && !listing.without_tools.iter().any(|model| model == id)
+                })
+                .map(|(id, _)| id.to_string())
+                .collect();
+        }
+        Some((listed_at, listing))
     }
 }
 
@@ -135,9 +173,73 @@ struct Listing {
     reported_digests: BTreeMap<String, String>,
     local: BTreeMap<String, LocalModelState>,
     configured_contexts: BTreeMap<String, u32>,
+    /// Listed models this listing neither routes nor found without tools.
+    unverified: Vec<String>,
+    /// Models whose own lookup, in this verified listing, showed no tools.
+    without_tools: Vec<String>,
 }
 
 impl Listing {
+    /// What an unverified answer proved: each model whose own lookup shows
+    /// it calls tools, with what that lookup and `/api/tags` said of it. A
+    /// model known only through weights it shares waits for a verified
+    /// listing, since discovery can veto, never invent, a route.
+    fn proven(served: &Served) -> Self {
+        let mut listing = Listing::default();
+        for (id, model) in &served.models {
+            if model.tools != Some(true) {
+                continue;
+            }
+            listing.models.push(id.clone());
+            if let Some(digest) = &model.digest {
+                listing.reported_digests.insert(id.clone(), digest.clone());
+                if served.tags_answered {
+                    listing.ollama_tags.insert(id.clone(), digest.clone());
+                }
+            }
+            if let Some(quantization) = &model.quantization {
+                listing
+                    .served_quants
+                    .insert(id.clone(), quantization.clone());
+            }
+            if let Some(context) = model.context {
+                listing.configured_contexts.insert(id.clone(), context);
+                listing.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            if let Some(size) = model.size {
+                listing.local.entry(id.clone()).or_default().size_bytes = Some(size);
+            }
+        }
+        listing
+    }
+
+    /// Add each model `proven` routes that this listing does not, with what
+    /// was learned of it.
+    fn absorb(&mut self, mut proven: Listing) {
+        for id in proven.models {
+            if self.models.contains(&id) {
+                continue;
+            }
+            if let Some(digest) = proven.ollama_tags.remove(&id) {
+                self.ollama_tags.insert(id.clone(), digest);
+            }
+            if let Some(digest) = proven.reported_digests.remove(&id) {
+                self.reported_digests.insert(id.clone(), digest);
+            }
+            if let Some(quantization) = proven.served_quants.remove(&id) {
+                self.served_quants.insert(id.clone(), quantization);
+            }
+            if let Some(context) = proven.configured_contexts.remove(&id) {
+                self.configured_contexts.insert(id.clone(), context);
+            }
+            if let Some(state) = proven.local.remove(&id) {
+                self.local.insert(id.clone(), state);
+            }
+            self.models.push(id);
+        }
+        self.share_quants();
+    }
+
     /// Keep only what the endpoint serves now. A model this refresh found no
     /// longer calls tools (itself, or the weights it is tagged on) stops
     /// routing; one whose lookup has not completed is unknown, not absent, and
@@ -146,20 +248,12 @@ impl Listing {
     /// `/api/tags` is unknown, the last known aliases of a kept model that
     /// still calls tools stay.
     fn retain_served(&mut self, served: &Served) {
-        let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
-        for model in served.models.values() {
-            if let (Some(digest), Some(tools)) = (&model.digest, model.tools) {
-                *weights_call_tools.entry(digest.as_str()).or_insert(tools) |= tools;
-            }
-        }
+        let calls_tools = served.tools();
         let mut kept: HashSet<String> = HashSet::new();
         let mut without_tools: HashSet<&String> = HashSet::new();
         let mut moved: Vec<(String, String)> = Vec::new();
         for (id, model) in &served.models {
-            let tools = model.tools.or_else(|| {
-                let digest = model.digest.as_deref()?;
-                weights_call_tools.get(digest).copied()
-            });
+            let tools = calls_tools.get(id.as_str()).copied().flatten();
             let checked = self
                 .reported_digests
                 .get(id)
@@ -196,6 +290,8 @@ impl Listing {
         self.reported_digests.retain(|id, _| kept.contains(id));
         self.local.retain(|id, _| kept.contains(id));
         self.configured_contexts.retain(|id, _| kept.contains(id));
+        self.without_tools
+            .retain(|id| kept.contains(id) && !moved.iter().any(|(moved, _)| moved == id));
         // What was learned of the old weights does not describe new ones.
         for (id, digest) in moved {
             self.served_quants.remove(&id);
@@ -239,6 +335,7 @@ impl Listing {
             served_quants: self.served_quants,
             local: self.local,
             configured_contexts: self.configured_contexts,
+            unverified: self.unverified,
             reachable,
         }
     }
@@ -318,6 +415,29 @@ struct Served {
     /// Whether `/api/tags` answered. Without it, an alias `/v1/models` leaves
     /// out cannot be told from a removed tag.
     tags_answered: bool,
+}
+
+impl Served {
+    /// Whether each served model calls tools: its own lookup, else what is
+    /// known of the weights it shares; `None` when neither says.
+    fn tools(&self) -> BTreeMap<&str, Option<bool>> {
+        let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
+        for model in self.models.values() {
+            if let (Some(digest), Some(tools)) = (&model.digest, model.tools) {
+                *weights_call_tools.entry(digest.as_str()).or_insert(tools) |= tools;
+            }
+        }
+        self.models
+            .iter()
+            .map(|(id, model)| {
+                let tools = model.tools.or_else(|| {
+                    let digest = model.digest.as_deref()?;
+                    weights_call_tools.get(digest).copied()
+                });
+                (id.as_str(), tools)
+            })
+            .collect()
+    }
 }
 
 /// One model an endpoint serves, as an unverified refresh saw it.
@@ -704,6 +824,7 @@ fn store(
         good_asked_at: None,
         answer_asked_at: None,
         reported_silent: false,
+        mesh_peer: source.provider == ProviderId::Mesh,
     });
     // Concurrent refreshes can land out of order. An answer that lands shows
     // the endpoint answered then. Whether the refresh failed is set by what
@@ -962,50 +1083,96 @@ async fn fetch_tool_capable_models(
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
     let lookups = async {
-        // With nothing cached for this endpoint, one probe decides whether it
-        // has a capability endpoint at all, so a gateway listing hundreds of
-        // models is asked exactly once.
-        if capabilities.iter().all(Option::is_none) {
-            match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
-                Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
-                Capabilities::Failed => {
-                    return Some(Refresh::Unverified(listed_now(&capabilities)))
-                }
-                Capabilities::Known(known) => {
-                    remember(0, &known);
-                    capabilities[0] = Some(known);
-                }
-            }
-        }
-        let mut pending = (0..models.len())
+        // With nothing cached for this endpoint, the lookups decide whether it
+        // has a capability endpoint at all. While none has answered, the first
+        // `FIRST_PROBES` models are asked at once, and each that fails lets one
+        // more be asked, up to `UNDECIDED_PROBES` more, so a gateway listing
+        // hundreds of models is asked four, and one whose lookups all fail
+        // eight, not swept on every refresh. One answer shows it has one, and every model still
+        // unknown is then asked, `SHOW_CONCURRENCY` at a time in a sliding
+        // window, so a hung lookup holds only its own slot. Each answer is
+        // kept as it lands, so a refresh that runs out of time keeps what was
+        // learned. A lookup that fails fast (a reset, a 5xx) is asked once
+        // more after the rest, once anything has answered; one that timed out
+        // has spent its time, and its backend is busy, so it is not. Only
+        // every asked model's latest lookup saying there is no capability
+        // endpoint lists the endpoint unfiltered: that listing routes models
+        // whose tools are unknown, so a failure beside a not-found answer is
+        // no proof, and the endpoint is asked again on the next refresh.
+        let mut decided = capabilities.iter().any(Option::is_some);
+        let mut allowance = if decided { usize::MAX } else { FIRST_PROBES };
+        let mut extra = UNDECIDED_PROBES;
+        let mut unasked: std::collections::VecDeque<usize> = (0..models.len())
             .filter(|index| capabilities[*index].is_none())
-            .collect::<Vec<_>>()
-            .into_iter();
+            .collect();
+        let mut retry = std::collections::VecDeque::new();
+        let mut retried = vec![false; models.len()];
+        let mut asked = vec![false; models.len()];
+        let mut no_endpoint = vec![false; models.len()];
+        let mut lookups = tokio::task::JoinSet::new();
         loop {
-            let mut lookups = tokio::task::JoinSet::new();
-            for index in pending.by_ref().take(SHOW_CONCURRENCY) {
+            let window = if decided {
+                SHOW_CONCURRENCY
+            } else {
+                FIRST_PROBES
+            };
+            while lookups.len() < window {
+                let next = if allowance > 0 && !unasked.is_empty() {
+                    allowance -= 1;
+                    unasked.pop_front()
+                } else if decided || no_endpoint.iter().any(|none| *none) {
+                    retry.pop_front()
+                } else {
+                    None
+                };
+                let Some(index) = next else {
+                    break;
+                };
+                asked[index] = true;
                 let client = client.clone();
                 let root = root.to_string();
                 let bearer = bearer.map(str::to_string);
                 let id = models[index].0.clone();
                 lookups.spawn(async move {
-                    (
-                        index,
+                    let asked_at = Instant::now();
+                    let answer =
                         show_capabilities(&client, budget.request, &root, bearer.as_deref(), &id)
-                            .await,
-                    )
+                            .await;
+                    (index, answer, asked_at.elapsed() < budget.request)
                 });
             }
-            if lookups.is_empty() {
+            let Some(joined) = lookups.join_next().await else {
                 break;
-            }
-            while let Some(joined) = lookups.join_next().await {
-                // A dropped task means nothing was learned about this model.
-                if let Ok((index, Capabilities::Known(known))) = joined {
+            };
+            // A dropped task means nothing was learned about this model.
+            match joined {
+                Ok((index, Capabilities::Known(known), _)) => {
                     remember(index, &known);
                     capabilities[index] = Some(known);
+                    no_endpoint[index] = false;
+                    decided = true;
+                    allowance = usize::MAX;
                 }
+                Ok((index, Capabilities::NoEndpoint, _)) => no_endpoint[index] = true,
+                Ok((index, Capabilities::Failed, fast)) => {
+                    no_endpoint[index] = false;
+                    if !decided && extra > 0 {
+                        extra -= 1;
+                        allowance += 1;
+                    }
+                    if fast && !retried[index] {
+                        retried[index] = true;
+                        retry.push_back(index);
+                    }
+                }
+                Err(_) => {}
             }
+        }
+        let all_say_none = (0..models.len())
+            .filter(|index| asked[*index])
+            .all(|index| no_endpoint[index]);
+        if !decided && all_say_none {
+            return Some(Refresh::Listed(unfiltered()));
         }
         None
     };
@@ -1068,6 +1235,8 @@ async fn fetch_tool_capable_models(
         }
         if calls_tools {
             listing.models.push(id);
+        } else {
+            listing.without_tools.push(id);
         }
     }
     Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
@@ -1235,10 +1404,16 @@ async fn show_capabilities(
     let Ok(response) = request.send().await else {
         return Capabilities::Failed;
     };
-    if response.status().is_server_error() {
+    // A rate limit or a timeout says nothing about whether the endpoint has
+    // a capability endpoint.
+    let status = response.status();
+    if status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+    {
         return Capabilities::Failed;
     }
-    if !response.status().is_success() {
+    if !status.is_success() {
         return Capabilities::NoEndpoint;
     }
     let Ok(body) = response.json::<serde_json::Value>().await else {
@@ -1982,6 +2157,302 @@ pub(super) mod tests {
         server.abort();
     }
 
+    /// A first probe that fails fast (a reset connection) is asked again
+    /// after the rest, so one transient error does not leave the refresh
+    /// unverified.
+    #[tokio::test]
+    async fn a_first_probe_that_fails_fast_is_asked_again() {
+        for has_show in [true, false] {
+            first_probe_fails_fast(has_show).await;
+        }
+    }
+
+    /// An endpoint whose every lookup fails (a 502, or a rate limit) is asked
+    /// about the first probes and `UNDECIDED_PROBES` more, not every model,
+    /// and is not taken to lack a capability endpoint; one without
+    /// `/api/show` (a 404 for every model) is asked only the first probes,
+    /// and listed unfiltered.
+    #[tokio::test]
+    async fn an_endpoint_whose_lookups_all_fail_is_not_swept() {
+        for status in [
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::http::StatusCode::NOT_FOUND,
+        ] {
+            lookups_all_fail(status).await;
+        }
+    }
+
+    async fn lookups_all_fail(status: axum::http::StatusCode) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let listing: Vec<_> = (0..40).map(|n| json!({"id": format!("m{n}")})).collect();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move { Json(json!({"data": listing})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let asked = asked.clone();
+                    move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        async move { status }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Mesh, &base_url);
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await;
+        if status == axum::http::StatusCode::NOT_FOUND {
+            let Refresh::Listed(listing) = refresh else {
+                panic!("no capability endpoint: listed unfiltered");
+            };
+            assert_eq!(listing.models.len(), 40);
+            assert_eq!(asked.load(Ordering::SeqCst), FIRST_PROBES);
+        } else {
+            assert!(matches!(refresh, Refresh::Unverified(_)), "{status}");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                FIRST_PROBES + UNDECIDED_PROBES,
+                "{status}"
+            );
+        }
+        server.abort();
+    }
+
+    /// When the first probes fail and a later model answers, every model is
+    /// asked in the same refresh, the failed probes again last.
+    #[tokio::test]
+    async fn one_answer_after_failed_probes_has_every_model_asked() {
+        let failed_once = Arc::new(Mutex::new(HashSet::new()));
+        let listing: Vec<_> = (0..30).map(|n| json!({"id": format!("m{n:02}")})).collect();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move { Json(json!({"data": listing})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let failed_once = failed_once.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let model = body["model"].as_str().unwrap_or_default().to_string();
+                        let first_four = ["m00", "m01", "m02", "m03"].contains(&model.as_str());
+                        let fail = first_four && failed_once.lock().unwrap().insert(model);
+                        async move {
+                            if fail {
+                                Err(axum::http::StatusCode::BAD_GATEWAY)
+                            } else {
+                                Ok(Json(json!({"capabilities": ["tools"]})))
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Ollama, &base_url);
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await;
+        let Refresh::Listed(listing) = refresh else {
+            panic!("every model is asked once one answers");
+        };
+        assert_eq!(listing.models.len(), 30);
+        server.abort();
+    }
+
+    /// A refresh that runs out of time while one first probe hangs keeps
+    /// what the others answered.
+    #[tokio::test]
+    async fn a_hung_first_probe_loses_no_other_answer() {
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "hung"}, {"id": "a"}, {"id": "b"}]})) }),
+            )
+            .route(
+                "/api/show",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["model"] == "hung" {
+                        std::future::pending::<()>().await;
+                    }
+                    Json(json!({"capabilities": ["tools"]}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Mesh, &base_url);
+        let budget = Budget {
+            request: Duration::from_secs(5),
+            refresh: Duration::from_millis(500),
+        };
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            budget,
+        )
+        .await;
+        let Refresh::Unverified(served) = refresh else {
+            panic!("the hung lookup leaves the refresh unverified");
+        };
+        let tools: Vec<_> = served
+            .tools()
+            .into_iter()
+            .map(|(id, tools)| (id.to_string(), tools))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("a".to_string(), Some(true)),
+                ("b".to_string(), Some(true)),
+                ("hung".to_string(), None)
+            ]
+        );
+        server.abort();
+    }
+
+    /// A hung lookup holds only its own slot, and a lookup that fails fast
+    /// once anywhere in the sweep is asked again, within the same refresh.
+    #[tokio::test]
+    async fn a_hung_lookup_holds_only_its_own_slot() {
+        let failed_once = Arc::new(AtomicUsize::new(0));
+        let listing: Vec<_> = (0..12).map(|n| json!({"id": format!("m{n:02}")})).collect();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move { Json(json!({"data": listing})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let failed_once = failed_once.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let model = body["model"].as_str().unwrap_or_default().to_string();
+                        let fail =
+                            model == "m05" && failed_once.fetch_add(1, Ordering::SeqCst) == 0;
+                        async move {
+                            if model == "m01" {
+                                std::future::pending::<()>().await;
+                            }
+                            if fail {
+                                Err(axum::http::StatusCode::BAD_GATEWAY)
+                            } else {
+                                Ok(Json(json!({"capabilities": ["tools"]})))
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Mesh, &base_url);
+        let budget = Budget {
+            request: Duration::from_secs(5),
+            refresh: Duration::from_secs(1),
+        };
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            budget,
+        )
+        .await;
+        let Refresh::Unverified(served) = refresh else {
+            panic!("the hung lookup leaves the refresh unverified");
+        };
+        let unknown: Vec<_> = served
+            .tools()
+            .into_iter()
+            .filter(|(_, tools)| *tools != Some(true))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        assert_eq!(
+            unknown,
+            ["m01"],
+            "every other model, m05 on its retry, answered"
+        );
+        assert_eq!(failed_once.load(Ordering::SeqCst), 2, "m05 was asked twice");
+        server.abort();
+    }
+
+    async fn first_probe_fails_fast(has_show: bool) {
+        let flaky_asked = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "flaky"}, {"id": "steady"}]})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let flaky_asked = flaky_asked.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let first = body["model"] == "flaky"
+                            && flaky_asked.fetch_add(1, Ordering::SeqCst) == 0;
+                        async move {
+                            if first {
+                                Err(axum::http::StatusCode::BAD_GATEWAY)
+                            } else if has_show {
+                                Ok(Json(json!({"capabilities": ["tools"]})))
+                            } else {
+                                Err(axum::http::StatusCode::NOT_FOUND)
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Ollama, &base_url);
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await;
+        let Refresh::Listed(listing) = refresh else {
+            panic!("a retried probe completes the listing (has /api/show: {has_show})");
+        };
+        assert_eq!(listing.models, ["flaky", "steady"]);
+        assert_eq!(flaky_asked.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn ollama_backend_lists_only_tool_capable_models() {
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
@@ -1999,6 +2470,7 @@ pub(super) mod tests {
                 served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
+                unverified: Vec::new(),
                 reachable: true,
             }],
             "the embedding model and the model without tools are skipped"
@@ -2062,6 +2534,7 @@ pub(super) mod tests {
                 served_quants: BTreeMap::new(),
                 local: BTreeMap::new(),
                 configured_contexts: BTreeMap::new(),
+                unverified: Vec::new(),
                 reachable: true,
             }]
         );
@@ -2172,6 +2645,8 @@ pub(super) mod tests {
                 },
             )]),
             configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
+            unverified: Vec::new(),
+            without_tools: Vec::new(),
         };
         let model = |digest: Option<&str>, tools, quantization: Option<&str>, size| ServedModel {
             digest: digest.map(str::to_string),
@@ -2232,6 +2707,94 @@ pub(super) mod tests {
             listing.models.iter().any(|id| id == "qwen:latest"),
             "its alias stays"
         );
+    }
+
+    /// A daemon holding a verified listing routes a model added since, once
+    /// its own lookup proves tools, while another model's lookup still fails.
+    #[test]
+    fn a_model_added_since_the_verified_listing_routes_once_proven() {
+        let entries = Mutex::new(HashMap::new());
+        let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
+        let offline_after = Duration::from_secs(60);
+        let start = Instant::now();
+        let listed = Listing {
+            models: vec!["qwen".into()],
+            without_tools: vec!["rerank".into()],
+            reported_digests: BTreeMap::from([("rerank".to_string(), "old-weights".to_string())]),
+            ..Listing::default()
+        };
+        store(
+            &entries,
+            &peer,
+            Refresh::Listed(listed),
+            start,
+            offline_after,
+        );
+        let model = |tools| ServedModel {
+            digest: None,
+            tools,
+            quantization: None,
+            context: Some(8192),
+            size: None,
+        };
+        let served = Served {
+            models: BTreeMap::from([
+                ("qwen".to_string(), model(Some(true))),
+                ("glm".to_string(), model(Some(true))),
+                ("mimo".to_string(), model(None)),
+                ("embed".to_string(), model(Some(false))),
+                // Its lookup did not complete this time; the verified
+                // listing found it without tools.
+                ("rerank".to_string(), model(None)),
+            ]),
+            tags_answered: true,
+        };
+        let later = start + Duration::from_millis(10);
+        store(
+            &entries,
+            &peer,
+            Refresh::Unverified(served),
+            later,
+            offline_after,
+        );
+        let (_, listing) = entries.lock().unwrap()[&key(&peer)]
+            .serving()
+            .expect("listed");
+        assert_eq!(listing.models, ["qwen", "glm"]);
+        assert_eq!(listing.configured_contexts.get("glm"), Some(&8192));
+        assert_eq!(
+            listing.unverified,
+            ["mimo"],
+            "refused: only what calls no tools, here or in the verified listing"
+        );
+
+        // Re-pulled on new weights, whose lookup has not completed: the old
+        // refusal no longer holds.
+        let moved = Served {
+            models: BTreeMap::from([
+                ("qwen".to_string(), model(Some(true))),
+                ("mimo".to_string(), model(None)),
+                (
+                    "rerank".to_string(),
+                    ServedModel {
+                        digest: Some("new-weights".into()),
+                        ..model(None)
+                    },
+                ),
+            ]),
+            tags_answered: true,
+        };
+        store(
+            &entries,
+            &peer,
+            Refresh::Unverified(moved),
+            later + Duration::from_millis(10),
+            offline_after,
+        );
+        let (_, listing) = entries.lock().unwrap()[&key(&peer)]
+            .serving()
+            .expect("listed");
+        assert_eq!(listing.unverified, ["mimo", "rerank"]);
     }
 
     #[test]
@@ -2605,6 +3168,101 @@ pub(super) mod tests {
             1,
             "only the unseen model is asked"
         );
+    }
+
+    /// A peer one of whose models never answers its lookup (the Studio's
+    /// gateway while that model's backend is down): a daemon that starts then
+    /// has no verified listing to fall back on, and must not hide the models
+    /// the peer did prove.
+    #[tokio::test]
+    async fn a_fresh_daemon_routes_what_a_partial_answer_proved() {
+        // Four silent models are listed first: every first probe hangs for the
+        // whole request budget, which must not keep the rest from being asked.
+        let silent = [
+            "mimo-v2.6:9b-nvfp4",
+            "hf.co/Org/Model_GGUF:Q4_K_M",
+            "slow-a:1b",
+            "slow-b:1b",
+        ];
+        let models = [&silent[..], &["qwen3.8:27b-nvfp4", "embeddinggemma-2:740m"]].concat();
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &models,
+            Some(&OLLAMA_CAPABILITIES),
+            &[],
+            &[],
+            &silent,
+            Some(&[
+                ("qwen3.8:27b-nvfp4", "qwen-weights"),
+                ("qwen:latest", "qwen-weights"),
+                ("mimo-v2.6:9b-nvfp4", "mimo-weights"),
+            ]),
+        )
+        .await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let found = cache(Duration::ZERO)
+            .with_budgets(short, short)
+            .discovered(&sources)
+            .await;
+
+        assert_eq!(
+            found[0].models,
+            ["qwen3.8:27b-nvfp4"],
+            "the proven model routes"
+        );
+        assert_eq!(
+            found[0].unverified,
+            [
+                "hf.co/Org/Model_GGUF:Q4_K_M",
+                "mimo-v2.6:9b-nvfp4",
+                "qwen:latest",
+                "slow-a:1b",
+                "slow-b:1b"
+            ],
+            "the silent ones, and an alias known only by its weights, are neither routed nor refused"
+        );
+        assert!(found[0].reachable, "the peer answered");
+
+        // A local endpoint keeps its rule: nothing until a verified listing.
+        let local = [source(ProviderId::Ollama, &stub.base_url)];
+        let discovery = cache(Duration::ZERO).with_budgets(short, short);
+        let _ = discovery.discovered(&local).await;
+        assert!(discovery.usable(&local[0]).is_none());
+    }
+
+    /// A peer whose first probes prove nothing (one lookup hangs, one model
+    /// is not found) is neither taken to lack a capability endpoint, which
+    /// would route every model it lists, nor served a listing of nothing,
+    /// which would refuse every selection.
+    #[tokio::test]
+    async fn a_peer_whose_probes_prove_nothing_serves_nothing() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["mimo-v2.6:9b-nvfp4", "gone:1b"],
+            Some(&OLLAMA_CAPABILITIES),
+            &[],
+            &[],
+            &["mimo-v2.6:9b-nvfp4"],
+            None,
+        )
+        .await;
+        let sources = [source(ProviderId::Mesh, &stub.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(short, short);
+        let found = discovery.discovered(&sources).await;
+
+        assert!(
+            found.iter().all(|source| source.models.is_empty()),
+            "nothing routes: {found:?}"
+        );
+        assert!(discovery.usable(&sources[0]).is_none());
     }
 
     /// A stub on `address` once the previous one has let it go.

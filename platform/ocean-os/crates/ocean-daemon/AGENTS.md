@@ -363,7 +363,26 @@ target.
   listing and stays ready. The last good listing is served only for models the
   endpoint still lists: after a refresh whose lookups do not all complete,
   a model missing from that `/v1/models` answer stops routing, and routes
-  again once it is listed again. A mesh peer with a listing is refreshed in the
+  again once it is listed again. On a mesh peer, a model the latest unverified
+  answer proved calls tools, by its own lookup, routes too, so one failing
+  lookup cannot hide the rest from a daemon started since or a model added
+  since (local endpoints keep serving nothing until a verified listing).
+  An answer that proved nothing serves nothing, and a model the verified
+  listing found without tools stays refused until its weights change. While
+  no lookup on an endpoint has answered, four models are asked at once, and
+  each that fails lets one more be asked, eight in all; once one answers, every model still unknown is asked, eight at
+  a time in a sliding window, each answer kept as it lands. A lookup that fails
+  fast is asked once more after the rest, once anything has answered; one that
+  timed out is not. Only every asked model's latest lookup saying there is no
+  capability endpoint lists the endpoint unfiltered (four, for a gateway
+  without `/api/show`): that listing routes models whose tools are unknown, so
+  a failure beside a not-found answer is no proof, and the endpoint is asked
+  again on the next refresh. A rate limit (429) or
+  timeout (408) on `/api/show` is a failed lookup, not a missing endpoint. A listed
+  model neither routed nor found without tools (its lookup did not complete,
+  or only the weights it shares are known) is `unverified` on
+  `DiscoveredLocalModels`: not routed, yet neither a selection, a bare id nor
+  the picker refuses it. A mesh peer with a listing is refreshed in the
   background (one refresh per peer at a time, 10 s per request, 20 s per
   refresh) and its listing is served at once, so the picker never waits on
   a peer reached through a relay; a peer that misses the inline budget on

@@ -737,6 +737,10 @@ pub struct DiscoveredLocalModels {
     pub served_quants: BTreeMap<String, String>,
     pub local: BTreeMap<String, LocalModelState>,
     pub configured_contexts: BTreeMap<String, u32>,
+    /// Models the endpoint lists whose capability lookup has not completed.
+    /// They are not routed, and selecting one is unverified rather than
+    /// refused: discovery can veto, never invent, a route.
+    pub unverified: Vec<String>,
     /// Whether the endpoint's latest refresh succeeded. `models` may be an
     /// older listing when it did not. Mesh routes are ready only when it is
     /// true, so a peer that went offline shows its models as unavailable.
@@ -1038,7 +1042,12 @@ pub fn discovered_bare_model(
     }
     let mut candidates = Vec::new();
     for source in discovered {
-        if !source.models.iter().any(|model| model == name) {
+        if !source
+            .models
+            .iter()
+            .chain(&source.unverified)
+            .any(|model| model == name)
+        {
             continue;
         }
         let Some((model_id, _)) = discovered_names(env, source, name, name) else {
@@ -1117,6 +1126,8 @@ pub fn check_local_selection(
     };
     if operator_named || source.models.iter().any(|model| model == served_id) {
         LocalSelectionCheck::Served
+    } else if source.unverified.iter().any(|model| model == served_id) {
+        LocalSelectionCheck::Unverified
     } else {
         LocalSelectionCheck::NotServed {
             provider: provider.into(),
@@ -1158,6 +1169,9 @@ pub fn local_route_listed(
     } else {
         selection.model.as_str()
     };
+    if source.unverified.iter().any(|model| model == served_id) {
+        return None;
+    }
     Some(source.models.iter().any(|model| model == served_id))
 }
 
@@ -5064,6 +5078,7 @@ mod tests {
             served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
+            unverified: Vec::new(),
             reachable: true,
         }]
     }
@@ -5085,6 +5100,7 @@ mod tests {
             served_quants: BTreeMap::new(),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
+            unverified: Vec::new(),
             reachable,
         }]
     }
@@ -5112,6 +5128,7 @@ mod tests {
                 },
             )]),
             configured_contexts: BTreeMap::new(),
+            unverified: Vec::new(),
             reachable: true,
         }]
     }
@@ -5149,6 +5166,7 @@ mod tests {
             ]),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
+            unverified: Vec::new(),
             reachable: true,
         }];
         let routes = discovered_model_routes(&env, &found);
@@ -5182,6 +5200,7 @@ mod tests {
             served_quants: BTreeMap::from([(tagged.to_string(), "Q4_K_M".to_string())]),
             local: BTreeMap::new(),
             configured_contexts: BTreeMap::new(),
+            unverified: Vec::new(),
             reachable: true,
         };
         assert_eq!(
@@ -5535,6 +5554,35 @@ mod tests {
         assert_eq!(
             check_local_selection(&env, "mesh/qwen3.8:27b-nvfp4@studio", &[]),
             LocalSelectionCheck::Unverified
+        );
+    }
+
+    #[test]
+    fn a_mesh_model_whose_lookup_has_not_completed_is_not_refused() {
+        let env = mesh_env(&[]);
+        let mut found = mesh_found(&["qwen3.8:27b-nvfp4"], true);
+        found[0].unverified = vec!["mimo-v2.6:9b-nvfp4".into()];
+        assert_eq!(
+            check_local_selection(&env, "mesh/mimo-v2.6:9b-nvfp4@studio", &found),
+            LocalSelectionCheck::Unverified
+        );
+        assert!(matches!(
+            check_local_selection(&env, "mesh/gone:7b@studio", &found),
+            LocalSelectionCheck::NotServed { .. }
+        ));
+        assert_eq!(
+            local_route_listed(&env, "mesh/mimo-v2.6:9b-nvfp4@studio", &found),
+            None,
+            "the picker keeps its route"
+        );
+        assert_eq!(
+            local_route_listed(&env, "mesh/gone:7b@studio", &found),
+            Some(false)
+        );
+        assert_eq!(
+            discovered_bare_model(&env, "mimo-v2.6:9b-nvfp4", &found),
+            BareLocalModel::NeedsQualifiedId(vec!["mesh/mimo-v2.6:9b-nvfp4@studio".into()]),
+            "a bare id finds it like a listed one"
         );
     }
 
