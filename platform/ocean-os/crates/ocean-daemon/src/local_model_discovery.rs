@@ -677,12 +677,6 @@ async fn fetch_tool_capable_models(
             models.push((model.id, model.created));
         }
     }
-    let listed = || {
-        models
-            .iter()
-            .map(|(id, _)| id.clone())
-            .collect::<BTreeSet<_>>()
-    };
     let unfiltered = || Listing {
         models: models.iter().map(|(id, _)| id.clone()).collect(),
         local: local.clone(),
@@ -719,6 +713,23 @@ async fn fetch_tool_capable_models(
         .filter(|tag| !tag.digest.is_empty())
         .map(|tag| (tag.name.as_str(), tag.digest.as_str()))
         .collect();
+    // What the endpoint serves now: each model it lists, and each Ollama tag
+    // that shares weights with one (an alias its `/v1/models` may leave out).
+    let listed_now = || {
+        let shared: HashSet<&str> = models
+            .iter()
+            .filter_map(|(id, _)| tag_digests.get(id.as_str()).copied())
+            .collect();
+        models
+            .iter()
+            .map(|(id, _)| id.clone())
+            .chain(
+                tags.iter()
+                    .filter(|tag| shared.contains(tag.digest.as_str()))
+                    .map(|tag| tag.name.clone()),
+            )
+            .collect::<BTreeSet<_>>()
+    };
     let (provider, endpoint) = key(source);
     let cache_key = |(id, created): &(String, Option<i64>)| {
         (
@@ -755,7 +766,7 @@ async fn fetch_tool_capable_models(
         if capabilities.iter().all(Option::is_none) {
             match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
                 Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
-                Capabilities::Failed => return Some(Refresh::Unverified(listed())),
+                Capabilities::Failed => return Some(Refresh::Unverified(listed_now())),
                 Capabilities::Known(known) => {
                     remember(0, &known);
                     capabilities[0] = Some(known);
@@ -816,7 +827,7 @@ async fn fetch_tool_capable_models(
         }
         Ok(Some(early)) => return early,
         Ok(None) => {}
-        Err(_) => return Refresh::Unverified(listed()),
+        Err(_) => return Refresh::Unverified(listed_now()),
     }
     // A listing is only a proof of what the endpoint serves once every model
     // has been asked. A model whose lookup did not complete is unknown, not
@@ -826,7 +837,7 @@ async fn fetch_tool_capable_models(
     // last good listing stands and the endpoint is asked again shortly; what
     // was learned is cached, so the next refresh asks only about the rest.
     if capabilities.iter().any(Option::is_none) {
-        return Refresh::Unverified(listed());
+        return Refresh::Unverified(listed_now());
     }
     for (index, known) in capabilities.iter().enumerate() {
         let known = known.as_ref().expect("checked above");
@@ -1993,6 +2004,7 @@ pub(super) mod tests {
         models: &[&str],
         capabilities: &[(&str, &[&str])],
         unreachable: &[&str],
+        tags: Option<&[(&str, &str)]>,
     ) -> StubEndpoint {
         for _ in 0..40 {
             if tokio::net::TcpListener::bind(address).await.is_ok() {
@@ -2003,7 +2015,7 @@ pub(super) mod tests {
                     &[],
                     &[],
                     unreachable,
-                    None,
+                    tags,
                 )
                 .await;
             }
@@ -2038,7 +2050,7 @@ pub(super) mod tests {
             .filter(|id| *id != "qwen3.8:27b-nvfp4")
             .collect();
         swapped.push("qwen3.9:32b");
-        let stub = restub(&address, &swapped, &capabilities, &["qwen3.9:32b"]).await;
+        let stub = restub(&address, &swapped, &capabilities, &["qwen3.9:32b"], None).await;
         discovery.discovered(&sources).await;
         discovery.settle().await;
         let (listing, reachable) = discovery.usable(&sources[0]).expect("still listed");
@@ -2054,13 +2066,84 @@ pub(super) mod tests {
 
         let mut restored = OLLAMA_MODELS.to_vec();
         restored.push("qwen3.9:32b");
-        let _stub = restub(&address, &restored, &capabilities, &["qwen3.9:32b"]).await;
+        let _stub = restub(&address, &restored, &capabilities, &["qwen3.9:32b"], None).await;
         discovery.discovered(&sources).await;
         discovery.settle().await;
         let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
         assert_eq!(
             listing.models, up[0].models,
             "listed again, it routes again while the other lookup still runs late"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alias_the_peer_still_tags_keeps_routing_while_a_refresh_is_unverified() {
+        // `/v1/models` leaves out an alias that `/api/tags` reports with a
+        // listed model's weights. It routes from a verified listing; an
+        // unverified refresh that still tags it keeps it, and once the peer
+        // drops the tag it stops routing.
+        let tags = [
+            ("qwen3.8:27b-nvfp4", "qwen"),
+            ("qwen3.8:latest", "qwen"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+        ];
+        let first = stub_endpoint_on(
+            "127.0.0.1:0",
+            &OLLAMA_MODELS,
+            Some(&OLLAMA_CAPABILITIES),
+            &[],
+            &[],
+            &[],
+            Some(&tags),
+        )
+        .await;
+        let address = first.address();
+        let sources = [source(ProviderId::Mesh, &first.base_url)];
+        let short = Budget {
+            request: Duration::from_millis(300),
+            refresh: Duration::from_millis(600),
+        };
+        let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
+        let up = discovery.discovered(&sources).await;
+        assert!(up[0].models.iter().any(|id| id == "qwen3.8:latest"));
+        first.stop();
+
+        let mut models = OLLAMA_MODELS.to_vec();
+        models.push("qwen3.9:32b");
+        let mut capabilities = OLLAMA_CAPABILITIES.to_vec();
+        capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
+        let stub = restub(
+            &address,
+            &models,
+            &capabilities,
+            &["qwen3.9:32b"],
+            Some(&tags),
+        )
+        .await;
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+        assert_eq!(listing.models, up[0].models, "the tagged alias stays");
+        stub.stop();
+
+        let untagged = [
+            ("qwen3.8:27b-nvfp4", "qwen"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
+        ];
+        let _stub = restub(
+            &address,
+            &models,
+            &capabilities,
+            &["qwen3.9:32b"],
+            Some(&untagged),
+        )
+        .await;
+        discovery.discovered(&sources).await;
+        discovery.settle().await;
+        let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
+        assert!(
+            !listing.models.iter().any(|id| id == "qwen3.8:latest"),
+            "a removed alias stops routing"
         );
     }
 
