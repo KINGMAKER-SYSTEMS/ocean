@@ -347,7 +347,8 @@ target.
   borrows no tools verdict through its weights on verified and unverified
   refreshes alike, and no Ollama tag of it (`foo` or `foo:latest`) is
   promoted beside a routed model. An unverified refresh with that answer
-  moves a model the older listing routed to unverified too. The listing
+  moves a model the older listing routed or refused to unverified too, and
+  drops its old `:latest` tags while `/api/tags` is silent. The listing
   still verifies, for mesh and non-mesh sources alike. Other
   statuses, such as 401 or 403, still leave the refresh unverified. A 404
   body cut off mid-read is a failed lookup. Recheck both kinds on the next

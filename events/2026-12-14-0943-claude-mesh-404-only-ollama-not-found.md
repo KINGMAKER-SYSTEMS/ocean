@@ -37,7 +37,8 @@ take main, that would refuse these working models.
   nor refused. It lends and borrows no tools verdict through its weights, on
   verified and unverified refreshes alike, and no Ollama tag of it (`foo` or
   `foo:latest`) is promoted beside a routed model. An unverified refresh with
-  that answer moves a model the older listing routed to unverified too. The listing still verifies, so a non-mesh source with such a
+  that answer moves a model the older listing routed or refused to unverified
+  too, and drops its old `:latest` tags while `/api/tags` is silent. The listing still verifies, so a non-mesh source with such a
   model keeps serving its proven models and their runtime state, and is not
   polled at the failure-retry rate. Only a 404 means this: other statuses,
   such as 401 or 403, still leave the refresh unverified, as before. A later
@@ -76,15 +77,16 @@ that id.
   keeps the refresh unverified, and a later no-tools answer takes a model out
   of the unverified ones. On an unverified refresh, a no-information model
   borrows no verdict from a sibling without tools on its weights, and a model
-  the older listing routed moves to unverified. Ollama's not-found is
+  the older listing routed or refused moves to unverified, without its old
+  `:latest` tag while `/api/tags` is silent. Ollama's not-found is
   recognised in either quote and with `:latest`, and a route's own
   not-found is not. Each new assertion failed with its fix undone. #1052's
   `a_model_missing_from_api_show_is_excluded_and_checked_again` still passes.
 - `cargo test -p ocean-daemon --bin ocean-daemon`: every test passed in one
   of two runs, and none of the failures are in discovery. This host's `/tmp`
-  is a nearly full tmpfs. On the final head, run there, 1309 passed and 24
+  is a nearly full tmpfs. On the final head, run there, 1307 passed and 26
   that write temp files failed on space; rerun with `TMPDIR` on disk, those
-  24 passed. A full run with `TMPDIR` on disk on the previous head passed
+  26 passed. A full run with `TMPDIR` on disk on the previous head passed
   1329. Its other four are home-boundary tests that need a temp dir outside
   home, and they passed in the `/tmp` run.
 - `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.
