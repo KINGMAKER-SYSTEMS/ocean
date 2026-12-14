@@ -172,6 +172,17 @@ routes or unlisted models return 404; unavailable listing or running-model
 state returns 502; other providers or bases without `/v1` return 400. This is a
 human-menu API, not an agent tool, and never changes the selected model.
 
+Only one preload per Ollama root can run in this daemon at a time, including
+routes that share a local/peer endpoint. A second valid request returns
+409 naming the model already loading:
+
+```json
+{"ok":false,"error":"the <endpoint> endpoint is already loading `<model>`","state":"loading","endpoint":"<endpoint>","loading":"<model>"}
+```
+
+The slot is released after success or failure;
+loads on different endpoints remain independent.
+
 A configured `OCEAN_MESH_PEERS` peer is preloaded the same way with
 `{"route":"mesh/qwen3:8b@studio"}`; the route is split at its last `@`, and only
 a configured peer name is accepted, never a caller-supplied URL. The peer's

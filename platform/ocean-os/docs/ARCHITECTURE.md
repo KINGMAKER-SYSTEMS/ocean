@@ -187,7 +187,10 @@ human menu API is neither an agent tool nor a model-selection mutation.
 (split at the last `@`, `/v1` base required, no bearer). A peer must first answer
 `/api/tags` with a `models` array, else the Ollama-only 400 (even if unreachable);
 after that, 404/502 behave as locally and `endpoint` is the peer name. Loading on
-a shared peer may evict models other clients use.
+a shared peer may evict models other clients use. A process-wide slot per Ollama
+root rejects overlapping valid loads with 409 (`state: loading`, `endpoint`,
+`loading` naming the in-flight model), and is released when preloading ends,
+including on failure. Different roots can load independently.
 
 Beside `GET/POST /v1/model`, `POST /v1/models/pull` starts a daemon-owned
 background Ollama download and `GET /v1/models/pull/{id}` reads its progress.

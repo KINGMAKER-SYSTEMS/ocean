@@ -132,7 +132,11 @@ target.
   any failed probe, including unreachable, is the Ollama-only 400. Mesh
   admission accepts ids from `/v1/models` or the probe's native tag names
   (aliases discovery routes). Reuses
-  `model_pull::safe_error` for bounded redacted diagnostics. Discovery's test
+  `model_pull::safe_error` for bounded redacted diagnostics. A process-wide
+  per-Ollama-root `Slot`, keyed by the parsed `/api/generate` URL (including
+  default-port and dot-segment normalization), rejects overlapping valid loads with 409 naming the
+  in-flight model, before `/api/ps`; the preload task owns the guard through
+  success or failure. Distinct roots remain independent. Discovery's test
   endpoint has a holdable `GenerateStub`; verify with
   `cargo test -p ocean-daemon model_load` and the `router_contract` filter.
 
@@ -1240,9 +1244,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 ## Child devlog Index
 
 - `tests/model_load/local.rs` — local preload admission, background completion,
+  concurrent-load conflicts, slot release on success/failure, independent roots,
   failure tracing and redaction fixtures → `src/model_load.rs`.
 - `tests/model_load/mesh.rs` — mesh-peer routes, `/api/tags` probe and
-  post-probe status fixtures → `src/model_load.rs`.
+  post-probe status and shared local/peer root conflict fixtures → `src/model_load.rs`.
 
 - `src/extension_registry/` — internal A3a local registry transactions, recovery, retention and in-file synthetic fixtures → `src/extension_registry/AGENTS.md`
 - `tests/windows-portability/` — isolated source-inclusion cross-build for the actual Windows registry reader and unsupported supervisor → `tests/windows-portability/AGENTS.md`
