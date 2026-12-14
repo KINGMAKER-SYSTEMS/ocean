@@ -14,6 +14,11 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   auth-file readiness, folder-agent selection, and the streamed tool round
   trip with `cargo test --locked -p ocean-daemon --bin ocean-daemon xai_`.
 
+- `POST /v1/models/load` (`src/model_load.rs`, issue #1003) preloads an Ollama
+  model on this machine or a mesh peer and refreshes that endpoint's discovery
+  when done; it is a menu action, never an agent tool. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon model_load`.
+
 ## Trusted project commands (#725, #726)
 
 `GET /v1/agent/project-commands?cwd=...` resolves current operator grants off

@@ -156,6 +156,8 @@ The daemon resolves model selection in this order (`resolve_model_selection` in 
 
 So a cold start with no model anywhere fails fast rather than silently picking one. Set `OCEAN_MODEL`, or pick a model via `POST /v1/model` (which persists the selection so it flows back in as `OCEAN_MODEL` next time).
 
+`POST /v1/models/load` (beside `POST /v1/model`, behind the same gates) preloads one Ollama model so the first turn does not wait for it. The body is `{"route": "<provider>/<id>"}`, the route id the picker shows (`ollama/glm-4.7-flash-heretic:q4-k-m`, `mesh/qwen4-uncensored:long-context@studio`). Only this machine's Ollama and mesh peers whose base answers Ollama's native API (`<base without /v1>/api/tags`) load; any other provider, hosted or local, gets 400 `loading is only supported for Ollama models`, and a route the picker does not list gets 404. The daemon reads `/api/ps` on that endpoint and answers 202 at once with `{"ok": true, "state": "loading", "endpoint": "<peer or local>", "loaded_before": [<model names>]}`, so a client can say what the load may unload. It then sends Ollama's documented preload in the background (`POST <root>/api/generate` with only `{"model": "<id>"}`; `keep_alive` is left to the server's default). A second load on the same endpoint while one runs gets 409 naming the model being loaded. When the preload ends, that endpoint's discovery is refreshed so the next `GET /v1/models` shows `loaded: true`; a failed preload is logged with Ollama's error and the model stays not loaded. Loading is a menu action for people and is not offered to agents as a tool.
+
 Do not copy the model inventory into operational docs: it changes independently of this guide. `ocean-providers::known_models` and `resolve_model_selection` are authoritative, and clients should use the daemon's model catalog/readiness routes. Unknown model IDs use the OpenAI-compatible provider only when `OCEAN_OPENAI_BASE_URL` is set; otherwise they are rejected.
 
 Historical note: earlier audits found `deepseek-v4-flash` falling through to the generic OpenAI-compatible path, and stale Pi-era model environment could shadow the operator's intended model. Ocean now keys off `OCEAN_MODEL` only, and maps `deepseek-v4-pro` explicitly so V4 Pro does not silently become Flash.
@@ -763,6 +765,7 @@ POST   /v1/browser/input                  forward pointer/keyboard input to the 
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
 GET    /v1/models                         available models plus non-secret provider account readiness
+POST   /v1/models/load                    preload an Ollama model { route }, local or on a mesh peer
 
 # Memory and workspace intelligence
 GET    /v1/memory                         list retained long-term memories

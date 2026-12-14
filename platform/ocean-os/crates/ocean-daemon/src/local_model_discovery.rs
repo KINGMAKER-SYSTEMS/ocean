@@ -382,6 +382,16 @@ impl LocalModelDiscovery {
             .collect()
     }
 
+    /// Re-list `source` now, whatever its cache says, and store the answer.
+    /// A finished preload calls this so the next read reports the model as
+    /// loaded (or, after a failed preload, still not).
+    pub(super) async fn refresh_now(&self, source: &LocalModelSource) {
+        let refresh =
+            fetch_tool_capable_models(&self.client, source, &self.capabilities, self.background)
+                .await;
+        store(&self.entries, source, refresh, self.offline_after);
+    }
+
     /// Every `every` until `shutdown`, refresh each source `mesh_peers` names
     /// whose listing is due, as a picker read would.
     async fn keep_warm<F, Fut>(&self, mesh_peers: F, every: Duration, shutdown: CancellationToken)
@@ -1026,7 +1036,20 @@ pub(super) mod tests {
         /// How long `/v1/models` takes to answer, in milliseconds.
         pub(crate) listing_delay_ms: Arc<AtomicU64>,
         pub(crate) running: Arc<Mutex<Option<serde_json::Value>>>,
+        /// What `POST /api/generate` has been sent and how it answers.
+        pub(crate) generate: Arc<GenerateStub>,
         server: tokio::task::JoinHandle<()>,
+    }
+
+    /// The stub's `/api/generate` (Ollama's preload): it records each body,
+    /// can be held until released or made to fail, and on success reports
+    /// the model as the one running, as a single-model Ollama would.
+    #[derive(Default)]
+    pub(crate) struct GenerateStub {
+        pub(crate) requests: Mutex<Vec<serde_json::Value>>,
+        pub(crate) hold: std::sync::atomic::AtomicBool,
+        pub(crate) release: tokio::sync::Notify,
+        pub(crate) error: Mutex<Option<String>>,
     }
 
     impl StubEndpoint {
@@ -1223,6 +1246,31 @@ pub(super) mod tests {
                     .ok_or(axum::http::StatusCode::NOT_FOUND)
             }),
         );
+        let generate = Arc::new(GenerateStub::default());
+        let (preload, loaded) = (generate.clone(), running.clone());
+        app = app.route(
+            "/api/generate",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                preload.requests.lock().unwrap().push(body.clone());
+                if preload.hold.load(Ordering::SeqCst) {
+                    preload.release.notified().await;
+                }
+                if let Some(error) = preload.error.lock().unwrap().clone() {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": error})),
+                    );
+                }
+                let model = body["model"].as_str().unwrap_or_default();
+                *loaded.lock().unwrap() = Some(json!({
+                    "models": [{"name": model, "model": model, "size": 36_000_000_000_u64}]
+                }));
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({"model": model, "done": true, "done_reason": "load"})),
+                )
+            }),
+        );
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .expect("bind stub endpoint");
@@ -1236,6 +1284,7 @@ pub(super) mod tests {
             show_requests,
             listing_delay_ms,
             running,
+            generate,
             server,
         }
     }
@@ -1267,6 +1316,7 @@ pub(super) mod tests {
                 show_requests: Arc::new(AtomicUsize::new(0)),
                 listing_delay_ms: Arc::new(AtomicU64::new(0)),
                 running: Arc::new(Mutex::new(None)),
+                generate: Arc::default(),
                 server,
             }
         }
