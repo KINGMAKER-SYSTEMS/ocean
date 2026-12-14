@@ -36,16 +36,20 @@ listed model and give up when its lookup failed, so a peer whose first-listed
 model was the failing one proved nothing; and it asked the rest in batches of
 eight, each batch waiting on its slowest lookup. The lookups now run in one
 sliding window. While none has answered, `FIRST_PROBES` (4) models are asked at
-once and `FIRST_PROBES + UNDECIDED_PROBES` (8) in all, so an endpoint whose
-lookups all fail, or a gateway without `/api/show` listing hundreds of models,
-is not swept on every refresh. Once one answers, every model still unknown is
+once, and each that fails lets one more be asked, up to `UNDECIDED_PROBES` (4)
+more, so a gateway without `/api/show` listing hundreds of models is asked four
+(it was asked one) and an endpoint whose lookups all fail eight, not swept on
+every refresh. Once one answers, every model still unknown is
 asked, `SHOW_CONCURRENCY` (8) at a time, a hung lookup holding only its own
 slot, and each answer kept as it lands, so a refresh that runs out of time
 keeps what was learned. A lookup that fails fast (a reset, a 5xx) is asked once
 more after the rest, once anything has answered; one that timed out has spent
 its time on a busy backend and is not. Only every asked model's latest lookup
 saying there is no capability endpoint lists the endpoint unfiltered, so a
-not-found answer beside a failure routes nothing unverified. A 429 or 408 from
+not-found answer beside a failure routes nothing unverified. That is a choice:
+the unfiltered listing routes models whose tools are unknown, which discovery
+must not invent, so on mixed evidence the refresh stays unverified and the
+endpoint is asked again on the next one. A 429 or 408 from
 `/api/show` is now a failed lookup, so probes hitting a rate limit no longer
 read as a missing capability endpoint and route every model unfiltered. A
 fresh peer whose answer proved nothing is served nothing, as before, so it
@@ -68,7 +72,8 @@ weights digest changes.
   `a_first_probe_that_fails_fast_is_asked_again` (a 502 then an answer, with
   and without `/api/show`: the listing completes),
   `an_endpoint_whose_lookups_all_fail_is_not_swept` (40 models, every lookup
-  502 or 429: 8 lookups, not 40, and not unfiltered),
+  502 or 429: 8 lookups, not 40, and not unfiltered; every lookup 404: 4
+  lookups, listed unfiltered),
   `a_hung_lookup_holds_only_its_own_slot` (one hung lookup, one 502 once in the
   sweep: every other model answered, the 502 on its retry, before the refresh
   timed out),

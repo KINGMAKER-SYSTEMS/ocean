@@ -69,7 +69,7 @@ const KEEP_WARM_EVERY: Duration = Duration::from_secs(10);
 const SHOW_CONCURRENCY: usize = 8;
 /// Models asked at once while no lookup on an endpoint has answered.
 const FIRST_PROBES: usize = 4;
-/// Further models asked, while none has answered, before a refresh stops.
+/// Further models asked, one per failed lookup, while none has answered.
 const UNDECIDED_PROBES: usize = 4;
 
 /// Time limits for one refresh: each request, and the whole refresh.
@@ -1084,11 +1084,11 @@ async fn fetch_tool_capable_models(
     let remaining = budget.refresh.saturating_sub(started.elapsed());
     let lookups = async {
         // With nothing cached for this endpoint, the lookups decide whether it
-        // has a capability endpoint at all. While none has answered, only the
-        // first `FIRST_PROBES` models are asked at once, and only
-        // `FIRST_PROBES + UNDECIDED_PROBES` in all, so a gateway listing
-        // hundreds of models, or one whose lookups all fail, is not swept on
-        // every refresh. One answer shows it has one, and every model still
+        // has a capability endpoint at all. While none has answered, the first
+        // `FIRST_PROBES` models are asked at once, and each that fails lets one
+        // more be asked, up to `UNDECIDED_PROBES` more, so a gateway listing
+        // hundreds of models is asked four, and one whose lookups all fail
+        // eight, not swept on every refresh. One answer shows it has one, and every model still
         // unknown is then asked, `SHOW_CONCURRENCY` at a time in a sliding
         // window, so a hung lookup holds only its own slot. Each answer is
         // kept as it lands, so a refresh that runs out of time keeps what was
@@ -1096,13 +1096,12 @@ async fn fetch_tool_capable_models(
         // more after the rest, once anything has answered; one that timed out
         // has spent its time, and its backend is busy, so it is not. Only
         // every asked model's latest lookup saying there is no capability
-        // endpoint lists the endpoint unfiltered.
+        // endpoint lists the endpoint unfiltered: that listing routes models
+        // whose tools are unknown, so a failure beside a not-found answer is
+        // no proof, and the endpoint is asked again on the next refresh.
         let mut decided = capabilities.iter().any(Option::is_some);
-        let mut allowance = if decided {
-            usize::MAX
-        } else {
-            FIRST_PROBES + UNDECIDED_PROBES
-        };
+        let mut allowance = if decided { usize::MAX } else { FIRST_PROBES };
+        let mut extra = UNDECIDED_PROBES;
         let mut unasked: std::collections::VecDeque<usize> = (0..models.len())
             .filter(|index| capabilities[*index].is_none())
             .collect();
@@ -1157,6 +1156,10 @@ async fn fetch_tool_capable_models(
                 Ok((index, Capabilities::NoEndpoint, _)) => no_endpoint[index] = true,
                 Ok((index, Capabilities::Failed, fast)) => {
                     no_endpoint[index] = false;
+                    if !decided && extra > 0 {
+                        extra -= 1;
+                        allowance += 1;
+                    }
                     if fast && !retried[index] {
                         retried[index] = true;
                         retry.push_back(index);
@@ -2166,12 +2169,15 @@ pub(super) mod tests {
 
     /// An endpoint whose every lookup fails (a 502, or a rate limit) is asked
     /// about the first probes and `UNDECIDED_PROBES` more, not every model,
-    /// and is not taken to lack a capability endpoint.
+    /// and is not taken to lack a capability endpoint; one without
+    /// `/api/show` (a 404 for every model) is asked only the first probes,
+    /// and listed unfiltered.
     #[tokio::test]
     async fn an_endpoint_whose_lookups_all_fail_is_not_swept() {
         for status in [
             axum::http::StatusCode::BAD_GATEWAY,
             axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::http::StatusCode::NOT_FOUND,
         ] {
             lookups_all_fail(status).await;
         }
@@ -2209,12 +2215,20 @@ pub(super) mod tests {
             INLINE,
         )
         .await;
-        assert!(matches!(refresh, Refresh::Unverified(_)), "{status}");
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            FIRST_PROBES + UNDECIDED_PROBES,
-            "{status}"
-        );
+        if status == axum::http::StatusCode::NOT_FOUND {
+            let Refresh::Listed(listing) = refresh else {
+                panic!("no capability endpoint: listed unfiltered");
+            };
+            assert_eq!(listing.models.len(), 40);
+            assert_eq!(asked.load(Ordering::SeqCst), FIRST_PROBES);
+        } else {
+            assert!(matches!(refresh, Refresh::Unverified(_)), "{status}");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                FIRST_PROBES + UNDECIDED_PROBES,
+                "{status}"
+            );
+        }
         server.abort();
     }
 
