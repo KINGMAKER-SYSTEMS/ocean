@@ -35,6 +35,9 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   `dev.risingtides.ocean-daemon` LaunchAgent continues to use the immutable
   artifact published by `ops/install-ocean-daemon.sh`; package updates must not
   silently flip that separately supervised artifact.
+- `npm/ocean-daemon-update-common.sh` owns idle observation and launchd
+  restart helpers for the source updater. The source installer deploys it
+  beside the updater and restores both files on rollback.
 - The release workflow must consume the exact `rust-toolchain.toml` pin, build
   with the lockfile, and fail closed unless both the runner and built binaries
   are macOS arm64.

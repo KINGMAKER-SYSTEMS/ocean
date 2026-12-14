@@ -185,6 +185,9 @@ class InstallerFixture(unittest.TestCase):
             "<plist>__OCEAN_HOME__ update</plist>\n")
         (self.repo / "ops/update-ocean-daemon.sh").write_text(
             "#!/bin/sh\n# candidate updater script\n")
+        self.helper = self.repo / "packaging/npm/ocean-daemon-update-common.sh"
+        self.helper.parent.mkdir(parents=True)
+        self.helper.write_text("# candidate updater helper\n")
         self.libexec = self.fixture_home / ".local/libexec/ocean-daemon"
         self.libexec.mkdir(parents=True)
         self.old_binary = self.libexec / f"ocean-daemon-{OLD_REV}"
@@ -261,6 +264,8 @@ class InstallerFixture(unittest.TestCase):
         self.assertEqual(self.state["running_rev"], NEW_REV)
         self.assertEqual(self.state["loaded_bootstraps"], 1)
         self.assertEqual(self.state["update_loaded_bootstraps"], 1)
+        deployed_helper = self.libexec / "update" / self.helper.name
+        self.assertEqual(deployed_helper.read_bytes(), self.helper.read_bytes())
         cargo = next(call for call in self.state["calls"] if call[0] == "cargo")
         self.assertEqual(cargo[1:], ["build", "--locked", "-p", "ocean-daemon", "--release",
                                   "--features", "legacy-chromium", "--target-dir", str(self.repo / "target")])
@@ -329,10 +334,13 @@ class InstallerFixture(unittest.TestCase):
         script.write_bytes((self.repo / "ops/update-ocean-daemon.sh").read_bytes())
         plist = self.plist.with_name(f"{UPDATE_LABEL}.plist")
         plist.write_bytes(b"previous updater plist")
+        helper = script.with_name(self.helper.name)
+        helper.write_bytes(b"# previous updater helper\n")
         self.state["update_loaded"] = True
         self.assert_restored(self.run_install("update_bootstrap_failure"), 70)
         self.assertTrue(self.state["update_loaded"])
         self.assertEqual(plist.read_bytes(), b"previous updater plist")
+        self.assertEqual(helper.read_bytes(), b"# previous updater helper\n")
         self.assertEqual(script.read_bytes(), (self.repo / "ops/update-ocean-daemon.sh").read_bytes())
         self.assertEqual(self.state["update_loaded_bootstraps"], 12)
         self.assertIn("previous installation restored", self.last_output)
