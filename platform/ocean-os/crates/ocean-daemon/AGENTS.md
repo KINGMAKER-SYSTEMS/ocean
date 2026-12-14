@@ -1314,3 +1314,11 @@ Terminal guards settle only their session/request marker, and dropped work
 reacquires the lane before settling. Check with the `durable_daemon_admission`,
 `legacy_prompt_terminal`, `turn_terminal_guard`, and Room capacity, cancellation
 and successor-card binary test filters.
+
+Issue #1037 adds `tests/event_resume_proxy_e2e.rs`, driving the real
+`ocean-daemon` binary behind the real `ocean-surface-proxy` router
+(`build_contract_test_app`) with a loopback Chat Completions stub to verify
+session-scoped `Last-Event-ID` resume, cross-session isolation, `reset_required`
+unknown-anchor gap delivery, and that the Surface product feed never uses
+`?all=1`. Verify with
+`cargo test --locked -p ocean-daemon --test event_resume_proxy_e2e`.

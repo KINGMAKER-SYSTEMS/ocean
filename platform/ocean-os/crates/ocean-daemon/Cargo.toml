@@ -125,6 +125,10 @@ http-body-util = "0.1"
 # through `ocean-store`'s API. Already in the workspace lock (transitive via
 # ocean-store), so this pulls no new download.
 rusqlite = { workspace = true }
+# Cross-layer end-to-end event-resume contract test (#1037): drives the real
+# ocean-daemon binary behind the real Surface proxy router. Test-only; normal
+# daemon builds never compile or depend on ocean-surface-proxy.
+ocean-surface-proxy = { path = "../../../../apps/ocean-surface/crates/ocean-surface-proxy" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

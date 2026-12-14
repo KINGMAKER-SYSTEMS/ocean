@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 use tower_http::{services::ServeDir, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
+#[path = "coding_plans.rs"]
 mod coding_plans;
 
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
@@ -591,6 +592,42 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Build the full production proxy router backed by `daemon_url` and `dist`
+/// for cross-layer contract tests. Uses the same `AppState` client policies,
+/// session-cookie gate, trace layer, and route table as the shipped binary.
+#[allow(dead_code)]
+pub fn build_contract_test_app(
+    daemon_url: impl Into<String>,
+    session_token: impl Into<String>,
+    dist: &FsPath,
+) -> Router {
+    let state = Arc::new(AppState {
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest client with no-redirect policy should build"),
+        http_json: reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(JSON_FORWARD_TIMEOUT)
+            .build()
+            .expect("reqwest json client should build"),
+        voice_profile: DEFAULT_VOICE_PROFILE.to_string(),
+        daemon_url: daemon_url.into(),
+        default_livekit_room_id: DEFAULT_LIVEKIT_ROOM_ID.to_string(),
+        tldraw_sync_uri: None,
+        basic_auth: Some(("ocean".to_string(), "surface".to_string())),
+        session_token: session_token.into(),
+        secure_cookie: false,
+        maps_key: None,
+        maps_map_id: "DEMO_MAP_ID".to_string(),
+        observer_token_path: dist.join("observatory-token"),
+        operator_key_path: dist.join("operator.key"),
+    });
+    build_app(state, dist)
 }
 
 /// The full production router. Extracted from `main` so tests can exercise the
@@ -1893,6 +1930,7 @@ fn daemon_unreachable_body(err: &reqwest::Error) -> &'static str {
 
 /// Buffer a daemon reply completely before forwarding its status and headers.
 /// A truncated or timed-out body is an upstream failure, never empty success.
+#[allow(clippy::result_large_err)]
 async fn read_daemon_body(resp: reqwest::Response) -> Result<Bytes, Response> {
     resp.bytes()
         .await
