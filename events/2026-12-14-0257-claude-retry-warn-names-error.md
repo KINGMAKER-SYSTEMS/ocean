@@ -20,9 +20,11 @@ ASCII escaped.
 
 An HTTP error's text includes its request URL, and the Google provider sends
 its API key as `key=` in the query, so a failed Gemini request put the key in
-every error copy (logs, the returned turn error). `Error::Http` is now built
-only through `From<reqwest::Error>`, which drops the query, fragment and user
-info; the four streaming providers and OAuth use it.
+every error copy (logs, the returned turn error). `Error::Http` now holds an
+`HttpError` with a private field, built only by `From<reqwest::Error>`, which
+drops the query, fragment and user info; the compiler rejects any other
+construction (the four streaming providers, the hub provider and OAuth now go
+through it). It derefs to the `reqwest::Error` and keeps its cause chain.
 
 Validation from `platform/ocean-os`:
 
@@ -32,7 +34,9 @@ Validation from `platform/ocean-os`:
 - `cargo test -p ocean-protocol --lib`: 256 passed, including the new
   `an_http_error_carries_no_credential_from_its_url` (a real failed request
   whose URL carries `key=SECRET` and a password: reqwest's own text shows
-  them, `Error::from` does not, and the endpoint path stays).
+  them, `Error::from` does not, the endpoint path stays, and the cause chain
+  stays reachable).
+- `cargo check -p ocean-agent --tests`: clean.
 - `cargo test -p ocean-runtime --lib agent_loop`: 36 passed, including the new
   `a_round_failure_is_logged_bounded_with_its_kind`.
 - `cargo clippy -p ocean-runtime --all-targets`: no finding in the changed

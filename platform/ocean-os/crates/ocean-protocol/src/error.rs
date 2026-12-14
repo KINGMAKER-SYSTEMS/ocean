@@ -8,10 +8,9 @@ pub enum Error {
     #[error("unsupported provider/api: {0}")]
     UnsupportedProvider(String),
 
-    /// Build it with `Error::from`, which keeps credentials in the request
-    /// URL out of the error's text.
+    /// Built only by `Error::from(reqwest::Error)`: see [`HttpError`].
     #[error("http error: {0}")]
-    Http(reqwest::Error),
+    Http(#[source] HttpError),
 
     #[error("provider stream dropped: {0}")]
     StreamDropped(String),
@@ -38,18 +37,50 @@ pub enum Error {
     Other(String),
 }
 
-/// An HTTP error's text includes its request URL, and a URL can carry a
-/// credential (the Google provider sends its key as `key=` in the query): keep
-/// only the scheme, host and path.
-impl From<reqwest::Error> for Error {
-    fn from(mut error: reqwest::Error) -> Self {
+/// A transport failure whose request URL keeps only its scheme, host and
+/// path. An HTTP error's text includes its URL, and a URL can carry a
+/// credential (the Google provider sends its key as `key=` in the query), so
+/// the query, fragment and user info are dropped when it is made. Its field is
+/// private: only `Error::from(reqwest::Error)` builds one, so no call site can
+/// skip that. It reads as the `reqwest::Error` it wraps.
+#[derive(Debug)]
+pub struct HttpError(reqwest::Error);
+
+impl HttpError {
+    fn new(mut error: reqwest::Error) -> Self {
         if let Some(url) = error.url_mut() {
             url.set_query(None);
             url.set_fragment(None);
             let _ = url.set_username("");
             let _ = url.set_password(None);
         }
-        Self::Http(error)
+        Self(error)
+    }
+}
+
+impl std::ops::Deref for HttpError {
+    type Target = reqwest::Error;
+
+    fn deref(&self) -> &reqwest::Error {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for HttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(HttpError::new(error))
     }
 }
 
@@ -241,6 +272,11 @@ mod tests {
             "the endpoint stays: {text}"
         );
         assert_eq!(error.failure_kind(), "connect");
+        let cause = std::error::Error::source(&error).and_then(std::error::Error::source);
+        assert!(
+            cause.is_some(),
+            "the cause (refused, DNS, TLS) stays reachable"
+        );
     }
 
     use super::*;
