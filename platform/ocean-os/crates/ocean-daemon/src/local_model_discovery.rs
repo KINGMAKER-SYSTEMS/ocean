@@ -67,6 +67,9 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(60);
 const KEEP_WARM_EVERY: Duration = Duration::from_secs(10);
 /// Concurrent capability lookups against one endpoint.
 const SHOW_CONCURRENCY: usize = 8;
+/// Models asked one at a time, before any capability is known for an
+/// endpoint, until one answers whether it has a capability endpoint.
+const FIRST_PROBES: usize = 4;
 
 /// Time limits for one refresh: each request, and the whole refresh.
 #[derive(Debug, Clone, Copy)]
@@ -113,23 +116,29 @@ struct Entry {
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
+    /// A mesh peer also serves what an unverified answer proved.
+    mesh_peer: bool,
 }
 
 impl Entry {
-    /// The last good listing, less any model the endpoint no longer lists,
-    /// plus each model the latest unverified answer proved calls tools (by
-    /// its own lookup), so a model whose lookup keeps failing cannot hide
-    /// the rest from a daemon started since, nor a model added since. A
-    /// listed model neither routed nor found without tools is unverified:
-    /// neither routed nor refused.
+    /// The last good listing, less any model the endpoint no longer lists.
+    /// A mesh peer, whose listing never expires, also serves each model the
+    /// latest unverified answer proved calls tools (by its own lookup), so a
+    /// model whose lookup keeps failing cannot hide the rest from a daemon
+    /// started since, nor a model added since; and a model it lists but
+    /// neither routes nor found without tools is unverified: neither routed
+    /// nor refused.
     fn serving(&self) -> Option<(Instant, Listing)> {
-        let (listed_at, mut listing) = match (&self.last_good, &self.listed_unverified) {
+        let proven = self.listed_unverified.as_ref().filter(|_| self.mesh_peer);
+        let (listed_at, mut listing) = match (&self.last_good, proven) {
             (Some((listed_at, listing)), _) => (*listed_at, listing.clone()),
             (None, Some((asked_at, _))) => (*asked_at, Listing::default()),
             (None, None) => return None,
         };
         if let Some((_, served)) = &self.listed_unverified {
             listing.retain_served(served);
+        }
+        if let Some((_, served)) = proven {
             listing.absorb(Listing::proven(served));
             listing.unverified = served
                 .tools()
@@ -799,6 +808,7 @@ fn store(
         good_asked_at: None,
         answer_asked_at: None,
         reported_silent: false,
+        mesh_peer: source.provider == ProviderId::Mesh,
     });
     // Concurrent refreshes can land out of order. An answer that lands shows
     // the endpoint answered then. Whether the refresh failed is set by what
@@ -1059,21 +1069,32 @@ async fn fetch_tool_capable_models(
     let lookups = async {
         // With nothing cached for this endpoint, one probe decides whether it
         // has a capability endpoint at all, so a gateway listing hundreds of
-        // models is asked exactly once.
+        // models is asked once. A model whose own lookup fails (its backend
+        // down behind a gateway) decides nothing: the next is asked, up to
+        // `FIRST_PROBES`, and one that failed is not asked again this refresh.
+        let mut failed = Vec::new();
         if capabilities.iter().all(Option::is_none) {
-            match show_capabilities(client, budget.request, root, bearer, &models[0].0).await {
-                Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
-                Capabilities::Failed => {
-                    return Some(Refresh::Unverified(listed_now(&capabilities)))
+            let mut decided = false;
+            for index in 0..models.len().min(FIRST_PROBES) {
+                match show_capabilities(client, budget.request, root, bearer, &models[index].0)
+                    .await
+                {
+                    Capabilities::NoEndpoint => return Some(Refresh::Listed(unfiltered())),
+                    Capabilities::Failed => failed.push(index),
+                    Capabilities::Known(known) => {
+                        remember(index, &known);
+                        capabilities[index] = Some(known);
+                        decided = true;
+                        break;
+                    }
                 }
-                Capabilities::Known(known) => {
-                    remember(0, &known);
-                    capabilities[0] = Some(known);
-                }
+            }
+            if !decided {
+                return Some(Refresh::Unverified(listed_now(&capabilities)));
             }
         }
         let mut pending = (0..models.len())
-            .filter(|index| capabilities[*index].is_none())
+            .filter(|index| capabilities[*index].is_none() && !failed.contains(index))
             .collect::<Vec<_>>()
             .into_iter();
         loop {
@@ -2766,9 +2787,13 @@ pub(super) mod tests {
     /// the peer did prove.
     #[tokio::test]
     async fn a_fresh_daemon_routes_what_a_partial_answer_proved() {
+        // The silent model is listed first, so the first probe fails.
+        let mut models = OLLAMA_MODELS.to_vec();
+        models.rotate_right(1);
+        assert_eq!(models[0], "mimo-v2.6:9b-nvfp4");
         let stub = stub_endpoint_on(
             "127.0.0.1:0",
-            &OLLAMA_MODELS,
+            &models,
             Some(&OLLAMA_CAPABILITIES),
             &[],
             &[],
@@ -2801,6 +2826,12 @@ pub(super) mod tests {
             "the silent one, and an alias known only by its weights, are neither routed nor refused"
         );
         assert!(found[0].reachable, "the peer answered");
+
+        // A local endpoint keeps its rule: nothing until a verified listing.
+        let local = [source(ProviderId::Ollama, &stub.base_url)];
+        let discovery = cache(Duration::ZERO).with_budgets(short, short);
+        let _ = discovery.discovered(&local).await;
+        assert!(discovery.usable(&local[0]).is_none());
     }
 
     /// A stub on `address` once the previous one has let it go.

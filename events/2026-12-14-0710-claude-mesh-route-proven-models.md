@@ -17,7 +17,7 @@ returned nothing and the peer contributed no routes at all: three of five fleet
 daemons showed `ocean_mesh_peer_models{peer="studio"} 0` while the peer
 answered and ten of its twelve models reported tool support.
 
-`serving` now adds, to the last good listing or to an empty one, each model
+For a mesh peer, `serving` now adds, to the last good listing or to an empty one, each model
 the latest unverified answer proved calls tools by its own lookup, with its
 digest, quantization, context and size. A daemon started since, and a running
 daemon for a model added since, route the same proven models. A model known
@@ -28,15 +28,22 @@ neither routed nor found without tools is carried as
 of one as unverified, `discovered_bare_model` finds it like a listed model, and
 `local_route_listed` leaves its picker route alone, so serving a partial
 listing adds no veto. `Served::tools` now holds the own-or-weights tool verdict
-that `retain_served` already used.
+that `retain_served` already used. Local endpoints, which refresh inline and
+expire their listing, keep serving nothing before a verified listing.
+
+With nothing cached for an endpoint, the refresh used to probe only the first
+listed model and give up when its lookup failed, so a peer whose first-listed
+model was the failing one proved nothing. A failed probe now decides nothing:
+up to `FIRST_PROBES` (4) models are asked in turn until one answers, and a
+model that failed is not asked again in the same refresh.
 
 ## Validation
 
 - `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 33
   passed, including the new `a_fresh_daemon_routes_what_a_partial_answer_proved`
-  (a peer with one model whose lookup never answers and an alias known only by
-  its weights: the proven model routes, both others are unverified, the peer is
-  reachable) and `a_model_added_since_the_verified_listing_routes_once_proven`
+  (a peer whose first-listed model's lookup never answers, with an alias known
+  only by its weights: the proven model routes, both others are unverified, the
+  peer is reachable; a local endpoint on the same stub serves nothing) and `a_model_added_since_the_verified_listing_routes_once_proven`
   (a new proven model routes beside the verified listing; only a model without
   tools is refused). On this host,
   `a_busy_mesh_peer_keeps_its_models_ready` and
