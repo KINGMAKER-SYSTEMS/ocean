@@ -154,6 +154,9 @@ mod longhouse_turn_preparation;
 mod metrics;
 mod model_catalog;
 mod model_picker;
+// Internal endpoint support will be consumed when model pulls are wired.
+#[allow(dead_code)]
+mod model_pull;
 /// Immutable startup model-role loading and pure turn/advisor role resolution.
 mod model_roles;
 /// Read-only Observatory data routes (snapshot, SSE events, replay).
