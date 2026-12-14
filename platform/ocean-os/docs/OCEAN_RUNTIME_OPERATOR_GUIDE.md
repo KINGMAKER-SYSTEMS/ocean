@@ -174,14 +174,22 @@ human-menu API, not an agent tool, and never changes the selected model.
 
 Send `{"endpoint":"local","name":"qwen3:8b"}` to `POST /v1/models/pull`.
 Use `local` or a configured Ollama mesh peer name as the endpoint. Model names
-can also use the `hf.co/` form. Omit `context` or set it to null. Any other
-value returns 400. A running job on the endpoint returns 409.
+can also use the `hf.co/` form. `context` is optional: omit it or send null for
+a plain download, `"max"` for the model's trained context, or a positive token
+count, capped at the trained maximum when Ollama reports one. Any other value
+returns 400. A running job on the endpoint returns 409.
 
 A successful start returns 202 with `{"ok":true,"job":"<id>"}`. Poll
-`GET /v1/models/pull/{id}` for `pulling`, `done`, or `failed` and the total
-and completed bytes. The response includes tool capability, a warning when the
-model cannot call tools, an error on failure, and a reserved nullable
-`long_context_model` field. Unknown jobs and jobs finished at least an hour ago
+`GET /v1/models/pull/{id}` for `pulling`, `creating`, `done`, or `failed` and
+the total and completed bytes. The response includes tool capability, a warning
+when the model cannot call tools, an error on failure, and `long_context_model`.
+After a pull, a model with tools whose served context is below the target gets a
+copy named `<base>:long-context` (tag and `hf.co/<org>/` removed, lower case),
+made with `/api/create` and `num_ctx`. A name holding different weights is
+skipped for `<base>-2:long-context` and so on; the same weights are remade in
+place. A model without tools, or `"max"` with no trained context reported, makes
+no copy (the latter warns). A create failure reports Ollama's error. Discovery
+refreshes after the whole job, listing the original and the copy. Unknown jobs and jobs finished at least an hour ago
 return 404. Job history resets when the daemon restarts.
 
 Do not copy the model inventory into operational docs: it changes independently of this guide. `ocean-providers::known_models` and `resolve_model_selection` are authoritative, and clients should use the daemon's model catalog/readiness routes. Unknown model IDs use the OpenAI-compatible provider only when `OCEAN_OPENAI_BASE_URL` is set; otherwise they are rejected.

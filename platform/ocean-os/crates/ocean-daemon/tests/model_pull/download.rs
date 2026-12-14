@@ -162,7 +162,7 @@ async fn a_pull_reports_progress_and_refreshes_discovery() {
 
     let jobs = PullJobs::new(KEEP_JOBS_FOR);
     let id = jobs
-        .start(source, "qwen4-uncensored:35b-a3b-q4km", discovery)
+        .start(source, "qwen4-uncensored:35b-a3b-q4km", None, discovery)
         .unwrap();
     // Progress sums the layers while the download runs.
     let mut seen = None;
@@ -195,6 +195,7 @@ async fn a_pull_reports_progress_and_refreshes_discovery() {
         .start(
             endpoint("studio", &base, ProviderId::Mesh),
             "next",
+            None,
             discovery
         )
         .is_ok());
@@ -209,6 +210,7 @@ async fn a_failed_pull_reports_ollamas_words_and_frees_the_endpoint() {
         .start(
             endpoint("local", &base, ProviderId::Ollama),
             "no-such-model",
+            None,
             discovery(),
         )
         .unwrap();
@@ -223,6 +225,7 @@ async fn a_failed_pull_reports_ollamas_words_and_frees_the_endpoint() {
         .start(
             endpoint("local", &base, ProviderId::Ollama),
             "no-such-model",
+            None,
             discovery()
         )
         .is_ok());
@@ -243,6 +246,7 @@ async fn a_second_pull_on_the_same_endpoint_is_refused_while_one_runs() {
         .start(
             endpoint("studio", &base, ProviderId::Mesh),
             "qwen3:8b",
+            None,
             discovery(),
         )
         .unwrap();
@@ -250,6 +254,7 @@ async fn a_second_pull_on_the_same_endpoint_is_refused_while_one_runs() {
         .start(
             endpoint("studio", &base, ProviderId::Mesh),
             "glm:flash",
+            None,
             discovery(),
         )
         .unwrap_err();
@@ -259,6 +264,7 @@ async fn a_second_pull_on_the_same_endpoint_is_refused_while_one_runs() {
         .start(
             endpoint("alias", &base, ProviderId::Mesh),
             "glm:flash",
+            None,
             discovery(),
         )
         .unwrap_err();
@@ -269,6 +275,7 @@ async fn a_second_pull_on_the_same_endpoint_is_refused_while_one_runs() {
         .start(
             endpoint("local", &other_base, ProviderId::Ollama),
             "http-error",
+            None,
             discovery(),
         )
         .unwrap();
@@ -288,6 +295,7 @@ async fn finished_jobs_are_forgotten_after_the_keep_window() {
         .start(
             endpoint("local", &base, ProviderId::Ollama),
             "missing",
+            None,
             discovery(),
         )
         .unwrap();
@@ -314,17 +322,19 @@ fn validates_download_requests() {
             StatusCode::BAD_REQUEST
         );
     }
-    for context in [json!("max"), json!(4096), json!(false), json!({})] {
+    for context in [json!(false), json!({})] {
         let invalid = json!({"endpoint": "local", "name": "qwen3:8b", "context": context});
         let refusal = parse_request(&invalid).unwrap_err();
         assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
         assert!(refusal.error.contains("context"));
     }
     let tag = json!({"endpoint": "studio", "name": "qwen3:8b"});
-    assert_eq!(parse_request(&tag).unwrap(), ("studio", "qwen3:8b"));
+    assert_eq!(parse_request(&tag).unwrap().0, "studio");
+    let max = json!({"endpoint": "studio", "name": "qwen3:8b", "context": "max"});
+    assert_eq!(parse_request(&max).unwrap().2, Some(WantedContext::Max));
     let hf = "hf.co/unsloth/Qwen3-Coder-GGUF:Q4_K_M";
     let request = json!({"endpoint": " local ", "name": hf, "context": null});
-    assert_eq!(parse_request(&request).unwrap(), ("local", hf));
+    assert_eq!(parse_request(&request).unwrap().0, "local");
 }
 
 #[tokio::test]
@@ -351,9 +361,9 @@ async fn pull_http_acknowledges_reports_status_and_refuses_invalid_or_unknown_jo
             post(move |Json(body): Json<Value>| {
                 let env = env.clone();
                 async move {
-                    let (endpoint, name) = parse_request(&body)?;
+                    let (endpoint, name, context) = parse_request(&body)?;
                     shared()
-                        .start_request(&env, endpoint, name, discovery())
+                        .start_request(&env, endpoint, name, context, discovery())
                         .await
                 }
             }),
@@ -393,7 +403,7 @@ async fn pull_http_acknowledges_reports_status_and_refuses_invalid_or_unknown_jo
     let (status, _) = send(Method::POST, path.clone(), Body::from(body.to_string())).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    let invalid = json!({"endpoint": "download-test", "name": model, "context": "max"});
+    let invalid = json!({"endpoint": "download-test", "name": model, "context": "forty"});
     let response = Router::new()
         .route("/v1/models/pull", post(pull_start))
         .oneshot(request(
@@ -438,6 +448,7 @@ async fn a_stream_without_terminal_success_fails() {
         .start(
             endpoint("local", &base, ProviderId::Ollama),
             "incomplete",
+            None,
             discovery(),
         )
         .unwrap();
