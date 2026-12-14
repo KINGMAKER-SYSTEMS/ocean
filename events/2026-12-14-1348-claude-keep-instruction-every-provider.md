@@ -24,15 +24,25 @@ one turn that reads files of about 36 KB each and then answers from the
 first:
 
 - four files: the turn completed with the right codeword;
-- eight files: the turn completed, but the answer had lost the task. It
-  spoke of "three parts", "NATO code phrases" and "a web decoder" instead of
-  giving the codeword from part 8. The final round used 32,768 of 32,768
-  tokens.
+- eight files, twice: each turn completed, but its answer had lost the task.
+  The first spoke of "three parts", "NATO code phrases" and "a web decoder";
+  the second began "The script ran and decoded". Neither gave the codeword
+  from part 8. Both final rounds used 32,768 of 32,768 tokens.
 
 The restore now runs for every provider. The bound is unchanged: the
 instruction comes back only when its estimate fits the trimming margin
 (window / 20). A larger one is left out, as before; GLM's wire still adds its
 continuation then.
+
+The restore also reserves its own room now. Before, the instruction was added
+after trimming, so the request ran over the trim budget by its size and used
+up the 5% margin. That margin also covers the tool schemas, which the trim
+does not count. For GLM's 200,000-token window that slack was harmless. On a
+32,768-token local route the server refuses a prompt past its window, so the
+restore could turn a lost instruction into a failed round. Now, when the
+instruction must come back, the history is trimmed again with its size
+reserved, and the oldest kept round makes room for it. The independent review
+of the first head raised this.
 
 The restore changes nothing when the trim keeps the instruction, so a
 provider whose window holds the whole loop sends exactly what it sent before.
@@ -49,8 +59,15 @@ Run on this box with one crate built (`ocean-runtime`):
     turn's prompt. Every request carries that prompt exactly once.
   - `an_instruction_past_the_trimming_margin_is_not_brought_back`: a prompt
     over window / 20 is not restored.
-- Mutation: putting back `provider == "glm"` fails the first test; the
-  second still passes, as it should.
+  - `a_restored_instruction_takes_its_room_from_the_oldest_kept_round`: a
+    prompt of about 250 estimated tokens, with two rounds that fit the budget
+    alone but not with it. The last request keeps one round and the prompt.
+  - Every request in all three tests is checked against the trim budget,
+    using the loop's own estimator.
+- Mutations: putting back `provider == "glm"` fails
+  `a_tight_window_keeps_the_turns_instruction_on_every_provider` and
+  `a_restored_instruction_takes_its_room_from_the_oldest_kept_round`.
+  Dropping the reserve fails only the latter, on the budget check.
 - `cargo test -p ocean-runtime --no-fail-fast`: everything passes except five
   tests this change does not touch. Three fail the same way on unchanged main
   (07f4df8f) on this box: `abrupt_eof_without_terminal_event_is_an_error` and

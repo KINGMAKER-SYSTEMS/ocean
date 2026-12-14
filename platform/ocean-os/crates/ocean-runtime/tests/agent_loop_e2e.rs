@@ -2482,9 +2482,28 @@ fn user_texts(context: &Context) -> Vec<String> {
         .collect()
 }
 
-/// Runs four tool rounds of ~3k estimated tokens each against an 8k window on a
-/// provider that is not GLM, and returns every provider request.
-async fn tight_window_requests(prompt: &str) -> Vec<Context> {
+/// The loop's own size estimate: serialized JSON length / 4.
+fn estimated_tokens<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_string(value).unwrap().len() / 4
+}
+
+/// The number of tool results in one provider request.
+fn tool_results(context: &Context) -> usize {
+    context
+        .messages
+        .iter()
+        .filter(|message| matches!(message, Message::ToolResult(_)))
+        .count()
+}
+
+/// Runs three tool rounds whose results are `bytes` long against an 8k window
+/// on a provider that is not GLM, and returns every provider request. Every
+/// request must stay inside the trim's budget: window, less the reply, the
+/// system prompt and the 5% margin that also covers the uncounted tool schemas.
+async fn tight_window_requests(prompt: &str, bytes: usize) -> Vec<Context> {
+    const WINDOW: u32 = 8_000;
+    const REPLY: u32 = 1_000;
+    const SYSTEM: &str = "test system";
     let provider = Arc::new(MockProvider::new(vec![
         bulk_call("bulk-1"),
         bulk_call("bulk-2"),
@@ -2496,38 +2515,37 @@ async fn tight_window_requests(prompt: &str) -> Vec<Context> {
             "mesh",
             "local-model",
             "http://peer.invalid/v1",
-            8_000,
-            1_000,
+            WINDOW,
+            REPLY,
         ),
-        "test system",
+        SYSTEM,
     )
     .with_session_id("e2e")
     .with_provider(provider.clone())
-    .with_tools(vec![Arc::new(BulkTool { bytes: 12_000 })]);
+    .with_tools(vec![Arc::new(BulkTool { bytes })]);
 
     let run = ocean_runtime::run_agent(&cfg, user(prompt), None)
         .await
         .expect("agent run succeeds");
     assert_no_orphan_tool_use(&run.messages);
     assert_eq!(provider.call_count(), 4);
-    provider.contexts()
+    let contexts = provider.contexts();
+    let budget = (WINDOW - REPLY) as usize - estimated_tokens(&SYSTEM) - WINDOW as usize / 20;
+    for context in &contexts {
+        let size: usize = context.messages.iter().map(estimated_tokens).sum();
+        assert!(size <= budget, "{size} > {budget}: {context:#?}");
+    }
+    contexts
 }
 
 #[tokio::test]
 async fn a_tight_window_keeps_the_turns_instruction_on_every_provider() {
     let prompt = "Read with bulk three times, then answer with the first codeword.";
-    let contexts = tight_window_requests(prompt).await;
+    let contexts = tight_window_requests(prompt, 12_000).await;
     let last = contexts.last().unwrap();
 
     // The window cannot hold the whole loop: the oldest tool round was trimmed.
-    let results = |context: &Context| {
-        context
-            .messages
-            .iter()
-            .filter(|message| matches!(message, Message::ToolResult(_)))
-            .count()
-    };
-    assert_eq!(results(last), 2, "{last:#?}");
+    assert_eq!(tool_results(last), 2, "{last:#?}");
     // But the turn's own instruction is still the first thing the model reads.
     assert!(
         matches!(&last.messages[0], Message::User { .. }),
@@ -2539,9 +2557,23 @@ async fn a_tight_window_keeps_the_turns_instruction_on_every_provider() {
 }
 
 #[tokio::test]
+async fn a_restored_instruction_takes_its_room_from_the_oldest_kept_round() {
+    // About 250 estimated tokens: inside the margin, so it is restored. Two
+    // rounds of about 3,160 each fit the budget alone, but not with it, so
+    // restoring it costs a round instead of overrunning the budget (asserted
+    // for every request by the helper).
+    let prompt = format!("Read with bulk three times. {}", "context ".repeat(110));
+    let contexts = tight_window_requests(&prompt, 12_500).await;
+    let last = contexts.last().unwrap();
+    assert_eq!(tool_results(last), 1, "{last:#?}");
+    assert_eq!(user_texts(last), vec![prompt.clone()]);
+    assert!(matches!(&last.messages[0], Message::User { .. }));
+}
+
+#[tokio::test]
 async fn an_instruction_past_the_trimming_margin_is_not_brought_back() {
     // window / 20 = 400 estimated tokens, about 1,600 bytes of JSON.
     let prompt = format!("Read with bulk three times. {}", "context ".repeat(300));
-    let contexts = tight_window_requests(&prompt).await;
+    let contexts = tight_window_requests(&prompt, 12_000).await;
     assert!(user_texts(contexts.last().unwrap()).is_empty());
 }

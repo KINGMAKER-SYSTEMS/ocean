@@ -750,19 +750,32 @@ pub async fn run_agent_with_history(
         // reading tool output with no task. Only an instruction within the
         // trimming margin comes back, so a whole old prompt cannot expand
         // the trimmed suffix arbitrarily (GLM's wire adds a continuation
-        // for a larger one).
+        // for a larger one). Its room is reserved by trimming again with it
+        // counted, so the restored request stays inside the same budget: the
+        // margin it would otherwise eat also covers the tool schemas the trim
+        // does not count, and a local server refuses a prompt past its window.
         let latest_operator_input = match &projected {
             Some(history) => history.latest_operator_input,
             None => provider_history
                 .iter()
                 .rposition(|message| matches!(message, Message::User { .. })),
         };
-        if let Some(index) = latest_operator_input.filter(|index| {
-            !kept.contains(index)
-                && estimate_tokens_json(&provider_history[*index])
-                    <= config.model.context_window as usize / 20
-        }) {
-            kept.insert(0, index);
+        if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
+            let cost = estimate_tokens_json(&provider_history[index]);
+            if cost <= config.model.context_window as usize / 20 {
+                kept = trim_indices_to_context_window(
+                    provider_history,
+                    &system_prompt,
+                    config.model.context_window,
+                    config
+                        .model
+                        .max_tokens
+                        .saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
+                );
+                if !kept.contains(&index) {
+                    kept.insert(0, index);
+                }
+            }
         }
         let trimmed_messages = match &projected {
             Some(_) => kept
