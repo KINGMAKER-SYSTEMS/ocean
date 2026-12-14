@@ -43,18 +43,16 @@
 //!    operator default silently disable the authority model.
 
 #[cfg(any(unix, windows))]
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
 use axum::http::HeaderMap;
+use ocean_providers::OPERATOR_KEY_FILE as KEY_FILE;
 
 /// Header carrying the operator credential. Header-only, by rule.
 pub const OPERATOR_HEADER: &str = "x-ocean-operator";
-
-/// Filename under the Ocean config dir.
-const KEY_FILE: &str = "operator.key";
 
 /// 32 bytes of entropy, base64url-encoded.
 #[cfg(any(unix, windows))]
@@ -299,7 +297,7 @@ fn default_allowed_origins() -> Vec<String> {
 #[cfg(any(unix, windows))]
 fn read_or_create_key(path: &Path) -> std::io::Result<String> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => return read_existing_private_key(path),
+        Ok(_) => return ocean_providers::read_operator_key(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -323,47 +321,6 @@ fn read_or_create_key(_path: &Path) -> std::io::Result<String> {
     ))
 }
 
-/// Open and validate the named key itself. On Unix `O_NOFOLLOW` closes the
-/// check/open race for symlinks; metadata comes from the opened descriptor so
-/// a rename between path inspection and read cannot substitute another file.
-#[cfg(unix)]
-fn read_existing_private_key(path: &Path) -> std::io::Result<String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    use std::os::unix::fs::OpenOptionsExt;
-    opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    let mut file = opts.open(path)?;
-    validate_private_key_file(&file)?;
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)?;
-    let trimmed = existing.trim().to_string();
-    if trimmed.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "operator key is empty",
-        ));
-    }
-    Ok(trimmed)
-}
-
-#[cfg(unix)]
-fn validate_private_key_file(file: &std::fs::File) -> std::io::Result<()> {
-    let metadata = file.metadata()?;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o7777 != 0o600
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "operator key must be a single-link owner-owned mode-0600 regular file",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(any(unix, windows))]
 fn generate_key() -> std::io::Result<String> {
     let mut bytes = [0u8; KEY_BYTES];
@@ -383,26 +340,11 @@ fn write_owner_only(path: &Path, key: &str) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     opts.mode(0o600).custom_flags(libc::O_CLOEXEC);
     let mut f = opts.open(path)?;
-    validate_private_key_file(&f)?;
+    ocean_providers::validate_operator_key_file(&f)?;
     f.write_all(key.as_bytes())?;
     f.write_all(b"\n")?;
     f.sync_all()?;
     Ok(())
-}
-
-#[cfg(windows)]
-fn read_existing_private_key(path: &Path) -> std::io::Result<String> {
-    let mut file = ocean_observatory::auth::windows_file::open(path)?;
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)?;
-    let key = existing.trim();
-    if key.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "operator key is empty",
-        ));
-    }
-    Ok(key.to_owned())
 }
 
 #[cfg(windows)]

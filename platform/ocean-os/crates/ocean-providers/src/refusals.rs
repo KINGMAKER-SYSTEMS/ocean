@@ -26,6 +26,7 @@ pub enum UnreadyReason {
     NoSubscription,
     QuotaExhausted,
     CliUnavailable,
+    LoginHubUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

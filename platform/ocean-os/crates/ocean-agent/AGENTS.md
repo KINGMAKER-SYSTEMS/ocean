@@ -286,6 +286,10 @@ transcripts by session id.
   search read the original rows. Verify with `cargo test --locked -p ocean-agent
   --lib checkpoint_rewind_`.
 - Spawned agent loops must remain owned by the parent turn future. Dropping the parent must abort the child; Tokio's default detached-on-`JoinHandle`-drop behavior is unsafe for side-effecting tools.
+- Hub-routed turns keep the agent loop and tools local. The relay receives
+  the upstream API and base URL separately from the hub destination. The
+  local account pool applies only to direct routes. Verify with
+  `cargo test -p ocean-agent hub_route`.
 - Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
 - Automatic failover skips native CLI candidates that would reject the turn's
   controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.

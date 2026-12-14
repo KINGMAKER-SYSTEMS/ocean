@@ -88,9 +88,12 @@ impl ModelHandle {
             selection.context_window,
             selection.max_output_tokens,
         );
+        // This handle opens a direct provider connection. A hub key belongs
+        // exclusively to the relay transport.
         let api_key = config
             .credential
             .as_ref()
+            .filter(|_| config.hub.is_none())
             .map(|c| c.secret.expose().to_string());
         Self {
             alias: alias.to_string(),
@@ -193,6 +196,7 @@ mod tests {
     /// Hand-written provider config: no network, no real keys, no env reads.
     fn config(provider: ProviderId, model: &str, key: Option<&str>) -> ProviderConfig {
         ProviderConfig {
+            hub: None,
             selection: ModelSelection {
                 provider,
                 model: model.to_string(),

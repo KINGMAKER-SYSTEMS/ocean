@@ -697,6 +697,7 @@ mod tests {
 
     fn prompt_route(provider: ProviderId, model: &str) -> RuntimeState {
         state_from_provider_config(ProviderConfig {
+            hub: None,
             selection: ocean_providers::ModelSelection {
                 provider,
                 model: model.into(),

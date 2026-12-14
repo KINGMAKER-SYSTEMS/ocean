@@ -200,6 +200,8 @@ target.
   Existing Room/agent completion adapters retain their separate contracts.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
+- `startup.rs` validates the optional login hub URL and bearer key alongside
+  mesh peers. Startup diagnostics redact malformed hub settings.
 - `provider_auth.rs` owns operator-only provider login/status/cancel/logout.
   `hub_relay.rs` owns `POST /v1/hub/model-stream` (login hub part 2, #970): it
   relays one `HubStreamRequest` through `ocean_protocol::stream_simple` with the

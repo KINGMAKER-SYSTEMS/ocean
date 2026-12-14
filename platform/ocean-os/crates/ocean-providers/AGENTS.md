@@ -25,6 +25,15 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Local Contracts
 
+- A login hub is configured with `OCEAN_LOGIN_HUB_URL` and
+  `OCEAN_LOGIN_HUB_KEY`. A blank or absent key uses the daemon config
+  directory's owner-only `operator.key`. Local logins take precedence.
+  Eligible routes use a two-second unauthenticated `GET /health` probe with
+  a 15-second per-URL cache. An unavailable hub is excluded from fallback,
+  and its selected turn can use another locally credentialed catalog route
+  subject to the agent's fallback policy. Verify with
+  `cargo test -p ocean-providers hub`.
+
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named
   `<account_block>#<label>` (numeric labels first), then for Codex the

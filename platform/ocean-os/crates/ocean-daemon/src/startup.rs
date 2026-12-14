@@ -76,6 +76,7 @@ pub fn validate_startup_config() -> anyhow::Result<StartupConfig> {
     validate_longhouse_prepare(&mut errors);
     validate_allowed_hosts(&mut errors);
     validate_mesh_peers(&mut errors);
+    validate_login_hub(&mut errors);
     validate_livekit_url(&mut errors);
     validate_caller_number(&mut errors);
     validate_u64_envs(&mut errors);
@@ -205,6 +206,27 @@ fn validate_mesh_peers(errors: &mut Vec<ConfigError>) {
             reason: "must be name=http(s)://host[:port]/path, with a lowercase \
                      [a-z0-9_-] name used once and no user info in the URL"
                 .to_string(),
+        });
+    }
+}
+
+fn validate_login_hub(errors: &mut Vec<ConfigError>) {
+    let var = ocean_providers::LOGIN_HUB_URL_ENV;
+    if let Some(raw) = opt(var) {
+        if let Err(reason) = ocean_providers::parse_login_hub_url(&raw) {
+            errors.push(ConfigError {
+                var,
+                value: "<redacted>".into(),
+                reason: reason.into(),
+            });
+        }
+    }
+    let var = ocean_providers::LOGIN_HUB_KEY_ENV;
+    if opt(var).is_some_and(|key| !ocean_providers::valid_login_hub_key(&key)) {
+        errors.push(ConfigError {
+            var,
+            value: "<redacted>".into(),
+            reason: "must be a bearer token without embedded whitespace".into(),
         });
     }
 }
