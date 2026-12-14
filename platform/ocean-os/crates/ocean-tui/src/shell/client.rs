@@ -31,6 +31,14 @@ use tokio::sync::mpsc;
 
 use super::action::{Action, CompactFailure, HealthSource};
 
+#[derive(Clone, serde::Deserialize)]
+pub(super) struct DaemonHealth {
+    #[serde(flatten)]
+    _health: HealthResponse,
+    pub revision: Option<String>,
+    pub release: Option<String>,
+}
+
 /// Submission certainty matters because a turn may contain side-effecting
 /// tools. Only `DefinitelyUnsent` is safe to retry/restore automatically;
 /// `OutcomeUnknown` means the daemon may already be executing the prompt.
@@ -92,13 +100,13 @@ impl DaemonClient {
         &self.base
     }
 
-    pub async fn health(&self) -> Result<HealthResponse, reqwest::Error> {
+    pub(super) async fn health(&self) -> Result<DaemonHealth, reqwest::Error> {
         self.http
             .get(format!("{}/health", self.base))
             .send()
             .await
             .and_then(|r| r.error_for_status())?
-            .json::<HealthResponse>()
+            .json::<DaemonHealth>()
             .await
     }
 

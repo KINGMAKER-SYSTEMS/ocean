@@ -19,6 +19,7 @@ ocean-core.workspace = true
 ocean-board = { path = "../ocean-board" }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

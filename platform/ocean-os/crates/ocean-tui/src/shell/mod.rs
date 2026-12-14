@@ -21,6 +21,7 @@ mod graph;
 mod herdr;
 mod highlight;
 mod history;
+mod installed_update;
 mod kitty;
 mod markdown;
 mod mentions;

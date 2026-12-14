@@ -27,4 +27,14 @@ pub enum AgentError {
     Other(String),
 }
 
+impl AgentError {
+    /// The HTTP status behind a provider failure, when there is one.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Provider(error) => error.http_status(),
+            _ => None,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, AgentError>;
