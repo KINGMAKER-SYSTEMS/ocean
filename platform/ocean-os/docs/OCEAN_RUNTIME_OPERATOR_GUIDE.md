@@ -762,6 +762,7 @@ POST   /v1/browser/input                  forward pointer/keyboard input to the 
 # Model selection
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
+POST   /v1/models/load                    preload an Ollama model in the background
 GET    /v1/models                         available models plus non-secret provider account readiness
 
 # Memory and workspace intelligence
@@ -812,6 +813,28 @@ at most 128 directory entries per source and 16 KiB per template. It excludes
 native names, duplicate names and unsupported templates, returning source-labelled
 diagnostics, names and descriptions, never template bodies. No invocation is
 supported by this endpoint.
+
+### Ollama preload (human menu action)
+
+`POST /v1/models/load` accepts `{"route":"ollama/<id>"}` or
+`{"route":"mesh/<model>@<peer>"}` with the same daemon auth and write guards
+as `POST /v1/model`. It does not select a model and is not an agent tool.
+The model must be listed by the configured endpoint. Mesh peers must also
+answer the native Ollama `/api/tags` API; other providers and bases without
+`/v1` return 400 with `{"ok":false,"error":"loading is only supported for Ollama models"}`.
+Unknown routes or unlisted models return 404; an unavailable listing or runner
+state returns 502 (a mesh peer without an answering `/api/tags` returns 400).
+
+Before starting work the daemon reads Ollama's `/api/ps` and returns 202:
+`{"ok":true,"state":"loading","endpoint":"local","loaded_before":["old-model"]}`.
+For a mesh route `endpoint` is the peer name. Loading can evict models other
+people are using on a single-model server; `loaded_before` is a point-in-time
+snapshot, not a reservation. The daemon then sends only `{"model":"<id>"}` to
+`/api/generate` in the background, with no prompt or `keep_alive` override,
+a ten-minute timeout and the source bearer credential if configured. Acceptance
+does not mean loading succeeded: completion is logged at info level, failure
+at warn level including Ollama's error text. Existing model discovery reports
+runner state on subsequent refreshes.
 
 ### Synchronous prompt
 

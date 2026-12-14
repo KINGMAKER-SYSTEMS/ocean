@@ -23,6 +23,9 @@ This child contract governs current architecture, operations, cross-repository r
   [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md) for the
   provider retry and round-timeout defaults).
 - `OCEAN_PROJECT_MAP.md` is the canonical full four-repository map. Sibling repositories keep local boundary summaries rather than copied implementation inventories.
+- The architecture and operator-guide model API sections cover human-only
+  `POST /v1/models/load`: background Ollama preload with a runner snapshot,
+  no model-selection change and no agent tool.
 - `ARCHITECTURE.md` describes implemented composition and state authority; package inventory belongs only in `../crates/AGENTS.md`.
 - `OPERATIONS.md` documents project instruction and skill compatibility grants and is the concise runbook. The extended runtime operator guide is reference material and remains subordinate to source and current scripts.
 - `DAEMON_REFACTOR_MISSION.md` is the living authority for the active behavior-neutral daemon extraction program. Its completed extraction manifests are retained evidence; do not mistake an individual completed checkpoint for completion of the mission.

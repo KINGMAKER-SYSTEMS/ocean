@@ -153,6 +153,7 @@ mod longhouse_turn_preparation;
 /// In-process turn counters, Prometheus rendering, and in-flight RAII guard.
 mod metrics;
 mod model_catalog;
+mod model_load;
 mod model_picker;
 /// Immutable startup model-role loading and pure turn/advisor role resolution.
 mod model_roles;
@@ -245,6 +246,7 @@ use ocean_buddy::ocean_buddy_event;
 use ocean_longhouse::LonghouseMode;
 
 use model_catalog::{model_get, model_set, models_list};
+use model_load::model_load;
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
 use model_roles::{load_model_roles, resolve_advisor_alias, resolve_turn_model};
@@ -884,6 +886,7 @@ fn app_router(
         .route("/v1/browser/screencast", get(browser_screencast))
         .route("/v1/browser/input", post(browser_input))
         .route("/v1/model", get(model_get).post(model_set))
+        .route("/v1/models/load", post(model_load))
         .route("/v1/models", get(models_list))
         // Login hub relay (issue #970): stream a provider model through this
         // daemon's own credential. Operator-gated inside the handler, exactly
@@ -1972,6 +1975,7 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/browser/input",
         "GET /v1/model",
         "POST /v1/model",
+        "POST /v1/models/load",
         "GET /v1/models",
         "GET /v1/memory",
         "GET /v1/lsp",
@@ -2143,6 +2147,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/browser/input",
             "GET /v1/model",
             "POST /v1/model",
+            "POST /v1/models/load",
             "GET /v1/models",
             "GET /v1/memory",
             "GET /v1/lsp",
@@ -32199,10 +32204,10 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 154 -> 155: login hub model-stream relay (#970).
+        // 155 -> 156: human-only Ollama preload (#1017).
         assert_eq!(
             banner.len(),
-            155,
+            156,
             "route baseline changed; review the manifest"
         );
 

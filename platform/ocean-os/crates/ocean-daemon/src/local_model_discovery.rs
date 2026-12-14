@@ -1017,6 +1017,15 @@ pub(super) mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    #[derive(Default)]
+    pub(crate) struct GenerateStub {
+        pub(crate) bodies: Mutex<Vec<serde_json::Value>>,
+        pub(crate) hold: std::sync::atomic::AtomicBool,
+        pub(crate) failure: Mutex<Option<String>>,
+        pub(crate) release: tokio::sync::Notify,
+        pub(crate) finished: tokio::sync::Notify,
+    }
+
     /// A stub endpoint. `capabilities` maps a model id to what `/api/show`
     /// reports; `None` serves no `/api/show` at all (the llama.cpp shape).
     pub(crate) struct StubEndpoint {
@@ -1026,6 +1035,7 @@ pub(super) mod tests {
         /// How long `/v1/models` takes to answer, in milliseconds.
         pub(crate) listing_delay_ms: Arc<AtomicU64>,
         pub(crate) running: Arc<Mutex<Option<serde_json::Value>>>,
+        pub(crate) generate: Arc<GenerateStub>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -1223,6 +1233,35 @@ pub(super) mod tests {
                     .ok_or(axum::http::StatusCode::NOT_FOUND)
             }),
         );
+        let generate = Arc::new(GenerateStub::default());
+        let generator = generate.clone();
+        let loaded = running.clone();
+        app = app.route(
+            "/api/generate",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let generator = generator.clone();
+                let loaded = loaded.clone();
+                async move {
+                    generator.bodies.lock().unwrap().push(body.clone());
+                    if generator.hold.load(Ordering::SeqCst) {
+                        generator.release.notified().await;
+                    }
+                    let failure = generator.failure.lock().unwrap().clone();
+                    let response = if let Some(error) = failure {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": error})),
+                        )
+                    } else {
+                        *loaded.lock().unwrap() =
+                            Some(json!({"models": [{"name": body["model"]}]}));
+                        (axum::http::StatusCode::OK, Json(json!({"done": true})))
+                    };
+                    generator.finished.notify_one();
+                    response
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .expect("bind stub endpoint");
@@ -1236,6 +1275,7 @@ pub(super) mod tests {
             show_requests,
             listing_delay_ms,
             running,
+            generate,
             server,
         }
     }
@@ -1267,6 +1307,7 @@ pub(super) mod tests {
                 show_requests: Arc::new(AtomicUsize::new(0)),
                 listing_delay_ms: Arc::new(AtomicU64::new(0)),
                 running: Arc::new(Mutex::new(None)),
+                generate: Arc::new(GenerateStub::default()),
                 server,
             }
         }

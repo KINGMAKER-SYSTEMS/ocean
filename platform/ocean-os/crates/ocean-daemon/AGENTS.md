@@ -14,6 +14,20 @@ This crate owns the long-running Ocean HTTP service on `:4780`, including API ro
   auth-file readiness, folder-agent selection, and the streamed tool round
   trip with `cargo test --locked -p ocean-daemon --bin ocean-daemon xai_`.
 
+## Human-only Ollama preload (#1017)
+
+`src/model_load.rs` owns `POST /v1/models/load`, beside `/v1/model` with the
+same HTTP auth/write guards. It resolves only configured local Ollama or mesh
+routes, requires a listed model and native Ollama tags on peers, snapshots
+runner state, and returns 202 before background prompt-free generation.
+Configured bases are trimmed consistently with discovery. Completion logging
+requires a final Ollama `done: true`; failures use bounded, redacted diagnostics.
+`loaded_before` warns clients about possible eviction; this is not an agent
+tool and does not change model selection. The discovery test stub's
+`GenerateStub` records requests, supports held/failing loads and updates runner
+state only on success. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon model_load`
+and the focused `router_contract` and `local_model_discovery` filters.
+
 ## Trusted project commands (#725, #726)
 
 `GET /v1/agent/project-commands?cwd=...` resolves current operator grants off

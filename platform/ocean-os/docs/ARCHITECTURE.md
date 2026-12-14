@@ -176,7 +176,18 @@ The daemon also exposes current route families for:
 - optional call placement/webhooks/demo and daemon-owned voice endpoints;
 - health, readiness, metrics, cancellation, and permission decisions.
 
-The canonical `app_router` currently registers 155 explicit method/path pairs, 61 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
+`POST /v1/model` selects the runtime model; the adjacent human-menu-only
+`POST /v1/models/load` instead preloads a configured local Ollama or
+`mesh/<model>@<peer>` route without changing selection. It uses the same
+HTTP auth/write guards, validates the endpoint's listing (and native Ollama
+`/api/tags` for peers), snapshots `/api/ps` into `loaded_before`, then returns
+202 before a background prompt-free `/api/generate` request. Loading may evict
+another user's model; the snapshot makes that impact visible. Unsupported
+providers/bases or non-Ollama peers return 400, unknown/unlisted routes 404,
+and unavailable endpoint listing/runner state 502. Completion/failure is logged;
+no agent tool or new runtime authority is added.
+
+The canonical `app_router` currently registers 156 explicit method/path pairs, 61 of them room routes under `/v1/rooms`. Both numbers are pinned by `router_contract_room_route_table_and_architecture_counts_are_in_parity` in `crates/ocean-daemon/src/main.rs`, which reads them out of this sentence and compares them against the router itself; the room routes are enumerated one row per method and path, with purpose and auth expectation, in [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md). Executable parity tests keep router registration, discovery output, the operator-guide quick reference and that room-route table synchronized while preserving Axum fallback behavior and the tracing / Host-allowlist / CORS / cross-site-write-guard middleware order. CORS policy, the Host allowlist, the cross-site write guard and turn metrics are private daemon leaves; composition remains in `main.rs`. The extended route reference is [`OCEAN_RUNTIME_OPERATOR_GUIDE.md`](OCEAN_RUNTIME_OPERATOR_GUIDE.md), and ongoing extraction boundaries live in [`DAEMON_REFACTOR_MISSION.md`](DAEMON_REFACTOR_MISSION.md).
 
 ## Clients
 
