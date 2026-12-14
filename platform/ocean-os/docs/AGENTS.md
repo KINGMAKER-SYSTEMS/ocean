@@ -21,7 +21,8 @@ This child contract governs current architecture, operations, cross-repository r
   from the runtime config directory's `operator.key`; it does not mutate the selected model.
   Configured `mesh/<id>@<peer>` routes are documented there too, including the
   `/api/tags` Ollama probe (400), per-root concurrent-load conflict (409),
-  and the shared-peer unloading caveat.
+  immediate post-preload discovery refresh on success or failure, and the
+  shared-peer unloading caveat.
 
 - Start from source, manifests, tests, workflows, and deployment scripts. Do not promote an old plan or handoff into current truth.
 - `README.md` classifies current contracts, references, plans, and history.

@@ -167,7 +167,9 @@ It checks `/v1/models` and `/api/ps`, then
 returns `202 {"ok":true,"state":"loading","endpoint":"local","loaded_before":[...]}`
 without waiting for generation. The background `/api/generate` request contains
 only `{"model":"qwen3:8b"}` (no prompt or keep-alive override); completion or
-failure is logged. A 202 means accepted, not loaded. Unknown/malformed local
+failure is logged. After either outcome, discovery re-lists that local or mesh
+source immediately, so the next `/v1/models` reports its current `loaded` state
+without waiting for cache expiry. A 202 means accepted, not loaded. Unknown/malformed local
 routes or unlisted models return 404; unavailable listing or running-model
 state returns 502; other providers or bases without `/v1` return 400. This is a
 human-menu API, not an agent tool, and never changes the selected model.

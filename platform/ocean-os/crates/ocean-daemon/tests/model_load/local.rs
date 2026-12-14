@@ -462,3 +462,159 @@ async fn running_snapshot_requires_every_entry_to_have_a_nonempty_name() {
     }
     stub.stop();
 }
+
+#[tokio::test]
+async fn preload_refreshes_fresh_discovery_on_success_and_failure_locally_and_on_mesh() {
+    use crate::local_model_discovery::{shared, tests::stub_endpoint_on};
+
+    // Check synchronously when the outcome is logged, not after the slot is
+    // released: waiting for settlement would hide a log-before-refresh race.
+    struct OutcomeWriter {
+        capture: Capture,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        expected: usize,
+    }
+    impl std::io::Write for OutcomeWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("Ollama preload") {
+                assert_eq!(self.requests.load(Ordering::SeqCst), self.expected);
+            }
+            self.capture.write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for mesh in [false, true] {
+        for fail in [false, true] {
+            let tags = [("test:8b", "digest")];
+            let stub = stub_endpoint_on(
+                "127.0.0.1:0",
+                &["test:8b"],
+                None,
+                &[],
+                &[],
+                &[],
+                Some(&tags),
+            )
+            .await;
+            *stub.running.lock().unwrap() = Some(json!({"models": []}));
+            if fail {
+                *stub.generate.response.lock().unwrap() =
+                    Some((StatusCode::OK, r#"{"error":"out of memory"}"#.into()));
+            }
+            let mut configured = env(&stub.base_url);
+            configured.vars.insert(
+                "OCEAN_MESH_PEERS".into(),
+                format!(
+                    "studio={0}/,duplicate={0}///",
+                    stub.base_url.replace("/v1", "/unused/../v1")
+                ),
+            );
+            let route = if mesh {
+                "mesh/test:8b@studio"
+            } else {
+                "ollama/test:8b"
+            };
+            let endpoint = resolve(&configured, route).unwrap();
+            let sources = [
+                resolve(&configured, "ollama/test:8b").unwrap().source,
+                resolve(&configured, "mesh/test:8b@studio").unwrap().source,
+            ];
+            let discovery = shared();
+            for source in &sources {
+                discovery.refresh_now(source).await;
+            }
+            let before = discovery.discovered(&sources).await;
+            assert_eq!(before.len(), 2);
+            assert!(before
+                .iter()
+                .all(|entry| entry.local["test:8b"].loaded == Some(false)));
+            let primed_requests = stub.list_requests.load(Ordering::SeqCst);
+            // A fresh discovery read must not perform I/O.
+            discovery.discovered(&sources).await;
+            assert_eq!(stub.list_requests.load(Ordering::SeqCst), primed_requests);
+
+            let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer({
+                    let capture = capture.clone();
+                    let requests = stub.list_requests.clone();
+                    move || OutcomeWriter {
+                        capture: capture.clone(),
+                        requests: requests.clone(),
+                        expected: primed_requests + 3,
+                    }
+                })
+                .finish();
+            assert_eq!(
+                start(client(), endpoint)
+                    .with_subscriber(subscriber)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::ACCEPTED
+            );
+            settled(&stub).await;
+            // Admission lists once; completion refreshes both fresh cache entries.
+            assert_eq!(
+                stub.list_requests.load(Ordering::SeqCst),
+                primed_requests + 3
+            );
+            let after = discovery.discovered(&sources).await;
+            assert_eq!(after.len(), 2);
+            assert!(after
+                .iter()
+                .all(|entry| entry.local["test:8b"].loaded == Some(!fail)));
+            assert_eq!(
+                stub.list_requests.load(Ordering::SeqCst),
+                primed_requests + 3
+            );
+            let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+            assert!(log.contains(if fail {
+                "preload failed"
+            } else {
+                "preload completed"
+            }));
+            stub.stop();
+        }
+    }
+}
+
+#[tokio::test]
+async fn refreshes_distinct_cache_entries_concurrently_with_a_bound() {
+    let stub = stub().await;
+    stub.listing_delay_ms.store(1_000, Ordering::SeqCst);
+    let sources: Vec<_> = (0..6)
+        .map(|index| LocalModelSource {
+            provider: ProviderId::Mesh,
+            // Different discovery keys, all resolving to this stub's /v1.
+            base_url: stub
+                .base_url
+                .replace("/v1", &format!("/alias{index}/../v1")),
+            bearer: None,
+        })
+        .collect();
+    let refresh = tokio::spawn(refresh_sources(sources));
+    // Serial refreshes cannot start four listings before the first responds.
+    tokio::time::timeout(Duration::from_millis(750), async {
+        while stub.list_requests.load(Ordering::SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(stub.list_requests.load(Ordering::SeqCst), 4);
+    assert!(!refresh.is_finished());
+    tokio::time::timeout(Duration::from_secs(4), refresh)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stub.list_requests.load(Ordering::SeqCst), 6);
+    stub.stop();
+}
