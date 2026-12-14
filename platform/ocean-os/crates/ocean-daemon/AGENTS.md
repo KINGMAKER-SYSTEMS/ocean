@@ -291,6 +291,12 @@ target.
   `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_renews_expired_borrowed_claude_login -- --exact`.
 - `model_catalog.rs` projects remembered refusals after merging discovery and
   account catalogs, before building the picker.
+- `model_pull.rs` resolves configured Ollama and named mesh sources, probing
+  each native `/api/tags` before returning the endpoint and its discovery
+  source. `LocalModelDiscovery::refresh_now` bypasses listing freshness with
+  the background fetch budget and normal cache ordering. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon model_pull` and
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon local_model_discovery::refresh_tests`.
 - `local_model_discovery.rs` adds the models a configured local or
   OpenAI-compatible endpoint serves (`ocean_providers::local_model_sources`)
   to `/v1/models` as `<provider>/<wire id>` routes, plus legacy entries only
