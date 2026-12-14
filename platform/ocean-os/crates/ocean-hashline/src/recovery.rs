@@ -277,3 +277,143 @@ fn replay_session_chain(snapshot_text: &str, current_text: &str, ops: &[Op]) -> 
     }
     apply_ops(current_text, ops).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::InsertPos::{Head, Post, Pre, Tail};
+    use std::collections::HashMap;
+
+    #[test]
+    fn unique_contiguous_match_returns_the_only_match() {
+        let haystack = ["before", "first", "second"].map(String::from);
+        let needle = ["first", "second"].map(String::from);
+
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 0), Some(1));
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 1), Some(1));
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 2), None);
+    }
+
+    #[test]
+    fn unique_contiguous_match_rejects_noncontiguous_lines() {
+        let haystack = ["first", "between", "second"].map(String::from);
+        let needle = ["first", "second"].map(String::from);
+
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 0), None);
+    }
+
+    #[test]
+    fn unique_contiguous_match_rejects_ambiguity_within_search_range() {
+        let haystack = ["first", "second", "first", "second"].map(String::from);
+        let needle = ["first", "second"].map(String::from);
+
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 0), None);
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 1), Some(2));
+    }
+
+    #[test]
+    fn unique_contiguous_match_rejects_empty_and_too_long_needles() {
+        let haystack = ["first"].map(String::from);
+        let needle = ["first", "second"].map(String::from);
+
+        assert_eq!(unique_contiguous_match(&haystack, &[], 0), None);
+        assert_eq!(unique_contiguous_match(&haystack, &needle, 0), None);
+    }
+
+    #[test]
+    fn shift_ops_moves_line_anchors_in_both_directions() {
+        let ops = |(swap_start, swap_end), (del_start, del_end), pre, post| {
+            [
+                Op::Swap {
+                    start: swap_start,
+                    end: swap_end,
+                    body: vec!["replacement".into()],
+                },
+                Op::Del {
+                    start: del_start,
+                    end: del_end,
+                },
+                Op::Ins {
+                    pos: Pre(pre),
+                    body: vec!["before".into()],
+                },
+                Op::Ins {
+                    pos: Post(post),
+                    body: vec!["after".into()],
+                },
+                Op::Ins {
+                    pos: Head,
+                    body: vec!["header".into()],
+                },
+                Op::Ins {
+                    pos: Tail,
+                    body: vec!["footer".into()],
+                },
+            ]
+        };
+        let original = ops((3, 4), (5, 6), 7, 8);
+
+        assert_eq!(
+            shift_ops(&original, 2),
+            Some(ops((5, 6), (7, 8), 9, 10).to_vec())
+        );
+        assert_eq!(
+            shift_ops(&original, -2),
+            Some(ops((1, 2), (3, 4), 5, 6).to_vec())
+        );
+    }
+
+    #[test]
+    fn shift_ops_rejects_any_anchor_below_line_one() {
+        let invalid_after_shift = [
+            Op::Swap {
+                start: 2,
+                end: 3,
+                body: vec!["replacement".into()],
+            },
+            Op::Del { start: 2, end: 3 },
+            Op::Ins {
+                pos: Pre(2),
+                body: vec!["before".into()],
+            },
+            Op::Ins {
+                pos: Post(2),
+                body: vec!["after".into()],
+            },
+        ];
+
+        for op in invalid_after_shift {
+            let ops = [Op::Del { start: 4, end: 5 }, op];
+            assert_eq!(shift_ops(&ops, -2), None, "shifted {ops:?}");
+        }
+    }
+
+    #[test]
+    fn build_line_map_uses_one_based_lines_and_omits_replacements() {
+        let snapshot = "first\nold\nthird\nfourth";
+        let current = "first\ninserted\nnew\nthird\nfourth";
+
+        assert_eq!(
+            build_line_map(snapshot, current),
+            HashMap::from([(1, 1), (3, 4), (4, 5)])
+        );
+    }
+
+    #[test]
+    fn replay_remapped_anchors_rejects_mixed_offsets() {
+        let snapshot = "first\nsecond";
+        let current = "inserted before\nfirst\ninserted between\nsecond";
+        let ops = [Op::Del { start: 1, end: 2 }];
+
+        assert_eq!(replay_remapped_anchors(snapshot, current, &ops), None);
+    }
+
+    #[test]
+    fn replay_remapped_anchors_rejects_zero_offset() {
+        let snapshot = "first\nold";
+        let current = "first\nnew";
+        let ops = [Op::Del { start: 1, end: 1 }];
+
+        assert_eq!(replay_remapped_anchors(snapshot, current, &ops), None);
+    }
+}
