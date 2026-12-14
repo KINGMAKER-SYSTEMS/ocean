@@ -76,3 +76,14 @@ Run on this box with one crate built (`ocean-runtime`):
   `sg` binary installed.
 - `cargo fmt --all -- --check`: clean. `cargo clippy -p ocean-runtime
   --all-targets`: no findings in the changed files.
+
+## Review
+
+- First head (7838f89a), independent review: no correctness defects. It
+  raised the budget risk that the restored instruction was not counted in
+  the trim budget, now fixed. It also caught a test comment that said four
+  tool rounds instead of three.
+- Second head (b977e8dd): no defects. It confirmed that the re-trim keeps the
+  restored instruction in order, ahead of every kept message (including
+  through the last-tool-call anchor and the last-resort branch), and that the
+  test budget matches the loop's.
