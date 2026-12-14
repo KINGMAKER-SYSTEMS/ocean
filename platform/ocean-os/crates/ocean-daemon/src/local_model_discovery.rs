@@ -103,10 +103,13 @@ struct Entry {
     /// not be fully verified; `None` once a listing is verified. The last good
     /// listing is served only for these models, so a model the endpoint
     /// stopped listing stops routing, and comes back when it is listed again.
-    listed_unverified: Option<Served>,
-    /// When the refresh behind the newest listing (verified or not) was
-    /// asked: an answer asked before it is stale and ignored.
-    listing_asked_at: Option<Instant>,
+    listed_unverified: Option<(Instant, Served)>,
+    /// When the refresh behind `last_good` was asked: a verified listing
+    /// asked before it is older news and ignored.
+    good_asked_at: Option<Instant>,
+    /// When the refresh behind the newest answer of any kind was asked: only
+    /// that answer sets the refresh state and whether the endpoint answers.
+    answer_asked_at: Option<Instant>,
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
@@ -117,7 +120,7 @@ impl Entry {
     fn serving(&self) -> Option<(Instant, Listing)> {
         let (listed_at, listing) = self.last_good.as_ref()?;
         let mut listing = listing.clone();
-        if let Some(served) = &self.listed_unverified {
+        if let Some((_, served)) = &self.listed_unverified {
             listing.retain_served(served);
         }
         Some((*listed_at, listing))
@@ -138,9 +141,10 @@ impl Listing {
     /// Keep only what the endpoint serves now. A model this refresh found no
     /// longer calls tools (itself, or the weights it is tagged on) stops
     /// routing; one whose lookup has not completed is unknown, not absent, and
-    /// routes on. A model on new weights takes what this refresh learned of
-    /// them in place of the old ones. While `/api/tags` is unknown, the last
-    /// known aliases of a kept model that still calls tools stay.
+    /// routes on. A model on new weights forgets what was learned of the old
+    /// ones; what this refresh learned of a kept model replaces the old. While
+    /// `/api/tags` is unknown, the last known aliases of a kept model that
+    /// still calls tools stay.
     fn retain_served(&mut self, served: &Served) {
         let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
         for model in served.models.values() {
@@ -192,18 +196,12 @@ impl Listing {
         self.reported_digests.retain(|id, _| kept.contains(id));
         self.local.retain(|id, _| kept.contains(id));
         self.configured_contexts.retain(|id, _| kept.contains(id));
+        // What was learned of the old weights does not describe new ones.
         for (id, digest) in moved {
             self.served_quants.remove(&id);
             self.configured_contexts.remove(&id);
-            self.local.remove(&id);
-            if let Some(model) = served.models.get(&id) {
-                if let Some(quantization) = &model.quantization {
-                    self.served_quants.insert(id.clone(), quantization.clone());
-                }
-                if let Some(context) = model.context {
-                    self.configured_contexts.insert(id.clone(), context);
-                    self.local.entry(id.clone()).or_default().context_window = Some(context);
-                }
+            if let Some(state) = self.local.get_mut(&id) {
+                *state = LocalModelState::default();
             }
             if let Some(tagged) = self.ollama_tags.get_mut(&id) {
                 tagged.clone_from(&digest);
@@ -212,6 +210,24 @@ impl Listing {
                 *reported = digest;
             }
         }
+        // What this refresh did learn holds whether or not the weights moved
+        // (`/api/tags` may not have said).
+        for (id, model) in &served.models {
+            if !kept.contains(id) {
+                continue;
+            }
+            if let Some(quantization) = &model.quantization {
+                self.served_quants.insert(id.clone(), quantization.clone());
+            }
+            if let Some(context) = model.context {
+                self.configured_contexts.insert(id.clone(), context);
+                self.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            if let Some(size) = model.size {
+                self.local.entry(id.clone()).or_default().size_bytes = Some(size);
+            }
+        }
+        self.share_quants();
     }
 
     fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
@@ -269,6 +285,13 @@ impl Listing {
     }
 
     fn finish(mut self) -> Self {
+        self.share_quants();
+        self
+    }
+
+    /// An alias without a quantization of its own takes its sibling's on the
+    /// same weights.
+    fn share_quants(&mut self) {
         let reported = self.served_quants.clone();
         for (tag, digest) in &self.ollama_tags {
             if self.reported_digests.get(tag) != Some(digest) || reported.contains_key(tag) {
@@ -282,7 +305,6 @@ impl Listing {
                 self.served_quants.insert(tag.clone(), quant.clone());
             }
         }
-        self
     }
 }
 
@@ -308,6 +330,8 @@ struct ServedModel {
     /// Its quantization and context, when its lookup completed.
     quantization: Option<String>,
     context: Option<u32>,
+    /// Its size on disk, when `/api/tags` reported it.
+    size: Option<u64>,
 }
 
 /// What one refresh learned about an endpoint.
@@ -668,18 +692,21 @@ fn store(
         last_answered: None,
         last_good: None,
         listed_unverified: None,
-        listing_asked_at: None,
+        good_asked_at: None,
+        answer_asked_at: None,
         reported_silent: false,
     });
-    // An answer asked before a listing that already landed says nothing
-    // about the endpoint as it is now.
-    let stale = entry.listing_asked_at.is_some_and(|at| at > asked_at);
-    if !stale {
+    // Concurrent refreshes can land out of order. Only the answer asked last
+    // says how the endpoint is now: whether it answers, and whether its
+    // refresh failed.
+    let newest = entry.answer_asked_at.is_none_or(|at| at <= asked_at);
+    if newest {
+        entry.answer_asked_at = Some(asked_at);
         entry.checked_at = now;
         entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
     }
     let mesh = source.provider == ProviderId::Mesh;
-    if !matches!(refresh, Refresh::Unreachable) {
+    if newest && !matches!(refresh, Refresh::Unreachable) {
         if mesh && entry.reported_silent {
             tracing::info!(
                 base_url = %source.base_url,
@@ -688,7 +715,7 @@ fn store(
         }
         entry.reported_silent = false;
         entry.last_answered = Some(now);
-    } else if mesh && !entry.reported_silent {
+    } else if newest && mesh && !entry.reported_silent {
         // A peer slow to answer its first, inline-budget ask gets a patient
         // retry; only silence past the offline window is worth reporting.
         let silent_for = now.duration_since(entry.last_answered.unwrap_or(entry.first_asked));
@@ -703,17 +730,30 @@ fn store(
         }
     }
     match refresh {
+        // A verified listing is the best account of the endpoint asked so
+        // far unless a later-asked one already landed; an unverified answer
+        // asked after it still filters it.
         Refresh::Listed(models) => {
-            if !stale {
+            if entry.good_asked_at.is_none_or(|at| at <= asked_at) {
                 entry.last_good = Some((now, models));
-                entry.listed_unverified = None;
-                entry.listing_asked_at = Some(asked_at);
+                entry.good_asked_at = Some(asked_at);
+                if entry
+                    .listed_unverified
+                    .as_ref()
+                    .is_some_and(|(at, _)| *at <= asked_at)
+                {
+                    entry.listed_unverified = None;
+                }
             }
         }
         Refresh::Unverified(served) => {
-            if !stale {
-                entry.listed_unverified = Some(served);
-                entry.listing_asked_at = Some(asked_at);
+            let newer = entry.good_asked_at.is_none_or(|at| at < asked_at)
+                && entry
+                    .listed_unverified
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at <= asked_at);
+            if newer {
+                entry.listed_unverified = Some((asked_at, served));
             }
             tracing::debug!(
                 provider = source.provider.as_str(),
@@ -855,6 +895,7 @@ async fn fetch_tool_capable_models(
                     tools: None,
                     quantization: None,
                     context: None,
+                    size: tag.size,
                 };
                 (tag.name.clone(), alias)
             })
@@ -867,6 +908,10 @@ async fn fetch_tool_capable_models(
                 tools: known.as_ref().map(ShowMetadata::calls_tools),
                 quantization: known.as_ref().and_then(|known| known.quantization.clone()),
                 context: known.as_ref().and_then(|known| known.context),
+                size: tags
+                    .iter()
+                    .find(|tag| tag.name == *id)
+                    .and_then(|tag| tag.size),
             };
             served.insert(id.clone(), model);
         }
@@ -2026,7 +2071,92 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_unverified_answer_asked_before_a_verified_listing_is_ignored() {
+    fn a_model_on_new_weights_takes_what_this_refresh_learned() {
+        let ids = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(id, value)| ((*id).to_string(), (*value).to_string()))
+                .collect()
+        };
+        let old = || Listing {
+            models: vec!["qwen".into(), "qwen:latest".into()],
+            ollama_tags: ids(&[("qwen", "old"), ("qwen:latest", "old")]),
+            served_quants: ids(&[("qwen", "Q4_K_M"), ("qwen:latest", "Q4_K_M")]),
+            reported_digests: ids(&[("qwen", "old"), ("qwen:latest", "old")]),
+            local: BTreeMap::from([(
+                "qwen".to_string(),
+                LocalModelState {
+                    loaded: Some(true),
+                    size_bytes: Some(1),
+                    context_window: Some(8192),
+                    expires_at: Some("soon".into()),
+                },
+            )]),
+            configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
+        };
+        let model = |digest: Option<&str>, tools, quantization: Option<&str>, size| ServedModel {
+            digest: digest.map(str::to_string),
+            tools,
+            quantization: quantization.map(str::to_string),
+            context: quantization.map(|_| 32768),
+            size,
+        };
+
+        // Re-pulled, with `/api/tags` answering: the model takes its own new
+        // facts, and its alias on the same weights shares its quantization.
+        let mut listing = old();
+        listing.retain_served(&Served {
+            models: BTreeMap::from([
+                (
+                    "qwen".to_string(),
+                    model(Some("new"), Some(true), Some("Q8_0"), Some(2)),
+                ),
+                (
+                    "qwen:latest".to_string(),
+                    model(Some("new"), None, None, Some(2)),
+                ),
+            ]),
+            tags_answered: true,
+        });
+        assert_eq!(listing.models, ["qwen", "qwen:latest"]);
+        assert_eq!(listing.served_quants["qwen"], "Q8_0");
+        assert_eq!(
+            listing.served_quants["qwen:latest"], "Q8_0",
+            "the alias shares it"
+        );
+        assert_eq!(listing.configured_contexts["qwen"], 32768);
+        let state = &listing.local["qwen"];
+        assert_eq!(state.size_bytes, Some(2), "the new weights' size");
+        assert_eq!(state.context_window, Some(32768));
+        assert_eq!(state.loaded, None, "the old weights' runner says nothing");
+        assert_eq!(state.expires_at, None);
+        assert_eq!(listing.ollama_tags["qwen:latest"], "new");
+
+        // `/api/tags` silent: no digest to compare, but the model's own lookup
+        // still replaces what was known.
+        let mut listing = old();
+        listing.retain_served(&Served {
+            models: BTreeMap::from([(
+                "qwen".to_string(),
+                model(None, Some(true), Some("Q8_0"), None),
+            )]),
+            tags_answered: false,
+        });
+        assert_eq!(listing.served_quants["qwen"], "Q8_0");
+        assert_eq!(listing.configured_contexts["qwen"], 32768);
+        assert_eq!(
+            listing.local["qwen"].size_bytes,
+            Some(1),
+            "kept: nothing newer"
+        );
+        assert!(
+            listing.models.iter().any(|id| id == "qwen:latest"),
+            "its alias stays"
+        );
+    }
+
+    #[test]
+    fn answers_apply_in_the_order_they_were_asked() {
         let entries = Mutex::new(HashMap::new());
         let peer = source(ProviderId::Mesh, "http://127.0.0.1:9/v1");
         let offline_after = Duration::from_secs(60);
@@ -2037,70 +2167,48 @@ pub(super) mod tests {
                 .1
                 .models
         };
-        let only_a = || Served {
-            models: BTreeMap::from([(
-                "a".to_string(),
-                ServedModel {
-                    digest: None,
-                    tools: None,
-                    quantization: None,
-                    context: None,
-                },
-            )]),
+        let failed = |entries: &Mutex<HashMap<SourceKey, Entry>>| {
+            entries.lock().unwrap()[&key(&peer)].refresh_failed
+        };
+        let served = |ids: &[&str]| Served {
+            models: ids
+                .iter()
+                .map(|id| {
+                    let model = ServedModel {
+                        digest: None,
+                        tools: None,
+                        quantization: None,
+                        context: None,
+                        size: None,
+                    };
+                    ((*id).to_string(), model)
+                })
+                .collect(),
             tags_answered: true,
         };
-        let listing = Listing {
-            models: vec!["a".into(), "b".into()],
+        let listing = |ids: &[&str]| Listing {
+            models: ids.iter().map(|id| (*id).to_string()).collect(),
             ..Listing::default()
         };
-        let early = Instant::now();
-        let late = early + Duration::from_millis(1);
-
-        store(
-            &entries,
-            &peer,
-            Refresh::Listed(listing),
-            late,
-            offline_after,
-        );
-        store(
-            &entries,
-            &peer,
-            Refresh::Unverified(only_a()),
-            early,
-            offline_after,
-        );
-        assert_eq!(serving(&entries), ["a", "b"], "a stale answer is ignored");
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let steps = [
+            (Refresh::Listed(listing(&["a", "b"])), 10, &["a", "b"][..], false, "verified"),
+            (Refresh::Unverified(served(&["a"])), 5, &["a", "b"], false, "an older unverified answer is ignored"),
+            (Refresh::Unverified(served(&["a", "c"])), 30, &["a"], true, "a newer unverified answer filters"),
+            (Refresh::Listed(listing(&["a", "c"])), 20, &["a", "c"], true, "a verified listing newer than the last one replaces it, still filtered by the newer answer"),
+            (Refresh::Listed(listing(&["b"])), 15, &["a", "c"], true, "a verified listing older than the last one is ignored"),
+            (Refresh::Unreachable, 25, &["a", "c"], true, "an older silence leaves the newer answer's state"),
+            (Refresh::Listed(listing(&["a"])), 40, &["a"], false, "the newest verified listing"),
+        ];
+        for (refresh, asked, expected, refresh_failed, step) in steps {
+            store(&entries, &peer, refresh, at(asked), offline_after);
+            assert_eq!(serving(&entries), expected, "{step}");
+            assert_eq!(failed(&entries), refresh_failed, "{step}: refresh failed");
+        }
         assert!(
-            !entries.lock().unwrap()[&key(&peer)].refresh_failed,
-            "and does not mark the verified listing's refresh failed"
-        );
-
-        let later = late + Duration::from_millis(1);
-        store(
-            &entries,
-            &peer,
-            Refresh::Unverified(only_a()),
-            later,
-            offline_after,
-        );
-        assert_eq!(serving(&entries), ["a"], "a newer one filters");
-
-        let only_c = Listing {
-            models: vec!["c".into()],
-            ..Listing::default()
-        };
-        store(
-            &entries,
-            &peer,
-            Refresh::Listed(only_c),
-            late,
-            offline_after,
-        );
-        assert_eq!(serving(&entries), ["a"], "a stale listing is ignored too");
-        assert!(
-            entries.lock().unwrap()[&key(&peer)].refresh_failed,
-            "and leaves the newer answer's refresh state"
+            !entries.lock().unwrap()[&key(&peer)].reported_silent,
+            "an older silence does not report a peer that answered since"
         );
     }
 

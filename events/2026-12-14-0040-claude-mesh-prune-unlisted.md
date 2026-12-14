@@ -16,25 +16,30 @@ ready indefinitely; picking one failed at the peer. `Unverified` now carries
 what the endpoint serves now: its `/v1/models` ids and each `/api/tags` alias
 sharing a listed model's weights, with each one's digest and, where its own
 lookup completed, whether it calls tools; and whether `/api/tags` answered.
-The discovery entry keeps that until a verified listing; any answer asked
-before the newest listing that already landed is ignored and leaves the
-refresh state alone. The last good listing is then served (and counted on
-`/metrics`) only for what is still served: a model this refresh found without
-tools (itself, or the weights it is tagged on) stops routing and leaves the
-tag groups; a model whose lookup has not completed is unknown and routes on; a
-model on new weights takes the quantization and context its own lookup just
-reported in place of the old ones; while `/api/tags` is unknown, the last
-known aliases of a kept model that calls tools stay. Nothing is deleted, so a
-model listed again routes again at once.
+The discovery entry keeps that until a verified listing. Concurrent refreshes
+can land out of order: a verified listing replaces the last one only if it was
+asked later, an unverified answer filters only if asked after the verified
+listing it filters, and only the answer asked last sets the refresh state and
+whether the endpoint answers. The last good listing is then served (and
+counted on `/metrics`) only for what is still served: a model this refresh
+found without tools (itself, or the weights it is tagged on) stops routing and
+leaves the tag groups; a model whose lookup has not completed is unknown and
+routes on; a model on new weights forgets the old weights' runtime state,
+quantization and context; what this refresh learned of a kept model (its
+quantization, context, size) replaces the old, and an alias shares its
+sibling's quantization as a verified listing would; while `/api/tags` is
+unknown, the last known aliases of a kept model that calls tools stay. Nothing
+is deleted, so a model listed again routes again at once.
 
 Validation from `platform/ocean-os`:
 
 - `cargo fmt -p ocean-daemon`, `cargo check -p ocean-daemon --tests`.
 - `cargo clippy -p ocean-daemon --tests`: no finding in changed lines.
 - `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`:
-  29 passed, serially and three times in parallel.
+  30 passed, serially and three times in parallel.
 - New tests in `local_model_discovery::tests`:
   `a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified`,
   `an_alias_routes_while_unverified_while_its_weights_call_tools`,
   `a_model_on_new_weights_routes_once_its_own_lookup_shows_tools`,
-  `an_unverified_answer_asked_before_a_verified_listing_is_ignored`.
+  `a_model_on_new_weights_takes_what_this_refresh_learned`,
+  `answers_apply_in_the_order_they_were_asked`.
