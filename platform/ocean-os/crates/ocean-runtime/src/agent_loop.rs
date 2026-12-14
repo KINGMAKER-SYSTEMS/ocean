@@ -616,6 +616,7 @@ pub async fn run_agent_with_history(
     // instead of presenting a misleading partial sum.
     let mut total_tokens_complete = true;
     let mut latest_context_tokens = 0;
+    let mut local_trim = LocalTrim::for_model(&config.model);
     // Completed-round durability cursor. Checkpoints carry only the transcript
     // delta since the previous valid boundary, avoiding a full-history clone on
     // every browser/tool round while preserving provider ordering.
@@ -737,11 +738,13 @@ pub async fn run_agent_with_history(
         let provider_history = projected
             .as_ref()
             .map_or(messages.as_slice(), |history| history.messages.as_slice());
+        let tools_estimate = local_trim.tools_estimate(&round_tools);
+        let (trim_window, trim_reply) = local_trim.budget(&config.model, tools_estimate);
         let mut kept = trim_indices_to_context_window(
             provider_history,
             &system_prompt,
-            config.model.context_window,
-            config.model.max_tokens,
+            trim_window,
+            trim_reply,
         );
         // Preserve the most recent real user instruction when a long tool
         // loop outlasts it, on every provider: the trim keeps the newest
@@ -762,15 +765,12 @@ pub async fn run_agent_with_history(
         };
         if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
             let cost = estimate_tokens_json(&provider_history[index]);
-            if cost <= config.model.context_window as usize / 20 {
+            if cost <= trim_window as usize / 20 {
                 kept = trim_indices_to_context_window(
                     provider_history,
                     &system_prompt,
-                    config.model.context_window,
-                    config
-                        .model
-                        .max_tokens
-                        .saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
+                    trim_window,
+                    trim_reply.saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
                 );
                 if !kept.contains(&index) {
                     kept.insert(0, index);
@@ -804,6 +804,8 @@ pub async fn run_agent_with_history(
                     }))
                     .collect()
             };
+        let request_estimate =
+            local_trim.request_estimate(&system_prompt, tools_estimate, &trimmed_messages);
         let ctx = Context {
             system_prompt: Some(system_prompt.clone()),
             messages: trimmed_messages,
@@ -979,6 +981,7 @@ pub async fn run_agent_with_history(
                                 total_usage.total_tokens = 0;
                             }
                             latest_context_tokens = message.usage.total_tokens;
+                            local_trim.observe(request_estimate, &message.usage);
                             final_message = Some(message);
                             break;
                         }
@@ -2267,6 +2270,103 @@ fn estimate_tokens_json<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map(|s| s.len()).unwrap_or(0) / 4
 }
 
+/// Calibrates the request trim on a local route against the server's own
+/// count of the prompt it was sent.
+///
+/// The trim estimates tokens as JSON length / 4 and does not count the tool
+/// schemas. A cloud window absorbs that slop; a local one does not. Dense text
+/// such as numbers, identifiers and logs runs about a third over the estimate
+/// on a local GGUF tokenizer, so a trim that fits 32,768 estimated tokens can
+/// fill a 32,768-token window. The server then refuses the prompt, or leaves a
+/// reasoning model so little room that its tool call is cut off. Each local
+/// round therefore records how many real prompt tokens the server counted per
+/// estimated token, and the next trim scales the window and the reply reserve
+/// by that ratio and reserves the tool schemas.
+///
+/// Within a run the ratio only rises, and never below 1, so a local route
+/// never trims later than it did without calibration. A lighter later sample
+/// is not trusted to loosen the trim: it may be lighter only because the dense
+/// output was already trimmed out, and a looser trim would let it back in past
+/// the window. The cost is that one dense round keeps the trim tighter for the
+/// rest of that run; the next run starts over. Other providers keep the plain
+/// estimate: their windows are large and some of their usage reports sum
+/// several model calls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LocalTrim {
+    enabled: bool,
+    /// Real prompt tokens per estimated token: the highest trusted sample this
+    /// run, >= 1.
+    density: f64,
+}
+
+impl LocalTrim {
+    /// The highest ratio trusted from one sample.
+    const MAX_DENSITY: f64 = 3.0;
+    /// Smaller requests are mostly a fixed chat template. A local round that
+    /// offers Ocean's tools clears this on its system prompt and tool schemas
+    /// alone; a smaller request, say with tools off, is simply not sampled.
+    const MIN_SAMPLE: usize = 1_024;
+
+    fn for_model(model: &ocean_protocol::Model) -> Self {
+        Self {
+            enabled: matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh"),
+            density: 1.0,
+        }
+    }
+
+    /// The estimated size of the tool schemas offered this round, on a local
+    /// route; zero elsewhere.
+    fn tools_estimate(&self, tools: &[ocean_protocol::Tool]) -> usize {
+        if self.enabled {
+            estimate_tokens_json(&tools)
+        } else {
+            0
+        }
+    }
+
+    /// The window and reply reserve to trim against, in estimated tokens.
+    fn budget(&self, model: &ocean_protocol::Model, tools_estimate: usize) -> (u32, u32) {
+        if !self.enabled {
+            return (model.context_window, model.max_tokens);
+        }
+        let scale = |tokens: u32| (f64::from(tokens) / self.density) as u32;
+        (
+            scale(model.context_window),
+            scale(model.max_tokens)
+                .saturating_add(u32::try_from(tools_estimate).unwrap_or(u32::MAX)),
+        )
+    }
+
+    /// The estimated size of a request, as the trim counts it, on a local
+    /// route; zero elsewhere.
+    fn request_estimate(
+        &self,
+        system_prompt: &str,
+        tools_estimate: usize,
+        messages: &[Message],
+    ) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        estimate_tokens_json(&system_prompt)
+            + tools_estimate
+            + messages.iter().map(estimate_tokens_json).sum::<usize>()
+    }
+
+    /// Records the server's count for a request estimated at `estimated`.
+    /// `total_tokens` is the whole context, prompt plus reply, on every
+    /// provider; zero means the server did not say, and a total no larger
+    /// than the reply is a partial report.
+    fn observe(&mut self, estimated: usize, usage: &ocean_protocol::Usage) {
+        if !self.enabled || estimated < Self::MIN_SAMPLE || usage.total_tokens <= usage.output {
+            return;
+        }
+        let prompt = (usage.total_tokens - usage.output) as f64;
+        let density = (prompt / estimated as f64).clamp(1.0, Self::MAX_DENSITY);
+        self.density = self.density.max(density);
+    }
+}
+
 /// Trim the message history to fit the model's context window before sending.
 ///
 /// Without this, every agent round resends the entire (growing) transcript and
@@ -2647,6 +2747,71 @@ mod tests {
             is_error: false,
             timestamp: 0,
         })
+    }
+
+    fn usage(prompt: u64, output: u64) -> ocean_protocol::Usage {
+        ocean_protocol::Usage {
+            input: prompt,
+            output,
+            total_tokens: prompt + output,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_trim_leaves_cloud_routes_on_the_plain_estimate() {
+        let model = Model::openai_compat("glm", "glm-5", "", 200_000, 8_192);
+        let mut trim = LocalTrim::for_model(&model);
+        trim.observe(10_000, &usage(20_000, 100));
+        assert_eq!(
+            trim.tools_estimate(&[ocean_protocol::Tool {
+                name: "bash".into(),
+                description: "run".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }]),
+            0
+        );
+        assert_eq!(trim.budget(&model, 0), (200_000, 8_192));
+        assert_eq!(trim.request_estimate("system", 0, &[user("hi")]), 0);
+    }
+
+    #[test]
+    fn local_trim_scales_the_budget_by_the_servers_count() {
+        let model = Model::openai_compat("mesh", "glm@studio", "", 32_768, 2_048);
+        let mut trim = LocalTrim::for_model(&model);
+        // Before any sample: the plain window, the reply plus the tool schemas.
+        assert_eq!(trim.budget(&model, 3_000), (32_768, 5_048));
+        // The server counted 13,000 prompt tokens for a 10,000-token estimate.
+        trim.observe(10_000, &usage(13_000, 500));
+        assert_eq!(trim.budget(&model, 3_000), (25_206, 4_575));
+    }
+
+    #[test]
+    fn local_trim_never_loosens_and_ignores_samples_it_cannot_trust() {
+        let model = Model::openai_compat("ollama", "qwen:9b", "", 32_768, 2_048);
+        let mut trim = LocalTrim::for_model(&model);
+        trim.observe(10_000, &usage(15_000, 0));
+        let dense = trim;
+        assert_eq!(trim.budget(&model, 0).0, 21_845);
+        // A lighter sample may be lighter only because the dense output was
+        // trimmed out, so it does not loosen the trim.
+        trim.observe(10_000, &usage(8_000, 0));
+        // Too small to measure content, an unreported total, and a partial
+        // report whose total is under its reply are not samples at all.
+        trim.observe(500, &usage(5_000, 0));
+        trim.observe(10_000, &ocean_protocol::Usage::default());
+        trim.observe(
+            10_000,
+            &ocean_protocol::Usage {
+                output: 900,
+                total_tokens: 400,
+                ..Default::default()
+            },
+        );
+        assert_eq!(trim, dense);
+        // An absurd count is capped.
+        trim.observe(10_000, &usage(90_000, 0));
+        assert_eq!(trim.budget(&model, 0).0, 32_768 / 3);
     }
 
     #[test]
