@@ -395,6 +395,8 @@ mod tests {
             turn_id: AgentTurnId(Uuid::from_u128(10)),
             status: AgentTurnStatus::Completed,
             error: None,
+            stop_reason: None,
+            model_rounds: None,
             wall_ms: None,
             output_tokens: None,
             input_tokens: None,

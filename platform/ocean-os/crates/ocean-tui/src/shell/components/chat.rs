@@ -7396,6 +7396,8 @@ mod tests {
             turn_id,
             status,
             error: error.map(|s| s.to_string()),
+            stop_reason: None,
+            model_rounds: None,
             wall_ms: None,
             output_tokens: None,
             input_tokens: None,

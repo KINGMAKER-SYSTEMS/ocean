@@ -154,6 +154,7 @@ async fn continue_one(
         agent: owed.agent.clone(),
         require_named_agent: owed.agent_strict,
         client_context: None,
+        max_turns: None,
         advisor: None,
     };
     let (status, axum::Json(ack)) =

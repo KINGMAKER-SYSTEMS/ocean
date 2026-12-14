@@ -2521,6 +2521,7 @@ async fn prompt(
                     session_id: req.session_id,
                     code: Some(429),
                     stop_reason: "concurrency_limit".into(),
+                    model_rounds: 0,
                     wall_ms: 0,
                     stdout: String::new(),
                     terminal_error: None,
@@ -2545,6 +2546,7 @@ async fn prompt(
                     session_id: req.session_id,
                     code: Some(400),
                     stop_reason: "invalid_request".into(),
+                    model_rounds: 0,
                     wall_ms: 0,
                     stdout: String::new(),
                     terminal_error: None,
@@ -2573,6 +2575,7 @@ async fn prompt(
                         session_id: req.session_id,
                         code: Some(409),
                         stop_reason: "session_busy".into(),
+                        model_rounds: 0,
                         wall_ms: 0,
                         stdout: String::new(),
                         terminal_error: None,
@@ -2656,10 +2659,19 @@ async fn prompt(
         }
     };
     let (status, res) = if let Some(deadline) = prompt_timeout_from_env() {
+        let base_model_rounds = state
+            .runtime
+            .session_model_rounds_with_lease(lease)
+            .unwrap_or(0);
         match tokio::time::timeout(deadline, run).await {
             Ok(res) => (StatusCode::OK, res),
             Err(_) => {
                 cancel.cancel();
+                let completed_model_rounds = state
+                    .runtime
+                    .session_model_rounds_with_lease(lease)
+                    .unwrap_or(base_model_rounds)
+                    .saturating_sub(base_model_rounds);
                 (
                     StatusCode::REQUEST_TIMEOUT,
                     ocean_core::PromptResponse {
@@ -2668,6 +2680,7 @@ async fn prompt(
                         session_id,
                         code: Some(408),
                         stop_reason: "prompt_timeout".into(),
+                        model_rounds: completed_model_rounds,
                         wall_ms: started.elapsed().as_millis() as u64,
                         stdout: String::new(),
                         terminal_error: None,
@@ -6330,7 +6343,13 @@ fn align_agent_terminal_frame_with_request_state(
     final_state: RequestState,
     mut frame: AgentTurnEvent,
 ) -> AgentTurnEvent {
-    if let AgentTurnEvent::TurnFinished { status, error, .. } = &mut frame {
+    if let AgentTurnEvent::TurnFinished {
+        status,
+        error,
+        stop_reason,
+        ..
+    } = &mut frame
+    {
         match final_state {
             RequestState::Completed => {
                 *status = AgentTurnStatus::Completed;
@@ -6339,6 +6358,7 @@ fn align_agent_terminal_frame_with_request_state(
             RequestState::Cancelled => {
                 *status = AgentTurnStatus::Cancelled;
                 *error = None;
+                *stop_reason = Some("cancelled".into());
             }
             RequestState::Errored => {
                 *status = AgentTurnStatus::Failed;
@@ -6628,6 +6648,9 @@ async fn terminate_orphaned_turn_with_lifecycle(
                     turn_id,
                     status,
                     error,
+                    stop_reason: (status == AgentTurnStatus::Cancelled)
+                        .then(|| "cancelled".to_owned()),
+                    model_rounds: None,
                     // A panicked turn produced no trustworthy telemetry; omit it
                     // rather than report zeros as if the turn measured them.
                     wall_ms: None,
@@ -6681,6 +6704,7 @@ fn turn_failure(
         session_id: Some(session_id),
         code: Some(500),
         stop_reason: reason.into(),
+        model_rounds: 0,
         wall_ms: 0,
         stdout: String::new(),
         terminal_error: None,
@@ -7141,6 +7165,7 @@ async fn agent_voice(
         // Voice turns are not in-browser; they carry no client/browser context
         // (OCEAN-40). Additive field, `None` keeps the voice path unchanged.
         client_context: None,
+        max_turns: None,
         advisor: None,
         // Voice turns run on the surface profile, not a named folder-as-agent.
         agent: None,
@@ -7299,6 +7324,7 @@ pub(crate) async fn agent_turn_admission(
         agent,
         require_named_agent,
         client_context,
+        max_turns,
         advisor: advisor_ctl,
     } = req;
 
@@ -7620,7 +7646,7 @@ pub(crate) async fn agent_turn_admission(
         // (client supplied the id) → strict: error if that session is gone,
         // rather than silently forking a fresh transcript under the same id.
         create_if_missing: is_new_session,
-        max_turns: None,
+        max_turns,
         yolo: permission_mode == PermissionMode::SkipAll,
         cwd: cwd.clone(),
         project_id,
@@ -8374,12 +8400,16 @@ pub(crate) async fn agent_turn_admission(
         // this frame is in the agent-bus ring. The prior code emitted it AFTER
         // `record_prompt_result` had already flipped the registry terminal —
         // exactly the stale-projection window this task closes.
+        let stop_reason = Some(res.stop_reason.clone());
+        let model_rounds = Some(res.model_rounds);
         let turn_finished = if res.ok {
             AgentTurnEvent::TurnFinished {
                 session_id,
                 turn_id,
                 status: AgentTurnStatus::Completed,
                 error: None,
+                stop_reason,
+                model_rounds,
                 wall_ms: Some(res.wall_ms),
                 output_tokens: Some(output_tokens),
                 input_tokens,
@@ -8395,6 +8425,8 @@ pub(crate) async fn agent_turn_admission(
                 turn_id,
                 status: AgentTurnStatus::Failed,
                 error: Some(res.failure_message().to_owned()),
+                stop_reason,
+                model_rounds,
                 wall_ms: Some(res.wall_ms),
                 output_tokens: Some(output_tokens),
                 input_tokens,
@@ -13246,6 +13278,8 @@ mod tests {
                     turn_id,
                     status: AgentTurnStatus::Completed,
                     error: None,
+                    stop_reason: None,
+                    model_rounds: None,
                     wall_ms: Some(5),
                     output_tokens: Some(1),
                     input_tokens: None,
@@ -13356,6 +13390,8 @@ mod tests {
             turn_id,
             status: AgentTurnStatus::Completed,
             error: None,
+            stop_reason: None,
+            model_rounds: None,
             wall_ms: Some(5),
             output_tokens: Some(1),
             input_tokens: None,
@@ -13376,6 +13412,8 @@ mod tests {
             turn_id,
             status: AgentTurnStatus::Failed,
             error: Some("request was cancelled".into()),
+            stop_reason: Some("provider_error".into()),
+            model_rounds: Some(2),
             wall_ms: Some(17),
             output_tokens: Some(3),
             input_tokens: Some(5),
@@ -14307,6 +14345,8 @@ mod tests {
             effective_provider: None,
             last_turn_status: None,
             last_turn_error: None,
+            model_rounds: 0,
+            last_turn_model_rounds: None,
             durable_turn: None,
             config_revision: 0,
             turns: 2,
@@ -18921,6 +18961,7 @@ esac
             agent: None,
             require_named_agent: false,
             client_context: None,
+            max_turns: None,
             advisor: None,
         }
     }

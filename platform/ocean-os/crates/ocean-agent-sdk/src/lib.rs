@@ -404,6 +404,12 @@ pub struct AgentTurnRequest {
     /// deserialize and other `client_type`s are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_context: Option<ClientContext>,
+    /// Per-turn ceiling on provider model rounds. When set to a positive value,
+    /// the agent loop stops after that cap (plus at most one final tools-off
+    /// summary round) and ends with stop reason `"max_turns"`. `None` leaves
+    /// `OCEAN_AGENT_MAX_TURNS` or the built-in 200-round default in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
     /// Per-turn override for the post-turn advisor observer. When present it
     /// wins over the daemon's global `[roles].advisor` config for THIS turn:
     /// `enabled:false` suppresses the advisor even if a global role is set;
@@ -706,6 +712,14 @@ pub enum AgentTurnEvent {
         status: AgentTurnStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Stable terminal stop reason reported by the runtime (for example
+        /// `"completed"`, `"max_turns"`, `"cancelled"`, or a failure class).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        /// Total provider model rounds executed during this turn, independent
+        /// of stored transcript trimming.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_rounds: Option<u32>,
         /// Wall-clock duration for the turn, when known by the daemon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wall_ms: Option<u64>,
@@ -1249,6 +1263,8 @@ mod tests {
         assert!(matches!(
             event,
             AgentTurnEvent::TurnFinished {
+                stop_reason: None,
+                model_rounds: None,
                 cache_write_tokens: None,
                 total_tokens: None,
                 ..
@@ -1263,6 +1279,8 @@ mod tests {
             turn_id: AgentTurnId::new_v4(),
             status: AgentTurnStatus::Completed,
             error: None,
+            stop_reason: Some("max_turns".into()),
+            model_rounds: Some(4),
             wall_ms: Some(100),
             output_tokens: Some(50),
             input_tokens: Some(100),
@@ -1273,16 +1291,20 @@ mod tests {
             context_usage: None,
         };
         let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["stop_reason"], "max_turns");
+        assert_eq!(wire["model_rounds"], 4);
         assert_eq!(wire["cache_write_tokens"], 512);
         assert_eq!(wire["total_tokens"], 862);
         let decoded: AgentTurnEvent = serde_json::from_value(wire).unwrap();
         assert!(matches!(
             decoded,
             AgentTurnEvent::TurnFinished {
+                stop_reason: Some(ref reason),
+                model_rounds: Some(4),
                 cache_write_tokens: Some(512),
                 total_tokens: Some(862),
                 ..
-            }
+            } if reason == "max_turns"
         ));
     }
 
@@ -1486,6 +1508,8 @@ mod tests {
                 turn_id: tid,
                 status: AgentTurnStatus::Completed,
                 error: None,
+                stop_reason: None,
+                model_rounds: None,
                 wall_ms: Some(1234),
                 output_tokens: Some(42),
                 input_tokens: Some(100),
@@ -1653,6 +1677,7 @@ mod tests {
             agent: None,
             require_named_agent: false,
             client_context: None,
+            max_turns: Some(3),
             advisor: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -1660,9 +1685,11 @@ mod tests {
         assert!(json.contains("\"cwd\""));
         // `ThinkingLevel` serializes lowercase (see ocean_protocol::ThinkingLevel).
         assert!(json.contains("\"thinking_level\":\"high\""));
+        assert!(json.contains("\"max_turns\":3"));
         let back: AgentTurnRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.prompt, "list the src directory");
         assert_eq!(back.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(back.max_turns, Some(3));
     }
 
     #[test]
@@ -1736,6 +1763,7 @@ mod tests {
             agent: None,
             require_named_agent: false,
             client_context: None,
+            max_turns: None,
             advisor: None,
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -1746,6 +1774,7 @@ mod tests {
         assert!(!json.contains("model_id"));
         // images is skip_serializing_if = "Option::is_none" too.
         assert!(!json.contains("images"));
+        assert!(!json.contains("max_turns"));
     }
 
     #[test]
@@ -1765,6 +1794,7 @@ mod tests {
             req.client_context.is_none(),
             "missing client_context must default to None for back-compat"
         );
+        assert_eq!(req.max_turns, None);
     }
 
     #[test]
@@ -1807,6 +1837,7 @@ mod tests {
                     ],
                 }),
             }),
+            max_turns: None,
             advisor: None,
         };
         let json = serde_json::to_string(&req).unwrap();

@@ -218,6 +218,9 @@ pub struct PromptResponse {
     pub code: Option<i32>,
     #[serde(default = "default_prompt_stop_reason")]
     pub stop_reason: String,
+    /// Total provider model rounds executed during this turn.
+    #[serde(default)]
+    pub model_rounds: u32,
     pub wall_ms: u64,
     pub stdout: String,
     pub stderr: String,
@@ -549,6 +552,13 @@ pub struct SessionDetail {
     pub last_turn_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_error: Option<String>,
+    /// Cumulative provider model rounds executed across this session, including
+    /// rounds whose transcript rows were trimmed by storage caps or compaction.
+    #[serde(default)]
+    pub model_rounds: u32,
+    /// Provider model rounds executed during the most recent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_model_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durable_turn: Option<DurableSessionTurn>,
     /// Monotonic persisted model-config revision. Legacy sessions begin at 0.
@@ -2000,13 +2010,16 @@ mod tests {
         });
         let legacy: PromptResponse = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(legacy.stop_reason, "unknown");
+        assert_eq!(legacy.model_rounds, 0);
         assert_eq!(legacy.code, None);
         value["code"] = 408.into();
         value["stop_reason"] = "provider_round_timeout".into();
+        value["model_rounds"] = 4.into();
         let current: PromptResponse = serde_json::from_value(value).unwrap();
         let serialized = serde_json::to_value(current).unwrap();
         assert_eq!(serialized["code"], 408);
         assert_eq!(serialized["stop_reason"], "provider_round_timeout");
+        assert_eq!(serialized["model_rounds"], 4);
         assert_eq!(serialized["stdout"], "partial");
     }
 
