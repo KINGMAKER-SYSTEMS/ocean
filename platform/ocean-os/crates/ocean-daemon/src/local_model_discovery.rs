@@ -135,25 +135,45 @@ struct Listing {
 }
 
 impl Listing {
-    /// Keep only what the endpoint serves now: a model it still lists on the
-    /// same weights and, while `/api/tags` is unknown, the last known aliases
-    /// of one. A model on new weights stays only once its own lookup shows it
-    /// still calls tools.
+    /// Keep only what the endpoint serves now. A model this refresh found no
+    /// longer calls tools (itself, or the weights it is tagged on) stops
+    /// routing. A model on new weights stays only once those weights are shown
+    /// to call tools, and loses what was learned of the old ones. While
+    /// `/api/tags` is unknown, the last known aliases of a kept model stay.
     fn retain_served(&mut self, served: &Served) {
-        let checked = |id: &str| {
-            self.reported_digests
+        let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
+        for model in served.models.values() {
+            if let (Some(digest), Some(tools)) = (&model.digest, model.tools) {
+                *weights_call_tools.entry(digest.as_str()).or_insert(tools) |= tools;
+            }
+        }
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut without_tools: HashSet<&String> = HashSet::new();
+        let mut moved: Vec<(String, String)> = Vec::new();
+        for (id, model) in &served.models {
+            let tools = model.tools.or_else(|| {
+                let digest = model.digest.as_deref()?;
+                weights_call_tools.get(digest).copied()
+            });
+            let checked = self
+                .reported_digests
                 .get(id)
-                .or_else(|| self.ollama_tags.get(id))
-        };
-        let mut kept: HashSet<String> = served
-            .models
-            .iter()
-            .filter(|(id, now)| match (&now.digest, checked(id)) {
-                (Some(digest), Some(was)) if digest != was => now.tools == Some(true),
-                _ => true,
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+                .or_else(|| self.ollama_tags.get(id));
+            match (&model.digest, checked) {
+                (Some(now), Some(was)) if now != was => {
+                    if tools == Some(true) {
+                        moved.push((id.clone(), now.clone()));
+                        kept.insert(id.clone());
+                    }
+                }
+                _ => {
+                    if tools == Some(false) {
+                        without_tools.insert(id);
+                    }
+                    kept.insert(id.clone());
+                }
+            }
+        }
         if !served.tags_answered {
             let weights: HashSet<&String> = kept
                 .iter()
@@ -167,12 +187,24 @@ impl Listing {
                 .collect();
             kept.extend(aliases);
         }
-        self.models.retain(|id| kept.contains(id));
+        self.models
+            .retain(|id| kept.contains(id) && !without_tools.contains(id));
         self.ollama_tags.retain(|id, _| kept.contains(id));
         self.served_quants.retain(|id, _| kept.contains(id));
         self.reported_digests.retain(|id, _| kept.contains(id));
         self.local.retain(|id, _| kept.contains(id));
         self.configured_contexts.retain(|id, _| kept.contains(id));
+        for (id, digest) in moved {
+            self.served_quants.remove(&id);
+            self.configured_contexts.remove(&id);
+            self.local.remove(&id);
+            if let Some(tagged) = self.ollama_tags.get_mut(&id) {
+                tagged.clone_from(&digest);
+            }
+            if let Some(reported) = self.reported_digests.get_mut(&id) {
+                *reported = digest;
+            }
+        }
     }
 
     fn discovered(self, source: &LocalModelSource, reachable: bool) -> DiscoveredLocalModels {
@@ -2041,17 +2073,20 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_model_on_new_weights_routes_once_its_own_lookup_shows_tools() {
         // While another model keeps every refresh unverified, a model re-pulled
-        // onto new weights is asked again; it routes on if it still calls
-        // tools, and stops if the new weights do not.
+        // onto new weights is asked again. On weights that call tools it routes
+        // on, with its alias on the same weights and without the old weights'
+        // quantization; once its own lookup shows no tools it leaves, even
+        // with no digest to compare.
         let tags = [
             ("qwen3.8:27b-nvfp4", "qwen"),
+            ("qwen3.8:latest", "qwen"),
             ("mimo-v2.6:9b-nvfp4", "mimo"),
         ];
         let first = stub_endpoint_on(
             "127.0.0.1:0",
             &OLLAMA_MODELS,
             Some(&OLLAMA_CAPABILITIES),
-            &[],
+            &[("qwen3.8:27b-nvfp4", "Q4_K_M")],
             &[],
             &[],
             Some(&tags),
@@ -2065,7 +2100,9 @@ pub(super) mod tests {
         };
         let discovery = cache(Duration::ZERO).with_budgets(INLINE, short);
         let up = discovery.discovered(&sources).await;
-        assert!(up[0].models.iter().any(|id| id == "qwen3.8:27b-nvfp4"));
+        assert!(up[0].models.iter().any(|id| id == "qwen3.8:latest"));
+        let (listing, _) = discovery.usable(&sources[0]).expect("listed");
+        assert!(listing.served_quants.contains_key("qwen3.8:27b-nvfp4"));
         first.stop();
 
         let mut models = OLLAMA_MODELS.to_vec();
@@ -2082,31 +2119,38 @@ pub(super) mod tests {
                 }
             })
             .collect();
-        let steps = [
-            ("qwen2", &tools, true, "new weights that call tools"),
-            ("qwen3", &no_tools, false, "new weights that do not"),
+        let repulled = [
+            ("qwen3.8:27b-nvfp4", "qwen2"),
+            ("qwen3.8:latest", "qwen2"),
+            ("mimo-v2.6:9b-nvfp4", "mimo"),
         ];
-        for (digest, capabilities, routes, step) in steps {
-            let tags = [
-                ("qwen3.8:27b-nvfp4", digest),
-                ("mimo-v2.6:9b-nvfp4", "mimo"),
-            ];
-            let stub = restub(
-                &address,
-                &models,
-                capabilities,
-                &["qwen3.9:32b"],
-                Some(&tags),
-            )
-            .await;
+        let steps = [
+            (
+                Some(&repulled[..]),
+                &tools,
+                true,
+                "new weights that call tools",
+            ),
+            (None, &no_tools, false, "no tools, no digest to compare"),
+        ];
+        for (step_tags, capabilities, routes, step) in steps {
+            let stub = restub(&address, &models, capabilities, &["qwen3.9:32b"], step_tags).await;
             discovery.discovered(&sources).await;
             discovery.settle().await;
             let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
-            assert_eq!(
-                listing.models.iter().any(|id| id == "qwen3.8:27b-nvfp4"),
-                routes,
-                "{step}"
-            );
+            for id in ["qwen3.8:27b-nvfp4", "qwen3.8:latest"] {
+                assert_eq!(
+                    listing.models.iter().any(|model| model == id),
+                    routes,
+                    "{step}: {id}"
+                );
+            }
+            if routes {
+                assert!(
+                    !listing.served_quants.contains_key("qwen3.8:27b-nvfp4"),
+                    "{step}: the old weights' quantization is gone"
+                );
+            }
             stub.stop();
         }
     }
@@ -2332,16 +2376,17 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn an_alias_routes_while_unverified_only_on_the_weights_it_was_checked_on() {
+    async fn an_alias_routes_while_unverified_while_its_weights_call_tools() {
         // `/v1/models` leaves out an alias that `/api/tags` reports with a
         // listed model's weights, and it routes from a verified listing. While
         // a new model's lookup keeps every refresh unverified, the alias stays
         // while the peer still tags it, and while `/api/tags` does not answer;
-        // re-pointed at other weights, it stops routing.
+        // re-pointed at weights that do not call tools, it stops routing.
         let tags = [
             ("qwen3.8:27b-nvfp4", "qwen"),
             ("qwen3.8:latest", "qwen"),
             ("mimo-v2.6:9b-nvfp4", "mimo"),
+            ("embeddinggemma-2:740m", "gemma"),
         ];
         let first = stub_endpoint_on(
             "127.0.0.1:0",
@@ -2370,13 +2415,18 @@ pub(super) mod tests {
         capabilities.push(("qwen3.9:32b", &["completion", "tools"]));
         let repointed = [
             ("qwen3.8:27b-nvfp4", "qwen"),
-            ("qwen3.8:latest", "mimo"),
+            ("qwen3.8:latest", "gemma"),
             ("mimo-v2.6:9b-nvfp4", "mimo"),
+            ("embeddinggemma-2:740m", "gemma"),
         ];
         let steps = [
             (Some(&tags[..]), true, "still tagged"),
             (None, true, "tags unknown"),
-            (Some(&repointed[..]), false, "re-pointed at other weights"),
+            (
+                Some(&repointed[..]),
+                false,
+                "re-pointed at weights without tools",
+            ),
         ];
         for (step_tags, routes, step) in steps {
             let stub = restub(

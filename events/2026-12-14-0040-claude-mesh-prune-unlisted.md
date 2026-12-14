@@ -18,10 +18,12 @@ sharing a listed model's weights, with each one's digest and, where its own
 lookup completed, whether it calls tools; and whether `/api/tags` answered.
 The discovery entry keeps that until a verified listing asked later, and an
 unverified answer asked before the newest verified listing is ignored. The
-last good listing is served (and counted on `/metrics`) only for models still
-served on the weights they were checked on, or on new weights once their own
-lookup shows tools; while `/api/tags` is unknown, the last known aliases of a
-listed model stay. Nothing is deleted, so a model listed again routes again
+last good listing is then served (and counted on `/metrics`) only for what is
+still served: a model this refresh found without tools (itself, or the
+weights it is tagged on) stops routing; a model on new weights routes only
+once those weights are shown to call tools, without the old weights'
+quantization and context; while `/api/tags` is unknown, the last known aliases
+of a kept model stay. Nothing is deleted, so a model listed again routes again
 at once.
 
 Validation from `platform/ocean-os`:
@@ -30,6 +32,6 @@ Validation from `platform/ocean-os`:
 - `cargo clippy -p ocean-daemon --tests`: no finding in changed lines.
 - New tests in `local_model_discovery::tests` (run by CI's daemon test step):
   `a_model_the_peer_stops_listing_stops_routing_while_another_is_unverified`,
-  `an_alias_routes_while_unverified_only_on_the_weights_it_was_checked_on`,
+  `an_alias_routes_while_unverified_while_its_weights_call_tools`,
   `a_model_on_new_weights_routes_once_its_own_lookup_shows_tools`,
   `an_unverified_answer_asked_before_a_verified_listing_is_ignored`.
