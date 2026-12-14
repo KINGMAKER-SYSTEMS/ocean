@@ -441,6 +441,7 @@ impl Served {
 }
 
 /// One model an endpoint serves, as an unverified refresh saw it.
+#[derive(Default)]
 struct ServedModel {
     /// The weights digest `/api/tags` reported for it.
     digest: Option<String>,
@@ -927,6 +928,8 @@ struct ListedModel {
 enum Capabilities {
     /// The backend reported this model's capabilities.
     Known(ShowMetadata),
+    /// A 404 means this model is missing if the endpoint supports capabilities.
+    NotFound,
     /// The backend has no capability endpoint (llama.cpp, a hosted gateway).
     NoEndpoint,
     /// The lookup did not complete; nothing is known.
@@ -1014,9 +1017,10 @@ async fn fetch_tool_capable_models(
         .collect();
     // What the endpoint serves now: each model it lists, and each Ollama tag
     // that shares weights with one (an alias its `/v1/models` may leave out).
-    let listed_now = |capabilities: &[Option<ShowMetadata>]| {
+    let listed_now = |capabilities: &[Option<ShowMetadata>], missing: &HashSet<String>| {
         let shared: HashSet<&str> = models
             .iter()
+            .filter(|(id, _)| !missing.contains(id))
             .filter_map(|(id, _)| tag_digests.get(id.as_str()).copied())
             .collect();
         let mut served: BTreeMap<String, ServedModel> = tags
@@ -1034,6 +1038,18 @@ async fn fetch_tool_capable_models(
             })
             .collect();
         for ((id, _), known) in models.iter().zip(capabilities) {
+            if missing.contains(id) {
+                // An explicit 404 overrides any tool support inferred from
+                // sibling tags and contributes no evidence about their weights.
+                served.insert(
+                    id.clone(),
+                    ServedModel {
+                        tools: Some(false),
+                        ..ServedModel::default()
+                    },
+                );
+                continue;
+            }
             let model = ServedModel {
                 digest: tag_digests
                     .get(id.as_str())
@@ -1082,6 +1098,7 @@ async fn fetch_tool_capable_models(
     };
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
+    let mut missing = HashSet::new();
     let lookups = async {
         // With nothing cached for this endpoint, the lookups decide whether it
         // has a capability endpoint at all. While none has answered, the first
@@ -1153,6 +1170,10 @@ async fn fetch_tool_capable_models(
                     decided = true;
                     allowance = usize::MAX;
                 }
+                Ok((index, Capabilities::NotFound, _)) => {
+                    missing.insert(models[index].0.clone());
+                    no_endpoint[index] = true;
+                }
                 Ok((index, Capabilities::NoEndpoint, _)) => no_endpoint[index] = true,
                 Ok((index, Capabilities::Failed, fast)) => {
                     no_endpoint[index] = false;
@@ -1197,8 +1218,7 @@ async fn fetch_tool_capable_models(
             return Refresh::Listed(listing.with_ollama(tags, ps.as_ref()));
         }
         Ok(Some(early)) => return early,
-        Ok(None) => {}
-        Err(_) => return Refresh::Unverified(listed_now(&capabilities)),
+        Ok(None) | Err(_) => {}
     }
     // A listing is only a proof of what the endpoint serves once every model
     // has been asked. A model whose lookup did not complete is unknown, not
@@ -1207,12 +1227,23 @@ async fn fetch_tool_capable_models(
     // replace the complete listing below. Report it unverified instead, so the
     // last good listing stands and the endpoint is asked again shortly; what
     // was learned is cached, so the next refresh asks only about the rest.
-    if capabilities.iter().any(Option::is_none) {
-        return Refresh::Unverified(listed_now(&capabilities));
+    // A 404 is conclusive only with a successful capability lookup (which
+    // may be cached). Keep the 404 verdict scoped to this refresh.
+    if !capabilities.iter().any(Option::is_some) {
+        missing.clear();
+    }
+    if lookups.is_err()
+        || models
+            .iter()
+            .zip(&capabilities)
+            .any(|((id, _), known)| known.is_none() && !missing.contains(id))
+    {
+        return Refresh::Unverified(listed_now(&capabilities, &missing));
     }
     for (index, known) in capabilities.iter().enumerate() {
-        let known = known.as_ref().expect("checked above");
-        remember(index, known);
+        if let Some(known) = known {
+            remember(index, known);
+        }
     }
     let mut listing = Listing {
         local,
@@ -1239,6 +1270,11 @@ async fn fetch_tool_capable_models(
             listing.without_tools.push(id);
         }
     }
+    // Do not reintroduce a missing model through an Ollama sibling tag.
+    let tags = tags
+        .into_iter()
+        .filter(|tag| !missing.contains(&tag.name))
+        .collect();
     Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
 }
 
@@ -1412,6 +1448,9 @@ async fn show_capabilities(
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
     {
         return Capabilities::Failed;
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Capabilities::NotFound;
     }
     if !status.is_success() {
         return Capabilities::NoEndpoint;
@@ -2167,6 +2206,37 @@ pub(super) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_model_missing_from_api_show_is_excluded_and_checked_again() {
+        let stub = stub_endpoint_on(
+            "127.0.0.1:0",
+            &["missing", "tool-model"],
+            Some(&[("tool-model", &["tools"])]),
+            &[],
+            &[],
+            &[],
+            Some(&[("tool-model", "shared"), ("missing", "shared")]),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        for provider in [ProviderId::OpenAiCompatible, ProviderId::Mesh] {
+            let source = source(provider, &stub.base_url);
+            let capabilities = CapabilityCache::default();
+            let before = stub.show_requests.load(Ordering::SeqCst);
+            for expected in [2, 3] {
+                let Refresh::Listed(listing) =
+                    fetch_tool_capable_models(&client, &source, &capabilities, INLINE).await
+                else {
+                    panic!("the tool-capable model should allow a verified listing");
+                };
+                assert_eq!(listing.models, ["tool-model"]);
+                assert!(!listing.ollama_tags.contains_key("missing"));
+                assert_eq!(stub.show_requests.load(Ordering::SeqCst), before + expected);
+            }
+        }
+        stub.stop();
+    }
+
     /// An endpoint whose every lookup fails (a 502, or a rate limit) is asked
     /// about the first probes and `UNDECIDED_PROBES` more, not every model,
     /// and is not taken to lack a capability endpoint; one without
@@ -2177,6 +2247,7 @@ pub(super) mod tests {
         for status in [
             axum::http::StatusCode::BAD_GATEWAY,
             axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::http::StatusCode::REQUEST_TIMEOUT,
             axum::http::StatusCode::NOT_FOUND,
         ] {
             lookups_all_fail(status).await;
@@ -3184,7 +3255,11 @@ pub(super) mod tests {
             "slow-a:1b",
             "slow-b:1b",
         ];
-        let models = [&silent[..], &["qwen3.8:27b-nvfp4", "embeddinggemma-2:740m"]].concat();
+        let models = [
+            &silent[..],
+            &["qwen3.8:27b-nvfp4", "embeddinggemma-2:740m", "gone:1b"],
+        ]
+        .concat();
         let stub = stub_endpoint_on(
             "127.0.0.1:0",
             &models,
@@ -3195,6 +3270,7 @@ pub(super) mod tests {
             Some(&[
                 ("qwen3.8:27b-nvfp4", "qwen-weights"),
                 ("qwen:latest", "qwen-weights"),
+                ("gone:1b", "qwen-weights"),
                 ("mimo-v2.6:9b-nvfp4", "mimo-weights"),
             ]),
         )
