@@ -29,11 +29,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use super::*;
-use crate::{
+use super::super::{
     is_owner_mutation, rooms_persistent_shape, RoomsPersistentShape, ATTACHMENT_UPLOAD_BODY_LIMIT,
     ROOMS_JSON_BODY_LIMIT, SESSION_COOKIE,
 };
+use super::*;
 
 /// What the recording upstream saw of the last upload.
 #[derive(Clone, Debug, Default)]

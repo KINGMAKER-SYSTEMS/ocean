@@ -6,6 +6,12 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "ocean_surface_proxy"
+path = "src/lib.rs"
+test = false
+doctest = false
+
 [[bin]]
 name = "ocean-surface-proxy"
 path = "src/main.rs"

@@ -1740,6 +1740,11 @@ wasm32-unknown-unknown --no-run`, `cargo test -p ocean-surface-ui`.
   routes through the authenticated router, plus an open SSE response.
 - Verification: from `apps/ocean-surface`, run
   `cargo test --locked -p ocean-surface-proxy`.
+- `ocean-surface-proxy` also exposes `build_contract_test_app` via `src/lib.rs`
+  so `platform/ocean-os/crates/ocean-daemon/tests/event_resume_proxy_e2e.rs`
+  can drive the real proxy router in front of the real `ocean-daemon` binary
+  for end-to-end `/v1/agent/events` resume checks (#1037); the fake-daemon
+  wire tests in `src/tests/sse_resume.rs` remain intact.
 
 ## Child devlog Index
 

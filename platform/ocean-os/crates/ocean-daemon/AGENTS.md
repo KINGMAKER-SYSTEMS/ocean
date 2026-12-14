@@ -311,10 +311,14 @@ target.
   account catalogs, before building the picker.
 - `model_pull.rs` resolves configured Ollama and named mesh sources, probing
   each native `/api/tags` before returning the endpoint and its discovery
-  source. It owns the download-only `POST /v1/models/pull` and status
+  source. It owns the `POST /v1/models/pull` and status
   `GET /v1/models/pull/{id}` routes beside model selection. One job runs per
-  endpoint, and final states are retained in memory for one hour. Completion
-  calls `LocalModelDiscovery::refresh_now`, which bypasses listing freshness
+  endpoint, and final states are retained in memory for one hour. Optional
+  `context` (`max` or tokens) makes a `<base>:long-context` copy through
+  `/api/create` for tool-capable models below the target, reusing a name only
+  for the same Modelfile `FROM` weights and otherwise numbering `-2`, `-3`. The
+  copy tests live in `tests/model_pull/copy.rs`. The whole job ends by
+  calling `LocalModelDiscovery::refresh_now`, which bypasses listing freshness
   with the background fetch budget and normal cache ordering. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon model_pull` and
   `cargo test --locked -p ocean-daemon --bin ocean-daemon local_model_discovery::refresh_tests`.
@@ -1317,3 +1321,11 @@ Terminal guards settle only their session/request marker, and dropped work
 reacquires the lane before settling. Check with the `durable_daemon_admission`,
 `legacy_prompt_terminal`, `turn_terminal_guard`, and Room capacity, cancellation
 and successor-card binary test filters.
+
+Issue #1037 adds `tests/event_resume_proxy_e2e.rs`, driving the real
+`ocean-daemon` binary behind the real `ocean-surface-proxy` router
+(`build_contract_test_app`) with a loopback Chat Completions stub to verify
+session-scoped `Last-Event-ID` resume, cross-session isolation, `reset_required`
+unknown-anchor gap delivery, and that the Surface product feed never uses
+`?all=1`. Verify with
+`cargo test --locked -p ocean-daemon --test event_resume_proxy_e2e`.

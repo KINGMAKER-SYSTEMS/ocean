@@ -112,7 +112,7 @@ async fn timeout_after_headers_is_a_bad_gateway() {
         .send()
         .await
         .expect("headers arrive before timeout");
-    let failure = crate::read_daemon_body(response)
+    let failure = super::super::read_daemon_body(response)
         .await
         .expect_err("body must time out");
     task.abort();
