@@ -928,8 +928,8 @@ struct ListedModel {
 enum Capabilities {
     /// The backend reported this model's capabilities.
     Known(ShowMetadata),
-    /// Ollama's 404 naming the model: missing, if the endpoint supports
-    /// capabilities.
+    /// Ollama's 404 naming the model as not found: missing, if the endpoint
+    /// supports capabilities.
     NotFound,
     /// The backend has no capability endpoint (llama.cpp, a hosted gateway).
     NoEndpoint,
@@ -1100,7 +1100,6 @@ async fn fetch_tool_capable_models(
 
     let remaining = budget.refresh.saturating_sub(started.elapsed());
     let mut missing = HashSet::new();
-    let mut no_endpoint = vec![false; models.len()];
     let lookups = async {
         // With nothing cached for this endpoint, the lookups decide whether it
         // has a capability endpoint at all. While none has answered, the first
@@ -1127,6 +1126,7 @@ async fn fetch_tool_capable_models(
         let mut retry = std::collections::VecDeque::new();
         let mut retried = vec![false; models.len()];
         let mut asked = vec![false; models.len()];
+        let mut no_endpoint = vec![false; models.len()];
         let mut lookups = tokio::task::JoinSet::new();
         loop {
             let window = if decided {
@@ -1229,29 +1229,18 @@ async fn fetch_tool_capable_models(
     // last good listing stands and the endpoint is asked again shortly; what
     // was learned is cached, so the next refresh asks only about the rest.
     // A 404 is conclusive only with a successful capability lookup (which
-    // may be cached). Keep the 404 verdict scoped to this refresh. So is a
-    // model's lookup saying the endpoint has no capability information for
-    // it (a gateway whose backend for that model has no `/api/show`): such a
-    // model is offered as a backend without a capability endpoint offers
-    // everything it lists.
+    // may be cached). Keep the 404 verdict scoped to this refresh.
     if !capabilities.iter().any(Option::is_some) {
         missing.clear();
-        no_endpoint.fill(false);
     }
-    let without_information = |index: usize| {
-        capabilities[index].is_none() && no_endpoint[index] && !missing.contains(&models[index].0)
-    };
     if lookups.is_err()
-        || (0..models.len()).any(|index| {
-            capabilities[index].is_none()
-                && !missing.contains(&models[index].0)
-                && !without_information(index)
-        })
+        || models
+            .iter()
+            .zip(&capabilities)
+            .any(|((id, _), known)| known.is_none() && !missing.contains(id))
     {
         return Refresh::Unverified(listed_now(&capabilities, &missing));
     }
-    let offered_without_information: Vec<bool> =
-        (0..models.len()).map(without_information).collect();
     for (index, known) in capabilities.iter().enumerate() {
         if let Some(known) = known {
             remember(index, known);
@@ -1261,18 +1250,8 @@ async fn fetch_tool_capable_models(
         local,
         ..Listing::default()
     };
-    for (index, ((id, _), known)) in models.into_iter().zip(capabilities).enumerate() {
-        let Some(known) = known else {
-            if offered_without_information[index] {
-                if let Some(digest) = tag_digests.get(id.as_str()) {
-                    listing
-                        .reported_digests
-                        .insert(id.clone(), (*digest).to_string());
-                }
-                listing.models.push(id);
-            }
-            continue;
-        };
+    for ((id, _), known) in models.into_iter().zip(capabilities) {
+        let Some(known) = known else { continue };
         let calls_tools = known.calls_tools();
         if let Some(quantization) = known.quantization {
             listing.served_quants.insert(id.clone(), quantization);
@@ -1472,15 +1451,20 @@ async fn show_capabilities(
         return Capabilities::Failed;
     }
     if status == reqwest::StatusCode::NOT_FOUND {
-        // Ollama names the model it does not have. Any other 404 (a gateway
-        // whose backend for this model has no `/api/show`) says only that
-        // there is no capability information for it.
-        let body = response.json::<serde_json::Value>().await.ok();
-        let names_missing_model = body
+        // Only Ollama's own answer, naming the model as not found, shows the
+        // model is missing. Any other 404 (a gateway whose backend for this
+        // model has no `/api/show`, or a proxy rewriting the error) says
+        // nothing about it, so it stays unknown. A body cut off mid-read is a
+        // failed lookup.
+        let Ok(body) = response.bytes().await else {
+            return Capabilities::Failed;
+        };
+        let names_missing_model = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
             .as_ref()
             .and_then(|body| body.get("error"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|error| error.contains("not found"));
+            .is_some_and(|error| error.to_ascii_lowercase().contains("not found"));
         return if names_missing_model {
             Capabilities::NotFound
         } else {
@@ -2245,11 +2229,11 @@ pub(super) mod tests {
     }
 
     /// A gateway that shows one backend's models but has no `/api/show` for
-    /// another's (the Studio's fast route: a plain 404 for its MLX models)
-    /// offers those as a backend without a capability endpoint does, while a
-    /// model Ollama names as not found stays excluded.
+    /// another's (the Studio's fast route: a plain 404 for its MLX models,
+    /// which serve and call tools) leaves those unknown, neither routed nor
+    /// refused, while a model Ollama names as not found is refused.
     #[tokio::test]
-    async fn a_model_without_capability_information_is_offered() {
+    async fn only_ollamas_not_found_refuses_a_model() {
         let app = Router::new()
             .route(
                 "/v1/models",
@@ -2281,20 +2265,31 @@ pub(super) mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        for provider in [ProviderId::Mesh, ProviderId::Ollama] {
-            let source = source(provider, &base_url);
-            let Refresh::Listed(listing) = fetch_tool_capable_models(
-                &reqwest::Client::new(),
-                &source,
-                &CapabilityCache::default(),
-                INLINE,
-            )
-            .await
-            else {
-                panic!("every lookup answered: the listing is verified");
-            };
-            assert_eq!(listing.models, ["mlx-model", "shown"]);
-        }
+        let source = source(ProviderId::Mesh, &base_url);
+
+        let Refresh::Unverified(served) = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await
+        else {
+            panic!("the plain 404 leaves the listing unverified");
+        };
+        let tools: Vec<_> = served
+            .tools()
+            .into_iter()
+            .map(|(id, tools)| (id.to_string(), tools))
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("gone".to_string(), Some(false)),
+                ("mlx-model".to_string(), None),
+                ("shown".to_string(), Some(true))
+            ]
+        );
         server.abort();
     }
 
