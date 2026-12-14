@@ -92,14 +92,15 @@ fn failure_kind(error: &AgentError) -> &'static str {
 
 /// A provider round's error for the log: the whole message, Ocean's and
 /// whatever a provider put in it, cut to a bounded length with everything
-/// outside printable ASCII escaped, since a provider's text is
+/// outside printable ASCII (and every backslash) escaped, since a provider's text is
 /// attacker-influenced and could forge, reorder or hide part of a line.
 fn log_text(error: &AgentError) -> String {
     const MAX_CHARS: usize = 512;
     let mut text = String::new();
     let mut written = 0;
     for c in error.to_string().chars() {
-        let escaped: Vec<char> = if !(' '..='~').contains(&c) {
+        // A backslash is escaped too, so every one in the output is ours.
+        let escaped: Vec<char> = if c == '\\' || !(' '..='~').contains(&c) {
             c.escape_default().collect()
         } else {
             vec![c]
@@ -2525,6 +2526,15 @@ mod tests {
             "{logged}"
         );
         assert!(logged.chars().count() <= 513, "bounded");
+        let imitation = AgentError::Provider(ocean_protocol::Error::ProviderError {
+            status: 529,
+            body: "ok\\nINFO forged".into(),
+        });
+        assert!(
+            log_text(&imitation).contains("ok\\\\nINFO"),
+            "a literal backslash cannot pass for an escape: {}",
+            log_text(&imitation)
+        );
         let unconfigured =
             AgentError::Provider(ocean_protocol::Error::MissingApiKey("anthropic".into()));
         assert_eq!(log_text(&unconfigured), unconfigured.to_string());
