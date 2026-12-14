@@ -34,24 +34,33 @@ expire their listing, keep serving nothing before a verified listing.
 With nothing cached for an endpoint, the refresh used to probe only the first
 listed model and give up when its lookup failed, so a peer whose first-listed
 model was the failing one proved nothing. The first `FIRST_PROBES` (4) models
-are now asked at once, each with the full request budget, so hanging lookups
-cannot starve the rest: one answer shows the endpoint has a capability
-endpoint, only all of them saying it has none routes the listing unfiltered,
-and a failed or not-found lookup decides nothing and is not asked again in the
-same refresh. A fresh peer whose answer proved nothing is served nothing, as
-before, so it refuses no selection and is retried inline.
+are now asked at once, each with the full request budget. All four saying the
+endpoint has no capability endpoint lists it unfiltered, as one probe did
+before. Otherwise the rest are asked, and the models whose lookup failed are
+asked again after them, so a fast failure is retried and a hung lookup holds
+back no other model. One answer shows the endpoint has a capability endpoint;
+only every model's latest lookup saying it has none lists it unfiltered, so a
+not-found answer beside a failure routes nothing unverified. A fresh peer whose
+answer proved nothing is served nothing, as before, so it refuses no selection
+and is retried inline.
+
+A verified listing now records the models its lookups found without tools
+(`without_tools`), and a model it refused stays refused rather than becoming
+unverified when a later partial answer cannot repeat its lookup.
 
 ## Validation
 
-- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 34
+- `cargo test -p ocean-daemon --bin ocean-daemon local_model_discovery`: 35
   passed, including the new `a_fresh_daemon_routes_what_a_partial_answer_proved`
-  (a peer whose two first-listed models' lookups never answer, with an alias
+  (a peer whose four first-listed models' lookups never answer, with an alias
   known only by its weights: the proven model routes, the others are
   unverified, the peer is reachable; a local endpoint on the same stub serves
   nothing), `a_peer_whose_probes_prove_nothing_serves_nothing` (a hung lookup
-  and a not-found model: neither unfiltered nor an empty listing) and `a_model_added_since_the_verified_listing_routes_once_proven`
-  (a new proven model routes beside the verified listing; only a model without
-  tools is refused). On this host,
+  and a not-found model: neither unfiltered nor an empty listing),
+  `a_first_probe_that_fails_fast_is_asked_again` (a 502 then an answer, with
+  and without `/api/show`: the listing completes) and `a_model_added_since_the_verified_listing_routes_once_proven`
+  (a new proven model routes beside the verified listing; a model without
+  tools, here or in the verified listing, is refused). On this host,
   `a_busy_mesh_peer_keeps_its_models_ready` and
   `a_model_on_new_weights_routes_once_its_own_lookup_shows_tools` fail on the
   first run after a rebuild and pass on reruns, as on `main`.

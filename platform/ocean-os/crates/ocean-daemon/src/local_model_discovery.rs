@@ -126,8 +126,9 @@ impl Entry {
     /// latest unverified answer proved calls tools (by its own lookup), so a
     /// model whose lookup keeps failing cannot hide the rest from a daemon
     /// started since, nor a model added since; and a model it lists but
-    /// neither routes nor found without tools is unverified: neither routed
-    /// nor refused. An answer that proved nothing serves nothing.
+    /// neither routes nor found without tools (here, or in the verified
+    /// listing) is unverified: neither routed nor refused. An answer that
+    /// proved nothing serves nothing.
     fn serving(&self) -> Option<(Instant, Listing)> {
         let proven = self.listed_unverified.as_ref().filter(|_| self.mesh_peer);
         let (listed_at, mut listing) = match (&self.last_good, proven) {
@@ -152,7 +153,9 @@ impl Entry {
                 .tools()
                 .into_iter()
                 .filter(|(id, tools)| {
-                    *tools != Some(false) && !listing.models.iter().any(|model| model == id)
+                    *tools != Some(false)
+                        && !listing.models.iter().any(|model| model == id)
+                        && !listing.without_tools.iter().any(|model| model == id)
                 })
                 .map(|(id, _)| id.to_string())
                 .collect();
@@ -171,6 +174,8 @@ struct Listing {
     configured_contexts: BTreeMap<String, u32>,
     /// Listed models this listing neither routes nor found without tools.
     unverified: Vec<String>,
+    /// Models whose own lookup, in this verified listing, showed no tools.
+    without_tools: Vec<String>,
 }
 
 impl Listing {
@@ -1078,10 +1083,14 @@ async fn fetch_tool_capable_models(
         // With nothing cached for this endpoint, the first `FIRST_PROBES`
         // models, asked at once, decide whether it has a capability endpoint
         // at all, so a gateway listing hundreds of models is asked only those.
-        // It has none only when every probe says so. One answer decides it has
-        // one; a model whose own lookup fails (its backend down behind a
-        // gateway) decides nothing, and is not asked again this refresh.
-        let mut failed = Vec::new();
+        // When every probe says it has none, it has none. Otherwise the rest
+        // are asked: one answer shows it has one, and only every model's
+        // latest lookup saying so shows it has none. A model whose own lookup
+        // fails (its backend down behind a gateway) decides nothing, and is
+        // asked again after the rest, so a fast failure is retried and a hung
+        // lookup holds back no other.
+        let mut ask_last = Vec::new();
+        let mut no_endpoint = vec![false; models.len()];
         if capabilities.iter().all(Option::is_none) {
             let mut probes = tokio::task::JoinSet::new();
             for (index, (id, _)) in models.iter().enumerate().take(FIRST_PROBES) {
@@ -1106,11 +1115,11 @@ async fn fetch_tool_capable_models(
                     Err(_) => lost = true,
                 }
             }
-            let no_endpoint = !lost
+            let all_say_none = !lost
                 && answers
                     .iter()
                     .all(|(_, answer)| matches!(answer, Capabilities::NoEndpoint));
-            if no_endpoint {
+            if all_say_none {
                 return Some(Refresh::Listed(unfiltered()));
             }
             for (index, answer) in answers {
@@ -1119,15 +1128,16 @@ async fn fetch_tool_capable_models(
                         remember(index, &known);
                         capabilities[index] = Some(known);
                     }
-                    Capabilities::NoEndpoint | Capabilities::Failed => failed.push(index),
+                    Capabilities::NoEndpoint => no_endpoint[index] = true,
+                    Capabilities::Failed => ask_last.push(index),
                 }
-            }
-            if capabilities.iter().all(Option::is_none) {
-                return Some(Refresh::Unverified(listed_now(&capabilities)));
             }
         }
         let mut pending = (0..models.len())
-            .filter(|index| capabilities[*index].is_none() && !failed.contains(index))
+            .filter(|index| {
+                capabilities[*index].is_none() && !no_endpoint[*index] && !ask_last.contains(index)
+            })
+            .chain(ask_last.iter().copied())
             .collect::<Vec<_>>()
             .into_iter();
         loop {
@@ -1150,11 +1160,19 @@ async fn fetch_tool_capable_models(
             }
             while let Some(joined) = lookups.join_next().await {
                 // A dropped task means nothing was learned about this model.
-                if let Ok((index, Capabilities::Known(known))) = joined {
-                    remember(index, &known);
-                    capabilities[index] = Some(known);
+                match joined {
+                    Ok((index, Capabilities::Known(known))) => {
+                        remember(index, &known);
+                        capabilities[index] = Some(known);
+                    }
+                    Ok((index, Capabilities::NoEndpoint)) => no_endpoint[index] = true,
+                    Ok((index, Capabilities::Failed)) => no_endpoint[index] = false,
+                    Err(_) => {}
                 }
             }
+        }
+        if capabilities.iter().all(Option::is_none) && no_endpoint.iter().all(|none| *none) {
+            return Some(Refresh::Listed(unfiltered()));
         }
         None
     };
@@ -1217,6 +1235,8 @@ async fn fetch_tool_capable_models(
         }
         if calls_tools {
             listing.models.push(id);
+        } else {
+            listing.without_tools.push(id);
         }
     }
     Refresh::Listed(listing.with_ollama(tags, ps.as_ref()))
@@ -2131,6 +2151,64 @@ pub(super) mod tests {
         server.abort();
     }
 
+    /// A first probe that fails fast (a reset connection) is asked again
+    /// after the rest, so one transient error does not leave the refresh
+    /// unverified.
+    #[tokio::test]
+    async fn a_first_probe_that_fails_fast_is_asked_again() {
+        for has_show in [true, false] {
+            first_probe_fails_fast(has_show).await;
+        }
+    }
+
+    async fn first_probe_fails_fast(has_show: bool) {
+        let flaky_asked = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "flaky"}, {"id": "steady"}]})) }),
+            )
+            .route(
+                "/api/show",
+                post({
+                    let flaky_asked = flaky_asked.clone();
+                    move |Json(body): Json<serde_json::Value>| {
+                        let first = body["model"] == "flaky"
+                            && flaky_asked.fetch_add(1, Ordering::SeqCst) == 0;
+                        async move {
+                            if first {
+                                Err(axum::http::StatusCode::BAD_GATEWAY)
+                            } else if has_show {
+                                Ok(Json(json!({"capabilities": ["tools"]})))
+                            } else {
+                                Err(axum::http::StatusCode::NOT_FOUND)
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let source = source(ProviderId::Ollama, &base_url);
+
+        let refresh = fetch_tool_capable_models(
+            &reqwest::Client::new(),
+            &source,
+            &CapabilityCache::default(),
+            INLINE,
+        )
+        .await;
+        let Refresh::Listed(listing) = refresh else {
+            panic!("a retried probe completes the listing (has /api/show: {has_show})");
+        };
+        assert_eq!(listing.models, ["flaky", "steady"]);
+        assert_eq!(flaky_asked.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn ollama_backend_lists_only_tool_capable_models() {
         let stub = stub_endpoint(&OLLAMA_MODELS, Some(&OLLAMA_CAPABILITIES)).await;
@@ -2324,6 +2402,7 @@ pub(super) mod tests {
             )]),
             configured_contexts: BTreeMap::from([("qwen".to_string(), 8192)]),
             unverified: Vec::new(),
+            without_tools: Vec::new(),
         };
         let model = |digest: Option<&str>, tools, quantization: Option<&str>, size| ServedModel {
             digest: digest.map(str::to_string),
@@ -2396,6 +2475,7 @@ pub(super) mod tests {
         let start = Instant::now();
         let listed = Listing {
             models: vec!["qwen".into()],
+            without_tools: vec!["rerank".into()],
             ..Listing::default()
         };
         store(
@@ -2418,6 +2498,9 @@ pub(super) mod tests {
                 ("glm".to_string(), model(Some(true))),
                 ("mimo".to_string(), model(None)),
                 ("embed".to_string(), model(Some(false))),
+                // Its lookup did not complete this time; the verified
+                // listing found it without tools.
+                ("rerank".to_string(), model(None)),
             ]),
             tags_answered: true,
         };
@@ -2437,7 +2520,7 @@ pub(super) mod tests {
         assert_eq!(
             listing.unverified,
             ["mimo"],
-            "refused: only what calls no tools"
+            "refused: only what calls no tools, here or in the verified listing"
         );
     }
 
@@ -2820,21 +2903,22 @@ pub(super) mod tests {
     /// the peer did prove.
     #[tokio::test]
     async fn a_fresh_daemon_routes_what_a_partial_answer_proved() {
-        // Two silent models are listed first: their probes hang for the whole
-        // request budget, which must not starve the others.
-        let models = [
+        // Four silent models are listed first: every first probe hangs for the
+        // whole request budget, which must not keep the rest from being asked.
+        let silent = [
             "mimo-v2.6:9b-nvfp4",
             "hf.co/Org/Model_GGUF:Q4_K_M",
-            "qwen3.8:27b-nvfp4",
-            "embeddinggemma-2:740m",
+            "slow-a:1b",
+            "slow-b:1b",
         ];
+        let models = [&silent[..], &["qwen3.8:27b-nvfp4", "embeddinggemma-2:740m"]].concat();
         let stub = stub_endpoint_on(
             "127.0.0.1:0",
             &models,
             Some(&OLLAMA_CAPABILITIES),
             &[],
             &[],
-            &["mimo-v2.6:9b-nvfp4", "hf.co/Org/Model_GGUF:Q4_K_M"],
+            &silent,
             Some(&[
                 ("qwen3.8:27b-nvfp4", "qwen-weights"),
                 ("qwen:latest", "qwen-weights"),
@@ -2862,7 +2946,9 @@ pub(super) mod tests {
             [
                 "hf.co/Org/Model_GGUF:Q4_K_M",
                 "mimo-v2.6:9b-nvfp4",
-                "qwen:latest"
+                "qwen:latest",
+                "slow-a:1b",
+                "slow-b:1b"
             ],
             "the silent ones, and an alias known only by its weights, are neither routed nor refused"
         );
