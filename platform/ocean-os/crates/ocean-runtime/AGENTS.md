@@ -20,9 +20,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `AgentEvent::ProviderRetrying` with their respective scopes.
   The round's failed and retrying log lines add a fixed `kind` (`idle stall`,
   `total ceiling`, `timeout`, `connect timeout`, `status`, `stream dropped`,
-  ...) and the HTTP status; the error message stays, without any request URL
-  (Google's carries its `key=`), cut to 512 characters with control,
-  separator, bidi and zero-width characters escaped, as a provider's text is
+  ...) and the HTTP status; the error message stays, cut to 512 characters
+  with everything outside printable ASCII escaped, as a provider's text is
   attacker-influenced.
 - Provider rounds use a byte-level HTTP idle timeout (an event-level idle timer
   for injected and native providers) and a 1,800-second total ceiling per

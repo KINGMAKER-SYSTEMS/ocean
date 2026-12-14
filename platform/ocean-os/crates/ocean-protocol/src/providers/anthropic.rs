@@ -851,11 +851,11 @@ impl Provider for AnthropicProvider {
                             Err(e) => {
                                 return if e.is_timeout() || e.is_connect() {
                                     Attempt::Retry {
-                                        error: Error::Http(e),
+                                        error: Error::from(e),
                                         retry_after: None,
                                     }
                                 } else {
-                                    Attempt::Fatal(Error::Http(e))
+                                    Attempt::Fatal(Error::from(e))
                                 }
                             }
                         };
@@ -943,7 +943,7 @@ impl Provider for AnthropicProvider {
                 let ev = match ev {
                     Ok(e) => e,
                     Err(EventStreamError::Transport(e)) => {
-                        yield Err(Error::Http(e));
+                        yield Err(Error::from(e));
                         return;
                     }
                     Err(e) => {

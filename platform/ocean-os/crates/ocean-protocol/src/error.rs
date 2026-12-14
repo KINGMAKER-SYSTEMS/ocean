@@ -8,8 +8,10 @@ pub enum Error {
     #[error("unsupported provider/api: {0}")]
     UnsupportedProvider(String),
 
+    /// Build it with `Error::from`, which keeps credentials in the request
+    /// URL out of the error's text.
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
 
     #[error("provider stream dropped: {0}")]
     StreamDropped(String),
@@ -34,6 +36,21 @@ pub enum Error {
 
     #[error("{0}")]
     Other(String),
+}
+
+/// An HTTP error's text includes its request URL, and a URL can carry a
+/// credential (the Google provider sends its key as `key=` in the query): keep
+/// only the scheme, host and path.
+impl From<reqwest::Error> for Error {
+    fn from(mut error: reqwest::Error) -> Self {
+        if let Some(url) = error.url_mut() {
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
+        Self::Http(error)
+    }
 }
 
 impl Error {
@@ -194,6 +211,38 @@ pub fn quota_reset_secs(body: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// A request URL can carry a credential (Google's `key=`): an HTTP
+    /// error names its endpoint, never the query or user info.
+    #[tokio::test]
+    async fn an_http_error_carries_no_credential_from_its_url() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let url = format!(
+            "http://user:PASSWORD@127.0.0.1:{port}/v1beta/models/m:streamGenerateContent?alt=sse&key=SECRET"
+        );
+        let error = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .expect_err("nothing listens on a closed port");
+        assert!(
+            error.to_string().contains("SECRET"),
+            "reqwest's own text carries it"
+        );
+        let error = Error::from(error);
+        let text = error.to_string();
+        assert!(
+            !text.contains("SECRET") && !text.contains("PASSWORD"),
+            "{text}"
+        );
+        assert!(
+            text.contains("streamGenerateContent"),
+            "the endpoint stays: {text}"
+        );
+        assert_eq!(error.failure_kind(), "connect");
+    }
+
     use super::*;
 
     #[test]

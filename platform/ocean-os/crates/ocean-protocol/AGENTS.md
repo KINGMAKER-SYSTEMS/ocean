@@ -218,6 +218,10 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   unreachable endpoint from a stalled one or a 5xx; still never the error text.
   Request retries cover the send phase; a stall or a stream cut mid-reply is
   retried by the runtime's round retry, which logs the same fields.
+- An HTTP error's text includes its request URL, and a URL can carry a
+  credential (the Google provider sends its key as `key=`). Build
+  `Error::Http` only through `Error::from(reqwest::Error)`, which keeps the
+  scheme, host and path and drops the query, fragment and user info.
   Providers use `StreamOptions::retry_config` when supplied and otherwise retain
   the process-wide `OCEAN_RETRY_*` policy.
 - Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
