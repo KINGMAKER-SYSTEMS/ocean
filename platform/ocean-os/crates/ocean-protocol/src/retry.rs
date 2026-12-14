@@ -200,39 +200,6 @@ impl RetryReason {
     }
 }
 
-/// What failed, in a fixed vocabulary safe to log: never the provider's own
-/// text, which is attacker-influenced. Pairs with [`RetryReason`] so an
-/// operator can tell a stall from a refused connection or a cut stream.
-fn failure_kind(error: &Error) -> &'static str {
-    match error {
-        Error::Http(error) if error.is_timeout() => "timeout",
-        Error::Http(error) if error.is_connect() => "connect",
-        Error::Http(error) if error.is_body() => "body",
-        Error::Http(error) if error.is_decode() => "decode",
-        Error::Http(_) => "http",
-        Error::ProviderError { .. } => "status",
-        Error::StreamDropped(_) => "stream dropped",
-        Error::InvalidResponse(_) => "invalid response",
-        Error::RetryExhausted { source, .. } => failure_kind(source),
-        Error::Json(_) => "json",
-        Error::Io(_) => "io",
-        Error::MissingApiKey(_)
-        | Error::UnsupportedProvider(_)
-        | Error::Cancelled
-        | Error::Other(_) => "other",
-    }
-}
-
-/// The HTTP status behind a failure, when there is one.
-fn failure_status(error: &Error) -> Option<u16> {
-    match error {
-        Error::ProviderError { status, .. } => Some(*status),
-        Error::Http(error) => error.status().map(|status| status.as_u16()),
-        Error::RetryExhausted { source, .. } => failure_status(source),
-        _ => None,
-    }
-}
-
 /// One "about to retry" notification, emitted *before* the backoff sleep.
 ///
 /// `attempt` is the attempt that just failed (1-based), so a client can render
@@ -329,8 +296,8 @@ where
             Attempt::Fatal(e) => return Err(e),
             Attempt::Retry { error, retry_after } => {
                 let reason = RetryReason::classify(&error);
-                let kind = failure_kind(&error);
-                let status = failure_status(&error);
+                let kind = error.failure_kind();
+                let status = error.http_status();
                 last_err = Some(error);
                 let _ = &last_err;
                 if attempt >= cfg.max_attempts {
@@ -642,17 +609,17 @@ mod tests {
             status: 503,
             body: "upstream said <script>".into(),
         };
-        assert_eq!(failure_kind(&overloaded), "status");
-        assert_eq!(failure_status(&overloaded), Some(503));
+        assert_eq!(overloaded.failure_kind(), "status");
+        assert_eq!(overloaded.http_status(), Some(503));
         let cut = Error::StreamDropped("connection reset by peer".into());
-        assert_eq!(failure_kind(&cut), "stream dropped");
-        assert_eq!(failure_status(&cut), None);
+        assert_eq!(cut.failure_kind(), "stream dropped");
+        assert_eq!(cut.http_status(), None);
         let exhausted = Error::RetryExhausted {
             attempts: 3,
             source: Box::new(overloaded),
         };
-        assert_eq!(failure_kind(&exhausted), "status");
-        assert_eq!(failure_status(&exhausted), Some(503));
+        assert_eq!(exhausted.failure_kind(), "status");
+        assert_eq!(exhausted.http_status(), Some(503));
     }
 
     /// The reported reason is a fixed phrase derived from the error class, never

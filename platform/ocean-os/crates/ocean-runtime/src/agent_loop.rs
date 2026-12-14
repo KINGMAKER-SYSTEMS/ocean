@@ -77,6 +77,29 @@ const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
 const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
 
+/// What failed in a provider round, in a fixed vocabulary safe to log.
+fn failure_kind(error: &AgentError) -> &'static str {
+    match error {
+        AgentError::Provider(error) => error.failure_kind(),
+        AgentError::IdleTimeout { .. } => "idle stall",
+        AgentError::Timeout { .. } | AgentError::NativeTimeout { .. } => "total ceiling",
+        AgentError::Cancelled => "cancelled",
+        AgentError::MaxTurns(_) => "max turns",
+        AgentError::Tool { .. } => "tool",
+        AgentError::Other(_) => "other",
+    }
+}
+
+/// A provider round's error for the log. A provider's own text (an error
+/// body) is attacker-influenced and unbounded, so a provider failure is named
+/// by its kind and status instead; Ocean's own messages are kept.
+fn log_text(error: &AgentError) -> std::borrow::Cow<'_, str> {
+    match error {
+        AgentError::Provider(_) => std::borrow::Cow::Borrowed("provider failure"),
+        other => std::borrow::Cow::Owned(other.to_string()),
+    }
+}
+
 fn essential_tool(name: &str) -> bool {
     matches!(name, "read" | "bash" | "edit" | "write" | "glob" | "grep")
 }
@@ -1021,7 +1044,9 @@ pub async fn run_agent_with_history(
                         };
                     if !retryable {
                         tracing::error!(
-                            error = %e,
+                            error = %log_text(&e),
+                            kind = failure_kind(&e),
+                            status = e.http_status(),
                             attempt,
                             final_answer_round,
                             "provider round failed"
@@ -1034,7 +1059,9 @@ pub async fn run_agent_with_history(
                     let delay =
                         std::time::Duration::from_millis(ROUND_RETRY_BASE_MS << (attempt - 1));
                     tracing::warn!(
-                        error = %e,
+                        error = %log_text(&e),
+                        kind = failure_kind(&e),
+                        status = e.http_status(),
                         attempt,
                         final_answer_round,
                         delay_ms = delay.as_millis() as u64,
@@ -2464,6 +2491,22 @@ async fn cancelled(config: &AgentConfig) {
 
 #[cfg(test)]
 mod tests {
+    /// A round failure is logged by kind and status, never with the
+    /// provider's body; Ocean's own messages stay readable.
+    #[test]
+    fn a_round_failure_logs_no_provider_text() {
+        let overloaded = AgentError::Provider(ocean_protocol::Error::ProviderError {
+            status: 529,
+            body: "upstream body".into(),
+        });
+        assert_eq!(failure_kind(&overloaded), "status");
+        assert_eq!(overloaded.http_status(), Some(529));
+        assert!(!log_text(&overloaded).contains("upstream body"));
+        let stall = AgentError::IdleTimeout { secs: 120 };
+        assert_eq!(failure_kind(&stall), "idle stall");
+        assert_eq!(log_text(&stall), stall.to_string());
+    }
+
     use super::*;
 
     struct CountingPolicy {

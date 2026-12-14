@@ -37,6 +37,40 @@ pub enum Error {
 }
 
 impl Error {
+    /// What failed, in a fixed vocabulary safe to log: never the provider's
+    /// own text, which is attacker-influenced. It tells a stalled endpoint
+    /// from an unreachable one, a refused connection or a cut stream.
+    pub fn failure_kind(&self) -> &'static str {
+        match self {
+            Self::Http(error) if error.is_connect() && error.is_timeout() => "connect timeout",
+            Self::Http(error) if error.is_connect() => "connect",
+            Self::Http(error) if error.is_timeout() => "timeout",
+            Self::Http(error) if error.is_body() => "body",
+            Self::Http(error) if error.is_decode() => "decode",
+            Self::Http(_) => "http",
+            Self::ProviderError { .. } => "status",
+            Self::StreamDropped(_) => "stream dropped",
+            Self::InvalidResponse(_) => "invalid response",
+            Self::RetryExhausted { source, .. } => source.failure_kind(),
+            Self::Json(_) => "json",
+            Self::Io(_) => "io",
+            Self::Cancelled => "cancelled",
+            Self::MissingApiKey(_) | Self::UnsupportedProvider(_) | Self::Other(_) => "other",
+        }
+    }
+
+    /// The HTTP status behind a failure, when there is one.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::ProviderError { status, .. } => Some(*status),
+            Self::Http(error) => error.status().map(|status| status.as_u16()),
+            Self::RetryExhausted { source, .. } => source.http_status(),
+            _ => None,
+        }
+    }
+}
+
+impl Error {
     /// Whether this error is an **availability / transient** failure — the only
     /// class for which routing to a fallback provider is appropriate (OCEAN-275).
     ///
