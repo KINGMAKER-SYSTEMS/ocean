@@ -90,19 +90,53 @@ fn failure_kind(error: &AgentError) -> &'static str {
     }
 }
 
+/// A protocol error's message without any request URL: a URL can carry a
+/// credential (the Google provider sends its key as `key=` in the query).
+fn without_urls(error: &ocean_protocol::Error) -> String {
+    match error {
+        ocean_protocol::Error::Http(error) => {
+            let mut text = String::from("http error");
+            let mut cause = std::error::Error::source(error);
+            while let Some(inner) = cause {
+                text.push_str(": ");
+                text.push_str(&inner.to_string());
+                cause = inner.source();
+            }
+            text
+        }
+        ocean_protocol::Error::RetryExhausted { attempts, source } => {
+            format!(
+                "retried {attempts} times, last error: {}",
+                without_urls(source)
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
 /// A provider round's error for the log: the whole message, Ocean's and
-/// whatever a provider put in it, cut to a bounded length with control
-/// characters escaped, since a provider's text is attacker-influenced.
+/// whatever a provider put in it, but no request URL, cut to a bounded length
+/// with invisible and control characters escaped, since a provider's text is
+/// attacker-influenced.
 fn log_text(error: &AgentError) -> String {
     const MAX_CHARS: usize = 512;
+    let message = match error {
+        AgentError::Provider(error) => format!("provider error: {}", without_urls(error)),
+        other => other.to_string(),
+    };
     let mut text = String::new();
     let mut written = 0;
-    for c in error.to_string().chars() {
-        // Control characters, line and paragraph separators and bidi marks
-        // could forge or reorder a log line.
+    for c in message.chars() {
+        // Control characters, line and paragraph separators, bidi marks and
+        // zero-width characters could forge, reorder or hide part of a line.
         let reorders = matches!(
             c,
-            '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
         );
         let escaped: Vec<char> = if c.is_control() || reorders {
             c.escape_default().collect()
@@ -2513,10 +2547,39 @@ mod tests {
     /// A round failure is logged with its kind and status, and its message
     /// bounded with control characters escaped; Ocean's own messages read as
     /// they are.
+    /// A request URL can carry a credential (Google's `key=`): a logged
+    /// HTTP failure names its cause, never the URL.
+    #[tokio::test]
+    async fn a_logged_http_failure_carries_no_request_url() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = closed.local_addr().expect("address").port();
+        drop(closed);
+        let url = format!(
+            "http://127.0.0.1:{port}/v1beta/models/m:streamGenerateContent?alt=sse&key=SECRET"
+        );
+        let error = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .expect_err("nothing listens on a closed port");
+        let failed = AgentError::Provider(ocean_protocol::Error::Http(error));
+        assert!(
+            failed.to_string().contains("SECRET"),
+            "the raw error carries it"
+        );
+        let logged = log_text(&failed);
+        assert!(!logged.contains("SECRET"), "{logged}");
+        assert!(
+            logged.starts_with("provider error: http error: "),
+            "{logged}"
+        );
+        assert_eq!(failure_kind(&failed), "connect");
+    }
+
     #[test]
     fn a_round_failure_is_logged_bounded_with_its_kind() {
         let body = format!(
-            "\u{1b}[31mspoofed\nline\u{2028}INFO forged \u{202e}desrever {}",
+            "\u{1b}[31mspoofed\nline\u{2028}INFO forged \u{202e}desrever\u{200b}\u{061c} {}",
             "x".repeat(2_000)
         );
         let overloaded =
@@ -2526,7 +2589,10 @@ mod tests {
         let logged = log_text(&overloaded);
         assert!(logged.contains("status 529"), "{logged}");
         assert!(!logged.chars().any(char::is_control), "{logged}");
-        assert!(!logged.contains(['\u{2028}', '\u{202e}']), "{logged}");
+        assert!(
+            !logged.contains(['\u{2028}', '\u{202e}', '\u{200b}', '\u{061c}']),
+            "{logged}"
+        );
         assert!(logged.chars().count() <= 513, "bounded");
         let unconfigured =
             AgentError::Provider(ocean_protocol::Error::MissingApiKey("anthropic".into()));
