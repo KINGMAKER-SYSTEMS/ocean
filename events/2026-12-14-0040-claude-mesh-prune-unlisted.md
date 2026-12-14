@@ -16,15 +16,16 @@ ready indefinitely; picking one failed at the peer. `Unverified` now carries
 what the endpoint serves now: its `/v1/models` ids and each `/api/tags` alias
 sharing a listed model's weights, with each one's digest and, where its own
 lookup completed, whether it calls tools; and whether `/api/tags` answered.
-The discovery entry keeps that until a verified listing asked later; an
-unverified answer asked before something newer already landed is ignored and
-does not mark the refresh failed. The last good listing is then served (and
-counted on `/metrics`) only for what is still served: a model this refresh
-found without tools (itself, or the weights it is tagged on) stops routing; a
-model whose lookup has not completed is unknown and routes on; a model on new
-weights loses the old weights' quantization and context; while `/api/tags` is
-unknown, the last known aliases of a kept model that calls tools stay. Nothing
-is deleted, so a model listed again routes again at once.
+The discovery entry keeps that until a verified listing; any answer asked
+before the newest listing that already landed is ignored and leaves the
+refresh state alone. The last good listing is then served (and counted on
+`/metrics`) only for what is still served: a model this refresh found without
+tools (itself, or the weights it is tagged on) stops routing and leaves the
+tag groups; a model whose lookup has not completed is unknown and routes on; a
+model on new weights takes the quantization and context its own lookup just
+reported in place of the old ones; while `/api/tags` is unknown, the last
+known aliases of a kept model that calls tools stay. Nothing is deleted, so a
+model listed again routes again at once.
 
 Validation from `platform/ocean-os`:
 

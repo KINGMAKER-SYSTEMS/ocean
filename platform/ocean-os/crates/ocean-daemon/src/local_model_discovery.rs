@@ -103,10 +103,10 @@ struct Entry {
     /// not be fully verified; `None` once a listing is verified. The last good
     /// listing is served only for these models, so a model the endpoint
     /// stopped listing stops routing, and comes back when it is listed again.
-    listed_unverified: Option<(Instant, Served)>,
-    /// When the refresh behind the newest verified listing was asked: an
-    /// unverified answer asked before it is stale and ignored.
-    verified_asked_at: Option<Instant>,
+    listed_unverified: Option<Served>,
+    /// When the refresh behind the newest listing (verified or not) was
+    /// asked: an answer asked before it is stale and ignored.
+    listing_asked_at: Option<Instant>,
     /// The log has said this mesh peer stopped answering, and not yet that it
     /// answers again.
     reported_silent: bool,
@@ -117,7 +117,7 @@ impl Entry {
     fn serving(&self) -> Option<(Instant, Listing)> {
         let (listed_at, listing) = self.last_good.as_ref()?;
         let mut listing = listing.clone();
-        if let Some((_, served)) = &self.listed_unverified {
+        if let Some(served) = &self.listed_unverified {
             listing.retain_served(served);
         }
         Some((*listed_at, listing))
@@ -138,9 +138,9 @@ impl Listing {
     /// Keep only what the endpoint serves now. A model this refresh found no
     /// longer calls tools (itself, or the weights it is tagged on) stops
     /// routing; one whose lookup has not completed is unknown, not absent, and
-    /// routes on. A model on new weights loses what was learned of the old
-    /// ones. While `/api/tags` is unknown, the last known aliases of a kept
-    /// model that still calls tools stay.
+    /// routes on. A model on new weights takes what this refresh learned of
+    /// them in place of the old ones. While `/api/tags` is unknown, the last
+    /// known aliases of a kept model that still calls tools stay.
     fn retain_served(&mut self, served: &Served) {
         let mut weights_call_tools: HashMap<&str, bool> = HashMap::new();
         for model in served.models.values() {
@@ -186,7 +186,8 @@ impl Listing {
         }
         self.models
             .retain(|id| kept.contains(id) && !without_tools.contains(id));
-        self.ollama_tags.retain(|id, _| kept.contains(id));
+        self.ollama_tags
+            .retain(|id, _| kept.contains(id) && !without_tools.contains(id));
         self.served_quants.retain(|id, _| kept.contains(id));
         self.reported_digests.retain(|id, _| kept.contains(id));
         self.local.retain(|id, _| kept.contains(id));
@@ -195,6 +196,15 @@ impl Listing {
             self.served_quants.remove(&id);
             self.configured_contexts.remove(&id);
             self.local.remove(&id);
+            if let Some(model) = served.models.get(&id) {
+                if let Some(quantization) = &model.quantization {
+                    self.served_quants.insert(id.clone(), quantization.clone());
+                }
+                if let Some(context) = model.context {
+                    self.configured_contexts.insert(id.clone(), context);
+                    self.local.entry(id.clone()).or_default().context_window = Some(context);
+                }
+            }
             if let Some(tagged) = self.ollama_tags.get_mut(&id) {
                 tagged.clone_from(&digest);
             }
@@ -295,6 +305,9 @@ struct ServedModel {
     /// Whether it calls tools, when its capabilities are known for these
     /// weights.
     tools: Option<bool>,
+    /// Its quantization and context, when its lookup completed.
+    quantization: Option<String>,
+    context: Option<u32>,
 }
 
 /// What one refresh learned about an endpoint.
@@ -655,17 +668,12 @@ fn store(
         last_answered: None,
         last_good: None,
         listed_unverified: None,
-        verified_asked_at: None,
+        listing_asked_at: None,
         reported_silent: false,
     });
-    // An unverified answer asked before something newer already landed says
-    // nothing about the endpoint as it is now.
-    let stale = matches!(refresh, Refresh::Unverified(_))
-        && (entry.verified_asked_at.is_some_and(|at| at > asked_at)
-            || entry
-                .listed_unverified
-                .as_ref()
-                .is_some_and(|(at, _)| *at > asked_at));
+    // An answer asked before a listing that already landed says nothing
+    // about the endpoint as it is now.
+    let stale = entry.listing_asked_at.is_some_and(|at| at > asked_at);
     if !stale {
         entry.checked_at = now;
         entry.refresh_failed = !matches!(refresh, Refresh::Listed(_));
@@ -696,19 +704,16 @@ fn store(
     }
     match refresh {
         Refresh::Listed(models) => {
-            entry.last_good = Some((now, models));
-            entry.verified_asked_at = entry.verified_asked_at.max(Some(asked_at));
-            if entry
-                .listed_unverified
-                .as_ref()
-                .is_some_and(|(at, _)| *at <= asked_at)
-            {
+            if !stale {
+                entry.last_good = Some((now, models));
                 entry.listed_unverified = None;
+                entry.listing_asked_at = Some(asked_at);
             }
         }
         Refresh::Unverified(served) => {
             if !stale {
-                entry.listed_unverified = Some((asked_at, served));
+                entry.listed_unverified = Some(served);
+                entry.listing_asked_at = Some(asked_at);
             }
             tracing::debug!(
                 provider = source.provider.as_str(),
@@ -848,6 +853,8 @@ async fn fetch_tool_capable_models(
                 let alias = ServedModel {
                     digest: Some(tag.digest.clone()),
                     tools: None,
+                    quantization: None,
+                    context: None,
                 };
                 (tag.name.clone(), alias)
             })
@@ -858,6 +865,8 @@ async fn fetch_tool_capable_models(
                     .get(id.as_str())
                     .map(|digest| (*digest).to_string()),
                 tools: known.as_ref().map(ShowMetadata::calls_tools),
+                quantization: known.as_ref().and_then(|known| known.quantization.clone()),
+                context: known.as_ref().and_then(|known| known.context),
             };
             served.insert(id.clone(), model);
         }
@@ -2034,6 +2043,8 @@ pub(super) mod tests {
                 ServedModel {
                     digest: None,
                     tools: None,
+                    quantization: None,
+                    context: None,
                 },
             )]),
             tags_answered: true,
@@ -2074,6 +2085,23 @@ pub(super) mod tests {
             offline_after,
         );
         assert_eq!(serving(&entries), ["a"], "a newer one filters");
+
+        let only_c = Listing {
+            models: vec!["c".into()],
+            ..Listing::default()
+        };
+        store(
+            &entries,
+            &peer,
+            Refresh::Listed(only_c),
+            late,
+            offline_after,
+        );
+        assert_eq!(serving(&entries), ["a"], "a stale listing is ignored too");
+        assert!(
+            entries.lock().unwrap()[&key(&peer)].refresh_failed,
+            "and leaves the newer answer's refresh state"
+        );
     }
 
     #[tokio::test]
@@ -2136,12 +2164,14 @@ pub(super) mod tests {
             ("qwen3.8:latest", "qwen4"),
             ("mimo-v2.6:9b-nvfp4", "mimo"),
         ];
+        let new_quant = [("qwen3.8:27b-nvfp4", "Q8_0")];
         let steps = [
             (
                 Some(&repulled[..]),
                 &tools,
                 &["qwen3.9:32b"][..],
                 true,
+                Some("Q8_0"),
                 "new weights that call tools",
             ),
             (
@@ -2149,6 +2179,7 @@ pub(super) mod tests {
                 &tools,
                 &["qwen3.9:32b", "qwen3.8:27b-nvfp4"][..],
                 true,
+                None,
                 "new weights whose lookup runs late",
             ),
             (
@@ -2156,11 +2187,20 @@ pub(super) mod tests {
                 &no_tools,
                 &["qwen3.9:32b"][..],
                 false,
+                None,
                 "no tools, no digest to compare",
             ),
         ];
-        for (step_tags, capabilities, unreachable, routes, step) in steps {
-            let stub = restub(&address, &models, capabilities, unreachable, step_tags).await;
+        for (step_tags, capabilities, unreachable, routes, quant, step) in steps {
+            let stub = restub(
+                &address,
+                &models,
+                capabilities,
+                unreachable,
+                step_tags,
+                &new_quant,
+            )
+            .await;
             discovery.discovered(&sources).await;
             discovery.settle().await;
             let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
@@ -2172,9 +2212,18 @@ pub(super) mod tests {
                 );
             }
             if routes {
+                assert_eq!(
+                    listing
+                        .served_quants
+                        .get("qwen3.8:27b-nvfp4")
+                        .map(String::as_str),
+                    quant,
+                    "{step}: the new weights' quantization, or none, not the old"
+                );
+            } else {
                 assert!(
-                    !listing.served_quants.contains_key("qwen3.8:27b-nvfp4"),
-                    "{step}: the old weights' quantization is gone"
+                    !listing.ollama_tags.contains_key("qwen3.8:27b-nvfp4"),
+                    "{step}: a model without tools leaves the tag groups"
                 );
             }
             stub.stop();
@@ -2330,6 +2379,7 @@ pub(super) mod tests {
         capabilities: &[(&str, &[&str])],
         unreachable: &[&str],
         tags: Option<&[(&str, &str)]>,
+        quants: &[(&str, &str)],
     ) -> StubEndpoint {
         for _ in 0..40 {
             if tokio::net::TcpListener::bind(address).await.is_ok() {
@@ -2337,7 +2387,7 @@ pub(super) mod tests {
                     address,
                     models,
                     Some(capabilities),
-                    &[],
+                    quants,
                     &[],
                     unreachable,
                     tags,
@@ -2375,7 +2425,15 @@ pub(super) mod tests {
             .filter(|id| *id != "qwen3.8:27b-nvfp4")
             .collect();
         swapped.push("qwen3.9:32b");
-        let stub = restub(&address, &swapped, &capabilities, &["qwen3.9:32b"], None).await;
+        let stub = restub(
+            &address,
+            &swapped,
+            &capabilities,
+            &["qwen3.9:32b"],
+            None,
+            &[],
+        )
+        .await;
         discovery.discovered(&sources).await;
         discovery.settle().await;
         let (listing, reachable) = discovery.usable(&sources[0]).expect("still listed");
@@ -2391,7 +2449,15 @@ pub(super) mod tests {
 
         let mut restored = OLLAMA_MODELS.to_vec();
         restored.push("qwen3.9:32b");
-        let _stub = restub(&address, &restored, &capabilities, &["qwen3.9:32b"], None).await;
+        let _stub = restub(
+            &address,
+            &restored,
+            &capabilities,
+            &["qwen3.9:32b"],
+            None,
+            &[],
+        )
+        .await;
         discovery.discovered(&sources).await;
         discovery.settle().await;
         let (listing, _) = discovery.usable(&sources[0]).expect("still listed");
@@ -2461,6 +2527,7 @@ pub(super) mod tests {
                 &capabilities,
                 &["qwen3.9:32b"],
                 step_tags,
+                &[],
             )
             .await;
             discovery.discovered(&sources).await;
