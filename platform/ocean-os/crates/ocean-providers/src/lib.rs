@@ -717,6 +717,8 @@ pub fn local_model_sources(env: &ProviderEnv) -> Vec<LocalModelSource> {
 /// Serving metadata reported by a local backend.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct LocalModelState {
+    /// Catalog endpoint identity: `local` on this machine or the mesh peer name.
+    pub endpoint: Option<String>,
     pub loaded: Option<bool>,
     pub size_bytes: Option<u64>,
     pub context_window: Option<u32>,
@@ -5106,6 +5108,7 @@ mod tests {
                     size_bytes: None,
                     context_window: Some(1_048_576),
                     expires_at: None,
+                    ..Default::default()
                 },
             )]),
             configured_contexts: BTreeMap::new(),

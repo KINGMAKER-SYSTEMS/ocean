@@ -163,6 +163,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     }
     let current_route = format!("{provider}/{model}");
     let config_dir = state.runtime.config_dir().to_owned();
+    let picker_local = local.clone();
     let (models, routes, picker) = tokio::task::spawn_blocking(move || {
         // Apply observations after discovery and OAuth refresh have finalized the rows.
         let picker = catalog_picker(
@@ -172,6 +173,7 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
             &current_route,
             &mut models,
             &mut routes,
+            &picker_local,
         );
         (models, routes, picker)
     })
@@ -186,23 +188,13 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
             ocean_protocol::providers::native_cli::native_cli_sandbox(p).map(|s| (p, s))
         })
         .collect();
-    let with_local = |provider: &str, id: &str, mut entry: serde_json::Value| {
-        if matches!(
-            provider,
-            "ollama" | "llama-cpp" | "mesh" | "openai-compatible"
-        ) {
-            let key = format!("{provider}/{id}");
-            entry["local"] = json!(local.get(&key).cloned().unwrap_or_default());
-        }
-        entry
-    };
     let models: Vec<_> = models
         .iter()
-        .map(|model| with_local(&model.model.provider, &model.model.id, json!(model)))
+        .map(|model| with_local(&model.model.provider, &model.model.id, json!(model), &local))
         .collect();
     let routes: Vec<_> = routes
         .iter()
-        .map(|route| with_local(&route.provider, &route.model_id, json!(route)))
+        .map(|route| with_local(&route.provider, &route.model_id, json!(route), &local))
         .collect();
     Json(json!({
         "ok": true,
@@ -220,6 +212,29 @@ pub(super) async fn models_list(State(state): State<AppState>) -> Json<serde_jso
     }))
 }
 
+/// All catalog projections use the same provider/model key and endpoint identity.
+fn with_local(
+    provider: &str,
+    id: &str,
+    mut entry: serde_json::Value,
+    local: &std::collections::HashMap<String, ocean_providers::LocalModelState>,
+) -> serde_json::Value {
+    if matches!(
+        provider,
+        "ollama" | "llama-cpp" | "mesh" | "openai-compatible"
+    ) {
+        let key = format!("{provider}/{id}");
+        let mut state = local.get(&key).cloned().unwrap_or_default();
+        state.endpoint = if provider == "mesh" {
+            id.rsplit_once('@').map(|(_, peer)| peer.to_owned())
+        } else {
+            Some("local".to_owned())
+        };
+        entry["local"] = json!(state);
+    }
+    entry
+}
+
 fn catalog_picker(
     config_dir: &std::path::Path,
     env: &ocean_providers::ProviderEnv,
@@ -227,6 +242,7 @@ fn catalog_picker(
     current_route: &str,
     models: &mut [ocean_providers::ReadyModel],
     routes: &mut [ocean_providers::ModelRoute],
+    local: &std::collections::HashMap<String, ocean_providers::LocalModelState>,
 ) -> serde_json::Value {
     ocean_providers::RefusalStore::in_config_dir(config_dir)
         .projection()
@@ -242,7 +258,15 @@ fn catalog_picker(
         .collect();
     let show = super::model_picker::id_list(env.get(super::model_picker::SHOW_ENV));
     let hide = super::model_picker::id_list(env.get(super::model_picker::HIDE_ENV));
-    super::model_picker::build(&offered, current_route, &show, &hide)
+    let mut picker = super::model_picker::build(&offered, current_route, &show, &hide);
+    for group in picker.as_array_mut().into_iter().flatten() {
+        for entry in group["models"].as_array_mut().into_iter().flatten() {
+            let provider = entry["provider"].as_str().unwrap_or_default().to_owned();
+            let id = entry["model_id"].as_str().unwrap_or_default().to_owned();
+            *entry = with_local(&provider, &id, entry.take(), local);
+        }
+    }
+    picker
 }
 
 /// The process environment and the tool-capable models its configured local
@@ -628,11 +652,101 @@ mod tests {
         assert_eq!(routes[0].id, "openai-chatgpt/gpt-next-preview");
         assert_eq!(routes[0].label, "gpt-next-preview (ChatGPT)");
         let current = routes[0].id.clone();
-        let picker = catalog_picker(dir.path(), &env, &[], &current, &mut [], &mut routes);
+        let picker = catalog_picker(
+            dir.path(),
+            &env,
+            &[],
+            &current,
+            &mut [],
+            &mut routes,
+            &Default::default(),
+        );
         assert_eq!(json!(routes[0])["unready_reason"], "no_balance");
         assert!(!routes[0].ready);
         assert_eq!(picker[0]["models"], json!([routes[1]]));
         assert!(routes[1].ready);
+    }
+
+    #[test]
+    fn picker_entries_carry_local_state_and_endpoint_but_hosted_entries_do_not() {
+        use ocean_providers::{LocalModelState, ModelRoute, ProviderEnv};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut routes: Vec<_> = [
+            ("ollama", "qwen:27b"),
+            ("mesh", "qwen:27b@studio"),
+            ("mesh", "qwen:27b@studio-fast"),
+            ("llama-cpp", "llama"),
+            ("openai-compatible", "compatible"),
+            ("openai", "gpt-6"),
+        ]
+        .into_iter()
+        .map(|(provider, id)| ModelRoute {
+            id: format!("{provider}/{id}"),
+            model_id: id.into(),
+            provider: provider.into(),
+            label: format!("{provider} {id}"),
+            ready: true,
+            unready: Default::default(),
+            effort_levels: Vec::new(),
+            aliases: Vec::new(),
+        })
+        .collect();
+        let loaded = LocalModelState {
+            loaded: Some(true),
+            size_bytes: Some(36_000_000_000),
+            context_window: Some(1_048_576),
+            expires_at: Some("2026-12-14T12:00:00Z".into()),
+            ..Default::default()
+        };
+        let local = std::collections::HashMap::from([
+            ("ollama/qwen:27b".into(), loaded.clone()),
+            ("mesh/qwen:27b@studio".into(), loaded.clone()),
+            (
+                "mesh/qwen:27b@studio-fast".into(),
+                LocalModelState {
+                    loaded: Some(false),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let picker = catalog_picker(
+            dir.path(),
+            &ProviderEnv::default(),
+            &[],
+            "",
+            &mut [],
+            &mut routes,
+            &local,
+        );
+        let entries: Vec<_> = picker
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["models"].as_array().unwrap())
+            .collect();
+        assert_eq!(entries.len(), routes.len());
+        for entry in entries {
+            let id = entry["model_id"].as_str().unwrap();
+            let provider = entry["provider"].as_str().unwrap();
+            if provider == "openai" {
+                assert!(entry.get("local").is_none());
+                continue;
+            }
+            let endpoint = id.rsplit_once('@').map_or("local", |(_, peer)| peer);
+            assert_eq!(entry["local"]["endpoint"], endpoint);
+            let mut expected = local
+                .get(&format!("{provider}/{id}"))
+                .cloned()
+                .unwrap_or_default();
+            expected.endpoint = Some(endpoint.into());
+            assert_eq!(entry["local"], json!(expected));
+            // Every surface carries exactly the same local block.
+            assert_eq!(
+                entry["local"],
+                with_local(provider, id, json!({}), &local)["local"]
+            );
+        }
     }
 
     #[test]
