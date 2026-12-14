@@ -126,7 +126,12 @@ target.
 - `src/model_load.rs` owns authenticated local-only `POST /v1/models/load`:
   requires `X-Ocean-Operator` before provider I/O and rejects malformed listing IDs or running
   model entries with 502 (empty arrays remain valid). Listed `ollama/<id>`
-  preloading, not model selection or agent tooling. Reuses
+  preloading, not model selection or agent tooling. `mesh/<id>@<peer>` resolves
+  only through `ocean_providers::mesh_peers` (404 for unknown/malformed, 400
+  without `/v1`, no bearer) and `start()` first probes the peer's `/api/tags`:
+  any failed probe, including unreachable, is the Ollama-only 400. Mesh
+  admission accepts ids from `/v1/models` or the probe's native tag names
+  (aliases discovery routes). Reuses
   `model_pull::safe_error` for bounded redacted diagnostics. Discovery's test
   endpoint has a holdable `GenerateStub`; verify with
   `cargo test -p ocean-daemon model_load` and the `router_contract` filter.
@@ -1236,6 +1241,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 - `tests/model_load/local.rs` — local preload admission, background completion,
   failure tracing and redaction fixtures → `src/model_load.rs`.
+- `tests/model_load/mesh.rs` — mesh-peer routes, `/api/tags` probe and
+  post-probe status fixtures → `src/model_load.rs`.
 
 - `src/extension_registry/` — internal A3a local registry transactions, recovery, retention and in-file synthetic fixtures → `src/extension_registry/AGENTS.md`
 - `tests/windows-portability/` — isolated source-inclusion cross-build for the actual Windows registry reader and unsupported supervisor → `tests/windows-portability/AGENTS.md`

@@ -172,6 +172,19 @@ routes or unlisted models return 404; unavailable listing or running-model
 state returns 502; other providers or bases without `/v1` return 400. This is a
 human-menu API, not an agent tool, and never changes the selected model.
 
+A configured `OCEAN_MESH_PEERS` peer is preloaded the same way with
+`{"route":"mesh/qwen3:8b@studio"}`; the route is split at its last `@`, and only
+a configured peer name is accepted, never a caller-supplied URL. The peer's
+`base_url` must end in `/v1` and is sent no bearer. The daemon first probes the
+peer's `/api/tags`; if it does not answer successfully with a `models` array
+(including an unreachable peer), the response is the same 400 `loading is only
+supported for Ollama models`. Past the probe, an unlisted model is 404 and an
+unavailable listing or `/api/ps` is 502. Unknown peers, malformed routes and
+empty models are 404. The 202 names the peer in `endpoint` (`"studio"`) and the
+background `/api/generate` sends the bare model id. Ollama shares a peer's
+memory between users, so loading a model there may unload models other clients
+are using; `loaded_before` lists what was running.
+
 Send `{"endpoint":"local","name":"qwen3:8b"}` to `POST /v1/models/pull`.
 Use `local` or a configured Ollama mesh peer name as the endpoint. Model names
 can also use the `hf.co/` form. `context` is optional: omit it or send null for

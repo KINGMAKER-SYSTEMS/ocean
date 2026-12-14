@@ -183,6 +183,11 @@ A subscriber-preserving background task sends only `{model: <id>}` to Ollama's
 `/api/generate` with a long timeout; complete JSON/NDJSON results log success,
 and failures log bounded, credential-redacted diagnostics. This local-only
 human menu API is neither an agent tool nor a model-selection mutation.
+`mesh/<id>@<peer>` routes resolve only through configured `OCEAN_MESH_PEERS`
+(split at the last `@`, `/v1` base required, no bearer). A peer must first answer
+`/api/tags` with a `models` array, else the Ollama-only 400 (even if unreachable);
+after that, 404/502 behave as locally and `endpoint` is the peer name. Loading on
+a shared peer may evict models other clients use.
 
 Beside `GET/POST /v1/model`, `POST /v1/models/pull` starts a daemon-owned
 background Ollama download and `GET /v1/models/pull/{id}` reads its progress.

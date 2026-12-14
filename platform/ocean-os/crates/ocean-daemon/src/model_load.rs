@@ -38,29 +38,28 @@ struct Endpoint {
     source: LocalModelSource,
     root: String,
     model: String,
+    /// `local`, or the configured mesh peer name.
+    name: String,
+    /// Mesh peers are probed for Ollama before any listing is trusted.
+    probe: bool,
 }
 
-fn resolve(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
-    if route == "ollama" {
-        return Err(failure(StatusCode::NOT_FOUND, "unknown Ollama model"));
-    }
-    let Some(model) = route.strip_prefix("ollama/") else {
-        return Err(failure(StatusCode::BAD_REQUEST, ONLY_OLLAMA));
-    };
-    if model.is_empty()
+fn valid_model(model: &str) -> bool {
+    !(model.is_empty()
         || model.trim() != model
         || model.chars().any(char::is_whitespace)
         || model.starts_with('/')
         || model.ends_with('/')
         || model.contains("//")
-        || model.contains(['?', '#'])
-    {
-        return Err(failure(StatusCode::NOT_FOUND, "unknown Ollama model"));
-    }
-    let source = ocean_providers::local_model_sources(env)
-        .into_iter()
-        .find(|source| source.provider == ProviderId::Ollama)
-        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "no configured Ollama endpoint"))?;
+        || model.contains(['?', '#']))
+}
+
+fn endpoint(
+    source: LocalModelSource,
+    model: &str,
+    name: &str,
+    probe: bool,
+) -> Result<Endpoint, Failure> {
     let base = source.base_url.trim().trim_end_matches('/');
     let root = base
         .strip_suffix("/v1")
@@ -80,7 +79,48 @@ fn resolve(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
         source,
         root,
         model: model.to_string(),
+        name: name.to_string(),
+        probe,
     })
+}
+
+// `mesh/<model>@<peer>` names only a configured peer; callers never supply URLs.
+fn resolve_mesh(env: &ProviderEnv, spec: &str) -> Result<Endpoint, Failure> {
+    let unknown = || failure(StatusCode::NOT_FOUND, "unknown mesh model");
+    let (model, name) = spec.rsplit_once('@').ok_or_else(unknown)?;
+    if !valid_model(model) {
+        return Err(unknown());
+    }
+    let peer = ocean_providers::mesh_peers(env)
+        .into_iter()
+        .find(|peer| peer.name == name)
+        .ok_or_else(unknown)?;
+    let source = LocalModelSource {
+        provider: ProviderId::Mesh,
+        base_url: peer.base_url,
+        bearer: None,
+    };
+    endpoint(source, model, &peer.name, true)
+}
+
+fn resolve(env: &ProviderEnv, route: &str) -> Result<Endpoint, Failure> {
+    if let Some(spec) = route.strip_prefix("mesh/") {
+        return resolve_mesh(env, spec);
+    }
+    if route == "ollama" {
+        return Err(failure(StatusCode::NOT_FOUND, "unknown Ollama model"));
+    }
+    let Some(model) = route.strip_prefix("ollama/") else {
+        return Err(failure(StatusCode::BAD_REQUEST, ONLY_OLLAMA));
+    };
+    if !valid_model(model) {
+        return Err(failure(StatusCode::NOT_FOUND, "unknown Ollama model"));
+    }
+    let source = ocean_providers::local_model_sources(env)
+        .into_iter()
+        .find(|source| source.provider == ProviderId::Ollama)
+        .ok_or_else(|| failure(StatusCode::NOT_FOUND, "no configured Ollama endpoint"))?;
+    endpoint(source, model, "local", false)
 }
 
 fn request(
@@ -101,26 +141,44 @@ fn request(
     }
 }
 
+async fn fetch_array(
+    client: &reqwest::Client,
+    endpoint: &Endpoint,
+    path: &str,
+    field: &str,
+) -> Option<Vec<Value>> {
+    let response = request(client, endpoint, path, false)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    body[field].as_array().cloned()
+}
+
 async fn read_listing(
     client: &reqwest::Client,
     endpoint: &Endpoint,
     path: &str,
     field: &str,
 ) -> Result<Vec<Value>, Failure> {
-    let unavailable = || failure(StatusCode::BAD_GATEWAY, "Ollama listing unavailable");
-    let response = request(client, endpoint, path, false)
-        .timeout(Duration::from_secs(30))
-        .send()
+    fetch_array(client, endpoint, path, field)
         .await
-        .map_err(|_| unavailable())?;
-    if !response.status().is_success() {
-        return Err(unavailable());
-    }
-    let body: Value = response.json().await.map_err(|_| unavailable())?;
-    body[field].as_array().cloned().ok_or_else(unavailable)
+        .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Ollama listing unavailable"))
 }
 
 async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, Failure> {
+    // An unreachable or non-Ollama peer is the same 400; only later failures are 502.
+    let mut tagged = Vec::new();
+    if endpoint.probe {
+        match fetch_array(&client, &endpoint, "/api/tags", "models").await {
+            Some(tags) => tagged = tags,
+            None => return Err(failure(StatusCode::BAD_REQUEST, ONLY_OLLAMA)),
+        }
+    }
     let models = read_listing(&client, &endpoint, "/v1/models", "data").await?;
     if models
         .iter()
@@ -131,10 +189,28 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
             "Ollama listing unavailable",
         ));
     }
-    if !models
+    if tagged.iter().any(|tag| {
+        ["name", "model"].into_iter().all(|field| {
+            tag[field]
+                .as_str()
+                .is_none_or(|name| name.trim().is_empty())
+        })
+    }) {
+        return Err(failure(
+            StatusCode::BAD_GATEWAY,
+            "Ollama listing unavailable",
+        ));
+    }
+    // Native tags also admit aliases that `/v1/models` omits but discovery routes.
+    let listed = models
         .iter()
         .any(|model| model["id"].as_str() == Some(&endpoint.model))
-    {
+        || tagged.iter().any(|tag| {
+            ["name", "model"]
+                .into_iter()
+                .any(|field| tag[field].as_str() == Some(&endpoint.model))
+        });
+    if !listed {
         return Err(failure(StatusCode::NOT_FOUND, "unknown Ollama model"));
     }
     let running = read_listing(&client, &endpoint, "/api/ps", "models").await?;
@@ -148,6 +224,7 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
                 .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Ollama listing unavailable"))
         })
         .collect::<Result<_, _>>()?;
+    let name = endpoint.name.clone();
     tokio::spawn(
         async move {
             match preload(&client, &endpoint).await {
@@ -160,7 +237,7 @@ async fn start(client: reqwest::Client, endpoint: Endpoint) -> Result<Response, 
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
-            "ok": true, "state": "loading", "endpoint": "local", "loaded_before": loaded_before
+            "ok": true, "state": "loading", "endpoint": name, "loaded_before": loaded_before
         })),
     )
         .into_response())
@@ -232,6 +309,9 @@ pub(super) async fn model_load(
     start(client, endpoint).await
 }
 
+#[cfg(test)]
+#[path = "../tests/model_load/mesh.rs"]
+mod mesh_tests;
 #[cfg(test)]
 #[path = "../tests/model_load/local.rs"]
 mod tests;
