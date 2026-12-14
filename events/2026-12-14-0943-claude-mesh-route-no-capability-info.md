@@ -38,9 +38,9 @@ The test stub's 404 for a missing model now carries Ollama's real body.
   for a third: the first two are offered and the third is excluded, for mesh
   and Ollama sources) and #1052's
   `a_model_missing_from_api_show_is_excluded_and_checked_again`.
-- `cargo test -p ocean-daemon --bin ocean-daemon`: 1333 passed. Four
-  tests that write temp files failed only with "Disk quota exceeded" on this
-  host's full `/tmp`, and passed with `TMPDIR` on disk.
+- `cargo test -p ocean-daemon --bin ocean-daemon`: 1329 of 1333 passed. The
+  other four write temp files and failed only with "Disk quota exceeded" on
+  this host's full `/tmp`; rerun with `TMPDIR` on disk, all four passed.
 - `cargo clippy -p ocean-daemon --all-targets`: nothing on the changed lines.
 - Live: the Studio's fast route answers `/api/show` 200 with tools for
   `bench-inkling2-mini-nvfp4` and a plain 404 for both `qwen4-uncensored`
