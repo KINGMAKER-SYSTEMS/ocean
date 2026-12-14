@@ -1083,18 +1083,37 @@ async fn fetch_tool_capable_models(
         // gateway) decides nothing, and is not asked again this refresh.
         let mut failed = Vec::new();
         if capabilities.iter().all(Option::is_none) {
-            let probes = models.len().min(FIRST_PROBES);
-            let answers = futures::future::join_all((0..probes).map(|index| {
-                show_capabilities(client, budget.request, root, bearer, &models[index].0)
-            }))
-            .await;
-            let no_endpoint = answers
-                .iter()
-                .all(|answer| matches!(answer, Capabilities::NoEndpoint));
+            let mut probes = tokio::task::JoinSet::new();
+            for (index, (id, _)) in models.iter().enumerate().take(FIRST_PROBES) {
+                let client = client.clone();
+                let root = root.to_string();
+                let bearer = bearer.map(str::to_string);
+                let id = id.clone();
+                probes.spawn(async move {
+                    (
+                        index,
+                        show_capabilities(&client, budget.request, &root, bearer.as_deref(), &id)
+                            .await,
+                    )
+                });
+            }
+            let mut answers = Vec::new();
+            // A dropped task learned nothing, so it is no evidence of no endpoint.
+            let mut lost = false;
+            while let Some(joined) = probes.join_next().await {
+                match joined {
+                    Ok(answer) => answers.push(answer),
+                    Err(_) => lost = true,
+                }
+            }
+            let no_endpoint = !lost
+                && answers
+                    .iter()
+                    .all(|(_, answer)| matches!(answer, Capabilities::NoEndpoint));
             if no_endpoint {
                 return Some(Refresh::Listed(unfiltered()));
             }
-            for (index, answer) in answers.into_iter().enumerate() {
+            for (index, answer) in answers {
                 match answer {
                     Capabilities::Known(known) => {
                         remember(index, &known);
