@@ -237,14 +237,15 @@ pub struct SessionContext {
     /// off for voice; direct legacy callers default off. Resolved per-turn from
     /// the daemon's effective `HarnessProfile`.
     pub artifacts: bool,
-    /// Minimizer M2 command-output-minimization gate. Default OFF, and no
-    /// daemon/agent path sets it yet (profile wiring is the separate M2c
-    /// checkpoint). When true together with `artifacts` and a bound session
-    /// store, the built-in `bash` offers the additive explicitly tokenized
-    /// `argv` mode and eligible direct-argv results may receive a
-    /// provider-only minimized projection with a turn-pinned
-    /// `read artifact://<id>` recovery footer. Live events, checkpoints, and
-    /// saved session history always keep the raw tool text.
+    /// Minimizer M2c command-output-minimization gate. Defaults OFF for direct
+    /// callers; daemon turns thread it from `HarnessProfile` (`Factory`, `Cli`,
+    /// and `Tui` enable it unless `OCEAN_COMMAND_MINIMIZATION` disables it).
+    /// When true together with `artifacts` and a bound session store, the
+    /// built-in `bash` offers the additive explicitly tokenized `argv` mode and
+    /// eligible direct-argv results may receive a provider-only minimized
+    /// projection with a turn-pinned `read artifact://<id>` recovery footer.
+    /// Live events, checkpoints, and saved session history always keep the raw
+    /// tool text.
     pub command_output_minimization: bool,
     /// Deferred consumer of committed code-tool writes (IDE01). When set, the
     /// built-in `write`, `edit` and `hashline_edit` report each committed file

@@ -300,7 +300,8 @@ The installer also loads the **daemon updater** described in
 that runs the updater every **600 seconds** (`StartInterval`). It keeps the
 supervised daemon current with reviewed `main`: each run fails closed — nothing is
 restarted unless `main` is ahead of the installed revision **and** its required
-checks are green **and** a release binary builds **and** the daemon is idle.
+checks are green **and** a release binary builds **and** the daemon is idle
+(or its health and both activity endpoints are fully unreachable).
 Idle requires a valid zero `ocean_turns_in_flight` gauge from `GET /metrics`
 and only cancelled, completed or errored requests from `GET /v1/requests`.
 The updater logs executing/nonterminal counts and available busy session IDs.
@@ -311,7 +312,15 @@ ref has moved, it records `skip` with reason `target-superseded`.
 Its bounded `launchctl` calls use GNU `timeout`, or `gtimeout`, or (stock
 macOS, no coreutils) the system `perl`'s `alarm`, with expiry reported as 124
 in every case; with none of the three it exits 69 before doing anything.
-Unavailable or malformed observations block promotion. The monotonic
+Malformed observations, HTTP errors, and partial activity outages block promotion.
+If both activity endpoints and `/health` fail at the transport layer (connection
+refused, timeout, empty response or disconnected socket), the source updater
+permits supervised recovery instead of repeatedly deferring a dead daemon.
+It must observe idle or full unreachability again under the installer lock;
+any busy or malformed response still blocks restart. A daemon already on main
+can be recovered without rebuilding or rechecking CI for the installed artifact.
+If its listener reports the wrong revision or is not ready, the same recovery
+may proceed after a verified idle observation; busy activity still defers it. The monotonic
 `OCEAN_UPDATE_IDLE_MAX_WAIT` budget (default 900 seconds, the AgentsWorld
 floor's 15-minute ceiling on an Ocean drain) includes HTTP
 observations and the final recheck under the shared installer lock. Busy or
@@ -367,6 +376,91 @@ There are no equivalent manual steps for this agent either:
 placeholders and copies both the rendered plist and the updater script into
 place. `uninstall-ocean-daemon.sh` boots this agent out and removes its plist
 too, so an uninstalled daemon cannot quietly keep updating itself.
+
+#### Linux user-service updater
+
+The same source updater auto-detects Linux `systemd --user` and exactly one
+loaded `ocean-rs.service` or `ocean-daemon.service`. Two loaded units or unknown
+service state fail closed. Disabled or masked units are never enabled by the
+updater. An enabled (or static) daemon unit is required; every promotion and
+rollback stops only that unit, confirms `inactive`/`failed`, clears that unit’s failure/start-limit counters,
+atomically changes
+`current`, restarts it, then verifies both `/health` and `/ready` at the expected
+revision. It uses the same locks, immutable artifacts, rejected revisions and
+rollback protection as macOS. A missing launchd job may likewise be bootstrapped
+for a fully unreachable daemon, but disabled labels remain untouched.
+
+For an existing Linux daemon, first provision the shared installation layout:
+`~/.local/libexec/ocean-daemon/ocean-daemon-<full-40-character-sha>` must be an
+executable artifact whose `--version` reports that revision, and `current` must
+be a symlink to it. Preserve the previous binary for rollback. The daemon unit's
+`ExecStart` must execute `%h/.local/libexec/ocean-daemon/current`, not an ad-hoc
+checkout binary, with `WorkingDirectory=%h` (neutral cwd). Retain the existing
+arguments, environment, credentials and permission posture. Migrating an ad-hoc
+unit and its initial artifact is an operator provisioning step; this timer
+installer deliberately refuses to rewrite a daemon unit or restart it.
+Coordinate the existing quiet-intake and durable-schema compatibility checks
+before that migration, just as for a macOS installation.
+
+From a reviewed checkout, install or refresh **only the update schedule**:
+
+```bash
+bash platform/ocean-os/ops/install-ocean-daemon-update.sh
+systemctl --user list-timers ocean-daemon-update.timer
+cat ~/.local/libexec/ocean-daemon/update/state.json
+journalctl --user -u ocean-daemon-update.service -n 30
+```
+
+The installer copies the updater and shared helper outside the checkout, copies
+`deploy/ocean-daemon-update.service` and `.timer` into
+`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user`, reloads units, and enables only
+the updater timer. It requires one enabled daemon unit already using `current`.
+The timer has a five-minute boot delay (plus jitter), then runs every **20–25 minutes**
+(20 minutes after completion plus up to five minutes randomized delay). If the
+boot delay has already elapsed, enabling the timer can start its first run
+immediately. The
+oneshot has a two-hour build/drain/recovery ceiling. Builds use the repository's
+Rust toolchain pin via `~/.cargo/bin`; install Rust, git, Python 3 and curl first.
+The private standalone source clone defaults to
+`~/.local/share/ocean-daemon/src`; use a systemd service drop-in to set
+`OCEAN_UPDATE_REPO`, `OCEAN_UPDATE_BIND` or the other documented updater limits.
+The npm updater detects this source timer (installed or active) and leaves daemon
+ownership to it, avoiding release/main selection oscillation.
+
+For unattended updates after logout, the user manager must remain running
+(`loginctl enable-linger <user>` is a separate administrator decision). Tailscale
+membership alone does not install a schedule or grant updater authority.
+To remove this schedule without stopping or disabling the daemon:
+
+```bash
+systemctl --user disable --now ocean-daemon-update.timer
+systemctl --user stop ocean-daemon-update.service
+rm "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/ocean-daemon-update."{service,timer}
+systemctl --user daemon-reload
+```
+
+Both supervisors write owner-only, atomically replaced status to the existing
+`~/.local/libexec/ocean-daemon/update/state.json`: `checked_at` is the last result
+observation, `updated_at` is the last verified install/recovery (retained across
+later skips/errors), `installed_sha`/`target_sha` and short revisions identify
+selection and candidate, and `result`/`reason` describe failure or recovery.
+Success after dead-daemon recovery records `recovered` /
+`unreachable-daemon-recovered`; failed rollback explicitly records
+`rollback-recovery-unproven`. Fleet readers should inspect this path, not infer
+health from the timer being active.
+
+Narrow offline verification (all supervisors and network calls are fixtures):
+
+```bash
+bash -n platform/ocean-os/ops/update-ocean-daemon.sh
+bash -n platform/ocean-os/ops/install-ocean-daemon-update.sh
+bash -n platform/ocean-os/packaging/npm/ocean-daemon-update-common.sh
+PYTHONDONTWRITEBYTECODE=1 python3 platform/ocean-os/ops/test_update_ocean_daemon.py
+```
+
+The updater fixtures validate timer/service directives and installed paths.
+On a Linux release host, unit syntax can additionally be checked without
+starting services with `systemd-analyze --user verify` on the two deployed units.
 
 > The updater's source is `origin/main`, not your working tree: it exists so
 > machines drift *less*, by one reviewed revision at a time. Feature branches

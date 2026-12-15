@@ -440,7 +440,7 @@ transcripts by session id.
   or logs.
 - These library interfaces do not activate daemon routes or complete the
   production Rooms migration; dependent admission/client parity remains held.
-- `PromptControl` receives exactly two effective harness-profile booleans from the daemon: `hashline_edits` and `artifact_spill`. Direct/legacy callers default both off; do not add declarative profile fields here until production runtime composition actually consumes them.
+- `PromptControl` carries the daemon's effective harness-profile booleans into `SessionContext`: `hashline_edits`, `artifact_spill`, `code_intelligence`, and `command_output_minimization` (M2c). Direct/legacy callers default `hashline_edits`, `artifact_spill`, and `command_output_minimization` off (and `code_intelligence` on); do not add declarative profile fields here until production runtime composition actually consumes them.
 - History shaping preserves stored thinking only when the selected route is exact
   `kimi`/`kimi-k3` (Moonshot requires same-model `reasoning_content` replay) or
   `openai-codex` or current OpenAI GPT-6/5.6 Responses routes (the shared

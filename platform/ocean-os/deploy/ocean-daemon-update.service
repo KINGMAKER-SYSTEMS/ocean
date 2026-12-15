@@ -1,0 +1,12 @@
+[Unit]
+Description=Update and recover the supervised Ocean daemon
+After=network-online.target
+ConditionPathExists=%h/.local/libexec/ocean-daemon/current
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment="OCEAN_UPDATE_REPO=%h/.local/share/ocean-daemon/src"
+ExecStart="%h/.local/libexec/ocean-daemon/update/update-ocean-daemon.sh"
+TimeoutStartSec=2h
+UMask=0077

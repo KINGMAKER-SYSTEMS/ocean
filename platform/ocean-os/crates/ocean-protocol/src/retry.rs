@@ -421,6 +421,20 @@ mod tests {
         out
     }
 
+    fn with_unique_env<T>(key: &str, body: impl FnOnce(&str) -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let saved = std::env::var(key).ok();
+        std::env::remove_var(key);
+
+        let out = body(key);
+
+        match saved {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+        out
+    }
+
     /// Unset env => exactly the historical hard-coded policy. This is the
     /// behavior-preservation guarantee the whole change rests on.
     #[test]
@@ -516,6 +530,61 @@ mod tests {
             "accessor must return the cached instance"
         );
         assert_eq!(a.max_attempts, b.max_attempts);
+    }
+
+    #[test]
+    fn classify_response_handles_quota_rate_limit_and_status_classes() {
+        let quota_body = r#"{"error":{"code":"1310","message":"Weekly limit"}}"#;
+        assert_eq!(classify_response(429, quota_body), None);
+        assert_eq!(
+            classify_response(429, "slow down"),
+            Some(ClassifiedStatus::RateLimited)
+        );
+        assert_eq!(
+            classify_response(503, "unavailable"),
+            Some(ClassifiedStatus::ServerError)
+        );
+        assert_eq!(classify_response(400, "bad request"), None);
+    }
+
+    #[test]
+    fn parse_retry_after_accepts_seconds_only() {
+        assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("-1"), None);
+        assert_eq!(parse_retry_after(""), None);
+    }
+
+    #[test]
+    fn provider_error_body_extracts_only_provider_errors() {
+        let provider = Error::ProviderError {
+            status: 503,
+            body: "temporarily unavailable".into(),
+        };
+        assert_eq!(provider_error_body(&provider), "temporarily unavailable");
+        assert_eq!(provider_error_body(&Error::Cancelled), "");
+    }
+
+    #[test]
+    fn parse_env_u64_accepts_valid_values_and_rejects_missing_or_garbage() {
+        with_unique_env("OCEAN_RETRY_TEST_PARSE_U64_1117", |key| {
+            assert_eq!(parse_env_u64(key), None);
+            std::env::set_var(key, "garbage");
+            assert_eq!(parse_env_u64(key), None);
+            std::env::set_var(key, " 42 ");
+            assert_eq!(parse_env_u64(key), Some(42));
+        });
+    }
+
+    #[test]
+    fn parse_env_millis_accepts_valid_values_and_rejects_missing_or_garbage() {
+        with_unique_env("OCEAN_RETRY_TEST_PARSE_MILLIS_1117", |key| {
+            assert_eq!(parse_env_millis(key), None);
+            std::env::set_var(key, "garbage");
+            assert_eq!(parse_env_millis(key), None);
+            std::env::set_var(key, " 250 ");
+            assert_eq!(parse_env_millis(key), Some(Duration::from_millis(250)));
+        });
     }
 
     // ── retry observability ─────────────────────────────────────────────────
