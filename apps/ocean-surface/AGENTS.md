@@ -366,6 +366,15 @@ token to browser code, bundle it, or cache it in client storage.
   `/v1/models.routes` and `current.route` when present, with legacy `models`
   fallback. Provider-qualified ids distinguish API and subscription auth;
   aliases render older saved selections without rewriting their stored value.
+- Start with the daemon's ordered `picker`, including an explicit empty list.
+  Only an omitted picker falls back to the catalog. Show runnable featured and
+  standard models (including missing or unknown tiers) and locals with
+  `local.loaded: true`. “Show all models” switches to distinct full route IDs,
+  including disabled disconnected entries. Switching back keeps pinned models,
+  aliases and effort metadata available from the full catalog. Verify with
+  `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui model_control`
+  and the same command filtered to `daemon::tests::model_` and
+  `daemon::tests::picker_limits_choices`.
 - Honor additive `ready` metadata: disable explicitly disconnected provider
   entries, retain compatibility when an older daemon omits readiness, and
   preserve pinned ids while the catalog loads. Readiness proves credentials,
