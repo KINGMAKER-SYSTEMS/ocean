@@ -326,6 +326,82 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn tool_kind_classifies_names_case_insensitively_and_in_order() {
+        for (name, expected) in [
+            ("READ_file", ToolKind::Read),
+            ("write_file", ToolKind::Edit),
+            ("rm_file", ToolKind::Delete),
+            ("rename_file", ToolKind::Move),
+            ("grep_text", ToolKind::Search),
+            ("web_fetch", ToolKind::Fetch),
+            ("run_command", ToolKind::Execute),
+            ("web_search", ToolKind::Search),
+            ("read_file", ToolKind::Read),
+            ("list_tools", ToolKind::Read),
+        ] {
+            assert_eq!(tool_kind(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn markdown_component_uses_content_or_markdown_then_json_fallback() {
+        assert_eq!(
+            render_component_markdown("markdown", &json!({"content": "hello"})),
+            "\nhello\n"
+        );
+        assert_eq!(
+            render_component_markdown("markdown", &json!({"markdown": "world"})),
+            "\nworld\n"
+        );
+        let props = json!({"content": 7});
+        assert_eq!(
+            render_component_markdown("markdown", &props),
+            format!(
+                "\n**[component: markdown]**\n```json\n{}\n```\n",
+                serde_json::to_string_pretty(&props).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn callout_component_formats_title_variant_and_each_body_line() {
+        assert_eq!(
+            render_component_markdown("callout", &json!({"body":"one\ntwo"})),
+            "\n> **[INFO]**\n>\n> one\n> two\n"
+        );
+        assert_eq!(
+            render_component_markdown(
+                "callout",
+                &json!({"variant":"warning", "title":"Care", "body":"text"})
+            ),
+            "\n> **[WARNING] Care**\n>\n> text\n"
+        );
+    }
+
+    #[test]
+    fn code_component_formats_language_and_defaults_to_empty_language() {
+        assert_eq!(
+            render_component_markdown("code", &json!({"language":"rust", "code":"fn main() {}"})),
+            "\n```rust\nfn main() {}\n```\n"
+        );
+        assert_eq!(
+            render_component_markdown("code", &json!({"code":"text"})),
+            "\n```\ntext\n```\n"
+        );
+    }
+
+    #[test]
+    fn unknown_component_uses_labeled_json_block() {
+        let props = json!({"value": 1});
+        assert_eq!(
+            render_component_markdown("widget", &props),
+            format!(
+                "\n**[component: widget]**\n```json\n{}\n```\n",
+                serde_json::to_string_pretty(&props).unwrap()
+            )
+        );
+    }
+    #[test]
     fn object_rows_use_column_keys_with_display_labels() {
         let props = json!({
             "columns": [{"key": "name", "label": "Name"}, {"key": "score"}],
