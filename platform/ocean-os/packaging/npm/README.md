@@ -73,9 +73,11 @@ Scheduled runs use `ocean-update --auto` with no prompts. They log to
 produce no output. Use `ocean-update --unschedule` to remove the schedule or
 `ocean-update --no-schedule` for a one-time update without changing it.
 
-On Macs with the `dev.risingtides.ocean-daemon-update` source updater,
+When the `dev.risingtides.ocean-daemon-update` macOS LaunchAgent or the Linux
+`ocean-daemon-update.timer` source updater is installed (or active/loaded),
 package updates are TUI-only. The source updater keeps managing the running
-daemon, including when its LaunchAgent is installed but currently unloaded.
+daemon, including when its schedule is installed but currently stopped.
+See [source updater setup](../../ops/README.md#linux-user-service-updater).
 
 The command updates the package via Bun or npm and compares the
 installed build's full revision with the local daemon's `/health` response.
@@ -88,6 +90,8 @@ For an unsupervised daemon, it restarts the verified package sibling
 listening on the daemon port. With the `dev.risingtides.ocean-daemon`
 LaunchAgent or `ocean-daemon.service` systemd user unit, it promotes the
 release under `~/.local/libexec/ocean-daemon` with the installer lock held.
+On Linux it first stops the named unit, proves it inactive, and clears only its
+failure/start-limit counters; it never enables a disabled daemon service.
 If the new revision fails its health check, it restores the previous
 selection. If the shared helper is unavailable, the package install still
 finishes and reports that the daemon could not be restarted.
