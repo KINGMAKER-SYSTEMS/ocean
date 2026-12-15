@@ -926,6 +926,8 @@ fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<String> {
 /// selectable menu instead of an all-grey one.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ModelEntry {
+    #[serde(default)]
+    pub tier: Option<ModelTier>,
     pub id: String,
     pub provider: String,
     pub label: String,
@@ -944,6 +946,16 @@ pub struct ModelEntry {
     pub group: String,
     #[serde(default)]
     pub local: Option<LocalState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTier {
+    Featured,
+    Legacy,
+    Internal,
+    #[serde(other)]
+    Standard,
 }
 
 /// Local serving metadata is optional even when the endpoint is known.
@@ -972,6 +984,14 @@ pub struct PickerGroup {
 }
 
 impl ModelEntry {
+    pub fn visible_by_default(&self) -> bool {
+        self.ready
+            && match self.local.as_ref().and_then(|local| local.loaded) {
+                Some(loaded) => loaded,
+                None => !matches!(self.tier, Some(ModelTier::Legacy | ModelTier::Internal)),
+            }
+    }
+
     /// Whether the daemon catalog offers this effort level for this exact
     /// route. Canonical names only — the catalog never emits the slash
     /// command's aliases.
@@ -2025,6 +2045,31 @@ mod tests {
             parse_observatory_frame("event: message\ndata: {\"schema_version\":1}"),
             ObservatoryFrame::Rebaseline
         ));
+    }
+
+    #[test]
+    fn models_picker_decodes_route_and_picker_tiers() {
+        let response: ModelsResponse = serde_json::from_value(serde_json::json!({
+            "current": {"model": "a"},
+            "routes": [
+                {"id":"a","provider":"p","label":"A","tier":"internal"},
+                {"id":"b","provider":"p","label":"B","tier":"future"},
+                {"id":"c","provider":"p","label":"C"}
+            ],
+            "picker": [{"group":"P","models":[
+                {"id":"d","provider":"p","label":"D","tier":"legacy"},
+                {"id":"e","provider":"p","label":"E","tier":"featured"}
+            ]}]
+        }))
+        .unwrap();
+        let routes = response.routes.as_ref().unwrap();
+        assert_eq!(routes[0].tier, Some(ModelTier::Internal));
+        assert_eq!(routes[1].tier, Some(ModelTier::Standard));
+        assert!(routes[1].visible_by_default());
+        assert!(routes[2].visible_by_default());
+        let (_, picker) = response.into_choices();
+        assert_eq!(picker[0].tier, Some(ModelTier::Legacy));
+        assert_eq!(picker[1].tier, Some(ModelTier::Featured));
     }
 
     #[test]
