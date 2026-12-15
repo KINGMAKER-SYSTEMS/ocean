@@ -29,11 +29,11 @@ start_idle_deadline() {
 # Idle is an observation, not an atomic drain of request intake.
 # Both the polling loop and the lock-held recheck share a monotonic deadline.
 idle() {
-  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "${2:-}" "${3:-}" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
+  python3 - "$BIND" "$IDLE_DEADLINE" "$1" "${2:-}" "${3:-}" "${ALLOW_UNREACHABLE_RECOVERY:-0}" <<'PY_IDLE' | while IFS= read -r diagnostic; do log "$diagnostic"; done
 import json, re, subprocess, sys, time
 from decimal import Decimal, InvalidOperation
 
-bind, deadline, retry, repo, target = sys.argv[1:]
+bind, deadline, retry, repo, target, allow_recovery = sys.argv[1:]
 deadline = float(deadline)
 terminal = {"cancelled", "completed", "errored"}
 active = {"queued", "running", "waiting_for_permission", "cancelling"}
@@ -58,6 +58,7 @@ def observe():
     executing = nonterminal = "unknown"
     sessions = set()
     missing = 0
+    unreachable = set()
     try:
         rows = [line.split() for line in get("metrics").splitlines()]
         gauges = [row for row in rows if row and
@@ -73,6 +74,9 @@ def observe():
             raise ValueError("invalid executing-turn count")
         executing = count
     except (OSError, ValueError, InvalidOperation, subprocess.SubprocessError) as exc:
+        if (isinstance(exc, subprocess.TimeoutExpired) or
+                isinstance(exc, subprocess.CalledProcessError) and exc.returncode in {7, 28, 52, 56}):
+            unreachable.add("metrics")
         print(f"Activity observation unavailable: metrics ({type(exc).__name__})", flush=True)
     try:
         body = json.loads(get("v1/requests"))
@@ -93,10 +97,22 @@ def observe():
         sessions = {session for session in pending if session is not None}
         missing = pending.count(None)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+        if (isinstance(exc, subprocess.TimeoutExpired) or
+                isinstance(exc, subprocess.CalledProcessError) and exc.returncode in {7, 28, 52, 56}):
+            unreachable.add("requests")
         print(f"Activity observation unavailable: requests ({type(exc).__name__})", flush=True)
     print(f"Activity: executing={executing} nonterminal={nonterminal} "
           f"sessions={json.dumps(sorted(sessions))} missing_session_id={missing if nonterminal != 'unknown' else 'unknown'}",
           flush=True)
+    if allow_recovery == "1" and unreachable == {"metrics", "requests"}:
+        try:
+            get("health")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired) or exc.returncode in {7, 28, 52, 56}:
+                print("Daemon unreachable; supervised recovery required", flush=True)
+                sys.exit(4)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return executing == 0 and nonterminal == 0 and time.monotonic() < deadline
 
 while time.monotonic() < deadline:
@@ -203,12 +219,37 @@ bootstrap_retry() {
   return 1
 }
 
+# Only the source updater auto-detects. Package callers already prove listener
+# ownership and may leave SYSTEMD_UNIT unset (the historical default).
+detect_supervisor() {
+  case "$(uname -s)" in
+    Darwin) SERVICE_MANAGER=launchd ;;
+    Linux)
+      SERVICE_MANAGER=systemd
+      local unit state
+      SYSTEMD_UNIT=""
+      for unit in ocean-rs.service ocean-daemon.service; do
+        state="$(timeout "$BOOTSTRAP_TIMEOUT" systemctl --user show -p LoadState --value "$unit" 2>/dev/null)" || return 1
+        case "$state" in
+          loaded)
+            [[ -z "$SYSTEMD_UNIT" ]] || return 1 # ambiguous ownership
+            SYSTEMD_UNIT="$unit" ;;
+          not-found) ;;
+          *) return 1 ;;
+        esac
+      done
+      [[ -n "$SYSTEMD_UNIT" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
 service_enabled() {
   if [[ "${SERVICE_MANAGER:-launchd}" == systemd ]]; then
-    # Restart the loaded unit without changing persistent enablement.
-    local state
-    state="$(timeout "$BOOTSTRAP_TIMEOUT" systemctl --user show -p LoadState --value ocean-daemon.service 2>/dev/null)" || return 1
-    [[ "$state" == loaded ]]
+    local state unit="${SYSTEMD_UNIT:-ocean-daemon.service}"
+    state="$(timeout "$BOOTSTRAP_TIMEOUT" systemctl --user show -p LoadState --value "$unit" 2>/dev/null)" || return 1
+    [[ "$state" == loaded ]] || return 1
+    state="$(timeout "$BOOTSTRAP_TIMEOUT" systemctl --user show -p UnitFileState --value "$unit" 2>/dev/null)" || return 1
+    case "$state" in enabled|enabled-runtime|static) ;; *) return 1 ;; esac
   else
     label_enabled
   fi
@@ -216,12 +257,18 @@ service_enabled() {
 
 restart_selected() {
   if [[ "${SERVICE_MANAGER:-launchd}" == systemd ]]; then
+    local state unit="${SYSTEMD_UNIT:-ocean-daemon.service}"
+    # Stop must finish before changing selection, even when the service is dead.
+    timeout "$UNLOAD_TIMEOUT" systemctl --user stop "$unit" >/dev/null 2>&1 || return 1
+    state="$(timeout "$BOOTSTRAP_TIMEOUT" systemctl --user show -p ActiveState --value "$unit" 2>/dev/null)" || return 1
+    [[ "$state" == inactive || "$state" == failed ]] || return 1
+    # A crashed service may have exhausted StartLimitBurst. Clear only this
+    # unit's failure/rate-limit counters, never its enable/disable policy.
+    timeout "$BOOTSTRAP_TIMEOUT" systemctl --user reset-failed "$unit" >/dev/null 2>&1 || return 1
     flip "$1" &&
-      timeout "$UNLOAD_TIMEOUT" systemctl --user restart ocean-daemon.service >/dev/null 2>&1
+      timeout "$BOOTSTRAP_TIMEOUT" systemctl --user restart "$unit" >/dev/null 2>&1
     return
   fi
-  # bootout may report an error while removal is in progress or the job is
-  # already absent. Only the subsequent named-job print proves absence.
   timeout "$UNLOAD_TIMEOUT" launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   wait_unloaded && flip "$1" && bootstrap_retry
 }

@@ -31,7 +31,9 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   daemon as a sibling of its own binary
   (`crates/ocean-tui/src/shell/daemon_boot.rs`).
 - `npm/ocean-daemon-update-common.sh` owns idle observation and named service
-  restart helpers. The source installer deploys it beside its updater and
+  restart helpers for launchd and named Linux user units (stop proven before
+  selection changes). Source-only recovery requires fully unreachable health
+  and activity endpoints; package updates still require idle. The source installer deploys it beside its updater and
   restores both on rollback. The npm release ships it beside `ocean-update.sh`.
 - The npm updater compares the staged `oceanRevision` with full daemon
   health provenance. It verifies the idle sibling listener or promotes the
@@ -80,7 +82,8 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   reconciliation have succeeded.
 - `ocean-update` maintains one per-user launchd or systemd schedule. Automatic
   runs leave schedule management to explicit invocations and defer daemon
-  ownership to the source updater when its LaunchAgent is installed or loaded.
+  ownership to the source updater when its LaunchAgent is installed or loaded
+  or its Linux source timer is installed or active.
 - Teammate setup and update flow is documented in `npm/README.md`; keep it
   accurate when the workflow or package layout changes, including package
   access settings and daemon restart behavior.
