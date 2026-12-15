@@ -2,9 +2,9 @@
 
 **Date:** 2026-10-03
 
-**Status:** PROPOSED — neither decision is operator-ratified.
+**Status:** ACCEPTED — operator rulings recorded 2026-12-15 (`Risingtides-dev`).
 
-**Decision record:** Pending. Record explicit operator rulings for both decisions in §5 or a linked canonical public decision record before implementation.
+**Decision record:** Recorded in §5 below (2026-12-15, `Risingtides-dev`).
 
 **Parent:** [accepted Stage A implementation manifest](2026-07-27-ocean-extension-stage-a-implementation-manifest.md), especially §§10.1, 12.3, 14–18 and 21.
 
@@ -215,14 +215,17 @@ remains only Build Ocean / Build Surface; this proposal adds no CI matrix.
 
 ## 5. Ratification and closeout
 
-Record explicit rulings for decisions 1 and 2, including any changed HTTP/error
-terms. Only then update the parent's conflicting §§10.1, 14–16, 19.4 and 21
-consistently and authorize A3b source under its existing gates. Until that
-record exists, this document remains PROPOSED even if its PR is merged.
+### Recorded Operator Rulings (2026-12-15)
+
+- **Operator:** `Risingtides-dev` (John Smathers)
+- **Date:** 2026-12-15 UTC
+- **Decision 1 (outcome facts & error envelopes):** **ACCEPTED (Recommended §2 amendment)** — `committed` is `boolean | null` and `state_revision` is `nonnegative integer | null` in mutation error envelopes; unproven outcome fallback uses closed code `registry_outcome_unknown` (`extension registry outcome is unproven`) with HTTP `503` and CLI exit code `5`; established pre-commit HTTP statuses/codes and proven committed `202`/`500` exit codes (`3`/`4`) are preserved.
+- **Decision 2 (live-trust execution semantics):** **ACCEPTED (Option A — Recommended §3A)** — postcommit supervisor reconciliation under retained enablement, with read-only no-execution preview, the fixed human-facing diagnostic supplement printed outside JSON stdout and the frozen notice/hash, and immediate epoch/delivery fencing plus generation-safe process-group cleanup.
+
+With both rulings recorded above, updating the parent's conflicting §§10.1, 14–16, 19.4, and 21 consistently and proceeding with complete A3b implementation under its existing §4 verification and independent-review gates is authorized.
 
 This documentation-only change is verified by Markdown targets,
-`cargo xtask docs-check`, `git diff --check`, independent exact review and
-byte-unchanged accepted-manifest evidence; none proves runtime implementation.
+`cargo xtask docs-check`, `git diff --check`, and byte-unchanged accepted-manifest evidence; none proves runtime implementation.
 It authorizes no A4 Git acquisition, A5 integrated closeout or Stage A acceptance,
 Crew Stages B–E, private knowledge/provider/integration work, activation,
 installation, scheduling or account changes, and does not release migration
