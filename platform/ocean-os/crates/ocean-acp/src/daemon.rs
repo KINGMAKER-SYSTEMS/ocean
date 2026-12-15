@@ -568,3 +568,186 @@ struct ModelSetResponse {
     #[serde(default)]
     error: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        http::{Method, StatusCode, Uri},
+        routing::any,
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use tokio::sync::mpsc;
+
+    struct FakeDaemon {
+        client: DaemonClient,
+        requests: mpsc::UnboundedReceiver<(Method, Uri, bytes::Bytes)>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeDaemon {
+        async fn start(status: StatusCode, response: Value) -> Self {
+            let (sent, requests) = mpsc::unbounded_channel();
+            let app =
+                Router::new().fallback(any(move |method: Method, uri: Uri, body: bytes::Bytes| {
+                    let sent = sent.clone();
+                    let response = response.clone();
+                    async move {
+                        sent.send((method, uri, body)).unwrap();
+                        (status, Json(response))
+                    }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = DaemonClient::new(format!("http://{}/", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                client,
+                requests,
+                server,
+            }
+        }
+
+        fn request(&mut self, method: Method, path: &str) -> (Uri, bytes::Bytes) {
+            let (actual_method, uri, body) = self.requests.try_recv().unwrap();
+            assert_eq!(actual_method, method);
+            assert_eq!(uri.path(), path);
+            (uri, body)
+        }
+    }
+
+    impl Drop for FakeDaemon {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[test]
+    fn new_trims_trailing_slash() {
+        let client = DaemonClient::new("http://127.0.0.1:4780/");
+        assert_eq!(client.base_url(), "http://127.0.0.1:4780");
+    }
+
+    #[tokio::test]
+    async fn list_sessions_omits_empty_query_values_and_encodes_set_values() {
+        let mut daemon = FakeDaemon::start(
+            StatusCode::OK,
+            json!({"ok": true, "sessions": [], "next_cursor": "next-page", "has_more": true}),
+        )
+        .await;
+        // Cross-product checks each empty filter independently, including when
+        // the other filter is populated (not just when both are absent).
+        for cwd in [None, Some(""), Some("  "), Some("/workspace/a & b")] {
+            for cursor in [None, Some(""), Some("  "), Some("page+2/=?&")] {
+                let response = daemon
+                    .client
+                    .list_sessions(cwd.map(Path::new), cursor)
+                    .await
+                    .unwrap();
+                assert!(response.ok);
+                assert!(response.sessions.is_empty());
+                assert_eq!(response.next_cursor.as_deref(), Some("next-page"));
+                assert!(response.has_more);
+                let (uri, _) = daemon.request(Method::GET, "/v1/agent/sessions");
+                let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
+                let actual: Vec<_> = url.query_pairs().into_owned().collect();
+                let mut expected = Vec::new();
+                if let Some(cwd) = cwd.filter(|value| !value.trim().is_empty()) {
+                    expected.push(("cwd".to_string(), cwd.to_string()));
+                }
+                if let Some(cursor) = cursor.filter(|value| !value.trim().is_empty()) {
+                    expected.push(("cursor".to_string(), cursor.to_string()));
+                }
+                assert_eq!(actual, expected, "cwd={cwd:?}, cursor={cursor:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_sessions_preserves_daemon_rejection_message() {
+        let daemon = FakeDaemon::start(
+            StatusCode::OK,
+            json!({"ok": false, "error": "fixture sessions unavailable"}),
+        )
+        .await;
+        let error = daemon.client.list_sessions(None, None).await.unwrap_err();
+        assert_eq!(error.to_string(), "fixture sessions unavailable");
+    }
+
+    #[tokio::test]
+    async fn create_session_posts_workspace_and_acp_client_type() {
+        let session_id = "22222222-2222-4222-8222-222222222222";
+        let mut daemon = FakeDaemon::start(
+            StatusCode::OK,
+            json!({"session_id": session_id, "cwd": "/workspace/editor", "client_type": "acp-zed"}),
+        )
+        .await;
+        let response = daemon
+            .client
+            .create_session("/workspace/editor")
+            .await
+            .unwrap();
+        assert_eq!(response.session_id.0.to_string(), session_id);
+        assert_eq!(response.cwd, "/workspace/editor");
+        let (_, body) = daemon.request(Method::POST, "/v1/agent/sessions");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["workspace_root"], "/workspace/editor");
+        assert_eq!(body["client_type"], "acp-zed");
+    }
+
+    #[tokio::test]
+    async fn set_model_posts_model_and_decodes_selection() {
+        let mut daemon = FakeDaemon::start(
+            StatusCode::OK,
+            json!({"ok": true, "provider": "fixture", "model": "selected-model"}),
+        )
+        .await;
+        let selected = daemon
+            .client
+            .set_model("fixture/requested-model")
+            .await
+            .unwrap();
+        assert_eq!(selected, ("fixture".into(), "selected-model".into()));
+        let (_, body) = daemon.request(Method::POST, "/v1/model");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"model": "fixture/requested-model"})
+        );
+    }
+
+    #[tokio::test]
+    async fn set_model_rejects_http_client_error() {
+        let mut daemon = FakeDaemon::start(StatusCode::BAD_REQUEST, json!({"ok": false})).await;
+        let error = daemon.client.set_model("unknown-model").await.unwrap_err();
+        assert_eq!(error.to_string(), "daemon rejected model swap");
+        assert_eq!(
+            error.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        daemon.request(Method::POST, "/v1/model");
+    }
+
+    #[tokio::test]
+    async fn cancel_request_posts_to_request_specific_endpoint() {
+        let mut daemon = FakeDaemon::start(StatusCode::OK, json!({"ok": true})).await;
+        let request_id = uuid::Uuid::from_u128(42);
+        daemon.client.cancel_request(request_id).await.unwrap();
+        let (_, body) = daemon.request(Method::POST, &format!("/v1/requests/{request_id}/cancel"));
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_request_rejects_http_client_error() {
+        let mut daemon = FakeDaemon::start(StatusCode::NOT_FOUND, json!({"ok": false})).await;
+        let request_id = uuid::Uuid::from_u128(42);
+        let error = daemon.client.cancel_request(request_id).await.unwrap_err();
+        assert_eq!(error.to_string(), "daemon rejected the cancel request");
+        assert_eq!(
+            error.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        daemon.request(Method::POST, &format!("/v1/requests/{request_id}/cancel"));
+    }
+}
