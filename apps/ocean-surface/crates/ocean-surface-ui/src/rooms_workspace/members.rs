@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 
-use super::agents::{AddAgentPicker, AgentBindingMenu};
+use super::agents::{AddAgentPicker, AgentBindingMenu, AgentOwnerAttribution};
 use super::format::{avatar_identity_class, participant_kind_label};
 use crate::rooms::{
     FederatedActorType, FederatedRoomMemberProjection, FederatedRoomRole, MemberPresence,
@@ -73,6 +73,7 @@ pub(super) fn MembersPanel(rooms: Rooms) -> impl IntoView {
                                             <span class="rooms-workspace__member-kind">
                                                 {participant_kind_label(p.kind)}
                                             </span>
+                                            <AgentOwnerAttribution rooms=rooms member_id=p.id.clone() />
                                             <AgentBindingMenu rooms=rooms member_id=p.id.clone() />
                                         </div>
                                     }
@@ -198,6 +199,7 @@ pub(super) fn MembersPanel(rooms: Rooms) -> impl IntoView {
                                         <span class="rooms-workspace__member-role">
                                             {role_label}
                                         </span>
+                                        <AgentOwnerAttribution rooms=rooms member_id=member.member_id.clone() />
                                         <AgentBindingMenu rooms=rooms member_id=member.member_id.clone() />
                                         {if presence.is_some() {
                                             view! {
