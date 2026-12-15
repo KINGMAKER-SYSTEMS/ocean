@@ -2,6 +2,7 @@
 """Exercise the updater with fixture-only build, network, and service commands."""
 
 from contextlib import contextmanager
+import configparser
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,43 @@ elif name == "cargo":
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text("#!/bin/sh\nprintf '%s\\n' 111111111111\n")
     dest.chmod(0o755)
+elif name == "uname":
+    print(fixture["kernel"])
+elif name == "systemctl":
+    unit = args[-1]
+    if args[:4] == ["--user", "show", "-p", "LoadState"]:
+        print("loaded" if unit in fixture["units"] else "not-found")
+    elif args[:4] == ["--user", "show", "-p", "UnitFileState"]:
+        print(fixture["unit_state"])
+    elif args[:4] == ["--user", "show", "-p", "ActiveState"]:
+        print((home / "job").read_text())
+    elif args[:4] == ["--user", "show", "-p", "ExecStart"]:
+        path = str(libexec / "current") if fixture["managed"] else "/ad-hoc/ocean-daemon"
+        print("{ path=" + path + " ; argv[]=" + path + " ; }")
+    elif args[1] in ("stop", "reset-failed", "restart"):
+        if not (libexec / ".install-lock").is_dir() or unit not in fixture["units"]:
+            (home / "violation").write_text("systemd operation without lock or wrong unit")
+            sys.exit(98)
+        if args[1] == "stop":
+            if fixture["unload"] != "absent":
+                sys.exit(1)
+            (home / "job").write_text("inactive")
+            running.write_text("")
+        elif args[1] == "reset-failed":
+            (home / "start-limited").unlink(missing_ok=True)
+        else:
+            if (home / "start-limited").exists():
+                sys.exit(1)
+            if (home / "job").read_text() != "inactive":
+                (home / "violation").write_text("restart without proven stop")
+                sys.exit(98)
+            mode = fixture["promotion"] if selected.startswith("1") else fixture["recovery"]
+            if mode == "bootstrap":
+                sys.exit(1)
+            (home / "job").write_text("active")
+            running.write_text(selected[:12])
+    elif args[1] not in ("daemon-reload", "enable"):
+        sys.exit(98)
 elif name == "launchctl":
     label = "dev.risingtides.ocean-daemon"
     domain = f"gui/{os.getuid()}"
@@ -139,23 +177,27 @@ elif name == "curl":
         time.sleep(min(delay, limit))
         if delay >= limit:
             sys.exit(28)
+        if observation.get(endpoint + "_transport"):
+            sys.exit(observation[endpoint + "_transport"])
+        if not running.read_text():
+            sys.exit(7)
         value = observation.get(endpoint, "ocean_turns_in_flight 0" if endpoint == "metrics"
                                 else json.dumps({"ok": True, "requests": []}))
         if value is None:
             sys.exit(22)
         print(value, end="\n" + str(observation.get(endpoint + "_status", 200)))
     elif url.endswith(("/health", "/ready")):
-        if not (libexec / ".install-lock").is_dir():
+        if not (libexec / ".install-lock").is_dir() and not fixture.get("allow_prelock_health") and "-w" not in args:
             (home / "violation").write_text("health probe without installer lock")
             sys.exit(98)
         rev = running.read_text()
         if not rev:
-            sys.exit(22)
+            sys.exit(7)
         mode = fixture["promotion"] if rev.startswith("1") else fixture["recovery"]
         endpoint = url.rsplit("/", 1)[-1]
         if mode == "stale-" + endpoint:
             rev = "3" * 12
-        print(json.dumps({"ok": mode != endpoint, "rev": rev}))
+        print(json.dumps({"ok": mode != endpoint, "rev": rev}), end="\n200\n" if "-w" in args else "\n")
     else:
         sys.exit(98)
 else:
@@ -167,7 +209,9 @@ class UpdaterFixture(unittest.TestCase):
     @contextmanager
     def updater(self, checks, promotion="success", recovery="success",
                 activity=None, idle_wait=5, unload="absent", override="false",
-                supersede_at_promotion=False, repo_mode=False):
+                supersede_at_promotion=False, repo_mode=False, kernel="Darwin",
+                unit="ocean-rs.service", unit_state="enabled", dead=False,
+                on_main=False, managed=True, job_state=None, running_rev=None):
         with tempfile.TemporaryDirectory(prefix="ocean-daemon-update-") as tmp:
             home = Path(tmp)
             libexec = home / ".local/libexec/ocean-daemon"
@@ -189,13 +233,17 @@ class UpdaterFixture(unittest.TestCase):
             previous_bin.touch(mode=0o755)
             current = libexec / "current"
             current.symlink_to(previous_bin.name)
-            (home / "running").write_text(PREVIOUS[:12])
-            (home / "job").write_text("loaded")
-            (home / "origin-main").write_text(TARGET)
+            (home / "running").write_text("" if dead else running_rev or PREVIOUS[:12])
+            (home / "job").write_text(job_state or ("failed" if dead else "loaded"))
+            if dead:
+                (home / "start-limited").touch()
+            (home / "origin-main").write_text(PREVIOUS if on_main else TARGET)
             plist = home / "Library/LaunchAgents/dev.risingtides.ocean-daemon.plist"
             plist.parent.mkdir(parents=True)
             plist.touch()
             (home / "fixture.json").write_text(json.dumps({
+                "kernel": kernel, "units": unit.split(), "unit_state": unit_state,
+                "managed": managed, "allow_prelock_health": on_main or dead,
                 "checks": checks, "promotion": promotion, "recovery": recovery,
                 "activity": activity or {},
                 "unload": unload, "override": override,
@@ -203,7 +251,7 @@ class UpdaterFixture(unittest.TestCase):
             }))
             mocks = home / ".cargo/bin"
             mocks.mkdir(parents=True)
-            for name in ("git", "cargo", "launchctl", "curl"):
+            for name in ("git", "cargo", "launchctl", "curl", "uname", "systemctl"):
                 path = mocks / name
                 path.write_text(f"#!{sys.executable}\n" + MOCK)
                 path.chmod(0o755)
@@ -214,6 +262,7 @@ class UpdaterFixture(unittest.TestCase):
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith("OCEAN_UPDATE_") and key != "GITHUB_TOKEN"}
             env["OCEAN_UPDATE_FIXTURE_HOME"] = str(home)
+            env["XDG_CONFIG_HOME"] = str(home / ".config")
             env["OCEAN_UPDATE_HEALTH_TIMEOUT"] = "2"
             env["OCEAN_UPDATE_IDLE_MAX_WAIT"] = str(idle_wait)
             env["OCEAN_UPDATE_UNLOAD_TIMEOUT"] = "3"
@@ -494,6 +543,189 @@ class UpdaterFixture(unittest.TestCase):
         ):
             with self.subTest(promotion=promotion, recovery=recovery):
                 self.assert_rollback(promotion, recovery, reason, verified=False)
+
+
+    def systemd_calls(self, action):
+        return [call for call in self.calls if call[0] == "systemctl" and call[3] == action]
+
+    def test_linux_units_promote_only_after_idle_and_stop(self):
+        for unit in ("ocean-rs.service", "ocean-daemon.service"):
+            with self.subTest(unit=unit):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux", unit=unit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.running, TARGET[:12])
+                self.assertEqual(self.status["result"], "installed")
+                self.assertIsNotNone(self.status["updated_at"])
+                self.assertEqual([call[1] for call in self.systemd_calls("stop")], [PREVIOUS])
+                self.assertEqual([call[1] for call in self.systemd_calls("restart")], [TARGET])
+                self.assertFalse(any(call[0] == "launchctl" for call in self.calls))
+                self.assertTrue(all(call[-1] == unit for call in self.systemd_calls("restart")))
+
+    def test_linux_busy_or_malformed_activity_defers(self):
+        for observation in ({"metrics": "ocean_turns_in_flight 1"},
+                            {"requests": self.requests("running")},
+                            {"metrics": None}, {"requests": "not-json"}):
+            with self.subTest(observation=observation):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux",
+                                         idle_wait=1, activity={"default": observation})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.status["reason"], "busy-after-wait")
+                self.assertFalse(self.systemd_calls("stop"))
+
+    def test_unreachable_activity_with_responsive_health_does_not_recover(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux", idle_wait=1,
+                                 activity={"default": {"metrics_transport": 7, "requests_transport": 7}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["reason"], "busy-after-wait")
+        self.assertFalse(self.systemd_calls("stop"))
+
+    def test_linux_lock_held_recheck_blocks_new_activity(self):
+        result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux",
+                                 activity={"locked": {"requests": self.requests("running")}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status["reason"], "busy-at-promotion")
+        self.assertFalse(self.systemd_calls("stop"))
+
+    def test_linux_failed_revision_or_restart_rolls_back(self):
+        for mode in ("stale-health", "stale-ready", "ready", "bootstrap"):
+            with self.subTest(mode=mode):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux", promotion=mode)
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+                self.assertEqual(self.running, PREVIOUS[:12])
+                self.assertTrue(self.rejected)
+                self.assertNotIn("unproven", self.status["reason"])
+                self.assertEqual([call[1] for call in self.systemd_calls("restart")], [TARGET, PREVIOUS])
+
+    def test_linux_failed_rollback_and_stop_are_reported(self):
+        for options in ({"promotion": "ready", "recovery": "stale-health"}, {"unload": "loaded"}):
+            with self.subTest(options=options):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux", **options)
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertEqual(self.selected, f"ocean-daemon-{PREVIOUS}")
+                self.assertIn("rollback-recovery-unproven", self.status["reason"])
+
+    def test_linux_disabled_masked_unknown_or_ambiguous_units_are_not_restarted(self):
+        for options in ({"unit_state": "disabled"}, {"unit_state": "masked"},
+                        {"unit_state": "unknown"}, {"unit": ""},
+                        {"unit": "ocean-rs.service ocean-daemon.service"}):
+            with self.subTest(options=options):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel="Linux", **options)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(self.systemd_calls("stop"))
+                self.assertFalse(self.systemd_calls("restart"))
+
+    def test_dead_daemon_recovers_on_both_supervisors_including_current_main(self):
+        for kernel in ("Darwin", "Linux"):
+            for on_main in (False, True):
+                with self.subTest(kernel=kernel, on_main=on_main):
+                    result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel=kernel,
+                                             dead=True, on_main=on_main, idle_wait=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.status["result"], "recovered")
+                    self.assertEqual(self.status["reason"], "unreachable-daemon-recovered")
+                    self.assertEqual(self.running, (PREVIOUS if on_main else TARGET)[:12])
+                    self.assertIsNotNone(self.status["updated_at"])
+                    self.assertEqual(any(call[0] == "cargo" for call in self.calls), not on_main)
+
+    def test_current_selection_with_stale_listener_recovers_when_idle(self):
+        for kernel in ("Darwin", "Linux"):
+            with self.subTest(kernel=kernel):
+                result = self.run_update([], kernel=kernel, on_main=True, running_rev="3" * 12)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.running, PREVIOUS[:12])
+                self.assertEqual(self.status["result"], "recovered")
+                self.assertEqual(self.status["reason"], "unhealthy-daemon-recovered")
+                self.assertFalse(any(call[0] == "cargo" for call in self.calls))
+
+    def test_absent_launchd_job_is_recovered_only_when_daemon_is_unreachable(self):
+        for dead in (True, False):
+            with self.subTest(dead=dead):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], dead=dead, job_state="absent")
+                self.assertEqual(result.returncode, 0 if dead else 70, result.stderr)
+                self.assertEqual(bool(self.launch_calls("bootstrap")), dead)
+
+    def test_current_healthy_check_preserves_last_update_time(self):
+        with self.updater([], kernel="Linux", on_main=True) as (home, libexec, command, env):
+            status = libexec / "update/state.json"
+            status.write_text(json.dumps({"updated_at": "2026-12-01T12:00:00Z"}))
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            state = json.loads(status.read_text())
+            self.assertEqual(state["result"], "current")
+            self.assertEqual(state["updated_at"], "2026-12-01T12:00:00Z")
+            self.assertEqual(state["installed_sha"], PREVIOUS)
+            calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
+            self.assertFalse(any(call[0] == "cargo" or call[0] == "systemctl" and call[3] in ("stop", "restart") for call in calls))
+
+    def test_dead_daemon_failed_promotion_rolls_back(self):
+        for kernel in ("Darwin", "Linux"):
+            with self.subTest(kernel=kernel):
+                result = self.run_update([BUILD_OCEAN, BUILD_SURFACE], kernel=kernel,
+                                         dead=True, promotion="stale-health")
+                self.assertEqual(result.returncode, 70, result.stderr)
+                self.assertEqual(self.running, PREVIOUS[:12])
+                self.assertNotIn("unproven", self.status["reason"])
+
+    def test_linux_timer_installer_copies_units_without_restarting_daemon(self):
+        installer = SOURCE.with_name("install-ocean-daemon-update.sh")
+        for managed in (True, False):
+            with self.subTest(managed=managed), self.updater(
+                [], kernel="Linux", repo_mode=True, managed=managed
+            ) as (home, libexec, command, env):
+                root = Path(command[-1]).parent.parent
+                script = root / "ops" / installer.name
+                script.write_text(re.sub(r"(?<=\$)HOME\b|(?<=\$\{)HOME\b",
+                                         "OCEAN_UPDATE_FIXTURE_HOME", installer.read_text()))
+                deploy = root / "deploy"
+                deploy.mkdir()
+                for name in ("ocean-daemon-update.service", "ocean-daemon-update.timer"):
+                    (deploy / name).write_bytes((SOURCE.parent.parent / "deploy" / name).read_bytes())
+                result = subprocess.run(["/bin/bash", str(script)], env={**env, "PATH":
+                                        str(home / ".cargo/bin") + ":" + env["PATH"]},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0 if managed else 64, result.stderr)
+                calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
+                self.assertFalse(any(call[0] == "systemctl" and call[3] in ("stop", "restart")
+                                     for call in calls))
+                if managed:
+                    units = home / ".config/systemd/user"
+                    self.assertTrue((units / "ocean-daemon-update.service").is_file())
+                    timer = (units / "ocean-daemon-update.timer").read_text()
+                    self.assertIn("OnUnitInactiveSec=20min", timer)
+                    self.assertIn("RandomizedDelaySec=5min", timer)
+                    self.assertEqual((libexec / "update" / HELPER.name).read_bytes(), HELPER.read_bytes())
+                    self.assertIn(["systemctl", PREVIOUS, "--user", "enable", "--now",
+                                   "ocean-daemon-update.timer"], calls)
+
+
+class SystemdTemplates(unittest.TestCase):
+    def test_unit_templates_have_valid_sections_directives_and_installed_paths(self):
+        deploy = SOURCE.parent.parent / "deploy"
+        expected = {
+            "service": {"Unit": {"Description", "After", "ConditionPathExists"},
+                        "Service": {"Type", "WorkingDirectory", "Environment", "ExecStart",
+                                    "TimeoutStartSec", "UMask"}},
+            "timer": {"Unit": {"Description"},
+                      "Timer": {"OnBootSec", "OnUnitInactiveSec", "RandomizedDelaySec", "Unit"},
+                      "Install": {"WantedBy"}},
+        }
+        units = {}
+        for suffix, sections in expected.items():
+            unit = configparser.ConfigParser(interpolation=None)
+            unit.optionxform = str
+            unit.read_string((deploy / f"ocean-daemon-update.{suffix}").read_text())
+            self.assertEqual(set(unit.sections()), set(sections))
+            for section, directives in sections.items():
+                self.assertEqual(set(unit[section]), directives)
+            units[suffix] = unit
+        service = units["service"]["Service"]
+        self.assertEqual(service["Type"], "oneshot")
+        self.assertEqual(service["WorkingDirectory"], "%h")
+        self.assertEqual(service["ExecStart"],
+                         '"%h/.local/libexec/ocean-daemon/update/update-ocean-daemon.sh"')
+        self.assertEqual(units["timer"]["Timer"]["Unit"], "ocean-daemon-update.service")
+        self.assertEqual(units["timer"]["Install"]["WantedBy"], "timers.target")
 
 
 class PortableTimeout(unittest.TestCase):

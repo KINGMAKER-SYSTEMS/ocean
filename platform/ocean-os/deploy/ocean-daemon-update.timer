@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep Ocean current with reviewed main
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=20min
+RandomizedDelaySec=5min
+Unit=ocean-daemon-update.service
+
+[Install]
+WantedBy=timers.target
