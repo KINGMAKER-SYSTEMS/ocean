@@ -2457,6 +2457,18 @@ impl ChatComponent {
         self.busy
     }
 
+    pub fn clear_input(&mut self) -> bool {
+        if self.input.is_empty() {
+            return false;
+        }
+        self.input.clear();
+        self.cursor = None;
+        self.history_idx = None;
+        self.menu_sel = 0;
+        self.mention_sel = 0;
+        true
+    }
+
     pub fn has_pending_submission(&self, submission_id: u64) -> bool {
         self.pending_submission_id == Some(submission_id)
     }
