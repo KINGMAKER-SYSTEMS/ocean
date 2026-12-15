@@ -233,6 +233,52 @@ pub(super) fn ConsentSheet(rooms: Rooms) -> impl IntoView {
     }
 }
 
+/// Compact attribution independent of consent bindings (including older local agents).
+#[component]
+pub(super) fn AgentOwnerAttribution(rooms: Rooms, member_id: String) -> impl IntoView {
+    move || {
+        let owners = rooms.agent_owners.get();
+        let owner = owners.iter().find(|owner| owner.agent_id == member_id)?;
+        // Local roster names must never leak into the federated member projection.
+        let name = match rooms.access.get() {
+            Some(access) if access.state == crate::rooms::RoomAccessState::Local => rooms
+                .open_room
+                .get()
+                .and_then(|room| {
+                    room.participants
+                        .into_iter()
+                        .find(|p| p.id == owner.owner_id)
+                })
+                .map(|p| p.display_name),
+            Some(access) => access
+                .members
+                .iter()
+                .find(|member| member.member_id == owner.owner_id)
+                .map(|member| member.display_name.clone()),
+            None => None,
+        };
+        Some(owner_attribution_view(owner, name.as_deref()))
+    }
+}
+
+fn owner_attribution_view(
+    owner: &crate::rooms::RoomAgentOwner,
+    name: Option<&str>,
+) -> impl IntoView {
+    view! {
+        <span class="rooms-workspace__member-binding">{owner_attribution_label(owner, name)}</span>
+    }
+}
+
+fn owner_attribution_label(owner: &crate::rooms::RoomAgentOwner, name: Option<&str>) -> String {
+    let presence = if owner.owner_present {
+        "in room"
+    } else {
+        "not in room"
+    };
+    format!("Owner: {} · {presence}", name.unwrap_or(&owner.owner_id))
+}
+
 /// Binding status on every host; only native hosts expose Review and Revoke.
 #[component]
 pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView {
@@ -390,6 +436,20 @@ pub(super) fn InvokeMenu(rooms: Rooms, message_seq: u64) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_attribution_renders_presence_and_escapes_names() {
+        let mut owner = crate::rooms::RoomAgentOwner {
+            agent_id: "researcher".into(),
+            owner_id: "alice".into(),
+            owner_present: true,
+        };
+        let html = owner_attribution_label(&owner, Some("<Alice>")).to_html();
+        assert!(html.contains("Owner: &lt;Alice&gt; · in room"));
+        owner.owner_present = false;
+        let html = owner_attribution_label(&owner, None).to_html();
+        assert!(html.contains("Owner: alice · not in room"));
+    }
 
     #[test]
     fn binding_labels_distinguish_paused_review_and_removed_access() {

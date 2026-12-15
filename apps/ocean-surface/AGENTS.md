@@ -37,6 +37,19 @@ lists, and the decoder tests also cover responses that omit the field. Run
 the bridge has `device_action_preview_preserves_eligible_declarations_without_granting`
 in the standalone Tauri crate.
 
+## Room workspace and agent ownership
+
+`rooms.rs` decodes the room GET's additive `agent_owners` into a separate,
+room-scoped signal (empty on older daemons), cleared on navigation and replaced
+on roster refresh. `rooms_workspace/agents.rs` renders owner attribution and
+"in room" / "not in room" from daemon membership, not inferred online presence;
+local names come from the roster, federated names only from the access projection.
+Create bodies omit blank workspace roots. The existing Default folder drawer
+shows "No workspace bound" and "Bind folder" until explicitly bound through
+the daemon PATCH; Surface never supplies an inferred directory.
+Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui`
+and `env -u NO_COLOR trunk build --locked` from `apps/ocean-surface`.
+
 ## Scheduled room-agent settings
 
 `room_overflow.rs` edits instructions/model but preserves the loaded schedule
@@ -836,9 +849,9 @@ ships today and are updated slice by slice.
   is agent folder, then room folder grant, then `workspace_root`, else
   `workspace_unavailable`.
 - Default folder (design §5.2; `rooms_workspace/workspace_binding.rs`): the
-  drawer's Members mode ends with `Room.workspace_root` in mono (or "none"),
+  drawer's Members mode ends with `Room.workspace_root` in mono (or "No workspace bound"),
   the cwd rule in one sentence ("used only when an agent has no shared
-  folder"), and a ghost Edit — rendered only when `local_store_write_gate`
+  folder"), and a ghost Edit (Bind folder when unbound) — rendered only when `local_store_write_gate`
   holds (the binding is this daemon's room record, never enqueued for a
   peer), absent otherwise — that reveals the shared picker with Bind and
   Unbind. Those two are the ONLY callers of `PATCH /v1/rooms/persistent/{key}`

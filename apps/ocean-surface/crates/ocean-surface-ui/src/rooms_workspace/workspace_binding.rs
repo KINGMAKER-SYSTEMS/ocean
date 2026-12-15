@@ -21,11 +21,21 @@ use super::working_directory::WorkingDirectoryPicker;
 use crate::daemon::ProjectInfo;
 use crate::rooms::Rooms;
 
-/// The row's value: the bound root verbatim, or "none".
+/// The row's value: the bound root verbatim, or an explicit unbound indicator.
 pub(super) fn default_folder_label(root: Option<&str>) -> String {
     match root.map(str::trim).filter(|root| !root.is_empty()) {
         Some(root) => root.to_string(),
-        None => "none".to_string(),
+        None => "No workspace bound".to_string(),
+    }
+}
+
+fn workspace_edit_label(editing: bool, root: Option<&str>) -> &'static str {
+    if editing {
+        "Cancel"
+    } else if root.is_none_or(|root| root.trim().is_empty()) {
+        "Bind folder"
+    } else {
+        "Edit"
     }
 }
 
@@ -140,7 +150,7 @@ pub(super) fn DefaultFolderSection(
                             }
                         }
                     >
-                        {move || if editing.get() { "Cancel" } else { "Edit" }}
+                        {move || workspace_edit_label(editing.get(), current_root.get().as_deref())}
                     </button>
                 })}
             </div>
@@ -208,10 +218,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unbound_workspace_renders_indicator_and_bind_control() {
+        // Render the exact text nodes used by the production indicator and button.
+        // The CSR build cannot SSR-render attributes, but text rendering still
+        // exercises Leptos escaping without enabling a different feature set.
+        assert_eq!(default_folder_label(None).to_html(), "No workspace bound");
+        assert_eq!(workspace_edit_label(false, None).to_html(), "Bind folder");
+        assert_eq!(workspace_edit_label(false, Some("/srv/ocean")), "Edit");
+        assert_eq!(workspace_edit_label(true, None), "Cancel");
+    }
+
+    #[test]
     fn default_folder_label_is_the_root_or_none() {
         assert_eq!(default_folder_label(Some("/srv/ocean")), "/srv/ocean");
-        assert_eq!(default_folder_label(Some("  ")), "none");
-        assert_eq!(default_folder_label(None), "none");
+        assert_eq!(default_folder_label(Some("  ")), "No workspace bound");
+        assert_eq!(default_folder_label(None), "No workspace bound");
     }
 
     #[test]
