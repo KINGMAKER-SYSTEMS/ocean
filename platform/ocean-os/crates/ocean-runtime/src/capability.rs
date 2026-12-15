@@ -915,7 +915,8 @@ impl AgentTool for SpillingTool {
                 .map(|p| p.starts_with("artifact://"))
                 .unwrap_or(false);
         // Minimizer M2 identity comes only from the already-authorized direct
-        // argv, derived before the single inner execution.
+        // argv or a strictly tokenized simple single-command string, derived
+        // before the single inner execution without altering how bash runs.
         let invocation = self
             .minimization
             .as_ref()
