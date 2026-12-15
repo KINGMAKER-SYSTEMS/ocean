@@ -7405,10 +7405,9 @@ pub(crate) async fn agent_turn_admission(
         session_id = %session_id
     );
 
-    // W0 — resolve the only per-surface harness behaviors currently applied to
-    // the turn. LSP and memory are registered globally; stream rules, rich
-    // context, and minimization are not wired and therefore are not claimed by
-    // this effective bundle.
+    // W0 / M2c — resolve the effective per-surface harness behaviors applied to
+    // the turn. Memory is registered globally; stream rules and rich context
+    // remain unwired and therefore are not claimed by this effective bundle.
     let harness_profile = harness_profile::HarnessProfile::from_client_type(client_type.as_deref());
     let harness_caps = harness_profile.effective_capabilities();
     tracing::debug!(
@@ -7416,6 +7415,8 @@ pub(crate) async fn agent_turn_admission(
         ?harness_profile,
         hashline_edits = harness_caps.hashline_edits,
         artifact_spill = harness_caps.artifact_spill,
+        code_intelligence = harness_caps.code_intelligence,
+        command_output_minimization = harness_caps.command_output_minimization,
         "agent_turn: resolved effective harness profile"
     );
 
@@ -8256,7 +8257,7 @@ pub(crate) async fn agent_turn_admission(
     // instructions, the Longhouse advisory, and browser context — so the switcher
     // never collapses to any injected prefix, whichever layer fired.
     .with_display_title(Some(prompt.clone()))
-    // W1 harness profile: only surfaces whose profile grants it (tui/acp/cli)
+    // W1 harness profile: only surfaces whose profile grants it (factory/tui/acp/cli)
     // get hashline-tagged reads + the hashline_edit tool; web/voice stay plain.
     .with_hashline_edits(harness_caps.hashline_edits)
     // W3 harness profile: surfaces whose effective profile grants it spill
@@ -8265,6 +8266,9 @@ pub(crate) async fn agent_turn_admission(
     // TASK-26: voice turns don't get the `lsp` tool — spoken replies can't
     // carry definitions/references/diagnostics.
     .with_code_intelligence(harness_caps.code_intelligence)
+    // Minimizer M2c: profile-gated provider-only command-output minimization
+    // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
+    .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
