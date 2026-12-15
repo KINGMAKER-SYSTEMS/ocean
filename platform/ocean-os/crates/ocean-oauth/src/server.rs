@@ -348,8 +348,8 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_callback, success_html, BindSpec, CallbackResult, CallbackServer, ServerShared,
-        CONNECTION_TIMEOUT,
+        error_html, handle_callback, html_escape, reason_phrase, success_html, BindSpec,
+        CallbackResult, CallbackServer, ServerShared, CONNECTION_TIMEOUT,
     };
     use std::cell::Cell;
     use std::future::{poll_fn, Future};
@@ -363,6 +363,36 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
+
+    #[test]
+    fn reason_phrase_maps_callback_statuses_and_defaults_to_ok() {
+        for (status, expected) in [
+            (200, "OK"),
+            (302, "Found"),
+            (404, "Not Found"),
+            (409, "Conflict"),
+            (500, "Internal Server Error"),
+            (503, "Service Unavailable"),
+            (999, "OK"),
+        ] {
+            assert_eq!(reason_phrase(status), expected, "status {status}");
+        }
+    }
+
+    #[test]
+    fn html_escape_preserves_text_except_for_five_special_characters() {
+        assert_eq!(
+            html_escape(r#"Café & <東京> "yes" 'no'"#),
+            "Café &amp; &lt;東京&gt; &quot;yes&quot; &#39;no&#39;"
+        );
+    }
+
+    #[test]
+    fn error_html_escapes_provider_message() {
+        let page = error_html("Denied: <script>alert(1)</script>");
+        assert!(page.contains("Denied: &lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!page.contains("<script>"));
+    }
 
     /// Explicitly polled by the test: stage 0 blocks writes, stage 1 blocks
     /// flush, and stage 2 allows the response to finish. No timers or scheduling

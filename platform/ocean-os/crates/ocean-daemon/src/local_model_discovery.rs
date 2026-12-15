@@ -26,8 +26,8 @@
 //! says when a peer stops answering and when it answers again.
 
 use ocean_protocol::local_context::{
-    configured_ollama_context, listed_context, llama_cpp_context, llama_cpp_props, metadata,
-    ollama_runner_context, ollama_runner_matches, ollama_running_models,
+    canonical_ollama_name, configured_ollama_context, listed_context, llama_cpp_context,
+    llama_cpp_props, metadata, ollama_runner_context, ollama_runner_matches, ollama_running_models,
     served_ollama_quantization, token_count,
 };
 use ocean_providers::{
@@ -921,6 +921,102 @@ fn store(
             "local model discovery failed; serving the catalog without it"
         ),
     }
+}
+
+/// Compare serving roots, retaining the scheme, non-default port and proxy prefix.
+fn serving_root(base: &str) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base.trim()).ok()?;
+    let path = url.path().trim_end_matches('/');
+    let root = path.strip_suffix("/v1").unwrap_or(path).to_owned();
+    url.set_path(&root);
+    Some(url)
+}
+
+struct ModelIdentity<'a> {
+    name: String,
+    digest: Option<&'a str>,
+    context: Option<u32>,
+    quant: Option<&'a str>,
+}
+
+impl<'a> ModelIdentity<'a> {
+    fn new(source: &'a DiscoveredLocalModels, model: &str) -> Self {
+        Self {
+            name: canonical_ollama_name(model),
+            digest: source
+                .ollama_tags
+                .get(model)
+                .map(String::as_str)
+                .filter(|d| !d.is_empty()),
+            context: source.configured_contexts.get(model).copied(),
+            quant: source.served_quants.get(model).map(String::as_str),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        // A configured context is a variant. A runner's live window is metadata.
+        if matches!((self.context, other.context), (Some(a), Some(b)) if a != b)
+            || matches!((self.quant, other.quant), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+        {
+            return false;
+        }
+        match (self.digest, other.digest) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name == other.name,
+        }
+    }
+}
+
+/// Only fold advertised routes. Keep the original listings intact for validation
+/// and saved IDs, including tags grouped under a different alias by the provider.
+pub(super) fn catalog_twins(
+    peers: &[MeshPeer],
+    discovered: &[DiscoveredLocalModels],
+    routes: &[ocean_providers::ModelRoute],
+) -> BTreeMap<String, String> {
+    let mut twins = BTreeMap::new();
+    let Some(direct) = discovered.iter().find(|s| s.provider == "ollama") else {
+        return twins;
+    };
+    let Some(root) = serving_root(&direct.base_url) else {
+        return twins;
+    };
+    let advertised: HashSet<_> = routes.iter().map(|r| r.id.as_str()).collect();
+    let candidates: Vec<_> = direct
+        .models
+        .iter()
+        .filter_map(|model| {
+            let id = format!("ollama/{model}");
+            advertised
+                .contains(id.as_str())
+                .then(|| (id, ModelIdentity::new(direct, model)))
+        })
+        .collect();
+    for source in discovered.iter().filter(|s| s.provider == "mesh") {
+        if serving_root(&source.base_url).as_ref() != Some(&root) {
+            continue;
+        }
+        let Some(peer) = peers.iter().find(|peer| {
+            peer.base_url.trim_end_matches('/') == source.base_url.trim_end_matches('/')
+        }) else {
+            continue;
+        };
+        for model in &source.models {
+            let id = format!("mesh/{model}@{}", peer.name);
+            if !advertised.contains(id.as_str()) {
+                continue;
+            }
+            let identity = ModelIdentity::new(source, model);
+            let mut matches = candidates
+                .iter()
+                .filter(|(_, candidate)| identity.matches(candidate));
+            // Don't guess between multiple serving variants of the same weights.
+            if let Some((direct_id, _)) = matches.next().filter(|_| matches.next().is_none()) {
+                twins.insert(id, direct_id.clone());
+            }
+        }
+    }
+    twins
 }
 
 pub(super) fn key(source: &LocalModelSource) -> SourceKey {

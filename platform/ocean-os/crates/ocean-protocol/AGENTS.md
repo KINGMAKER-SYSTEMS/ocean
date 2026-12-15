@@ -66,7 +66,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   ends the probe, so the listing never adds a timeout to such a turn. An
   explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
   `cargo test --locked -p ocean-protocol --lib local_context`.
-- `local_context` probes native routes and shares Ollama context parsing and
+- `local_context` probes native routes and shares canonical Ollama names, context parsing and
   llama.cpp no-autoload request construction with daemon discovery.
   Requests are bounded, follow no redirects and never autoload a model.
   Ollama fixed context comes from `serving_context_length` or a valid
