@@ -67,6 +67,8 @@ struct Part {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default)]
     function_call: Option<FunctionCall>,
     #[serde(alias = "thought_signature")]
     thought_signature: Option<String>,
@@ -619,7 +621,10 @@ impl GoogleProvider {
             let mut text_buf = String::new();
             let mut text_started = false;
             let mut text_index: usize = 0;
+            let mut thinking_buf = String::new();
+            let mut thinking_started = false;
             let mut tool_blocks = Vec::new();
+            let mut pending_thought_signature: Option<String> = None;
             let mut stop = StopReason::Stop;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
@@ -666,14 +671,26 @@ impl GoogleProvider {
                     }
                     if let Some(content) = cand.content {
                         for part in content.parts {
+                            if part.thought_signature.is_some() && part.function_call.is_none() {
+                                pending_thought_signature = part.thought_signature.clone();
+                            }
                             if let Some(t) = part.text {
                                 if !t.is_empty() {
+                                    if part.thought == Some(true) {
+                                        if !thinking_started {
+                                            thinking_started = true;
+                                            yield Ok(AssistantMessageEvent::ThinkingStart { content_index: text_index });
+                                        }
+                                        thinking_buf.push_str(&t);
+                                        yield Ok(AssistantMessageEvent::ThinkingDelta { content_index: text_index, delta: t });
+                                    } else {
                                     if !text_started {
                                         text_started = true;
                                         yield Ok(AssistantMessageEvent::TextStart { content_index: text_index });
                                     }
                                     text_buf.push_str(&t);
                                     yield Ok(AssistantMessageEvent::TextDelta { content_index: text_index, delta: t });
+                                    }
                                 }
                             }
                             if let Some(fc) = part.function_call {
@@ -720,7 +737,9 @@ impl GoogleProvider {
                                     id,
                                     name: fc.name,
                                     arguments: fc.args,
-                                    thought_signature: part.thought_signature,
+                                    thought_signature: part.thought_signature.or_else(|| {
+                                        pending_thought_signature.take()
+                                    }),
                                 });
                             }
                         }
@@ -738,6 +757,9 @@ impl GoogleProvider {
                 return;
             }
 
+            if thinking_started {
+                yield Ok(AssistantMessageEvent::ThinkingEnd { content_index: text_index, content: thinking_buf.clone() });
+            }
             if text_started {
                 yield Ok(AssistantMessageEvent::TextEnd { content_index: text_index, content: text_buf.clone() });
                 text_index += 1;
@@ -770,6 +792,9 @@ impl GoogleProvider {
                 stop = StopReason::ToolUse;
             }
             let mut out_content: Vec<Content> = Vec::new();
+            if thinking_started {
+                out_content.push(Content::Thinking { thinking: thinking_buf, thinking_signature: None });
+            }
             if text_started {
                 out_content.push(Content::Text { text: text_buf });
             }
@@ -932,9 +957,7 @@ mod tests {
     async fn function_call_thought_signatures_round_trip() {
         // Gemini GenerateContent SSE fixture with placeholder signatures.
         let fixture = concat!(
-            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-glob","name":"glob","args":{"pattern":"*.rs"}},"thoughtSignature":"c2lnLTE="}]}}]}"#,
-            "\n\n",
-            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-read","name":"read","args":{"path":"lib.rs"}},"thoughtSignature":"c2lnLTI="}]},"finishReason":"STOP"}]}"#,
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"thinking...","thought":true,"thoughtSignature":"sig-1"},{"functionCall":{"id":"fc-glob","name":"glob","args":{"pattern":"*.rs"}}},{"functionCall":{"id":"fc-read","name":"read","args":{"path":"lib.rs"}}}]},"finishReason":"STOP"}]}"#,
             "\n\n",
         );
         let sse = futures::stream::iter([Ok(fixture.as_bytes())])
@@ -952,6 +975,15 @@ mod tests {
             }
         };
 
+        assert_eq!(
+            message
+                .content
+                .iter()
+                .filter_map(Content::as_text)
+                .collect::<String>(),
+            ""
+        );
+        assert!(message.content.iter().any(|content| matches!(content, Content::Thinking { thinking, .. } if thinking == "thinking...")));
         let mut context = empty_context();
         context.messages.push(Message::Assistant(message));
         for (id, name) in [("fc-glob", "glob"), ("fc-read", "read")] {
@@ -973,14 +1005,29 @@ mod tests {
             json!([
                 {
                     "functionCall": {"id": "fc-glob", "name": "glob", "args": {"pattern": "*.rs"}},
-                    "thoughtSignature": "c2lnLTE="
+                    "thoughtSignature": "sig-1"
                 },
                 {
-                    "functionCall": {"id": "fc-read", "name": "read", "args": {"path": "lib.rs"}},
-                    "thoughtSignature": "c2lnLTI="
+                    "functionCall": {"id": "fc-read", "name": "read", "args": {"path": "lib.rs"}}
                 }
             ])
         );
+        let unsigned = convert_messages(&[Message::Assistant(AssistantMessage {
+            content: vec![Content::ToolCall {
+                id: "call_1".into(),
+                name: "glob".into(),
+                arguments: json!({}),
+                thought_signature: None,
+            }],
+            api: "google".into(),
+            provider: "google".into(),
+            model: "test".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: now_ms(),
+        })]);
+        assert!(unsigned[0]["parts"][0].get("thoughtSignature").is_none());
     }
 
     // OCEAN-99: vision parity. A user message carrying a Content::Image must

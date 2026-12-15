@@ -76,7 +76,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Google function declarations copy supported Gemini Schema fields recursively
   through properties, items, and anyOf. Zero-argument declarations omit
   parameters. Google tool calls retain the opaque part-level thought signature
-  from the streamed response and replay it on the same function call part.
+  from the streamed response and replay it on the same function call part. A
+  signature on a preceding part attaches to the first unsigned call in that
+  candidate; thought text decodes as Thinking rather than visible Text.
   Unsigned calls omit the field. Verify with `cargo test --locked -p ocean-protocol --lib providers::google::tests`.
 - Gemini HTTP 429 responses with a structured daily request or input-token
   quota violation return the original provider error for pre-stream handling.
