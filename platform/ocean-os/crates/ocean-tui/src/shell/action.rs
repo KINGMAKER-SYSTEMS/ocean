@@ -341,11 +341,7 @@ pub enum Action {
     /// owns the workspace root; empty means "report where we are".
     SwitchProject(String),
     /// The async `GET /v1/models` fetch for the picker came back.
-    ModelsLoaded {
-        current: String,
-        entries: Vec<crate::shell::client::ModelEntry>,
-        pull_peers: Option<Vec<String>>,
-    },
+    ModelsLoaded(crate::shell::client::ModelsResponse),
     ModelPullProgress(String),
     ModelPullFinished {
         notice: Option<String>,
