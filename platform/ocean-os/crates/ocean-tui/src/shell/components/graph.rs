@@ -240,3 +240,85 @@ fn clamp_title(raw: &str, max_cells: usize) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::{component::Component, graph::NodeKind, spatial::Camera};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use unicode_width::UnicodeWidthStr;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("one.md"), "# One\n\n[[two]]").unwrap();
+        fs::write(dir.path().join("two.md"), "# Two").unwrap();
+        dir
+    }
+
+    #[test]
+    fn title_clamping_sanitizes_and_respects_display_cells() {
+        assert_eq!(clamp_title("plain title", 11), "plain title");
+        let sanitized = clamp_title("a\u{1b}[31m\nb\u{7}c", 20);
+        assert!(!sanitized.chars().any(char::is_control));
+        assert!(!sanitized.contains('\u{1b}'));
+        assert_eq!(clamp_title("界界界", 3), "界");
+        assert!(UnicodeWidthStr::width(clamp_title("界界界", 3).as_str()) <= 3);
+        let emoji = clamp_title("😀😀😀", 3);
+        assert!(UnicodeWidthStr::width(emoji.as_str()) <= 3);
+        assert_eq!(clamp_title("anything", 0), "");
+    }
+
+    #[test]
+    fn node_colors_are_distinct_by_kind() {
+        let colors = [
+            NodeKind::Markdown,
+            NodeKind::Source,
+            NodeKind::Config,
+            NodeKind::Other,
+        ]
+        .map(node_color);
+        for (i, color) in colors.iter().enumerate() {
+            assert!(!colors[..i].contains(color));
+        }
+    }
+
+    #[test]
+    fn keys_obey_focus_open_selection_and_camera_reset() {
+        let dir = project();
+        let mut graph = GraphComponent::new(dir.path().to_path_buf());
+        graph.ensure();
+        let initial_selection = graph.graph.as_ref().unwrap().selected;
+        let initial_path = graph.graph.as_ref().unwrap().selected_path().unwrap();
+
+        assert!(graph.handle_key(key(KeyCode::Enter)).is_none());
+        assert_eq!(graph.graph.as_ref().unwrap().selected, initial_selection);
+
+        graph.focused = true;
+        assert!(matches!(
+            graph.handle_key(key(KeyCode::Enter)),
+            Some(Action::OpenFile(path)) if path == initial_path
+        ));
+
+        let g = graph.graph.as_mut().unwrap();
+        g.camera = Camera::new();
+        graph.handle_key(key(KeyCode::Char('h')));
+        graph.handle_key(key(KeyCode::Char('H')));
+        graph.handle_key(key(KeyCode::Char('+')));
+        assert_ne!(
+            graph.graph.as_ref().unwrap().camera.theta,
+            Camera::new().theta
+        );
+        graph.handle_key(key(KeyCode::Char('0')));
+        let camera = graph.graph.as_ref().unwrap().camera;
+        let default = Camera::new();
+        assert_eq!(camera.theta, default.theta);
+        assert_eq!(camera.phi, default.phi);
+        assert_eq!(camera.distance, default.distance);
+        assert_eq!(camera.target, default.target);
+    }
+}
