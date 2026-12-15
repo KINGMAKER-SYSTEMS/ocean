@@ -504,8 +504,9 @@ target.
   deadline as the `p2c_` fixtures do. Never read the row right after the
   registry poll, and never fix this with a sleep.
 - [`src/calls.rs`](src/calls.rs) owns `DaemonTurnRunner`, reservations and leases,
-  including admission and finish. Keep `AppState.call_sessions`, `BusSink`,
-  task setup, persistence retries, routing and characterization tests in `main.rs`.
+  including admission, finish, fallback handoff and live task setup. Keep
+  `AppState.call_sessions`, `BusSink`, persistence retries, routing and
+  characterization tests in `main.rs`.
 - `src/calls.rs` owns the three `POST /v1/calls/{demo,place,webhook}` adapters,
   `PlaceCallRequest` and `webhook_action_to_event`. Preserve transcript order,
   number validation before SIP configuration, response envelopes and signature
@@ -519,7 +520,8 @@ target.
   until `room_finished`. The live sink persists the orchestrator's start without
   republishing the already-announced lifecycle event. Verify with
   `cargo test --locked -p ocean-daemon call_session_ -- --test-threads=1` and the
-  same command with `--features livekit-tap` before the test filter.
+  same command with `--features livekit-tap` before the test filter. Run `call_runner_` and
+  `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
   Verify with `cargo test --locked -p ocean-daemon call_runner_`.
@@ -1327,6 +1329,11 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
   [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
 - [LiveKit room token extraction](../../docs/specs/2026-12-15-ocean-daemon-livekit-room-token-extraction-manifest.md) → `src/calls.rs` with parent filters `token_handler_`, `call_room`, `publish_` and `router_contract_`.
+- `src/calls.rs` — `spawn_call_session` handles lease handoff, credential gates,
+  tap lifetime, STT selection, mute policy and connection-failure end events.
+  The lease and `DaemonTurnRunner` live alongside it. Keep the registry field,
+  `BusSink`, persistence retries, outbound and webhook handlers and
+  characterization tests in `src/main.rs`.
 
 - `tests/model_load/local.rs` — local preload admission, background completion,
   concurrent-load conflicts, slot release on success/failure, independent roots,
