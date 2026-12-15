@@ -29,18 +29,18 @@ const LOCAL_GROUP: &str = "Local";
 /// after the known ones under their own id.
 const GROUPS: &[(&str, &str)] = &[
     ("claude-code", "Claude"),
-    ("anthropic", "Anthropic API"),
-    ("openai-chatgpt", "ChatGPT plan"),
+    ("anthropic", "Anthropic"),
+    ("openai-chatgpt", "ChatGPT"),
     ("openai-codex", "Codex"),
-    ("openai", "OpenAI API"),
+    ("openai", "OpenAI"),
     ("google", "Gemini"),
     ("antigravity", "Antigravity"),
     ("grok", "Grok"),
-    ("xai", "xAI API"),
+    ("xai", "xAI"),
     ("cursor", "Cursor"),
     ("glm", "GLM"),
-    ("kimi-coding", "Kimi coding plan"),
-    ("kimi", "Kimi"),
+    ("kimi-coding", "Kimi"),
+    ("kimi", "Moonshot"),
     ("deepseek", "DeepSeek"),
     ("minimax", "MiniMax"),
     ("openrouter", "OpenRouter"),
@@ -208,6 +208,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn identical_model_labels_survive_in_distinct_provider_groups() {
+        let cases = [
+            (
+                "claude-code",
+                "Claude",
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+            ),
+            (
+                "anthropic",
+                "Anthropic",
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+            ),
+            ("openai-chatgpt", "ChatGPT", "gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("openai-codex", "Codex", "gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("openai", "OpenAI", "gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("grok", "Grok", "grok-4.7", "Grok 4.7"),
+            ("xai", "xAI", "grok-4.7", "Grok 4.7"),
+            ("glm", "GLM", "glm-5.4", "GLM 5.4"),
+            ("kimi-coding", "Kimi", "k3.1-pro", "Kimi K3.1 Pro"),
+            ("kimi", "Moonshot", "kimi-k3.1-pro", "Kimi K3.1 Pro"),
+        ];
+        let routes = cases.map(|(provider, _, model, label)| route(provider, model, label, true));
+        assert_eq!(
+            ids(&build(&routes, "", &[], &[])),
+            cases.map(|(provider, heading, model, _)| (
+                heading.into(),
+                vec![format!("{provider}/{model}")]
+            ))
+        );
     }
 
     #[test]
