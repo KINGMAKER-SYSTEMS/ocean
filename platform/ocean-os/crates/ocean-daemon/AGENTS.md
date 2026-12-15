@@ -330,6 +330,15 @@ target.
   `cargo test --locked -p ocean-daemon --bin ocean-daemon tests::model_catalog_renews_expired_borrowed_claude_login -- --exact`.
 - `model_catalog.rs` projects remembered refusals after merging discovery and
   account catalogs, before building the picker.
+- For #1105, `local_model_discovery::catalog_twins` matches advertised Ollama
+  and mesh routes on a normalized serving root and digest, falling back to
+  canonical Ollama names when either digest is missing. Keep different
+  configured contexts and quantizations separate. `model_catalog` prefers
+  direct routes, merges serving state across all three projections, and keeps
+  the mesh route as an alias. Legacy bare IDs must still round-trip. Keep
+  discovery and `discovered_route_ids` unfiltered for saved mesh selections.
+  Verify with `cargo test -p ocean-daemon model_catalog` and
+  `cargo test -p ocean-daemon local_model_discovery`.
 - `model_pull.rs` resolves configured Ollama and named mesh sources, probing
   each native `/api/tags` before returning the endpoint and its discovery
   source. It owns the `POST /v1/models/pull` and status
