@@ -292,12 +292,22 @@ target.
   identity from the process user. The projection is local configuration, not
   caller authentication or permission to bypass Room/operator authority.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
+- `GET /v1/models` adds lowercase `tier` to every `routes[]` and
+  `picker[].models[]` entry, including account and discovery rows.
+  `model_picker::route_entry` projects the provider's `ModelRoute::tier()`
+  (`featured`, `standard`, `legacy`, `internal`) after selection. Tiers never
+  filter the full catalog or change picker overrides, readiness, `current`
+  or legacy `models`. Older clients can ignore the field. Verify with
+  `cargo test -p ocean-daemon model_catalog` and `cargo test -p ocean-daemon model_picker`.
 - `model_picker.rs` builds the additive `/v1/models` `picker`: the one model
   menu every client renders (TUI, Surface, AgentsWorld). Only ready routes,
   minus local routes whose endpoint answered without them
   (`ocean_providers::local_route_listed`); within a cloud provider an older
   version of a model line is hidden when a newer one is offered; one entry per
-  id and per provider label; grouped as `[{group, models}]`, Local first. The
+  id and per (provider, label) pair. Identical names across providers remain
+  selectable under separate headings, including Kimi and Moonshot. Use
+  `model_display_label` for ChatGPT and Antigravity discovery, preserving
+  effort selection. Groups use `[{group, models}]`, Local first. The
   current default is always kept. `OCEAN_PICKER_SHOW` (route ids) keeps older
   versions and `OCEAN_PICKER_HIDE` (route ids or `provider/*`) hides routes;
   hidden routes stay selectable by id. Antigravity's per-effort `agy` ids

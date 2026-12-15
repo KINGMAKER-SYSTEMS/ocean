@@ -270,22 +270,12 @@ impl ProviderRow {
 /// Static descriptors (no per-open status) for [`ProviderRow`]. Voice uses
 /// dedicated auth blocks so key saves cannot alter agent OAuth/model routing.
 const PROVIDER_TABLE: &[(ProviderSection, &str, &str, &[&str])] = &[
+    (ProviderSection::Agent, "Claude", "claude-code", &[]),
+    (ProviderSection::Agent, "Codex", "openai-codex", &[]),
+    (ProviderSection::Agent, "ChatGPT", "openai-chatgpt", &[]),
     (
         ProviderSection::Agent,
-        "Claude (Claude Code OAuth)",
-        "claude-code",
-        &[],
-    ),
-    (ProviderSection::Agent, "Codex OAuth", "openai-codex", &[]),
-    (
-        ProviderSection::Agent,
-        "ChatGPT plan OAuth",
-        "openai-chatgpt",
-        &[],
-    ),
-    (
-        ProviderSection::Agent,
-        "GLM — Z.AI coding plan",
+        "GLM",
         "glm",
         &[
             "ZAI_API_KEY",
@@ -303,13 +293,13 @@ const PROVIDER_TABLE: &[(ProviderSection, &str, &str, &[&str])] = &[
     ),
     (
         ProviderSection::Agent,
-        "Kimi K3 — coding plan",
+        "Kimi",
         "kimi-coding",
         &["KIMI_CODING_API_KEY", "OCEAN_KIMI_CODING_KEY"],
     ),
     (
         ProviderSection::Agent,
-        "Kimi (Moonshot)",
+        "Moonshot",
         "kimi",
         &["MOONSHOT_API_KEY", "KIMI_API_KEY", "OCEAN_MOONSHOT_API_KEY"],
     ),
@@ -321,13 +311,13 @@ const PROVIDER_TABLE: &[(ProviderSection, &str, &str, &[&str])] = &[
     ),
     (
         ProviderSection::Agent,
-        "Google (Gemini)",
+        "Gemini",
         "google",
         &["GEMINI_API_KEY", "GOOGLE_API_KEY", "OCEAN_GOOGLE_API_KEY"],
     ),
     (
         ProviderSection::Agent,
-        "OpenAI API (agent models)",
+        "OpenAI",
         "openai",
         &["OPENAI_API_KEY", "OCEAN_OPENAI_API_KEY"],
     ),
@@ -12196,13 +12186,32 @@ mod tests {
     }
 
     #[test]
+    fn login_popup_keeps_short_headings_bound_to_auth_blocks() {
+        let rows = App::build_provider_rows();
+        for (key, heading, oauth) in [
+            ("claude-code", "Claude", true),
+            ("openai-codex", "Codex", true),
+            ("openai-chatgpt", "ChatGPT", true),
+            ("glm", "GLM", false),
+            ("kimi-coding", "Kimi", false),
+            ("kimi", "Moonshot", false),
+            ("google", "Gemini", false),
+            ("openai", "OpenAI", false),
+        ] {
+            let row = rows.iter().find(|row| row.block_key == key).unwrap();
+            assert_eq!(row.label, heading);
+            assert_eq!(row.is_oauth(), oauth);
+        }
+    }
+
+    #[test]
     fn login_popup_exposes_kimi_k3_coding_credential() {
         let row = PROVIDER_TABLE
             .iter()
             .find(|(_, _, block_key, _)| *block_key == "kimi-coding")
             .expect("dedicated Kimi coding-plan row");
         assert_eq!(row.0, ProviderSection::Agent);
-        assert!(row.1.contains("Kimi K3"));
+        assert_eq!(row.1, "Kimi");
         assert_eq!(row.3, &["KIMI_CODING_API_KEY", "OCEAN_KIMI_CODING_KEY"]);
     }
 
