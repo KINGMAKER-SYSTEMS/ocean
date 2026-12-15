@@ -1334,7 +1334,11 @@ impl App {
                         self.dispatch(Action::DictationCancel { id });
                     }
                     self.should_quit = true;
-                } else if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc {
+                } else if key.kind == KeyEventKind::Press
+                    && (key.code == KeyCode::Esc
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')))
+                {
                     if let Some(id) = self.active_dictation_id {
                         self.dispatch(Action::DictationCancel { id });
                     }
@@ -1730,6 +1734,30 @@ impl App {
                 self.should_quit = true;
                 return;
             }
+            // ⌃C: standard terminal interrupt. Inside the embedded terminal
+            // dock it belongs to the shell PTY; everywhere else it stops an
+            // active turn (or clears the composer when idle).
+            if k.modifiers.contains(KeyModifiers::CONTROL)
+                && k.code == KeyCode::Char('c')
+                && self.focus != Focus::Term
+            {
+                if self.chat.is_busy() || self.active_request_id.is_some() || self.interrupt_pending
+                {
+                    self.center = Center::Chat;
+                    self.focus_to(Focus::Center);
+                    self.dispatch(Action::InterruptTurn);
+                } else if self.focus == Focus::Center && self.center == Center::Chat {
+                    if self.chat.clear_input() {
+                        self.set_notice("input cleared".into());
+                    } else {
+                        self.set_notice("press Ctrl-Q to quit".into());
+                    }
+                } else {
+                    self.center = Center::Chat;
+                    self.focus_to(Focus::Center);
+                }
+                return;
+            }
             if k.modifiers.contains(KeyModifiers::CONTROL)
                 && k.code == KeyCode::Char('v')
                 && self.focus == Focus::Center
@@ -1813,7 +1841,7 @@ impl App {
                     Focus::Center | Focus::Sessions | Focus::Tree => {
                         self.center = Center::Chat;
                         self.focus_to(Focus::Center);
-                        if self.chat.is_busy() {
+                        if self.chat.is_busy() || self.active_request_id.is_some() {
                             self.dispatch(Action::InterruptTurn);
                         }
                         return;
@@ -2897,13 +2925,31 @@ impl App {
                 if let Some(request_id) = self.active_request_id {
                     self.interrupt_pending = false;
                     self.set_notice("interrupt requested…".into());
-                    let client = self.client.clone();
-                    let tx = self.actions_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx.send(Action::InterruptFinished(
-                            client.cancel_request(request_id).await,
-                        ));
-                    });
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        let client = self.client.clone();
+                        let tx = self.actions_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(Action::InterruptFinished(
+                                client.cancel_request(request_id).await,
+                            ));
+                        });
+                    }
+                } else if self.chat.is_busy()
+                    && !self.chat.has_pending_turn_submission()
+                    && self.session_id.is_some()
+                {
+                    let session_id = self.session_id.unwrap();
+                    self.interrupt_pending = false;
+                    self.set_notice("interrupt requested…".into());
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        let client = self.client.clone();
+                        let tx = self.actions_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(Action::InterruptFinished(
+                                client.cancel_session_active_request(session_id).await,
+                            ));
+                        });
+                    }
                 } else if self.chat.is_busy() {
                     self.interrupt_pending = true;
                     self.set_notice(
@@ -2915,8 +2961,47 @@ impl App {
                 }
             }
             Action::InterruptFinished(result) => match result {
-                Ok(_) => self.set_notice("interrupt sent · waiting for cancellation".into()),
-                Err(error) => self.set_notice(errfmt::humanize(error)),
+                Ok(_) => {
+                    self.set_notice("interrupt sent · waiting for cancellation".into());
+                    if self.chat.is_busy() && tokio::runtime::Handle::try_current().is_ok() {
+                        if let Some(session_id) = self.session_id {
+                            self.spawn_session_activity_probe(
+                                session_id,
+                                self.session_binding_generation,
+                                1_500,
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    let already_ended = error.contains("already terminal")
+                        || error.contains("request not found")
+                        || error.contains("no active request");
+                    if already_ended {
+                        self.active_request_id = None;
+                        self.interrupt_pending = false;
+                        if self.chat.is_busy() {
+                            if let Some(session_id) = self.session_id {
+                                if tokio::runtime::Handle::try_current().is_ok() {
+                                    self.spawn_session_activity_probe(
+                                        session_id,
+                                        self.session_binding_generation,
+                                        0,
+                                        false,
+                                        true,
+                                    );
+                                }
+                            }
+                            self.set_notice("turn already ended · syncing session".into());
+                        } else {
+                            self.set_notice("nothing is running".into());
+                        }
+                    } else {
+                        self.set_notice(errfmt::humanize(error));
+                    }
+                }
             },
             Action::SessionBound(id) => {
                 if self
@@ -11864,6 +11949,47 @@ mod tests {
         assert!(app.focus == Focus::Center);
         assert!(!app.interrupt_pending);
         assert!(!app.status.contains("nothing is running"));
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_a_running_turn_and_clears_input_when_idle() {
+        let ctrl_c = CrosstermEvent::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        let mut app = offline_app();
+        app.chat.adopt_active_turn();
+        app.focus_to(Focus::Center);
+
+        app.on_crossterm(ctrl_c.clone());
+
+        assert!(app.interrupt_pending);
+        assert!(app.status.contains("stop armed"));
+
+        // When idle in chat, Ctrl-C clears draft text without quitting.
+        let mut idle = offline_app();
+        idle.dispatch(Action::ComposerInsert("draft".into()));
+        idle.on_crossterm(ctrl_c.clone());
+        assert!(!idle.should_quit);
+        assert!(idle.status.contains("input cleared"));
+        idle.on_crossterm(ctrl_c);
+        assert!(!idle.should_quit);
+        assert!(idle.status.contains("Ctrl-Q"));
+    }
+
+    #[test]
+    fn interrupt_finished_terminal_error_clears_active_request_id() {
+        let mut app = offline_app();
+        app.chat.adopt_active_turn();
+        app.active_request_id = Some(uuid::Uuid::from_u128(7010));
+
+        app.dispatch(Action::InterruptFinished(Err(
+            "request is already terminal (Completed); cancel ignored".into(),
+        )));
+
+        assert_eq!(app.active_request_id, None);
+        assert!(!app.interrupt_pending);
+        assert!(app.status.contains("turn already ended"));
     }
 
     #[test]

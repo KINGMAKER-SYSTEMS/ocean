@@ -831,6 +831,55 @@ impl DaemonClient {
         }
     }
 
+    /// Look up the daemon's active non-terminal request for `session_id` and
+    /// cancel it. Covers reattached or re-synced sessions where the TUI does
+    /// not have `active_request_id` cached locally.
+    pub async fn cancel_session_active_request(
+        &self,
+        session_id: AgentSessionId,
+    ) -> Result<String, String> {
+        let response = self
+            .http
+            .get(format!("{}/v1/requests", self.base))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("could not read active requests ({status})"));
+        }
+        let value = response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|error| error.to_string())?;
+        let target_session = session_id.to_string();
+        let active_id = value
+            .get("requests")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|requests| {
+                requests.iter().rev().find_map(|req| {
+                    let sid = req.get("session_id").and_then(serde_json::Value::as_str)?;
+                    if sid != target_session {
+                        return None;
+                    }
+                    let state = req.get("state").and_then(serde_json::Value::as_str)?;
+                    if !matches!(
+                        state,
+                        "queued" | "running" | "waiting_for_permission" | "cancelling"
+                    ) {
+                        return None;
+                    }
+                    let raw_id = req.get("request_id").and_then(serde_json::Value::as_str)?;
+                    uuid::Uuid::parse_str(raw_id).ok()
+                })
+            });
+        match active_id {
+            Some(request_id) => self.cancel_request(request_id).await,
+            None => Err("no active request on daemon".into()),
+        }
+    }
+
     /// `POST /v1/permissions/{id}/decision`, replaying the turn's decision
     /// token (OCEAN-185) so the daemon accepts the approval.
     pub async fn permission_decision(
@@ -1111,13 +1160,18 @@ fn rejection_reason(body: &str) -> Option<String> {
 }
 
 /// Preserve explicit daemon provider authority; bare input uses catalog aliases.
-/// Custom ids and legacy responses without a provider remain compatible.
+/// Custom ids (including multi-slash routes like `mesh/hf.co/org/repo:Q4@host`
+/// or `openrouter/anthropic/claude-...`) and legacy responses remain compatible.
 pub fn model_route_id(model: &str, provider: Option<&str>) -> String {
+    if let Some(provider) = provider.filter(|p| !p.is_empty() && *p != "fake") {
+        let prefix = format!("{provider}/");
+        if model.starts_with(&prefix) {
+            return model.to_owned();
+        }
+        return format!("{provider}/{model}");
+    }
     if model.contains('/') {
         return model.to_owned();
-    }
-    if let Some(provider) = provider.filter(|p| !p.is_empty() && *p != "fake") {
-        return format!("{provider}/{model}");
     }
     ocean_providers::catalog_model(model)
         .map(|m| format!("{}/{}", m.provider, m.id))
@@ -1128,22 +1182,23 @@ pub fn model_routes_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    if bare_id_names_local_route(a, b) || bare_id_names_local_route(b, a) {
+        return true;
+    }
     if a.contains('/') && b.contains('/') {
         return false;
     }
     model_route_id(a, None) == model_route_id(b, None)
-        || bare_id_names_local_route(a, b)
-        || bare_id_names_local_route(b, a)
 }
 
 /// Whether `route` is the qualified local route of the bare id `bare`. The
-/// catalog has no route for a bare local model id, and the daemon pins one as
-/// `<provider>/<same id>` on the endpoint that serves it, so the two name the
-/// same selection. Hosted catalog ids keep their strict comparison.
+/// catalog has no route for a bare local model id (including HuggingFace
+/// `hf.co/org/repo:quant` tags), and the daemon pins one as `<provider>/<id>`
+/// on the endpoint that serves it, so the two name the same selection. Hosted
+/// catalog ids keep their strict comparison.
 fn bare_id_names_local_route(bare: &str, route: &str) -> bool {
     const LOCAL_PROVIDERS: [&str; 4] = ["openai-compatible", "ollama", "llama-cpp", "mesh"];
-    !bare.contains('/')
-        && ocean_providers::catalog_model(bare).is_none()
+    ocean_providers::catalog_model(bare).is_none()
         && ocean_providers::catalog_model(route).is_some_and(|known| {
             known.id == bare && LOCAL_PROVIDERS.contains(&known.provider.as_str())
         })
@@ -2184,6 +2239,32 @@ mod tests {
             "qwen3.8:27b-nvfp4",
             "openai-compatible/mimo-v2.6:9b-nvfp4"
         ));
+        // Multi-slash routes (HuggingFace local/mesh tags and OpenRouter models)
+        // must keep their explicit provider prefix instead of dropping it on `/`.
+        assert_eq!(
+            model_route_id("hf.co/org/repo:Q4_K_M@studio", Some("mesh")),
+            "mesh/hf.co/org/repo:Q4_K_M@studio"
+        );
+        assert_eq!(
+            model_route_id("mesh/hf.co/org/repo:Q4_K_M@studio", Some("mesh")),
+            "mesh/hf.co/org/repo:Q4_K_M@studio"
+        );
+        assert_eq!(
+            model_route_id("anthropic/claude-opus-5-5", Some("openrouter")),
+            "openrouter/anthropic/claude-opus-5-5"
+        );
+        assert!(model_routes_match(
+            "hf.co/org/repo:Q4_K_M@studio",
+            "mesh/hf.co/org/repo:Q4_K_M@studio"
+        ));
+        let hf_response: SessionConfigResponse = serde_json::from_value(serde_json::json!({
+            "session_id": uuid::Uuid::from_u128(20),
+            "model": "hf.co/org/repo:Q4_K_M@studio",
+            "provider": "mesh",
+            "config_revision": 5
+        }))
+        .unwrap();
+        assert_eq!(hf_response.model, "mesh/hf.co/org/repo:Q4_K_M@studio");
     }
 
     #[cfg(unix)]

@@ -1,0 +1,8 @@
+- date: 2026-12-15
+- time: 03:28 UTC
+- agent: antigravity
+- worktree: fix/model-switch-and-tui-interrupt
+- type: fix
+- area: ocean-tui/model-switch, ocean-tui/interrupt
+- summary: Fixed multi-slash model route normalization (`mesh/hf.co/...`, `openrouter/...`) in `ocean-tui` so switching to those routes matches daemon session config authority; wired `Ctrl+C` to interrupt active turns (or clear composer input when idle, while passing through in the terminal dock); added session-based active request lookup fallback (`GET /v1/requests` -> `POST /v1/requests/{id}/cancel`) and post-cancel reconciliation so reattached/resynced turns and missed SSE frames can no longer wedge interruption.
+- validation: `cargo test --locked -p ocean-tui` (623 passed, 0 failed), `cargo clippy --locked -p ocean-tui --all-targets -- -D warnings`, `cargo fmt --check`.
