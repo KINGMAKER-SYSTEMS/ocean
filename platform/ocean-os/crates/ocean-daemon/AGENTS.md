@@ -304,7 +304,10 @@ target.
   minus local routes whose endpoint answered without them
   (`ocean_providers::local_route_listed`); within a cloud provider an older
   version of a model line is hidden when a newer one is offered; one entry per
-  id and per provider label; grouped as `[{group, models}]`, Local first. The
+  id and per (provider, label) pair. Identical names across providers remain
+  selectable under separate headings, including Kimi and Moonshot. Use
+  `model_display_label` for ChatGPT and Antigravity discovery, preserving
+  effort selection. Groups use `[{group, models}]`, Local first. The
   current default is always kept. `OCEAN_PICKER_SHOW` (route ids) keeps older
   versions and `OCEAN_PICKER_HIDE` (route ids or `provider/*`) hides routes;
   hidden routes stay selectable by id. Antigravity's per-effort `agy` ids

@@ -366,19 +366,23 @@ fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_prov
     let mut found: std::collections::HashMap<String, (String, Vec<&str>)> =
         std::collections::HashMap::new();
     for (model_id, label) in models {
+        let label = ocean_providers::model_display_label(&label);
         let (base, effort, label) = match split(&model_id) {
             Some((base, effort)) => {
                 let trimmed = label
                     .rsplit_once(" (")
                     .filter(|(_, tail)| tail.trim_end_matches(')').eq_ignore_ascii_case(effort))
-                    .map_or(label.clone(), |(head, _)| head.to_owned());
+                    .map_or(label, |(head, _)| head);
                 (base, Some(effort), trimmed)
             }
             None => (model_id.clone(), None, label),
         };
         let entry = found.entry(base.clone()).or_insert_with(|| {
             order.push(base.clone());
-            (label, Vec::new())
+            (
+                ocean_providers::model_display_label(label).to_owned(),
+                Vec::new(),
+            )
         });
         if let Some(effort) = effort {
             entry.1.push(effort);
@@ -407,7 +411,7 @@ fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_prov
                 id: format!("antigravity/{model_id}"),
                 model_id,
                 provider: "antigravity".into(),
-                label: format!("{label} (Antigravity)"),
+                label,
                 ready: true,
                 unready: Default::default(),
                 effort_levels: efforts.into_iter().map(str::to_owned).collect(),
@@ -550,7 +554,8 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
             label: model
                 .display_name
                 .as_deref()
-                .filter(|name| !name.trim().is_empty())
+                .map(ocean_providers::model_display_label)
+                .filter(|name| !name.is_empty())
                 .unwrap_or(&model.slug)
                 .to_string(),
             ready: true,
@@ -578,6 +583,10 @@ mod tests {
             ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
             ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
             ("claude-opus-5-5", "Claude Opus 5.5"),
+            (
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator (Neon) (Antigravity)",
+            ),
         ]
         .map(|(id, label)| (id.to_owned(), label.to_owned()))
         .to_vec();
@@ -591,17 +600,22 @@ mod tests {
             [
                 (
                     "antigravity/gemini-4-neon-high",
-                    "Gemini 4 Neon (Antigravity)",
+                    "Gemini 4 Neon",
                     "low,medium,high,xhigh".into()
                 ),
                 (
                     "antigravity/gemini-4-carbon-medium",
-                    "Gemini 4 Carbon (Antigravity)",
+                    "Gemini 4 Carbon",
                     "low,medium".into()
                 ),
                 (
                     "antigravity/claude-opus-5-5",
-                    "Claude Opus 5.5 (Antigravity)",
+                    "Claude Opus 5.5",
+                    String::new()
+                ),
+                (
+                    "antigravity/gemini-pro-orchestrator-neon",
+                    "Orchestrator Neon",
                     String::new()
                 ),
             ]
@@ -660,6 +674,28 @@ mod tests {
     }
 
     #[test]
+    fn account_labels_keep_variants_and_fall_back_to_exact_slugs() {
+        let listed = [
+            ("gpt-preview", Some(" GPT Preview (Fast) (API) (ChatGPT) ")),
+            ("gpt-Blank", Some("  ")),
+            ("gpt-missing", None),
+        ]
+        .map(|(slug, name)| OpenAiListedModel {
+            slug: slug.into(),
+            display_name: name.map(str::to_owned),
+            visibility: Some("list".into()),
+        });
+        let routes = account_model_routes(&listed);
+        for (route, label) in routes
+            .iter()
+            .zip(["GPT Preview (Fast)", "gpt-Blank", "gpt-missing"])
+        {
+            assert_eq!(route.label, label);
+            assert_eq!(route.id, format!("openai-chatgpt/{}", route.model_id));
+        }
+    }
+
+    #[test]
     fn account_catalog_builds_routable_dynamic_models_and_hides_refusals() {
         use ocean_providers::{
             account_key, ProviderEnv, ProviderId, RefusalObservation, RefusalStore, SecretString,
@@ -705,7 +741,7 @@ mod tests {
         });
         let mut routes = account_model_routes(&listed);
         assert_eq!(routes[0].id, "openai-chatgpt/gpt-next-preview");
-        assert_eq!(routes[0].label, "gpt-next-preview (ChatGPT)");
+        assert_eq!(routes[0].label, "gpt-next-preview");
         let current = routes[0].id.clone();
         let picker = catalog_picker(
             dir.path(),
