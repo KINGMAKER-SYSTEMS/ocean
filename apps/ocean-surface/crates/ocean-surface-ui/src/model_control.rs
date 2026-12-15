@@ -67,7 +67,20 @@ fn available_efforts(models: &[ModelInfo], id: &str) -> Vec<String> {
         })
 }
 
-fn model_choices(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+fn model_choices(picker: &[ModelInfo], catalog: &[ModelInfo], show_all: bool) -> Vec<ModelInfo> {
+    let source = if show_all { catalog } else { picker };
+    let mut seen = std::collections::HashSet::new();
+    let mut models: Vec<_> = source
+        .iter()
+        .filter(|model| {
+            let visible = match &model.local {
+                Some(local) => local.loaded == Some(true),
+                None => !matches!(model.tier.as_deref(), Some("legacy" | "internal")),
+            };
+            (show_all || (model.ready != Some(false) && visible)) && seen.insert(&model.id)
+        })
+        .cloned()
+        .collect();
     // The daemon's picker arrives already grouped and ordered.
     if models.iter().any(|model| !model.group.is_empty()) {
         return models;
@@ -216,10 +229,17 @@ pub fn NativeStartup(
 
 #[component]
 pub fn ModelControl(daemon: Daemon) -> impl IntoView {
-    let models = daemon.models;
+    let picker = daemon.models;
     let catalog = daemon.model_catalog;
+    let show_all = RwSignal::new(false);
+    let models = Memo::new(move |_| {
+        picker.with(|picker| catalog.with(|catalog| model_choices(picker, catalog, show_all.get())))
+    });
     let current = daemon.default_model;
     let selected = daemon.model_override;
+    let selected_id = Memo::new(move |_| {
+        models.with(|choices| choice_id(choices, &selected.get().unwrap_or_default()))
+    });
     let effort = daemon.thinking_level;
     let daemon = StoredValue::new(daemon);
     let effective_id = move || {
@@ -248,14 +268,14 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
             }
         }>
             <summary class="ocean-model-control__trigger" aria-label="Model and effort">
-                <span class="ocean-model-control__name">{move || model_label(&models.get(), &effective_id())}</span>
+                <span class="ocean-model-control__name">{move || model_label(&catalog.get(), &effective_id())}</span>
                 <span class="ocean-model-control__effort">{move || effort.get().unwrap_or_else(|| "default".into())}</span>
                 <span class="ocean-model-control__chevron" aria-hidden="true">"⌄"</span>
             </summary>
             <div class="ocean-model-control__panel">
                 <label class="ocean-model-control__field">
                     <span>"Model"</span>
-                    <select aria-label="Model for next turn" prop:value=move || choice_id(&models.get(), &selected.get().unwrap_or_default())
+                    <select aria-label="Model for next turn" prop:value=move || selected_id.get()
                         on:change=move |event| {
                             let id = event_target_value(&event);
                             let effective = if id.is_empty() { current.get_untracked().unwrap_or_default() } else { id.clone() };
@@ -267,12 +287,13 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
                             });
                         }>
                         <option value="" prop:selected=move || selected.get().is_none()>"Default model"</option>
-                        <Show when=move || selected.get().is_some_and(|id| !models.get().iter().any(|model| matches_model(model, &id)))>
-                            <option prop:value=move || selected.get().unwrap_or_default() prop:selected=true>
-                                {move || selected.get().unwrap_or_default()}
+                        <Show when=move || selected.get().is_some_and(|id| !models.with(|choices| choices.iter().any(|model| matches_model(model, &id))))>
+                            <option prop:value=move || selected.get().unwrap_or_default() prop:selected=true
+                                disabled=move || selected.get().is_some_and(|id| catalog.with(|entries| entries.iter().any(|m| matches_model(m, &id) && m.ready == Some(false))))>
+                                {move || model_label(&catalog.get(), &selected.get().unwrap_or_default())}
                             </option>
                         </Show>
-                        <For each=move || model_groups(model_choices(models.get())) key=|(group, ids)| (group.clone(), ids.iter().map(|m| m.id.clone()).collect::<Vec<_>>()) children=move |(group, members)| view! {
+                        <For each=move || model_groups(models.get()) key=|(group, ids)| (group.clone(), ids.iter().map(|m| m.id.clone()).collect::<Vec<_>>()) children=move |(group, members)| view! {
                         <optgroup label=group>
                         <For each=move || members.clone() key=|model| model.id.clone() children=move |model| {
                             // `<For>` never re-runs `children` for a key it has
@@ -285,20 +306,25 @@ pub fn ModelControl(daemon: Daemon) -> impl IntoView {
                             // `model` is only the mount-time fallback.
                             let id = model.id.clone();
                             let disabled_id = id.clone();
-                            let selected_id = id.clone();
+                            let option_id = id.clone();
                             let text_id = id.clone();
                             let mount = model.clone();
                             view! {
                                 <option value=id.clone()
-                                    disabled=move || option_unavailable(&models.get(), &disabled_id, &mount)
-                                    prop:selected=move || selected.get().is_some_and(|selected| choice_id(&models.get(), &selected) == selected_id)>
-                                    {move || option_text(&models.get(), &text_id, &model)}
+                                    disabled=move || models.with(|choices| option_unavailable(choices, &disabled_id, &mount))
+                                    prop:selected=move || selected_id.get() == option_id>
+                                    {move || models.with(|choices| option_text(choices, &text_id, &model))}
                                 </option>
                             }
                         } />
                         </optgroup>
                         } />
                     </select>
+                </label>
+                <label class="ocean-model-control__toggle">
+                    <input type="checkbox" prop:checked=move || show_all.get()
+                        on:change=move |event| show_all.set(event_target_checked(&event)) />
+                    <span>"Show all models"</span>
                 </label>
                 <label class="ocean-model-control__field">
                     <span>"Effort"</span>
@@ -352,7 +378,7 @@ mod tests {
             {"id":"claude-code/claude-opus-5-5", "provider":"claude-code", "label":"Opus", "ready":true, "group":"Claude"}
         ]))
         .unwrap();
-        let groups: Vec<_> = model_groups(model_choices(models))
+        let groups: Vec<_> = model_groups(model_choices(&models, &[], false))
             .into_iter()
             .map(|(group, members)| (group, members.into_iter().map(|m| m.id).collect::<Vec<_>>()))
             .collect();
@@ -375,6 +401,54 @@ mod tests {
     }
 
     #[test]
+    fn show_all_round_trip_keeps_selection_metadata_and_unique_routes() {
+        let catalog: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
+            {"id":"featured", "tier":"featured", "ready":true},
+            {"id":"standard", "tier":"standard"},
+            {"id":"old-daemon"},
+            {"id":"unknown", "tier":"future"},
+            {"id":"warm", "tier":"legacy", "local":{"loaded":true}},
+            {"id":"cold", "tier":"featured", "local":{"loaded":false}},
+            {"id":"offline", "ready":false, "local":{"loaded":true}},
+            {"id":"legacy", "tier":"legacy", "aliases":["saved"], "effort_levels":["max"]},
+            {"id":"internal", "tier":"internal"},
+            {"id":"standard"},
+            {"id":"route-only"}
+        ]))
+        .unwrap();
+        let picker = &catalog[..10];
+        let ids = |models: &[ModelInfo]| models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let initial = model_choices(picker, &catalog, false);
+        assert_eq!(
+            ids(&initial),
+            ["featured", "standard", "old-daemon", "unknown", "warm"]
+        );
+        let all = model_choices(picker, &catalog, true);
+        assert_eq!(
+            ids(&all),
+            [
+                "featured",
+                "standard",
+                "old-daemon",
+                "unknown",
+                "warm",
+                "cold",
+                "legacy",
+                "internal",
+                "route-only",
+                "offline"
+            ]
+        );
+        assert!(option_unavailable(&all, "offline", &all[0]));
+        assert!(!option_unavailable(&all, "cold", &all[0]));
+        assert_eq!(choice_id(&all, "saved"), "legacy");
+        assert_eq!(model_choices(picker, &catalog, false), initial);
+        assert_eq!(available_efforts(&catalog, "saved"), ["max"]);
+        assert!(model_choices(&[], &catalog, false).is_empty());
+        assert_eq!(model_choices(&[], &catalog, true), all);
+    }
+
+    #[test]
     fn readiness_orders_connected_routes_first_and_retains_catalog_order() {
         let models: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
             {"id":"disconnected", "provider":"anthropic", "label":"A", "ready":false},
@@ -383,7 +457,7 @@ mod tests {
             {"id":"legacy-daemon", "provider":"deepseek", "label":"D"}
         ]))
         .unwrap();
-        let ids: Vec<_> = model_choices(models)
+        let ids: Vec<_> = model_choices(&[], &models, true)
             .into_iter()
             .map(|model| model.id)
             .collect();
