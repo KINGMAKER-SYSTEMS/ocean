@@ -505,8 +505,14 @@ target.
   registry poll, and never fix this with a sleep.
 - [`src/calls.rs`](src/calls.rs) owns `DaemonTurnRunner`, reservations and leases,
   including admission and finish. Keep `AppState.call_sessions`, `BusSink`,
-  task setup, HTTP handlers and characterization tests in `main.rs`.
-  Call-room admission reserves a generation-tagged lease before outbound dialing
+  task setup, persistence retries, routing and characterization tests in `main.rs`.
+- `src/calls.rs` owns the three `POST /v1/calls/{demo,place,webhook}` adapters,
+  `PlaceCallRequest` and `webhook_action_to_event`. Preserve transcript order,
+  number validation before SIP configuration, response envelopes and signature
+  verification before handoff. Run
+  `cargo test --locked -p ocean-daemon <filter>` separately for `call_demo_`,
+  `call_place_`, `room_started_on_`, `room_finished_on_` and `router_contract_`.
+- Call-room admission reserves a generation-tagged lease before outbound dialing
   or inbound tap setup. Concurrent/redelivered `room_started` events cannot
   publish another `CallStarted` or attach another tap. Task teardown releases
   only its own generation; unavailable feature/config paths retain ownership
@@ -1318,6 +1324,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 ## Child devlog Index
 
+- [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
+  [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
 - [LiveKit room token extraction](../../docs/specs/2026-12-15-ocean-daemon-livekit-room-token-extraction-manifest.md) → `src/calls.rs` with parent filters `token_handler_`, `call_room`, `publish_` and `router_contract_`.
 
 - `tests/model_load/local.rs` — local preload admission, background completion,
