@@ -3720,6 +3720,7 @@ impl AgentRuntime {
             hashline_edits,
             artifact_spill,
             code_intelligence,
+            command_output_minimization,
             structural_edits,
             // Already consumed above (session label at the first durable save);
             // named here so the destructure stays exhaustive.
@@ -3741,10 +3742,7 @@ impl AgentRuntime {
             artifacts: artifact_spill,
             code_intelligence,
             structural_edits,
-            // Minimizer M2 is a runtime-only, default-off checkpoint: no
-            // `PromptControl`/harness-profile field feeds this gate until the
-            // separately reviewed M2c profile wiring lands.
-            command_output_minimization: false,
+            command_output_minimization,
             // IDE01: deferred LSP diagnostics are not yet bound to a daemon
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
@@ -4700,6 +4698,15 @@ pub struct PromptControl {
     /// TRUE in `PromptControl::new` so direct/legacy callers keep today's
     /// behavior unchanged.
     pub code_intelligence: bool,
+    /// Minimizer M2c command-output-minimization capability for this turn.
+    /// When true together with `artifact_spill` and a bound session, built-in
+    /// `bash` offers explicitly tokenized `argv` mode and eligible command
+    /// results receive a provider-only minimized projection with a turn-pinned
+    /// `read artifact://<id>` recovery footer while live events, checkpoints,
+    /// and saved session history retain raw tool output. Set by the daemon
+    /// from the effective `HarnessProfile`; defaults off in
+    /// `PromptControl::new`.
+    pub command_output_minimization: bool,
     /// Daemon opt-in for clients that show exact structural edit previews.
     structural_edits: bool,
     /// Human-facing session label for the first-turn case: the ORIGINAL user
@@ -5017,6 +5024,7 @@ impl PromptControl {
             // TRUE by default: direct/legacy callers keep today's behavior; only
             // the daemon's profile resolution turns it off (voice) — TASK-26.
             code_intelligence: true,
+            command_output_minimization: false,
             structural_edits: false,
             display_title: None,
             agent_instructions: None,
@@ -5073,6 +5081,14 @@ impl PromptControl {
     /// surface's effective `HarnessProfile` capabilities on the daemon side.
     pub fn with_artifact_spill(mut self, on: bool) -> Self {
         self.artifact_spill = on;
+        self
+    }
+
+    /// Enable provider-only command-output minimization for this turn (M2c).
+    /// Requires `artifact_spill` and a bound session to activate in the
+    /// runtime; live events, checkpoints, and saved session history stay raw.
+    pub fn with_command_output_minimization(mut self, on: bool) -> Self {
+        self.command_output_minimization = on;
         self
     }
 
@@ -6568,18 +6584,23 @@ mod tests {
         let default = PromptControl::yolo(false);
         assert!(!default.hashline_edits);
         assert!(!default.artifact_spill);
+        assert!(!default.command_output_minimization);
 
         let profiled = PromptControl::yolo(false)
             .with_hashline_edits(true)
-            .with_artifact_spill(true);
+            .with_artifact_spill(true)
+            .with_command_output_minimization(true);
         assert!(profiled.hashline_edits);
         assert!(profiled.artifact_spill);
+        assert!(profiled.command_output_minimization);
 
         let web_like = PromptControl::yolo(false)
             .with_hashline_edits(false)
-            .with_artifact_spill(true);
+            .with_artifact_spill(true)
+            .with_command_output_minimization(false);
         assert!(!web_like.hashline_edits);
         assert!(web_like.artifact_spill);
+        assert!(!web_like.command_output_minimization);
     }
 
     #[test]
@@ -7063,6 +7084,184 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["matches"].as_array().unwrap().len(), 8);
         assert_eq!(results[1]["matches"], serde_json::json!([]));
+        std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prompt_control_command_output_minimization_propagates_and_keeps_raw_history() {
+        struct ContextRecorder(Arc<std::sync::Mutex<Vec<SessionContext>>>);
+        #[async_trait]
+        impl CapabilityProvider for ContextRecorder {
+            fn id(&self) -> &str {
+                "test-context-recorder"
+            }
+            async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
+                self.0.lock().unwrap().push(ctx.clone());
+                Vec::new()
+            }
+        }
+        struct MinimizationProvider(Arc<std::sync::Mutex<Vec<ocean_protocol::Context>>>, bool);
+        #[async_trait]
+        impl ocean_protocol::Provider for MinimizationProvider {
+            async fn stream(
+                &self,
+                _: &ocean_protocol::Model,
+                ctx: &ocean_protocol::Context,
+                _: &ocean_protocol::StreamOptions,
+            ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+                let mut contexts = self.0.lock().unwrap();
+                contexts.push(ctx.clone());
+                let mut message = scripted_assistant("done");
+                if self.1 && contexts.len() == 1 {
+                    message.content = vec![Content::ToolCall {
+                        id: "call_git_log".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({ "argv": ["git", "log"] }),
+                        thought_signature: None,
+                    }];
+                    message.stop_reason = ocean_protocol::StopReason::ToolUse;
+                }
+                Ok(Box::pin(futures::stream::iter([Ok(
+                    ocean_protocol::AssistantMessageEvent::Done {
+                        reason: message.stop_reason,
+                        message,
+                    },
+                )])))
+            }
+        }
+
+        let mut runtime =
+            provider_refusal_runtime("command-output-minimization-m2c", provider_env(&[]));
+        let workspace = runtime.config_dir.join("workspace");
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&workspace)
+            .status()
+            .unwrap()
+            .success());
+        for i in 0..8 {
+            let msg = format!("commit subject {i:02}\n\nVerbose body line for fixture {i:02}.");
+            assert!(std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Ocean Minimizer Test",
+                    "-c",
+                    "user.email=minimizer-test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    &msg,
+                ])
+                .current_dir(&workspace)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let observed_ctxs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.capabilities = Arc::new(CapabilityRegistry::new(vec![
+            Arc::new(BuiltinProvider::with_artifact_state(&runtime.config_dir)),
+            Arc::new(ContextRecorder(observed_ctxs.clone())),
+        ]));
+
+        // 1. Enabled with artifact_spill: propagates into SessionContext, offers
+        //    argv-mode bash, sends minimized provider-only projection with
+        //    `read artifact://<id>` recovery footer, while live events and
+        //    persisted session history keep the raw git log output unmodified.
+        let enabled_contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(MinimizationProvider(
+            enabled_contexts.clone(),
+            true,
+        ))));
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let req = provider_refusal_prompt(&runtime);
+        let session_id = req.session_id.expect("session id");
+        let res = runtime
+            .prompt(
+                req,
+                PromptControl::yolo(true)
+                    .with_artifact_spill(true)
+                    .with_command_output_minimization(true)
+                    .with_event_sink(event_tx),
+            )
+            .await;
+        assert!(res.ok, "{}", res.stderr);
+
+        let ctx0 = observed_ctxs.lock().unwrap()[0].clone();
+        assert!(ctx0.command_output_minimization && ctx0.artifacts);
+        assert_eq!(
+            ctx0.session_id.as_deref(),
+            Some(session_id.to_string().as_str())
+        );
+
+        let contexts = enabled_contexts.lock().unwrap();
+        let [first, second] = contexts.as_slice() else {
+            panic!("expected 2 rounds, got {}", contexts.len());
+        };
+        let bash_argv = |ctx: &ocean_protocol::Context| {
+            ctx.tools
+                .iter()
+                .find(|t| t.name == "bash")
+                .unwrap()
+                .parameters["properties"]["argv"]
+                .clone()
+        };
+        assert!(bash_argv(first).is_object());
+        let first_tool_text = |msgs: &[Message]| {
+            msgs.iter()
+                .find_map(|m| match m {
+                    Message::ToolResult(tr) => tr.content[0].as_text().map(str::to_owned),
+                    _ => None,
+                })
+                .expect("bash ToolResult")
+        };
+        let provider_text = first_tool_text(&second.messages);
+        assert!(
+            provider_text.contains("[output minimized:")
+                && provider_text.contains("full output: read artifact://"),
+            "unexpected provider projection:\n{provider_text}"
+        );
+
+        let mut live_text = None;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let AgentEvent::ToolExecutionEnd {
+                tool_name, content, ..
+            } = ev
+            {
+                if tool_name == "bash" {
+                    live_text = content[0].as_text().map(str::to_owned);
+                }
+            }
+        }
+        let live_text = live_text.expect("live ToolExecutionEnd");
+        assert!(!live_text.contains("[output minimized:"));
+        assert!(live_text.contains("Author: Ocean Minimizer Test <minimizer-test@example.com>"));
+
+        let saved = session::load(&runtime.config_dir, session_id).unwrap();
+        let saved_text = first_tool_text(&saved.messages);
+        assert_eq!(saved_text, live_text);
+        assert_ne!(saved_text, provider_text);
+
+        // 2. M2 invariant: command_output_minimization(true) without artifact_spill
+        //    propagates into SessionContext while keeping argv-mode minimization off.
+        let no_artifacts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        runtime.test_turn_provider = Some(TestCompactProvider(Arc::new(MinimizationProvider(
+            no_artifacts.clone(),
+            false,
+        ))));
+        let res = runtime
+            .prompt(
+                provider_refusal_prompt(&runtime),
+                PromptControl::yolo(true)
+                    .with_artifact_spill(false)
+                    .with_command_output_minimization(true),
+            )
+            .await;
+        assert!(res.ok, "{}", res.stderr);
+        let ctx1 = observed_ctxs.lock().unwrap()[1].clone();
+        assert!(ctx1.command_output_minimization && !ctx1.artifacts);
+        assert!(bash_argv(&no_artifacts.lock().unwrap()[0]).is_null());
+
         std::fs::remove_dir_all(&runtime.config_dir).unwrap();
     }
 

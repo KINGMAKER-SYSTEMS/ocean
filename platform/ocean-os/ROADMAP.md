@@ -59,10 +59,12 @@ The source-researched mechanism inventory and dated implementation matrix live i
 [`docs/specs/2026-07-03-omp-port-map.md`](docs/specs/2026-07-03-omp-port-map.md).
 Ocean ports mechanisms into current owners rather than reproducing OMP package boundaries.
 
-- [x] Reconcile the effective harness-profile contract: only hashline edits and artifact spill
-      are surface-scoped and carried into `PromptControl`; LSP/memory remain globally registered,
-      while unwired stream-rule/rich-context/minimizer claims were removed. New external surface
-      classification remains a separate policy decision above.
+- [x] Reconcile the effective harness-profile contract: hashline edits, artifact spill,
+      code intelligence, and Minimizer M2c command-output minimization are surface-scoped
+      and carried into `PromptControl`; memory remains globally registered, while unwired
+      stream-rule and rich-context claims were removed. `factory` resolves explicitly to
+      `HarnessProfile::Factory`. New external surface classification remains a separate
+      policy decision above.
 - [x] Bound and attribute the post-turn advisor before broadening it: authoritative source-turn
       identity, a dedicated two-permit fail-open limiter, a fixed 30-second timeout, and
       fixed-cardinality outcome/latency metrics are live in `ocean-daemon`.
@@ -77,7 +79,12 @@ Ocean ports mechanisms into current owners rather than reproducing OMP package b
       tokenized model-invoked Bash argv, keeps live/checkpoint/session history raw, minimizes only
       active-run provider request clones, and pins exact recovery artifacts for that run; design
       acceptance did not enable a harness-profile capability.
-- [ ] Implement the reviewed minimizer M2 design as a characterization-first checkpoint.
+- [x] Implement the reviewed minimizer M2 design (M2b runtime engine + M2c profile wiring):
+      `HarnessProfile::Factory`, `Cli`, and `Tui` enable `command_output_minimization` through
+      `PromptControl` → `SessionContext` (respecting operator kill-switch
+      `OCEAN_COMMAND_MINIMIZATION=0`/`false`/`off`; off for `Web`/`Voice`/`Acp` unless explicitly
+      opted in), keeping live events, checkpoints, and saved session history raw with turn-pinned
+      `read artifact://<id>` recovery footers on minimized provider-only projections.
 - [x] Port the standalone shared walker mechanism as an independent M1 crate. It is
       intentionally outside `default-members`; only the standalone typed-search crate consumes it,
       and neither crate is wired into production runtime capabilities.

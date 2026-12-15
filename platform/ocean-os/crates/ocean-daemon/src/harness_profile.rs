@@ -1,30 +1,46 @@
-//! W0 — effective per-turn harness-profile seam.
+//! W0 / M2c — effective per-turn harness-profile seam.
 //!
-//! A turn's `client_type` selects only the two behaviors this seam actually
+//! A turn's `client_type` selects only the behaviors this seam actually
 //! controls today:
 //!
-//! - hashline-tagged reads plus `hashline_edit`;
-//! - oversized tool-result spill to `artifact://`.
+//! - hashline-tagged reads plus `hashline_edit` (W1);
+//! - oversized tool-result spill to `artifact://` (W3);
+//! - the `lsp` code-intelligence tool (TASK-26);
+//! - provider-only command-output minimization for built-in `bash` argv
+//!   invocations, with turn-pinned `read artifact://<id>` recovery footers and
+//!   raw live/checkpoint/session history (Minimizer M2c), overridable via the
+//!   operator kill-switch env var [`COMMAND_MINIMIZATION_ENV`].
 //!
-//! LSP and memory providers are registered globally and are not profile-gated.
-//! Stream rules, rich-context collection, and a command/context minimizer are
-//! not wired, so they are deliberately absent from [`EffectiveHarnessCapabilities`]
-//! rather than advertised as booleans that no runtime branch reads.
+//! Memory providers are registered globally and are not profile-gated. Stream
+//! rules and rich-context collection are not wired, so they are deliberately
+//! absent from [`EffectiveHarnessCapabilities`] rather than advertised as
+//! booleans that no runtime branch reads.
 //!
-//! Unknown/missing clients retain the existing CLI fallback. Every Ocean
-//! Surface host is mapped explicitly: the browser/PWA (`surface-web`), the
-//! Chrome extension (`surface-extension`) and the Tauri desktop shell
-//! (`surface-tauri`) all run the one shared Leptos/WASM Surface UI, so they
-//! share the Web profile, and Surface voice turns (`leo-voice`) use Voice.
-//! Before this mapping the Tauri desktop fell through to the CLI profile
-//! (ocean-surface PR #233 found the drift when it pinned Surface against the
-//! published session-wire contract).
+//! Unknown/missing clients retain the existing CLI fallback. AgentsWorld
+//! worker turns (`factory`) map explicitly to [`HarnessProfile::Factory`].
+//! Every Ocean Surface host is mapped explicitly: the browser/PWA
+//! (`surface-web`), the Chrome extension (`surface-extension`) and the Tauri
+//! desktop shell (`surface-tauri`) all run the one shared Leptos/WASM Surface
+//! UI, so they share the Web profile, and Surface voice turns (`leo-voice`)
+//! use Voice. Before this mapping the Tauri desktop fell through to the CLI
+//! profile (ocean-surface PR #233 found the drift when it pinned Surface
+//! against the published session-wire contract).
+
+/// Operator kill-switch env var for Minimizer M2c command-output minimization.
+///
+/// Setting `OCEAN_COMMAND_MINIMIZATION` to `0`, `false`, `off`, `no`, or
+/// `disabled` (case-insensitive, surrounding whitespace ignored) disables
+/// `command_output_minimization` for all profiles. Unset or any other value
+/// retains each profile's default.
+pub const COMMAND_MINIMIZATION_ENV: &str = "OCEAN_COMMAND_MINIMIZATION";
 
 /// Which effective harness bundle a turn uses, resolved from `client_type`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HarnessProfile {
     /// Ocean TUI.
     Tui,
+    /// AgentsWorld factory worker turns (`client_type = "factory"`).
+    Factory,
     /// The Ocean Surface hosts: browser/PWA, Chrome extension, Tauri desktop.
     Web,
     /// Voice-only turns.
@@ -47,6 +63,21 @@ pub struct EffectiveHarnessCapabilities {
     /// that is unusable when spoken, and the tool's own registration cost is
     /// pointless on a surface that will never render it.
     pub code_intelligence: bool,
+    /// Enable provider-only command-output minimization for explicitly
+    /// tokenized built-in `bash` `argv` invocations (Minimizer M2c). Enabled
+    /// for `Factory`, `Cli`, and `Tui` unless disabled via
+    /// [`COMMAND_MINIMIZATION_ENV`]; off for `Web`, `Voice`, and `Acp` unless
+    /// explicitly opted in on `PromptControl`.
+    pub command_output_minimization: bool,
+}
+
+fn command_minimization_disabled(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "disabled"
+        )
+    })
 }
 
 impl HarnessProfile {
@@ -54,6 +85,7 @@ impl HarnessProfile {
     ///
     /// Known mappings:
     /// - `tui` → [`Tui`](Self::Tui)
+    /// - `factory` → [`Factory`](Self::Factory)
     /// - `surface-web`, `surface-extension`, `surface-tauri` → [`Web`](Self::Web)
     /// - `leo-voice`, `call-voice` → [`Voice`](Self::Voice)
     /// - `cli` → [`Cli`](Self::Cli)
@@ -65,6 +97,7 @@ impl HarnessProfile {
     pub fn from_client_type(client_type: Option<&str>) -> Self {
         match client_type {
             Some("tui") => Self::Tui,
+            Some("factory") => Self::Factory,
             Some("surface-web") | Some("surface-extension") | Some("surface-tauri") => Self::Web,
             Some("leo-voice") | Some("call-voice") => Self::Voice,
             Some("cli") => Self::Cli,
@@ -79,28 +112,49 @@ impl HarnessProfile {
         self == Self::Web && can_preview && has_decision_token
     }
 
-    /// Return the effective gates applied to `PromptControl` for this turn.
+    /// Return the effective gates applied to `PromptControl` for this turn,
+    /// consulting [`COMMAND_MINIMIZATION_ENV`] for the operator kill-switch.
     ///
-    /// This matrix is behavior-compatible with the pre-reconciliation code:
-    /// ACP previously fell through to CLI, and both profiles had these two gates
-    /// enabled. Mapping `acp-zed` explicitly therefore corrects attribution
-    /// without changing its tool behavior.
+    /// `Factory`, `Tui`, and `Cli` enable command-output minimization by
+    /// default unless `OCEAN_COMMAND_MINIMIZATION` is set to a falsy value
+    /// (`0`, `false`, `off`, `no`, or `disabled`). `Acp`, `Web`, and `Voice`
+    /// leave command-output minimization off.
     pub fn effective_capabilities(self) -> EffectiveHarnessCapabilities {
+        let env_value = std::env::var(COMMAND_MINIMIZATION_ENV).ok();
+        self.effective_capabilities_with_env(env_value.as_deref())
+    }
+
+    /// Pure profile capability matrix given an explicit
+    /// [`COMMAND_MINIMIZATION_ENV`] value.
+    pub(crate) fn effective_capabilities_with_env(
+        self,
+        command_minimization_env: Option<&str>,
+    ) -> EffectiveHarnessCapabilities {
+        let minimization_enabled = !command_minimization_disabled(command_minimization_env);
         match self {
-            Self::Tui | Self::Cli | Self::Acp => EffectiveHarnessCapabilities {
+            Self::Factory | Self::Tui | Self::Cli => EffectiveHarnessCapabilities {
                 hashline_edits: true,
                 artifact_spill: true,
                 code_intelligence: true,
+                command_output_minimization: minimization_enabled,
+            },
+            Self::Acp => EffectiveHarnessCapabilities {
+                hashline_edits: true,
+                artifact_spill: true,
+                code_intelligence: true,
+                command_output_minimization: false,
             },
             Self::Web => EffectiveHarnessCapabilities {
                 hashline_edits: false,
                 artifact_spill: true,
                 code_intelligence: true,
+                command_output_minimization: false,
             },
             Self::Voice => EffectiveHarnessCapabilities {
                 hashline_edits: false,
                 artifact_spill: false,
                 code_intelligence: false,
+                command_output_minimization: false,
             },
         }
     }
@@ -109,6 +163,34 @@ impl HarnessProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CommandMinimizationEnvGuard {
+        previous: Option<OsString>,
+    }
+
+    impl CommandMinimizationEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(COMMAND_MINIMIZATION_ENV);
+            match value {
+                Some(v) => std::env::set_var(COMMAND_MINIMIZATION_ENV, v),
+                None => std::env::remove_var(COMMAND_MINIMIZATION_ENV),
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for CommandMinimizationEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(prev) => std::env::set_var(COMMAND_MINIMIZATION_ENV, prev),
+                None => std::env::remove_var(COMMAND_MINIMIZATION_ENV),
+            }
+        }
+    }
 
     #[test]
     fn structural_edits_require_the_surface_permission_ui() {
@@ -118,7 +200,7 @@ mod tests {
             assert!(!profile.structural_edits(false, true));
             assert!(!profile.structural_edits(true, false));
         }
-        for client in ["tui", "cli", "acp-zed", "leo-voice", "room", ""] {
+        for client in ["tui", "factory", "cli", "acp-zed", "leo-voice", "room", ""] {
             assert!(!HarnessProfile::from_client_type(Some(client)).structural_edits(true, true));
         }
         assert!(!HarnessProfile::from_client_type(None).structural_edits(true, true));
@@ -128,6 +210,7 @@ mod tests {
     fn known_client_types_map_table_driven() {
         let cases = [
             ("tui", HarnessProfile::Tui),
+            ("factory", HarnessProfile::Factory),
             ("surface-web", HarnessProfile::Web),
             ("surface-extension", HarnessProfile::Web),
             ("surface-tauri", HarnessProfile::Web),
@@ -147,26 +230,29 @@ mod tests {
 
     #[test]
     fn verified_in_repo_emitters_keep_their_effective_behavior() {
-        // Source anchors: ocean-tui/shell, ocean-cli, ocean-acp/daemon,
-        // daemon voice adapters + persistent_rooms, and ocean-heartbeat.
+        // Source anchors: ocean-tui/shell, AgentsWorld factory workers,
+        // ocean-cli, ocean-acp/daemon, daemon voice adapters + persistent_rooms,
+        // and ocean-heartbeat.
         let cases = [
-            ("tui", HarnessProfile::Tui, true, true, true),
-            ("cli", HarnessProfile::Cli, true, true, true),
-            ("acp-zed", HarnessProfile::Acp, true, true, true),
-            ("leo-voice", HarnessProfile::Voice, false, false, false),
-            ("call-voice", HarnessProfile::Voice, false, false, false),
-            ("room", HarnessProfile::Cli, true, true, true),
-            ("heartbeat", HarnessProfile::Cli, true, true, true),
+            ("tui", HarnessProfile::Tui, [true, true, true, true]),
+            ("factory", HarnessProfile::Factory, [true, true, true, true]),
+            ("cli", HarnessProfile::Cli, [true, true, true, true]),
+            ("acp-zed", HarnessProfile::Acp, [true, true, true, false]),
+            ("leo-voice", HarnessProfile::Voice, [false; 4]),
+            ("call-voice", HarnessProfile::Voice, [false; 4]),
+            ("room", HarnessProfile::Cli, [true, true, true, true]),
+            ("heartbeat", HarnessProfile::Cli, [true, true, true, true]),
         ];
-        for (client_type, profile, hashline_edits, artifact_spill, code_intelligence) in cases {
+        for (client_type, profile, [h, a, c, m]) in cases {
             let resolved = HarnessProfile::from_client_type(Some(client_type));
             assert_eq!(resolved, profile, "client_type={client_type}");
             assert_eq!(
-                resolved.effective_capabilities(),
+                resolved.effective_capabilities_with_env(None),
                 EffectiveHarnessCapabilities {
-                    hashline_edits,
-                    artifact_spill,
-                    code_intelligence,
+                    hashline_edits: h,
+                    artifact_spill: a,
+                    code_intelligence: c,
+                    command_output_minimization: m,
                 },
                 "client_type={client_type}"
             );
@@ -182,12 +268,13 @@ mod tests {
         let tauri = HarnessProfile::from_client_type(Some("surface-tauri"));
         assert_eq!(tauri, HarnessProfile::Web);
         assert_eq!(
-            tauri.effective_capabilities(),
-            HarnessProfile::from_client_type(Some("surface-web")).effective_capabilities()
+            tauri.effective_capabilities_with_env(None),
+            HarnessProfile::from_client_type(Some("surface-web"))
+                .effective_capabilities_with_env(None)
         );
         assert_ne!(
-            tauri.effective_capabilities(),
-            HarnessProfile::from_client_type(None).effective_capabilities()
+            tauri.effective_capabilities_with_env(None),
+            HarnessProfile::from_client_type(None).effective_capabilities_with_env(None)
         );
     }
 
@@ -216,29 +303,98 @@ mod tests {
 
     #[test]
     fn effective_matrix_contains_only_shipped_profile_gates() {
-        let full = EffectiveHarnessCapabilities {
+        let caps = |p: HarnessProfile| p.effective_capabilities_with_env(None);
+        let minimized = EffectiveHarnessCapabilities {
             hashline_edits: true,
             artifact_spill: true,
             code_intelligence: true,
+            command_output_minimization: true,
         };
-        assert_eq!(HarnessProfile::Tui.effective_capabilities(), full);
-        assert_eq!(HarnessProfile::Acp.effective_capabilities(), full);
-        assert_eq!(HarnessProfile::Cli.effective_capabilities(), full);
+        for p in [
+            HarnessProfile::Factory,
+            HarnessProfile::Tui,
+            HarnessProfile::Cli,
+        ] {
+            assert_eq!(caps(p), minimized);
+        }
         assert_eq!(
-            HarnessProfile::Web.effective_capabilities(),
+            caps(HarnessProfile::Acp),
+            EffectiveHarnessCapabilities {
+                command_output_minimization: false,
+                ..minimized
+            }
+        );
+        assert_eq!(
+            caps(HarnessProfile::Web),
             EffectiveHarnessCapabilities {
                 hashline_edits: false,
                 artifact_spill: true,
                 code_intelligence: true,
+                command_output_minimization: false,
             }
         );
         assert_eq!(
-            HarnessProfile::Voice.effective_capabilities(),
+            caps(HarnessProfile::Voice),
             EffectiveHarnessCapabilities {
                 hashline_edits: false,
                 artifact_spill: false,
                 code_intelligence: false,
+                command_output_minimization: false,
             }
         );
+    }
+
+    #[test]
+    fn factory_profile_and_command_minimization_kill_switch_env() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let min_on = |p: HarnessProfile| p.effective_capabilities().command_output_minimization;
+
+        let _unset = CommandMinimizationEnvGuard::set(None);
+        let factory = HarnessProfile::from_client_type(Some("factory"));
+        assert_eq!(factory, HarnessProfile::Factory);
+        assert_eq!(
+            factory.effective_capabilities(),
+            EffectiveHarnessCapabilities {
+                hashline_edits: true,
+                artifact_spill: true,
+                code_intelligence: true,
+                command_output_minimization: true,
+            }
+        );
+        assert!(min_on(HarnessProfile::Cli) && min_on(HarnessProfile::Tui));
+        for p in [
+            HarnessProfile::Web,
+            HarnessProfile::Voice,
+            HarnessProfile::Acp,
+        ] {
+            assert!(!min_on(p));
+        }
+
+        for kill in ["0", "false", "FALSE", "off", " off ", "no", "disabled"] {
+            let _g = CommandMinimizationEnvGuard::set(Some(kill));
+            assert_eq!(
+                factory.effective_capabilities(),
+                EffectiveHarnessCapabilities {
+                    hashline_edits: true,
+                    artifact_spill: true,
+                    code_intelligence: true,
+                    command_output_minimization: false,
+                },
+                "OCEAN_COMMAND_MINIMIZATION={kill:?}"
+            );
+            assert!(!min_on(HarnessProfile::Cli) && !min_on(HarnessProfile::Tui));
+        }
+
+        for active in ["1", "true", "on", ""] {
+            let _g = CommandMinimizationEnvGuard::set(Some(active));
+            assert!(min_on(factory), "OCEAN_COMMAND_MINIMIZATION={active:?}");
+            for p in [
+                HarnessProfile::Web,
+                HarnessProfile::Voice,
+                HarnessProfile::Acp,
+            ] {
+                assert!(!min_on(p), "OCEAN_COMMAND_MINIMIZATION={active:?}");
+            }
+        }
     }
 }

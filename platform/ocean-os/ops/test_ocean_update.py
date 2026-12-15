@@ -133,7 +133,9 @@ elif name == "launchctl":
         sys.exit(98)
 elif name == "systemctl":
     assert state["manager"] == "systemd"
-    if args == ["--user", "enable", "--now", "ocean-update.timer"]:
+    if args == ["--user", "is-active", "--quiet", "ocean-daemon-update.timer"]:
+        sys.exit(0 if state["source_loaded"] else 3)
+    elif args == ["--user", "enable", "--now", "ocean-update.timer"]:
         schedule.touch()
     elif args == ["--user", "disable", "--now", "ocean-update.timer"]:
         schedule.unlink()
@@ -145,6 +147,14 @@ elif name == "systemctl":
         print(pid)
     elif args[:-1] == ["--user", "show", "-p", "LoadState", "--value"]:
         print("loaded")
+    elif args[:-1] == ["--user", "show", "-p", "UnitFileState", "--value"]:
+        print("enabled")
+    elif args[:-1] == ["--user", "show", "-p", "ActiveState", "--value"]:
+        print("inactive" if not running.read_text() else "active")
+    elif args[:-1] == ["--user", "stop"]:
+        running.write_text("")
+    elif args[:-1] == ["--user", "reset-failed"]:
+        pass
     elif args[:-1] == ["--user", "restart"]:
         restart()
     else:
@@ -274,7 +284,7 @@ class PackageUpdater(unittest.TestCase):
             self.assertIn("WantedBy=timers.target", timer.read_text())
             self.assertIn(f'ExecStart=:"{self.script}" --auto', service.read_text())
             self.assertIn(f'Environment="PATH={self.env["PATH"]}"', service.read_text())
-        self.assertEqual(self.calls("systemctl"), [
+        self.assertEqual([call for call in self.calls("systemctl") if "is-active" not in call], [
             ["--user", "daemon-reload"], ["--user", "enable", "--now", "ocean-update.timer"],
         ] * 2)
         result = self.update("--unschedule")
@@ -303,6 +313,21 @@ class PackageUpdater(unittest.TestCase):
         self.assertTrue(source.exists())
         self.assertTrue((source.parent / f"{UPDATE_LABEL}.plist").exists())
         self.assertIsNone(self.old_process.poll())
+
+    def test_linux_source_timer_keeps_daemon_ownership(self):
+        current = self.supervise()
+        source = self.home / ".config/systemd/user/ocean-daemon-update.timer"
+        source.parent.mkdir(parents=True)
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                if installed:
+                    source.touch()
+                result = self.update(manager="systemd", source_loaded=not installed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("TUI-only", result.stdout)
+                self.assertEqual(current.resolve().name, f"ocean-daemon-{OLD}")
+        self.assertEqual(self.calls("curl"), [])
+        self.assertFalse(any("restart" in call or "stop" in call for call in self.calls("systemctl")))
 
     def test_auto_is_quiet_when_current_and_logs_outcomes(self):
         self.supervise()
