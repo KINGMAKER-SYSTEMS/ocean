@@ -9,8 +9,7 @@ approved design or permission to alter public contracts.
 
 ## Near-term integration gaps
 
-- [ ] Obtain explicit operator rulings on the [proposed Rooms Phase 3 authority/wire contract](docs/specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md).
-      Proposal merge is not acceptance; remote reads require later implementation and activation authority.
+- [x] Obtain explicit operator rulings on the [Rooms Phase 3 authority/wire contract](docs/specs/2026-12-04-ocean-rooms-phase3-remote-resource-manifest.md) — recorded 2026-12-15 (`Risingtides-dev`), accepting the four default rulings in §6; remote reads remain off until implementation and rollout gates pass.
 
 - [ ] Keep cross-repository session, voice, component, and room contracts under
       executable drift checks rather than prose-only synchronization.
