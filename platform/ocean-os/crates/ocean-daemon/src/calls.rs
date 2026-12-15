@@ -1,6 +1,9 @@
-//! LiveKit room token authorization and HTTP handling.
+//! LiveKit room tokens, call session leases and isolated voice turns.
 
-use super::{with_rooms, AppState};
+use super::{
+    build_prompt_control, emit_session_changed, with_rooms, AgentSessionId, AppState,
+    CancellationToken, PermissionMode, PromptRequest, SessionId, Uuid,
+};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
@@ -8,6 +11,8 @@ use axum::{
 };
 use ocean_core::RoomKey;
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Env var holding the operator's LiveKit **publish** capability secret
 /// (OCEAN-220, P0). A request to `POST /v1/rooms/{room_id}/livekit-token` only
@@ -208,4 +213,201 @@ pub(super) async fn room_livekit_token(
             Json(json!({ "ok": false, "error": e })),
         ),
     }
+}
+
+/// The active lane's [`ocean_call::TurnRunner`]: runs one ephemeral agent turn
+/// over a wake command and returns the assistant's reply text for TTS.
+///
+/// It drives the *same* `AgentRuntime` every other turn uses, but call answers
+/// are deliberately fail-closed: Voice profile, `yolo: false`, and zero tools.
+/// The turn lives in its own throwaway session per call (`call:<room>`), tagged `client_type =
+/// "call-voice"`, so a call never pollutes a user's chat session. The reply is
+/// `res.stdout`, the full assistant text the runtime already streamed.
+///
+/// Only constructed in the live (`livekit-tap`) build — the wake/answer lane is
+/// part of the live audio loop — so the default build allows it as dead code.
+#[cfg_attr(not(feature = "livekit-tap"), allow(dead_code))]
+pub(super) struct DaemonTurnRunner {
+    state: AppState,
+    /// Per-call session id, lazily created on the first answer so a call that
+    /// never triggers the active lane never creates a session.
+    pub(super) session_id: Option<SessionId>,
+    cwd: String,
+    room_label: String,
+}
+
+#[cfg_attr(not(feature = "livekit-tap"), allow(dead_code))]
+impl DaemonTurnRunner {
+    pub(super) fn new(state: AppState, room_label: String) -> Self {
+        // Voice answers run in the daemon's own workspace — they read context
+        // and talk, not edit a user's repo. `OCEAN_CALL_CWD` overrides.
+        let cwd = std::env::var("OCEAN_CALL_CWD")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| ".".to_string())
+            });
+        Self {
+            state,
+            session_id: None,
+            cwd,
+            room_label,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ocean_call::TurnRunner for DaemonTurnRunner {
+    async fn run(&mut self, command: &str) -> anyhow::Result<String> {
+        let is_new = self.session_id.is_none();
+        let session_id = *self.session_id.get_or_insert_with(SessionId::new_v4);
+        let request_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+
+        // Call voice cannot present or answer permission prompts. Ignore global
+        // and persisted YOLO and enforce a fail-closed zero-tools posture.
+        let control = build_prompt_control(
+            &self.state,
+            request_id,
+            Some(session_id),
+            PermissionMode::Manual,
+            cancel,
+            None,
+        )
+        .without_tools();
+
+        let prompt_req = PromptRequest {
+            prompt: command.to_string(),
+            images: None,
+            request_id: Some(request_id),
+            session_id: Some(session_id),
+            create_if_missing: is_new,
+            max_turns: None,
+            yolo: false,
+            cwd: self.cwd.clone(),
+            project_id: None,
+            client_type: Some("call-voice".to_string()),
+            decision_token: None,
+        };
+
+        let session_lease = self
+            .state
+            .runtime
+            .try_session_operation(session_id)
+            .map_err(|_| anyhow::anyhow!("call session already has an active operation"))?;
+        emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
+        tracing::info!(
+            room = %self.room_label,
+            %session_id,
+            "call active lane: running agent turn for wake answer"
+        );
+        let res = self
+            .state
+            .runtime
+            .prompt_with_lease(prompt_req, control, &session_lease)
+            .await;
+        emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
+        if res.ok {
+            Ok(res.stdout)
+        } else {
+            anyhow::bail!("agent turn failed: {}", res.stderr)
+        }
+    }
+}
+
+/// One generation of room ownership, including the no-tap lifecycle fallback.
+pub(super) struct CallSessionReservation {
+    id: Uuid,
+    awaiting_room_finished: bool,
+    finished: bool,
+}
+
+/// Owns a room from admission (before an outbound dial awaits) through task
+/// teardown. Drop also releases failed dials, panicked, or cancelled tasks.
+pub(super) struct CallSessionLease {
+    rooms: Arc<Mutex<HashMap<String, CallSessionReservation>>>,
+    room: String,
+    id: Uuid,
+    release_on_drop: bool,
+}
+
+impl Drop for CallSessionLease {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            let mut rooms = self.rooms.lock().unwrap();
+            if rooms
+                .get(&self.room)
+                .is_some_and(|entry| entry.id == self.id)
+            {
+                rooms.remove(&self.room);
+            }
+        }
+    }
+}
+
+impl CallSessionLease {
+    /// No tap owns teardown (feature/config unavailable). Keep the admission
+    /// fence until LiveKit ends the room rather than reopening it on redelivery.
+    pub(super) fn await_room_finished(mut self) {
+        let mut rooms = self.rooms.lock().unwrap();
+        if let Some(entry) = rooms
+            .get_mut(&self.room)
+            .filter(|entry| entry.id == self.id)
+        {
+            if entry.finished {
+                // room_finished raced dial/setup; there will be no later signal.
+                rooms.remove(&self.room);
+            } else {
+                entry.awaiting_room_finished = true;
+            }
+        }
+        self.release_on_drop = false;
+    }
+}
+
+pub(super) fn finish_call_session(state: &AppState, room: &str) {
+    let mut rooms = state.call_sessions.lock().unwrap();
+    // An in-flight dial or live tap still owns its lease. Do not admit a second
+    // tap until that owner actually exits, even if room_finished arrived first.
+    if let Some(entry) = rooms.get_mut(room) {
+        entry.finished = true;
+        if entry.awaiting_room_finished {
+            rooms.remove(room);
+        }
+    }
+}
+
+pub(super) fn begin_call_session(
+    state: &AppState,
+    room: &str,
+    participants: Vec<String>,
+) -> Option<CallSessionLease> {
+    let mut rooms = state.call_sessions.lock().unwrap();
+    if rooms.contains_key(room) {
+        return None;
+    }
+    let id = Uuid::new_v4();
+    rooms.insert(
+        room.to_string(),
+        CallSessionReservation {
+            id,
+            awaiting_room_finished: false,
+            finished: false,
+        },
+    );
+    state.events.emit(ocean_core::EventEnvelope::new(
+        ocean_core::OceanEvent::CallStarted {
+            call_id: room.to_string(),
+            room_id: room.to_string(),
+            participants,
+        },
+    ));
+    Some(CallSessionLease {
+        rooms: state.call_sessions.clone(),
+        room: room.to_string(),
+        id,
+        release_on_drop: true,
+    })
 }
