@@ -1,6 +1,6 @@
 # Ocean Rooms — Phase 3 remote-resource manifest
 
-**Status: Proposed — awaiting operator acceptance**
+**Status: Accepted — operator rulings recorded 2026-12-15 (`Risingtides-dev`)**
 
 **Date:** 2026-12-04
 
@@ -393,26 +393,14 @@ GitHub-read subset requires separate implementation authority; its factory statu
 separate holds. Existing `file_issue` implementation is not an alias or implicit authorization for
 `factory_request`. No payments, publishing or factory writes can be hidden behind a read verb.
 
-## 6. UNRULED operator decisions
+## 6. Operator decisions (Recorded 2026-12-15)
 
-Every choice below is **UNRULED**, not acceptance by default. Record explicit operator decisions in this
-public proposal or an existing public decision record. Alternatives that amend Gate 0 require explicit
-amendment, not inference.
+Recorded explicitly by operator `Risingtides-dev` (John Smathers) on 2026-12-15 UTC, accepting all four recommended default rulings below:
 
-- **Transport:** default same-tailnet direct mTLS plus enrolled-key proof and private endpoint configuration
-  as above. Alternative: a reviewed equivalent channel-binding format; cross-tailnet/relay transport stays
-  deferred.
-- **Admission:** default independent operator-created bindings on coordinator and owner, pinned installed
-  package, one-use tickets and per-release generation checks. Alternative: a separately reviewed
-  delegated-binding contract; never synchronize counters or accept coordinator-only authority by
-  convenience.
-- **Resource scope / #500:** default folder stat/list/read plus explicitly scoped repository `github_read`.
-  Alternative: folder-only first implementation with repository reads held. Both alternatives defer
-  `factory_status` service reads and `factory_request` control/writes; neither creates ambient authority.
-- **Budgets / replay:** default the ceilings, 5-second clock skew and 24-hour metadata-only tombstones
-  above, plus the UNRULED storage/page/watermark/recovery defaults and measurement gate in §4.1;
-  bounded alternatives there require explicit ruling. Raising Gate 0 ceilings
-  requires a new reviewed ruling.
+- **Transport (ACCEPTED — default):** same-tailnet direct mTLS plus enrolled-key proof and private endpoint configuration as above; cross-tailnet/relay transport remains deferred.
+- **Admission (ACCEPTED — default):** independent operator-created bindings on coordinator and owner, pinned installed package, one-use tickets, and per-release generation checks.
+- **Resource scope / #500 (ACCEPTED — default):** folder stat/list/read plus explicitly scoped repository `github_read`; `factory_status` service reads and `factory_request` control/writes remain deferred to separate authority contracts.
+- **Budgets / replay (ACCEPTED — default):** the §4.1 ceilings, 5-second clock skew, 24-hour metadata-only tombstones, storage/page/watermark/recovery defaults, and measurement gate. Raising Gate 0 ceilings still requires a new reviewed ruling.
 
 Future implementations must prove identity/channel replay refusal, independent admission,
 revocation-at-release races, cancellation/reconnect, bounded paging, crash-safe replay, path confinement and
