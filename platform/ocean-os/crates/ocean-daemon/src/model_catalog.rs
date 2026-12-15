@@ -189,7 +189,14 @@ pub(super) async fn models_list(
         .collect();
     let routes: Vec<_> = routes
         .iter()
-        .map(|route| with_local(&route.provider, &route.model_id, json!(route), &local))
+        .map(|route| {
+            with_local(
+                &route.provider,
+                &route.model_id,
+                super::model_picker::route_entry(route),
+                &local,
+            )
+        })
         .collect();
     Json(json!({
         "ok": true,
@@ -680,6 +687,36 @@ mod tests {
     }
 
     #[test]
+    fn account_routes_and_picker_add_only_tier_for_older_consumers() {
+        let cases = [
+            ("gpt-6.1-sol", "featured"),
+            ("gpt-next-preview", "standard"),
+            ("gpt-4o-mini", "legacy"),
+            ("gpt-reserve", "internal"),
+        ];
+        let listed = cases.map(|(slug, _)| OpenAiListedModel {
+            slug: slug.into(),
+            display_name: None,
+            visibility: None,
+        });
+        let routes = account_model_routes(&listed);
+        let picker = super::super::model_picker::build(&routes, "", &[], &[]);
+        let entries = picker[0]["models"].as_array().unwrap();
+        assert_eq!(entries.len(), cases.len());
+        for ((slug, tier), route) in cases.into_iter().zip(&routes) {
+            let entry = super::super::model_picker::route_entry(route);
+            assert_eq!(entry["tier"], tier);
+            assert_eq!(entry["id"], format!("openai-chatgpt/{slug}"));
+            assert_eq!(entry["model_id"], slug);
+            assert!(entries.contains(&entry));
+            // The pre-tier route type ignores the extra field. Re-encoding it
+            // must preserve every original field, including effort choices.
+            let old: ocean_providers::ModelRoute = serde_json::from_value(entry).unwrap();
+            assert_eq!(json!(old), json!(route));
+        }
+    }
+
+    #[test]
     fn account_catalog_builds_routable_dynamic_models_and_hides_refusals() {
         use ocean_providers::{
             account_key, ProviderEnv, ProviderId, RefusalObservation, RefusalStore, SecretString,
@@ -738,7 +775,11 @@ mod tests {
         );
         assert_eq!(json!(routes[0])["unready_reason"], "no_balance");
         assert!(!routes[0].ready);
-        assert_eq!(picker[0]["models"], json!([routes[1]]));
+        assert_eq!(picker[0]["models"][0]["tier"], "standard");
+        assert_eq!(
+            picker[0]["models"],
+            json!([super::super::model_picker::route_entry(&routes[1])])
+        );
         assert!(routes[1].ready);
     }
 

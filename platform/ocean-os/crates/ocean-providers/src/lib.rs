@@ -2768,6 +2768,54 @@ pub struct ModelRoute {
     pub unready: UnreadyDetails,
 }
 
+/// Presentation metadata only. Every tier remains selectable by exact route id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTier {
+    Featured,
+    Standard,
+    Legacy,
+    Internal,
+}
+
+impl ModelRoute {
+    /// Use the provider and wire id so discovery, labels and auth readiness
+    /// cannot change a model's tier or classify a same-named local model.
+    pub fn tier(&self) -> ModelTier {
+        use ModelTier::*;
+        match (self.provider.as_str(), self.model_id.as_str()) {
+            ("openai-codex" | "openai" | "openai-chatgpt", "codex-auto-review" | "gpt-reserve") => {
+                Internal
+            }
+            ("openai-codex" | "openai" | "openai-chatgpt", id)
+                if id.starts_with("gpt-5.6-") || id.starts_with("gpt-4o") =>
+            {
+                Legacy
+            }
+            ("glm", id) if id.starts_with("glm-4.") || matches!(id, "glm-5" | "glm-5.2") => Legacy,
+            ("kimi" | "kimi-coding", id) if id.starts_with("kimi-k2") => Legacy,
+            ("kimi-coding", "kimi-for-coding" | "kimi-for-coding-highspeed") => Legacy,
+            ("kimi-coding", id) if id.starts_with("k2") => Legacy,
+
+            ("openai-codex" | "openai" | "openai-chatgpt", "gpt-6.3-astra" | "gpt-6.2-sol")
+            | ("openai" | "openai-chatgpt", "gpt-6.1-sol" | "gpt-6.1-terra")
+            | (
+                "claude-code" | "anthropic",
+                "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5",
+            )
+            | ("google", "gemini-4-neon" | "gemini-4-hydrogen")
+            | ("glm", "glm-5.4")
+            | ("kimi", "kimi-k3.1-pro")
+            | ("kimi-coding", "k3.1-pro")
+            | ("minimax", "MiniMax-M3" | "MiniMax-M3.1-Flash")
+            | ("deepseek", "deepseek-v4-pro" | DEEPSEEK_FLASH_MODEL)
+            | ("grok" | "xai", "grok-4.7")
+            | ("cursor" | "antigravity", "auto") => Featured,
+            _ => Standard,
+        }
+    }
+}
+
 /// Pure catalog; readiness is resolved separately from the caller's environment.
 pub fn model_routes() -> Vec<ModelRoute> {
     let legacy = known_models();
@@ -4455,6 +4503,68 @@ mod tests {
         let env_key = resolve_provider_config(&env).unwrap().credential.unwrap();
         assert!(matches!(env_key.source, CredentialSource::Env { .. }));
         assert!(env_key.secret.expose() == "synthetic-env-key");
+    }
+
+    #[test]
+    fn route_tiers_preserve_qualified_and_wire_ids() {
+        use ModelTier::*;
+        let routes = model_routes();
+        for (id, tier) in [
+            ("openai-codex/codex-auto-review", Internal),
+            ("openai-codex/gpt-reserve", Internal),
+            ("openai-codex/gpt-5.6-sol", Legacy),
+            ("openai/gpt-5.6-terra", Legacy),
+            ("openai/gpt-4o", Legacy),
+            ("openai/gpt-4o-mini", Legacy),
+            ("glm/glm-4.5-air", Legacy),
+            ("glm/glm-5", Legacy),
+            ("glm/glm-5.2", Legacy),
+            ("glm/glm-5-turbo", Standard),
+            ("glm/glm-5.1", Standard),
+            ("kimi/kimi-k2.6", Legacy),
+            ("kimi-coding/kimi-for-coding", Legacy),
+            ("kimi-coding/kimi-for-coding-highspeed", Legacy),
+            ("openai-codex/gpt-6.3-astra", Featured),
+            ("openai/gpt-6.1-sol", Featured),
+            ("openai-chatgpt/gpt-6.1-sol", Featured),
+            ("anthropic/claude-fable-5-2", Featured),
+            ("claude-code/claude-sonnet-5-5", Featured),
+            ("google/gemini-4-neon", Featured),
+            ("glm/glm-5.4", Featured),
+            ("kimi/kimi-k3.1-pro", Featured),
+            ("kimi-coding/k3.1-pro", Featured),
+            ("minimax/MiniMax-M3.1-Flash", Featured),
+            ("deepseek/deepseek-flash", Featured),
+            ("grok/grok-4.7", Featured),
+            ("xai/grok-4.7", Featured),
+            ("cursor/auto", Featured),
+            ("antigravity/auto", Featured),
+        ] {
+            let route = routes
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(route.tier(), tier, "{id}");
+            assert_eq!(id, format!("{}/{}", route.provider, route.model_id));
+        }
+    }
+
+    #[test]
+    fn dynamic_tiers_are_scoped_to_the_provider_and_exact_wire_spelling() {
+        let mut route = model_routes().remove(0);
+        for (provider, wire, expected) in [
+            ("openai-chatgpt", "gpt-5.6-preview", ModelTier::Legacy),
+            ("kimi-coding", "k2.8", ModelTier::Legacy),
+            ("glm", "glm-5.20", ModelTier::Standard),
+            ("minimax", "minimax-m3", ModelTier::Standard),
+            ("ollama", "gpt-reserve", ModelTier::Standard),
+            ("openai-compatible", "gpt-4o", ModelTier::Standard),
+            ("mesh", "org/model:Q4@studio", ModelTier::Standard),
+        ] {
+            route.provider = provider.into();
+            route.model_id = wire.into();
+            assert_eq!(route.tier(), expected, "{provider}/{wire}");
+        }
     }
 
     #[test]
