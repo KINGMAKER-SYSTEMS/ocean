@@ -17986,21 +17986,12 @@ esac
                 std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
             }
             let ready = sign_in == Some(true);
-            let mut expected = vec![("antigravity/auto", "Antigravity (CLI default)")];
+            let mut expected = vec![("antigravity/auto", "Antigravity")];
             // One entry per model; the listed efforts become its effort levels.
             let discovered = [
-                (
-                    "antigravity/gemini-4-hydrogen-high",
-                    "Gemini 4 Hydrogen (Antigravity)",
-                ),
-                (
-                    "antigravity/gemini-4-neon-high",
-                    "Gemini 4 Neon (Antigravity)",
-                ),
-                (
-                    "antigravity/claude-sonnet-5-5-high",
-                    "Claude Sonnet 5.5 (Antigravity)",
-                ),
+                ("antigravity/gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
+                ("antigravity/gemini-4-neon-high", "Gemini 4 Neon"),
+                ("antigravity/claude-sonnet-5-5-high", "Claude Sonnet 5.5"),
             ];
             if ready {
                 expected.extend(discovered);
