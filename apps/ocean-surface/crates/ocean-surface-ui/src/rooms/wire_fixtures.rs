@@ -590,3 +590,31 @@ fn device_action_package_previews_decode() {
     let legacy: RoomAgentPackagePreview = serde_json::from_value(serde_json::json!({})).unwrap();
     assert!(legacy.device_action_grants.is_empty());
 }
+
+#[test]
+fn roster_agent_owners_decode_populated_and_omitted() {
+    let mut payload = fixture_value("room_get");
+    payload.as_object_mut().unwrap().remove("agent_owners");
+    let legacy: RoomGetResponse = serde_json::from_value(payload.clone()).unwrap();
+    assert!(legacy.agent_owners.is_empty());
+    payload["agent_owners"] = serde_json::json!([
+        { "agent_id": "researcher", "owner_id": "alice", "owner_present": true },
+        { "agent_id": "writer", "owner_id": "bob", "owner_present": false }
+    ]);
+    let response: RoomGetResponse = serde_json::from_value(payload).unwrap();
+    assert_eq!(
+        response.agent_owners,
+        vec![
+            RoomAgentOwner {
+                agent_id: "researcher".into(),
+                owner_id: "alice".into(),
+                owner_present: true
+            },
+            RoomAgentOwner {
+                agent_id: "writer".into(),
+                owner_id: "bob".into(),
+                owner_present: false
+            },
+        ]
+    );
+}

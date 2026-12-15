@@ -101,6 +101,15 @@ pub struct RoomParticipant {
     pub display_name: String,
 }
 
+/// Daemon-owned attribution adjacent to the room roster. Presence means the
+/// owner is still a room participant, not that their device is online.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RoomAgentOwner {
+    pub agent_id: String,
+    pub owner_id: String,
+    pub owner_present: bool,
+}
+
 /// What kind of transcript entry a message is. Mirrors
 /// `ocean_core::RoomMessageKind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -437,6 +446,8 @@ enum ReadCursorProjectionTarget {
 #[derive(Debug, Clone, Deserialize)]
 struct RoomGetResponse {
     #[serde(default)]
+    agent_owners: Vec<RoomAgentOwner>,
+    #[serde(default)]
     ok: bool,
     #[serde(default)]
     room: Option<Room>,
@@ -520,7 +531,9 @@ impl<'a> CreateRoomBody<'a> {
             key,
             name,
             trigger_policy: RoomTriggerPolicy::create_default(),
-            workspace_root,
+            workspace_root: workspace_root
+                .map(str::trim)
+                .filter(|root| !root.is_empty()),
         }
     }
 }
@@ -744,6 +757,8 @@ pub struct Rooms {
     pub open_key: RwSignal<Option<String>>,
     /// The open room's full record (roster + metadata).
     pub open_room: RwSignal<Option<Room>>,
+    /// Ownership from the current room GET; absent on older daemons.
+    pub agent_owners: RwSignal<Vec<RoomAgentOwner>>,
     /// The open room's transcript, ascending by `seq`.
     pub transcript: RwSignal<Vec<RoomMessage>>,
     /// The open room's agent work cards (team-platform P3), start-ordered.
@@ -935,6 +950,7 @@ impl Rooms {
             rooms_loading_more: RwSignal::new(false),
             open_key: RwSignal::new(None),
             open_room: RwSignal::new(None),
+            agent_owners: RwSignal::new(Vec::new()),
             transcript: RwSignal::new(Vec::new()),
             runs: RwSignal::new(Vec::new()),
             status: RwSignal::new(String::new()),
@@ -1328,6 +1344,7 @@ impl Rooms {
     fn reset_room_state(&self) {
         self.focus_thread.set(None);
         self.open_room.set(None);
+        self.agent_owners.set(Vec::new());
         self.transcript.set(Vec::new());
         self.runs.set(Vec::new());
         self.access.set(None);
@@ -1889,6 +1906,7 @@ impl Rooms {
                         r.room,
                         OpenCatchUp::start(r.transcript, r.has_more, r.next_seq),
                         r.access,
+                        r.agent_owners,
                     )),
                     Ok(r) => Err(format!(
                         "room load failed: {}",
@@ -1912,7 +1930,7 @@ impl Rooms {
                 return;
             }
             match result {
-                Ok((room, mut catch_up, access)) => {
+                Ok((room, mut catch_up, access, agent_owners)) => {
                     // Bounded one-time catch-up past the daemon's open page.
                     // Not polling: it ends at the first exhausted page and the
                     // SSE tail below stays the sole forward-ingest path.
@@ -1936,6 +1954,7 @@ impl Rooms {
                     }
                     let transcript = catch_up.finish();
                     me.open_room.set(room);
+                    me.agent_owners.set(agent_owners);
                     me.transcript.set(transcript.clone());
                     me.access.set(Some(access.clone()));
                     update_open_summary_from_open_room(
@@ -2225,6 +2244,7 @@ impl Rooms {
             };
             if r.ok && me.room_is_current(generation_id, &key) {
                 me.open_room.set(r.room);
+                me.agent_owners.set(r.agent_owners);
             }
         });
     }
@@ -5480,6 +5500,20 @@ mod tests {
                 "trigger_policy": canonical_wake_policy_json(),
                 "workspace_root": "/Users/me/dev/ocean",
             })
+        );
+    }
+
+    #[test]
+    fn create_body_omits_blank_workspace_root() {
+        for root in [None, Some(""), Some("  \n")] {
+            let body = CreateRoomBody::new("ops", "Ops", root);
+            let payload = serde_json::to_value(body).unwrap();
+            assert!(payload.get("workspace_root").is_none());
+        }
+        let body = CreateRoomBody::new("ops", "Ops", Some("  /srv/ocean  "));
+        assert_eq!(
+            serde_json::to_value(body).unwrap()["workspace_root"],
+            "/srv/ocean"
         );
     }
 
