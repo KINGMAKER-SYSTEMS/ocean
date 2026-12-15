@@ -1,15 +1,15 @@
-//! LiveKit room tokens, call session leases and isolated voice turns.
+//! Call HTTP adapters, LiveKit room tokens, call session leases and isolated voice turns.
 
 use super::{
-    build_prompt_control, emit_session_changed, with_rooms, AgentSessionId, AppState,
-    CancellationToken, PermissionMode, PromptRequest, SessionId, Uuid,
+    build_prompt_control, emit_session_changed, spawn_call_session, with_rooms, AgentSessionId,
+    AppState, BusSink, CancellationToken, PermissionMode, PromptRequest, SessionId, Uuid,
 };
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     Json,
 };
-use ocean_core::RoomKey;
+use ocean_core::{OceanEvent, RoomKey};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -410,4 +410,271 @@ pub(super) fn begin_call_session(
         id,
         release_on_drop: true,
     })
+}
+
+/// Demo: run the ocean-call orchestrator over a scripted transcript and emit
+/// the real call events (CallStarted/Transcript/Task/Summary/Ended) onto the
+/// SSE rail. Proves the daemon→orchestrator→EventBus path end to end WITHOUT
+/// any Twilio/LiveKit account — the live `place_call` path is gated on those.
+pub(super) async fn call_demo(State(state): State<AppState>) -> Json<serde_json::Value> {
+    use ocean_call::{
+        CallSession, EventSink, Summarizer, SummaryPolicy, TranscriptSegment, WakeGate,
+    };
+
+    // Mint a unique `call:<uuid>` room so each demo run produces a fresh,
+    // independently-queryable transcript (a fixed key would collide on the second
+    // run). The same key is announced via CallStarted and returned below so the
+    // caller can read it back at GET /v1/rooms/persistent/{room}/transcript.
+    let room = format!("call:{}", Uuid::new_v4());
+    // Persistence-enabled sink: events both stream onto the SSE rail AND land in
+    // the durable room store (OCEAN-170), so the demo transcript survives a
+    // restart with no LiveKit/Twilio account in the loop. Counter-shared
+    // (OCEAN-255): dropped writes fold into `/health`'s `persist_failures_total`.
+    let mut sink = BusSink::with_persistence_counter(
+        state.events.clone(),
+        state.rooms.clone(),
+        state.persist_failures.clone(),
+    );
+    let mut session = CallSession::new(
+        format!("demo-{}", Uuid::new_v4()),
+        Summarizer::new(SummaryPolicy {
+            every_n_segments: 3,
+            silence_ms: 15_000,
+        }),
+        WakeGate::new(false, 2_000),
+    );
+
+    session.start(&mut sink, &room, vec!["sip:+17035081859".into()]);
+    let script = [
+        ("caller", "hey thanks for jumping on", 0u64),
+        ("caller", "so for the Warner Q3 push", 2_000),
+        ("caller", "I'll send the master to Atlantic tonight", 4_000),
+        (
+            "caller",
+            "and we need to verify the toll-free number by Friday",
+            7_000,
+        ),
+        ("caller", "hey Ocean what did we just agree to", 10_000),
+    ];
+    for (speaker, text, ms) in script {
+        let outcome =
+            session.on_segment(TranscriptSegment::final_(speaker, text, ms), ms, &mut sink);
+        // Offline demo path: there's no agent runtime here to run the real summary
+        // turn (that lives in the live `run_call_session` loop), so the debounced
+        // raw transcript is emitted directly as the summary to exercise the
+        // persistence path. The live call path produces an LLM summary instead.
+        if let Some(transcript) = outcome.summary_due {
+            sink.emit(OceanEvent::CallSummaryUpdated {
+                summary: transcript,
+                as_of_ms: ms,
+            });
+        }
+    }
+    session.end(&mut sink, 12_000);
+
+    Json(json!({
+        "ok": true,
+        "room": room,
+        "streaming_on": "/v1/events",
+        "transcript_at": format!("/v1/rooms/persistent/{room}/transcript"),
+    }))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct PlaceCallRequest {
+    /// Number to dial; any common format (normalized to E.164 server-side).
+    pub(super) to: String,
+}
+
+/// Place a real outbound call. The operator's trigger: POST { "to": "..." }.
+///
+/// If the SIP/LiveKit env is configured (LIVEKIT_URL/_API_KEY/_API_SECRET +
+/// OCEAN_CALL_OUTBOUND_TRUNK + OCEAN_CALL_CALLER_NUMBER), this mints a call
+/// room and dials via the verified LiveKit SIP bridge. If not, it returns 503
+/// naming exactly what's unset — so the only thing between here and a ringing
+/// phone is John's Twilio upgrade + LiveKit Cloud account, and the error says so.
+pub(super) async fn call_place(
+    State(state): State<AppState>,
+    Json(req): Json<PlaceCallRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    use ocean_call::{normalize_e164, CallBridge, LiveKitSipBridge, SipConfig};
+
+    let Some(dialed) = normalize_e164(&req.to) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("not a valid phone number: {}", req.to) })),
+        );
+    };
+
+    let config = match SipConfig::from_env() {
+        Ok(c) => c,
+        Err(missing) => {
+            // Not a code failure — the account/creds aren't provisioned yet.
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "blocked_on": "telephony not configured",
+                    "missing": missing,
+                    "needed_env": [
+                        "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET",
+                        "OCEAN_CALL_OUTBOUND_TRUNK", "OCEAN_CALL_CALLER_NUMBER"
+                    ],
+                    "note": "Requires a LiveKit Cloud account + a Twilio SIP trunk (paid). Once set, this route dials for real."
+                })),
+            );
+        }
+    };
+
+    let bridge = match LiveKitSipBridge::new(config) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": e })),
+            );
+        }
+    };
+
+    // Mint a call room and emit CallStarted so subscribers see the attempt.
+    let room = format!("call:{}", Uuid::new_v4());
+    let lease = begin_call_session(&state, &room, vec![format!("sip:{dialed}")])
+        .expect("new outbound room is unique");
+
+    match bridge.place_call(&dialed, &room).await {
+        Ok(call) => {
+            // Dial accepted — spawn the running call-session task so audio →
+            // STT → orchestrator → TTS starts the moment the room has media.
+            // (Inert without the `livekit-tap` feature / live creds; logs why.)
+            spawn_call_session(&state, &call.room, vec![format!("sip:{dialed}")], lease);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "dialed": call.dialed,
+                    "room": call.room,
+                    "participant_id": call.participant_id,
+                    "streaming_on": "/v1/events"
+                })),
+            )
+        }
+        Err(e) => {
+            // Balance the lifecycle: we already emitted CallStarted, so a failed
+            // dial MUST emit CallEnded or subscribers (TUI/surface) are left with
+            // a phantom call stuck "in progress" forever.
+            state.events.emit(ocean_core::EventEnvelope::new(
+                ocean_core::OceanEvent::CallEnded {
+                    call_id: room.clone(),
+                    duration_ms: 0,
+                },
+            ));
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("dial failed: {e}") })),
+            )
+        }
+    }
+}
+
+/// Map a decided [`ocean_call::WebhookAction`] to the lifecycle event (if any)
+/// the daemon must emit. Split out from the handler so the mapping is unit
+/// testable without LiveKit signatures or `AppState`:
+///   - `JoinCall`  → `CallStarted` (room appeared; pipeline should attach)
+///   - `EndCall`   → `CallEnded`   (room finished — clean hangup, crash, or
+///     partition — so the call lifecycle MUST close or the TUI/surface shows
+///     a phantom "in progress" call forever; OCEAN-207)
+///   - `Ignore`    → `None`        (non-call room / non-lifecycle event)
+///
+/// The room name is threaded through as the `call_id` so subscribers correlate
+/// the end with the start. Emitting `CallEnded` for a `call_*`/`call:` room that
+/// ended is always correct and idempotent; non-call rooms never reach here
+/// because `decide` already returns `Ignore` for them.
+pub(super) fn webhook_action_to_event(
+    action: ocean_call::WebhookAction,
+) -> Option<ocean_core::OceanEvent> {
+    match action {
+        ocean_call::WebhookAction::JoinCall { room } => Some(ocean_core::OceanEvent::CallStarted {
+            call_id: room.clone(),
+            room_id: room,
+            participants: vec![],
+        }),
+        ocean_call::WebhookAction::EndCall { room } => Some(ocean_core::OceanEvent::CallEnded {
+            call_id: room,
+            duration_ms: 0,
+        }),
+        ocean_call::WebhookAction::Ignore => None,
+    }
+}
+
+/// LiveKit webhook receiver. LiveKit POSTs room lifecycle events here; we
+/// verify the signature, and on a `room_started` for a `call_` room emit
+/// CallStarted (and CallEnded on `room_finished`) onto the SSE rail. This is
+/// the trigger that lets an INBOUND call (someone dialing Ocean's number, which
+/// SIP-routes into a call_<caller>_<random> room) reach the pipeline.
+///
+/// The live room-audio tap (room_tap::live) needs the native `livekit-tap`
+/// feature; this endpoint proves the reception + lifecycle path without it, so
+/// a real call already produces call_started/call_ended on /v1/events.
+pub(super) async fn call_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (Ok(api_key), Ok(api_secret)) = (
+        std::env::var("LIVEKIT_API_KEY"),
+        std::env::var("LIVEKIT_API_SECRET"),
+    ) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "LIVEKIT_API_KEY/SECRET not set" })),
+        );
+    };
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+
+    match ocean_call::verify_and_decide(&api_key, &api_secret, &body, auth) {
+        Ok(action @ ocean_call::WebhookAction::JoinCall { .. }) => {
+            let room = match &action {
+                ocean_call::WebhookAction::JoinCall { room } => room.clone(),
+                _ => unreachable!(),
+            };
+            if let Some(lease) = begin_call_session(&state, &room, vec![]) {
+                tracing::info!(%room, "call room started");
+                spawn_call_session(&state, &room, vec![], lease);
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "action": "join", "room": room })),
+            )
+        }
+        Ok(action @ ocean_call::WebhookAction::EndCall { .. }) => {
+            let room = match &action {
+                ocean_call::WebhookAction::EndCall { room } => room.clone(),
+                _ => unreachable!(),
+            };
+            if let Some(event) = webhook_action_to_event(action) {
+                state.events.emit(ocean_core::EventEnvelope::new(event));
+            }
+            finish_call_session(&state, &room);
+            tracing::info!(%room, "call room finished — emitting CallEnded");
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "action": "end", "room": room })),
+            )
+        }
+        Ok(ocean_call::WebhookAction::Ignore) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "action": "ignore" })),
+        ),
+        Err(e) => {
+            // Verification failed — do NOT act. Log and 200 so LiveKit doesn't retry-storm.
+            tracing::warn!(error = %e, "rejected livekit webhook");
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+        }
+    }
 }

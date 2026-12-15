@@ -59,7 +59,7 @@ No extraction may introduce a public daemon library, service-trait architecture,
 
 | Checkpoint | State | Evidence |
 |---|---|---|
-| Route and middleware characterization | Complete | Reusable `app_router`; five full-router contract tests; exact 72-route source/banner/guide parity |
+| Route and middleware characterization | Complete | Reusable `app_router`; five full-router contract tests; original 72-route source/banner/guide parity |
 | Discovery drift correction | Complete | Four missing banner routes and thirteen missing operator-guide entries corrected separately from extraction |
 | CORS policy leaf | Complete | Private `src/cors.rs`; policy and seven tests moved intact |
 | Turn-metrics primitives | Complete | Private `src/metrics.rs`; counters, histogram renderer, in-flight guard, and four focused tests moved intact; HTTP handler stays in composition |
@@ -82,6 +82,7 @@ No extraction may introduce a public daemon library, service-trait architecture,
 | Real Longhouse convene/title grant-bind | Published | Private `src/longhouse_convene.rs` owns the exact three-definition boundary (`LonghouseConveneRequest`, `parse_federation`, `longhouse_convene`) from manifest `specs/2026-10-22-ocean-daemon-longhouse-convene-extraction-manifest.md`, re-done by hand in this monorepo from `Risingtides-dev/ocean-os#538`. The deferred-wave premise lifted with no new seam: the production GLM configuration surface (`OCEAN_GLM_BASE_URL` + `OCEAN_GLM_API_KEY`) points the council's real `ModelHandle` wire at a loopback OpenAI-compatible endpoint, so the deterministic successful path is characterized end to end — ready-alias admission and staffing on the wire, awaited council convergence, registry-first projection, durable grant plus decision bind proven by a later engine-free claim, raw-token response delivery, wrong-token 403, and token/title-id absence from every bus frame |
 | LiveKit room tokens | In review | Private `src/calls.rs` owns the token handler, open-call check and operator publish policy. Parent tests retain the shared environment guard. |
 | Call sessions and voice turns | In review | Private `src/calls.rs` owns room reservations, lease teardown and the no-tool runner. Parent tests cover generation fencing, no-tap handoff and voice isolation. |
+| Call HTTP adapters | In review | Private `src/calls.rs` owns demo, outbound dialing, signed webhook handling, the request and the event mapper. The session registry, task setup, persistence and router composition remain in `main.rs`. |
 | Remaining call paths and registries | Later domain waves | Manifest each boundary separately. |
 | Agent-turn/SSE orchestration | Last | Highest-risk authority path; moves only after leaf and domain boundaries are proven |
 
@@ -89,7 +90,7 @@ At this checkpoint, the room, Longhouse HTTP-preparation, turn-preparation, topi
 
 ## Course from here
 
-1. The [Longhouse governance-control checkpoint](specs/2026-07-19-ocean-daemon-longhouse-governance-control-extraction-manifest.md) is published, and the [real convene/title grant-bind checkpoint](specs/2026-10-22-ocean-daemon-longhouse-convene-extraction-manifest.md) is published. Keep the registry, sink and task orchestration in composition during the call-session extraction. Separately manifest remaining call paths and registries before turn/SSE orchestration.
+1. The [Longhouse governance-control checkpoint](specs/2026-07-19-ocean-daemon-longhouse-governance-control-extraction-manifest.md) is published, and the [real convene/title grant-bind checkpoint](specs/2026-10-22-ocean-daemon-longhouse-convene-extraction-manifest.md) is published. Review the LiveKit token, call session and HTTP adapter extractions together. Keep the registry, sink and task orchestration in composition. Separately manifest remaining call paths and registries before turn/SSE orchestration.
 2. Keep filesystem/project policy, permission authority, settings policy, host/extension ownership, and call-site orchestration fixed while domain boundaries move.
 3. Treat the deferred librarian security disposition and any remaining state-registry or control-plane boundary as their own checkpoints; do not bundle them with a domain move.
 4. Move turn/SSE orchestration last.
@@ -136,3 +137,4 @@ A wave is complete only when:
 - [Final 28% execution handoff](specs/2026-07-16-ocean-daemon-phase2c-final-28-percent-handoff.md)
 - [Daemon local contract](../crates/ocean-daemon/AGENTS.md)
 - [Runtime operator guide](OCEAN_RUNTIME_OPERATOR_GUIDE.md)
+- [Call HTTP extraction manifest](specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md)
