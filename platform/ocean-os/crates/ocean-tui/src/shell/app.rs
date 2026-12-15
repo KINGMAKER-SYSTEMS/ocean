@@ -684,6 +684,9 @@ pub struct App {
     models_preloads: HashMap<String, Option<Instant>>,
     models_next_poll: Instant,
     models_polling: bool,
+    models_picker: Vec<ModelEntry>,
+    models_routes: Vec<ModelEntry>,
+    models_show_all: bool,
     models_entries: Vec<ModelEntry>,
     models_pull_peers: Option<Vec<String>>,
     models_pull_form: Option<ModelPullForm>,
@@ -698,7 +701,7 @@ pub struct App {
     /// Cycling must not change the active per-turn override until apply.
     models_thinking_override: Option<Option<ThinkingLevel>>,
     /// `/advisor` picker overlay — the per-session second-opinion reviewer.
-    /// Reuses `models_entries` (the same registry fetch) for its model list,
+    /// Reuses `models_picker` (the same registry fetch) for its model list,
     /// with an "off" row on top. `advisor_ctl` rides every turn as the per-turn
     /// advisor override (None = defer to the daemon's global `[roles].advisor`).
     /// `advisor_hit` maps drawn rows back to a pick (0 = off, i+1 = entry i).
@@ -908,6 +911,9 @@ impl App {
             models_preloads: HashMap::new(),
             models_next_poll: Instant::now(),
             models_polling: false,
+            models_picker: Vec::new(),
+            models_routes: Vec::new(),
+            models_show_all: false,
             models_entries: Vec::new(),
             models_pull_peers: None,
             models_pull_form: None,
@@ -1036,12 +1042,7 @@ impl App {
             let tx = self.actions_tx.clone();
             tokio::spawn(async move {
                 if let Ok(r) = client.models().await {
-                    let (current, entries) = r.into_choices();
-                    let _ = tx.send(Action::ModelsLoaded {
-                        current,
-                        entries,
-                        pull_peers: None,
-                    });
+                    let _ = tx.send(Action::ModelsLoaded(r));
                 }
             });
         }
@@ -1333,7 +1334,11 @@ impl App {
                         self.dispatch(Action::DictationCancel { id });
                     }
                     self.should_quit = true;
-                } else if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc {
+                } else if key.kind == KeyEventKind::Press
+                    && (key.code == KeyCode::Esc
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')))
+                {
                     if let Some(id) = self.active_dictation_id {
                         self.dispatch(Action::DictationCancel { id });
                     }
@@ -1729,6 +1734,30 @@ impl App {
                 self.should_quit = true;
                 return;
             }
+            // ⌃C: standard terminal interrupt. Inside the embedded terminal
+            // dock it belongs to the shell PTY; everywhere else it stops an
+            // active turn (or clears the composer when idle).
+            if k.modifiers.contains(KeyModifiers::CONTROL)
+                && k.code == KeyCode::Char('c')
+                && self.focus != Focus::Term
+            {
+                if self.chat.is_busy() || self.active_request_id.is_some() || self.interrupt_pending
+                {
+                    self.center = Center::Chat;
+                    self.focus_to(Focus::Center);
+                    self.dispatch(Action::InterruptTurn);
+                } else if self.focus == Focus::Center && self.center == Center::Chat {
+                    if self.chat.clear_input() {
+                        self.set_notice("input cleared".into());
+                    } else {
+                        self.set_notice("press Ctrl-Q to quit".into());
+                    }
+                } else {
+                    self.center = Center::Chat;
+                    self.focus_to(Focus::Center);
+                }
+                return;
+            }
             if k.modifiers.contains(KeyModifiers::CONTROL)
                 && k.code == KeyCode::Char('v')
                 && self.focus == Focus::Center
@@ -1812,7 +1841,7 @@ impl App {
                     Focus::Center | Focus::Sessions | Focus::Tree => {
                         self.center = Center::Chat;
                         self.focus_to(Focus::Center);
-                        if self.chat.is_busy() {
+                        if self.chat.is_busy() || self.active_request_id.is_some() {
                             self.dispatch(Action::InterruptTurn);
                         }
                         return;
@@ -2007,8 +2036,9 @@ impl App {
             .or(self.chat.model())
             .or_else(|| (!self.models_current.is_empty()).then_some(self.models_current.as_str()));
         let model = model.map(|id| {
-            self.models_entries
+            self.models_picker
                 .iter()
+                .chain(&self.models_routes)
                 .find(|entry| crate::shell::client::model_routes_match(&entry.id, id))
                 .map_or(id, |entry| entry.label.as_str())
         });
@@ -2895,13 +2925,31 @@ impl App {
                 if let Some(request_id) = self.active_request_id {
                     self.interrupt_pending = false;
                     self.set_notice("interrupt requested…".into());
-                    let client = self.client.clone();
-                    let tx = self.actions_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx.send(Action::InterruptFinished(
-                            client.cancel_request(request_id).await,
-                        ));
-                    });
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        let client = self.client.clone();
+                        let tx = self.actions_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(Action::InterruptFinished(
+                                client.cancel_request(request_id).await,
+                            ));
+                        });
+                    }
+                } else if self.chat.is_busy()
+                    && !self.chat.has_pending_turn_submission()
+                    && self.session_id.is_some()
+                {
+                    let session_id = self.session_id.unwrap();
+                    self.interrupt_pending = false;
+                    self.set_notice("interrupt requested…".into());
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        let client = self.client.clone();
+                        let tx = self.actions_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx.send(Action::InterruptFinished(
+                                client.cancel_session_active_request(session_id).await,
+                            ));
+                        });
+                    }
                 } else if self.chat.is_busy() {
                     self.interrupt_pending = true;
                     self.set_notice(
@@ -2913,8 +2961,47 @@ impl App {
                 }
             }
             Action::InterruptFinished(result) => match result {
-                Ok(_) => self.set_notice("interrupt sent · waiting for cancellation".into()),
-                Err(error) => self.set_notice(errfmt::humanize(error)),
+                Ok(_) => {
+                    self.set_notice("interrupt sent · waiting for cancellation".into());
+                    if self.chat.is_busy() && tokio::runtime::Handle::try_current().is_ok() {
+                        if let Some(session_id) = self.session_id {
+                            self.spawn_session_activity_probe(
+                                session_id,
+                                self.session_binding_generation,
+                                1_500,
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    let already_ended = error.contains("already terminal")
+                        || error.contains("request not found")
+                        || error.contains("no active request");
+                    if already_ended {
+                        self.active_request_id = None;
+                        self.interrupt_pending = false;
+                        if self.chat.is_busy() {
+                            if let Some(session_id) = self.session_id {
+                                if tokio::runtime::Handle::try_current().is_ok() {
+                                    self.spawn_session_activity_probe(
+                                        session_id,
+                                        self.session_binding_generation,
+                                        0,
+                                        false,
+                                        true,
+                                    );
+                                }
+                            }
+                            self.set_notice("turn already ended · syncing session".into());
+                        } else {
+                            self.set_notice("nothing is running".into());
+                        }
+                    } else {
+                        self.set_notice(errfmt::humanize(error));
+                    }
+                }
             },
             Action::SessionBound(id) => {
                 if self
@@ -3501,8 +3588,9 @@ impl App {
             Action::SetModel(id) => {
                 let normalized = if self.models_current.contains('/')
                     || self
-                        .models_entries
+                        .models_picker
                         .iter()
+                        .chain(&self.models_routes)
                         .any(|entry| entry.id.contains('/'))
                 {
                     crate::shell::client::model_route_id(id, None)
@@ -3773,24 +3861,23 @@ impl App {
             // readiness) off-thread — the overlay shows "loading…" until
             // ModelsLoaded lands.
             Action::OpenModels => {
+                if !self.models_open {
+                    self.models_show_all = false;
+                    self.models_entries.clear();
+                    self.models_pull_peers = None;
+                    self.models_thinking_override = Some(self.thinking_override);
+                }
                 self.models_open = true;
                 self.models_load_confirm = None;
                 self.models_load_notice = None;
                 self.models_loading = true;
-                self.models_thinking_override = Some(self.thinking_override);
                 self.models_hit.clear();
                 let client = self.client.clone();
                 let tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     match client.models_with_pull_peers().await {
                         Ok(r) => {
-                            let pull_peers = r.pull_peers.clone();
-                            let (current, entries) = r.into_choices();
-                            let _ = tx.send(Action::ModelsLoaded {
-                                current,
-                                entries,
-                                pull_peers,
-                            });
+                            let _ = tx.send(Action::ModelsLoaded(r));
                         }
                         Err(e) => {
                             let _ = tx.send(Action::ModelsFetchFailed(e));
@@ -3798,28 +3885,9 @@ impl App {
                     }
                 });
             }
-            Action::ModelsLoaded {
-                current,
-                entries,
-                pull_peers,
-            } => {
-                if let Some(peers) = pull_peers {
-                    self.models_pull_peers = Some(peers.clone());
-                }
+            Action::ModelsLoaded(response) => {
                 self.models_loading = false;
-                self.models_entries = order_models(entries.clone());
-                self.models_current = current.clone();
-                // Start the cursor on the model in force: the pinned override,
-                // else the daemon's current global model.
-                let active = self
-                    .model_override
-                    .clone()
-                    .unwrap_or_else(|| current.clone());
-                self.models_sel = self
-                    .models_entries
-                    .iter()
-                    .position(|m| crate::shell::client::model_routes_match(&m.id, &active))
-                    .unwrap_or(0);
+                self.models_update_loads(response.clone());
                 // If the advisor picker is what triggered this fetch, seat its
                 // cursor on the model it's currently set to.
                 if self.advisor_open {
@@ -3864,19 +3932,14 @@ impl App {
             Action::OpenAdvisor => {
                 self.advisor_open = true;
                 self.advisor_hit.clear();
-                if self.models_entries.is_empty() {
+                if self.models_picker.is_empty() {
                     self.models_loading = true;
                     let client = self.client.clone();
                     let tx = self.actions_tx.clone();
                     tokio::spawn(async move {
                         match client.models().await {
                             Ok(r) => {
-                                let (current, entries) = r.into_choices();
-                                let _ = tx.send(Action::ModelsLoaded {
-                                    current,
-                                    entries,
-                                    pull_peers: None,
-                                });
+                                let _ = tx.send(Action::ModelsLoaded(r));
                             }
                             Err(e) => {
                                 let _ = tx.send(Action::Error(format!("models: {e}")));
@@ -5261,6 +5324,10 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('a') if !self.models_loading => {
+                self.models_show_all = !self.models_show_all;
+                self.models_rebuild();
+            }
             KeyCode::Char('l') => self.models_request_load(),
             KeyCode::Esc | KeyCode::Char('q') => self.models_close(),
             KeyCode::Up | KeyCode::Char('k') => self.models_move(-1),
@@ -5324,6 +5391,9 @@ impl App {
             .models_entries
             .get(self.models_sel)
             .ok_or("No model highlighted.")?;
+        if !entry.ready {
+            return Err("This model is unavailable.");
+        }
         if !matches!(entry.provider.as_str(), "ollama" | "mesh") {
             return Err(
                 if entry.local.is_some()
@@ -5398,9 +5468,16 @@ impl App {
         expired && self.models_open
     }
 
-    fn models_update_loads(&mut self, response: crate::shell::client::ModelsResponse) {
+    fn models_update_loads(&mut self, mut response: crate::shell::client::ModelsResponse) {
+        // Without a picker, into_choices uses routes (or legacy models) itself.
+        let routes = if response.picker.is_some() {
+            response.routes.take().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let peers = response.pull_peers.take();
         let (current, entries) = response.into_choices();
-        for entry in &entries {
+        for entry in entries.iter().chain(&routes) {
             if entry
                 .local
                 .as_ref()
@@ -5416,24 +5493,17 @@ impl App {
                 }
             }
         }
-        let add_selected =
-            self.models_add_position().is_some() && self.models_sel == self.models_entries.len();
-        let highlighted = self
-            .models_entries
-            .get(self.models_sel)
-            .map(|entry| entry.id.clone());
         let advisor = self
             .advisor_models()
             .get(self.advisor_sel.saturating_sub(1))
             .filter(|_| self.advisor_sel > 0)
             .map(|entry| entry.id.clone());
-        self.models_entries = order_models(entries);
+        self.models_picker = order_models(entries);
+        self.models_routes = routes;
         self.models_current = current;
-        self.models_sel = highlighted
-            .and_then(|id| self.models_entries.iter().position(|entry| entry.id == id))
-            .unwrap_or(0);
-        if add_selected {
-            self.models_sel = self.models_entries.len();
+        self.models_rebuild();
+        if peers.is_some() {
+            self.models_pull_peers = peers;
         }
         if self.advisor_open {
             self.advisor_sel = advisor
@@ -5444,6 +5514,41 @@ impl App {
                 })
                 .map_or(0, |idx| idx + 1);
         }
+    }
+
+    fn models_rebuild(&mut self) {
+        let add_selected =
+            self.models_add_position().is_some() && self.models_sel == self.models_entries.len();
+        let highlighted = self
+            .models_entries
+            .get(self.models_sel)
+            .map(|entry| entry.id.clone());
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        let extra = self.models_routes.iter().filter(|_| self.models_show_all);
+        for entry in self.models_picker.iter().chain(extra) {
+            if !seen.insert(&entry.id) {
+                continue;
+            }
+            if self.models_show_all || entry.visible_by_default() {
+                entries.push(entry.clone());
+            }
+        }
+        self.models_entries = order_models(entries);
+        self.models_hit.clear();
+        let active = self.model_override.as_ref().unwrap_or(&self.models_current);
+        self.models_sel = if add_selected {
+            self.models_entries.len()
+        } else {
+            highlighted
+                .and_then(|id| self.models_entries.iter().position(|entry| entry.id == id))
+                .or_else(|| {
+                    self.models_entries.iter().position(|entry| {
+                        crate::shell::client::model_routes_match(&entry.id, active)
+                    })
+                })
+                .unwrap_or(0)
+        };
     }
 
     /// The highlighted `/models` entry's catalog effort levels. Empty when
@@ -5553,7 +5658,7 @@ impl App {
     /// actually run the review). Row 0 of the overlay is always the "off" pick,
     /// so a click/selection at index `i` means: 0 → off, i≥1 → this[i-1].
     fn advisor_models(&self) -> Vec<&ModelEntry> {
-        self.models_entries.iter().filter(|m| m.ready).collect()
+        self.models_picker.iter().filter(|m| m.ready).collect()
     }
 
     /// Seat the advisor cursor on the current selection: the enabled model, or
@@ -6073,7 +6178,11 @@ impl App {
             .border_style(Style::default().fg(theme::EDGE).bg(theme::SLATE))
             .style(Style::default().bg(theme::SLATE))
             .title(Span::styled(
-                " MODELS ",
+                if self.models_show_all {
+                    " MODELS · a show fewer "
+                } else {
+                    " MODELS · a show all "
+                },
                 Style::default()
                     .fg(theme::CYAN)
                     .add_modifier(Modifier::BOLD),
@@ -6096,7 +6205,7 @@ impl App {
             } else {
                 self.models_load_notice
                     .as_deref()
-                    .unwrap_or("no models — is the daemon up?")
+                    .unwrap_or("no models to display")
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(msg, Style::default().fg(theme::COMMENT)))
@@ -9459,6 +9568,7 @@ mod tests {
             provider: provider.into(),
             label: id.into(),
             ready,
+            tier: None,
             group: String::new(),
             local: None,
             effort_levels: Vec::new(),
@@ -9479,6 +9589,108 @@ mod tests {
             ids,
             vec!["deepseek-v4-pro", "gpt-5.5", "glm-4.6", "gemini-2.0-flash"]
         );
+    }
+
+    #[test]
+    fn models_picker_toggle_preserves_qualified_selection_and_disables_unavailable() {
+        let mut app = offline_app();
+        app.models_open = true;
+        let mut catalog: crate::shell::client::ModelsResponse =
+            serde_json::from_value(serde_json::json!({
+                "current": {"model":"same","route":"p/same"},
+                "picker": [{"group":"Hosted","models":[
+                    {"id":"p/old","provider":"p","label":"Old","tier":"legacy"},
+                    {"id":"p/new","provider":"p","label":"New","tier":"featured"},
+                    {"id":"p/same","provider":"p","label":"Current","effort_levels":["high"]},
+                    {"id":"p/normal","provider":"p","label":"Normal","tier":"standard"}
+                ]},{"group":"Local","models":[
+                    {"id":"mesh/hot","provider":"mesh","label":"Hot","tier":"internal","local":{"loaded":true}},
+                    {"id":"mesh/cold","provider":"mesh","label":"Cold","local":{"loaded":false,"endpoint":"studio"}}
+                ]}],
+                "routes": [
+                    {"id":"p/same","provider":"p","label":"Duplicate"},
+                    {"id":"q/same","provider":"q","label":"Other","tier":"internal"},
+                    {"id":"q/off","provider":"q","label":"Offline","ready":false}
+                ]
+            })).unwrap();
+        app.dispatch(Action::ModelsLoaded(catalog.clone()));
+        fn ids(app: &App) -> Vec<&str> {
+            app.models_entries.iter().map(|e| e.id.as_str()).collect()
+        }
+        let default = ["p/new", "p/same", "p/normal", "mesh/hot"];
+        assert_eq!(ids(&app), default);
+        assert_eq!(app.models_sel, 1);
+        assert!(render_app_to_string(&mut app, 100, 40).contains("a show all"));
+        models_press(&mut app, 'a');
+        assert!(app.models_hit.is_empty());
+        assert_eq!(
+            ids(&app),
+            [
+                "p/old",
+                "p/new",
+                "p/same",
+                "p/normal",
+                "mesh/hot",
+                "mesh/cold",
+                "q/same",
+                "q/off"
+            ]
+        );
+        assert_eq!(app.models_sel, 2);
+        assert_eq!(app.highlighted_effort_levels(), ["high"]);
+        assert!(render_app_to_string(&mut app, 100, 40).contains("a show fewer"));
+        catalog
+            .routes
+            .as_mut()
+            .unwrap()
+            .insert(0, entry("q/extra", "q", true));
+        let (rect, _) = app
+            .models_hit
+            .iter()
+            .find(|(_, index)| *index == 6)
+            .copied()
+            .unwrap();
+        app.models_mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.models_sel, 6);
+        app.dispatch(Action::ModelsLoaded(catalog));
+        assert!(app.models_hit.is_empty());
+        assert_eq!(ids(&app)[app.models_sel], "q/same");
+        models_press(&mut app, 'j');
+        assert_eq!(ids(&app)[app.models_sel], "q/off");
+        models_press(&mut app, ' ');
+        assert!(app.models_open);
+        assert!(app.model_override.is_none());
+        models_press(&mut app, 'a');
+        assert_eq!(ids(&app), default);
+        assert_eq!(app.models_sel, 1);
+    }
+
+    #[test]
+    fn models_picker_empty_picker_and_older_daemon_fallback() {
+        let mut app = offline_app();
+        app.models_open = true;
+        let mut catalog: crate::shell::client::ModelsResponse =
+            serde_json::from_value(serde_json::json!({
+                "current":{"model":"bare","route":"p/bare"},
+                "picker":[],
+                "routes":[{"id":"p/bare","provider":"p","label":"Qualified"}],
+                "models":[{"id":"bare","provider":"p","label":"Bare"}]
+            }))
+            .unwrap();
+        app.dispatch(Action::ModelsLoaded(catalog.clone()));
+        assert!(app.models_entries.is_empty());
+        catalog.picker = None;
+        app.dispatch(Action::ModelsLoaded(catalog.clone()));
+        assert_eq!(app.models_entries[0].id, "p/bare");
+        catalog.routes = None;
+        app.dispatch(Action::ModelsLoaded(catalog));
+        assert_eq!(app.models_current, "bare");
+        assert_eq!(app.models_entries[0].id, "bare");
     }
 
     #[test]
@@ -9511,12 +9723,8 @@ mod tests {
                 ]
             }))
             .expect("picker payload");
-        let (current, entries) = response.into_choices();
-        app.dispatch(Action::ModelsLoaded {
-            current,
-            entries,
-            pull_peers: None,
-        });
+        app.dispatch(Action::ModelsLoaded(response));
+        models_press(&mut app, 'a');
 
         let screen = render_app_to_string(&mut app, 100, 40);
         let rows: Vec<_> = screen
@@ -9770,6 +9978,7 @@ mod tests {
                 provider: "kimi".into(),
                 label: "Kimi K3".into(),
                 ready: true,
+                tier: None,
                 group: String::new(),
                 local: None,
                 effort_levels: vec!["max".into()],
@@ -9779,6 +9988,7 @@ mod tests {
                 provider: "zhipu".into(),
                 label: "GLM 4.6".into(),
                 ready: true,
+                tier: None,
                 group: String::new(),
                 local: None,
                 effort_levels: vec![],
@@ -9826,6 +10036,7 @@ mod tests {
                 provider: "deepseek".into(),
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
+                tier: None,
                 group: String::new(),
                 local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
@@ -9835,6 +10046,7 @@ mod tests {
                 provider: "openai".into(),
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
+                tier: None,
                 group: String::new(),
                 local: None,
                 effort_levels: vec![
@@ -9892,6 +10104,7 @@ mod tests {
             provider: "zhipu".into(),
             label: "GLM 4.6".into(),
             ready: true,
+            tier: None,
             group: String::new(),
             local: None,
             effort_levels: vec![],
@@ -9916,6 +10129,7 @@ mod tests {
                 provider: "deepseek".into(),
                 label: "DeepSeek V4 Pro".into(),
                 ready: true,
+                tier: None,
                 group: String::new(),
                 local: None,
                 effort_levels: vec!["off".into(), "high".into(), "max".into()],
@@ -9925,6 +10139,7 @@ mod tests {
                 provider: "openai".into(),
                 label: "GPT-5.6 Sol".into(),
                 ready: true,
+                tier: None,
                 group: String::new(),
                 local: None,
                 effort_levels: vec![
@@ -11734,6 +11949,47 @@ mod tests {
         assert!(app.focus == Focus::Center);
         assert!(!app.interrupt_pending);
         assert!(!app.status.contains("nothing is running"));
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_a_running_turn_and_clears_input_when_idle() {
+        let ctrl_c = CrosstermEvent::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        let mut app = offline_app();
+        app.chat.adopt_active_turn();
+        app.focus_to(Focus::Center);
+
+        app.on_crossterm(ctrl_c.clone());
+
+        assert!(app.interrupt_pending);
+        assert!(app.status.contains("stop armed"));
+
+        // When idle in chat, Ctrl-C clears draft text without quitting.
+        let mut idle = offline_app();
+        idle.dispatch(Action::ComposerInsert("draft".into()));
+        idle.on_crossterm(ctrl_c.clone());
+        assert!(!idle.should_quit);
+        assert!(idle.status.contains("input cleared"));
+        idle.on_crossterm(ctrl_c);
+        assert!(!idle.should_quit);
+        assert!(idle.status.contains("Ctrl-Q"));
+    }
+
+    #[test]
+    fn interrupt_finished_terminal_error_clears_active_request_id() {
+        let mut app = offline_app();
+        app.chat.adopt_active_turn();
+        app.active_request_id = Some(uuid::Uuid::from_u128(7010));
+
+        app.dispatch(Action::InterruptFinished(Err(
+            "request is already terminal (Completed); cancel ignored".into(),
+        )));
+
+        assert_eq!(app.active_request_id, None);
+        assert!(!app.interrupt_pending);
+        assert!(app.status.contains("turn already ended"));
     }
 
     #[test]
