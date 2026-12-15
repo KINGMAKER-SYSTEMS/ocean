@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Keep the supervised Ocean daemon current with reviewed main (#499).
 #
-# Runs every 10 minutes from launchd (dev.risingtides.ocean-daemon-update).
+# Runs from launchd or a systemd --user timer.
 # Each run is idempotent and fails closed: nothing is restarted unless main is
 # ahead of the installed revision AND its required checks are green AND a
-# release binary actually builds AND the daemon is idle. A failed build or
+# release binary actually builds AND the daemon is idle (or fully unreachable). A failed build or
 # promotion rejects that sha. A failed promotion also attempts verified rollback.
 #
 # Install layout (shared with ops/install-ocean-daemon.sh):
@@ -41,7 +41,7 @@ HEALTH_TIMEOUT="${OCEAN_UPDATE_HEALTH_TIMEOUT:-60}"    # seconds to come up heal
 UNLOAD_TIMEOUT="${OCEAN_UPDATE_UNLOAD_TIMEOUT:-60}"    # allow graceful daemon drain
 BOOTSTRAP_TIMEOUT="${OCEAN_UPDATE_BOOTSTRAP_TIMEOUT:-10}"
 KEEP="${OCEAN_UPDATE_KEEP:-4}"                        # artifacts retained per install
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export PATH="$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 command -v curl >/dev/null || { echo "FATAL: curl is required." >&2; exit 69; }
 command -v python3 >/dev/null || { echo "FATAL: python3 is required." >&2; exit 69; }
 
@@ -54,8 +54,8 @@ if [[ ! -f "$HELPER" || ! -r "$HELPER" ]]; then
   echo "FATAL: daemon updater helper missing or unreadable: $HELPER" >&2
   exit 69
 fi
-SERVICE_MANAGER=launchd
 source "$HELPER"
+ALLOW_UNREACHABLE_RECOVERY=1
 
 mkdir -p "$STATE_DIR"
 if ! mkdir "$RUN_LOCK" 2>/dev/null; then
@@ -89,6 +89,7 @@ state = {
     "target_sha": target,
     "installed_rev": installed[:12],
     "target_rev": target[:12],
+    "updated_at": now if result in {"installed", "recovered"} else previous.get("updated_at"),
 }
 with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
     tmp = pathlib.Path(handle.name)
@@ -153,6 +154,11 @@ skip_target() {
   exit 0
 }
 
+if ! detect_supervisor; then
+  record error "supervisor-unavailable-or-ambiguous"
+  exit 69
+fi
+
 # --- 0. Is there anything to do? ---------------------------------------------
 INSTALLED="$(installed_sha || true)"
 if [[ -z "$INSTALLED" ]]; then
@@ -182,7 +188,7 @@ fi
 if [[ ! -e "$REPO" ]]; then
   log "==> cloning $SOURCE_URL into $REPO"
   mkdir -p "$(dirname "$REPO")"
-  git clone --quiet "$SOURCE_URL" "$REPO" || { record error "clone-failed" "$INSTALLED" ""; exit 70; }
+  git clone --quiet "$SOURCE_URL" "$REPO" 2>/dev/null || { record error "clone-failed" "$INSTALLED" ""; exit 70; }
 fi
 if ! git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
    ! git -C "$REPO" rev-parse --is-bare-repository >/dev/null 2>&1; then
@@ -190,18 +196,22 @@ if ! git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
   record error "checkout-not-a-repository" "$INSTALLED" ""
   exit 64
 fi
-if ! git -C "$REPO" fetch --quiet origin main; then
+if ! git -C "$REPO" fetch --quiet origin main 2>/dev/null; then
   log "SKIP: fetch failed (offline?)"
   record skip "fetch-failed" "$INSTALLED" ""
   exit 75
 fi
 TARGET="$(git -C "$REPO" rev-parse origin/main)"
 TARGET_REV="${TARGET:0:12}"
-if [[ "$TARGET" == "$INSTALLED" ]]; then
+if [[ "$TARGET" == "$INSTALLED" ]] &&
+   wait_healthy "${INSTALLED:0:12}" 3; then
   record current "main-equals-installed" "$INSTALLED" "$TARGET"
   exit 0
 fi
 
+# A dead daemon already on main needs recovery, not another build.
+DEST_BIN="$LIBEXEC/ocean-daemon-$TARGET"
+if [[ "$TARGET" != "$INSTALLED" ]]; then
 # --- 1. Did main's required checks pass? --------------------------------------
 # Derive `owner/repo` from the origin URL. Pure bash: BSD sed cannot do the
 # non-greedy split, and a greedy capture would leave `.git` on the slug.
@@ -355,16 +365,13 @@ if [[ "$BUILT_REV" != "$TARGET_REV" ]]; then
 fi
 
 # --- 3. Publish the artifact (keep the previous binaries) -------------------
-DEST_BIN="$LIBEXEC/ocean-daemon-$TARGET"
-if [[ ! -e "$DEST_BIN" ]]; then
-  install -m 0755 "$BIN" "$DEST_BIN.tmp" && mv -f "$DEST_BIN.tmp" "$DEST_BIN"
-fi
-if ! cmp -s "$BIN" "$DEST_BIN"; then
+if ! publish_artifact "$BIN" "$DEST_BIN"; then
   log "SKIP: an artifact for $TARGET_REV already exists with different content; leaving it alone"
   record skip "artifact-collision" "$INSTALLED" "$TARGET"
   exit 65
 fi
 record built "built $TARGET_REV; waiting for idle" "$INSTALLED" "$TARGET"
+fi
 rmdir "$RUN_LOCK"
 trap - EXIT
 
@@ -372,7 +379,7 @@ trap - EXIT
 WAIT_STATUS=0
 wait_for_idle || WAIT_STATUS=$?
 case "$WAIT_STATUS" in
-  0) ;;
+  0|4) ;; # idle, or all activity/health endpoints unreachable
   2) skip_target target-superseded ;;
   3) skip_target target-unverified ;;
   *)
@@ -413,28 +420,35 @@ if [[ ! -x "$PREVIOUS_BIN" ]]; then
   record error "previous-artifact-missing" "$INSTALLED" "$TARGET"
   exit 70
 fi
-[[ ! -f "$STATE_DIR/rejected/$TARGET" ]] || skip_target sha-rejected
+[[ "$TARGET" == "$INSTALLED" || ! -f "$STATE_DIR/rejected/$TARGET" ]] || skip_target sha-rejected
 [[ -x "$DEST_BIN" ]] || skip_target artifact-missing
 
-if ! label_enabled; then
+if ! service_enabled; then
   log "SKIP: daemon label disabled or override unknown; refusing to restart"
   record skip "label-disabled-or-unknown" "$INSTALLED" "$TARGET"
   exit 75
 fi
-if [[ ! -f "$PLIST_DST" ]]; then
-  log "FATAL: installed LaunchAgent plist missing; run ops/install-ocean-daemon.sh"
-  record error "installed-plist-missing" "$INSTALLED" "$TARGET"
-  exit 70
-fi
-if ! timeout "$UNLOAD_TIMEOUT" launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-  log "FATAL: cannot confirm $LABEL loaded in launchd; run ops/install-ocean-daemon.sh"
-  record error "job-not-loaded" "$INSTALLED" "$TARGET"
-  exit 70
+if [[ "$SERVICE_MANAGER" == launchd ]]; then
+  if [[ ! -f "$PLIST_DST" ]]; then
+    log "FATAL: installed LaunchAgent plist missing; run ops/install-ocean-daemon.sh"
+    record error "installed-plist-missing" "$INSTALLED" "$TARGET"
+    exit 70
+  fi
+  JOB_STATUS=0
+  timeout "$UNLOAD_TIMEOUT" launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || JOB_STATUS=$?
+  if (( JOB_STATUS != 0 && JOB_STATUS != 113 )); then
+    log "FATAL: cannot confirm $LABEL loaded in launchd; run ops/install-ocean-daemon.sh"
+    record error "job-not-loaded" "$INSTALLED" "$TARGET"
+    exit 70
+  fi
+
 fi
 
 # Intake may have changed while acquiring the shared lock. Do not wait here:
 # preserve the selection and let a later scheduled run retry.
-if ! idle recheck; then
+RECHECK_STATUS=0
+idle recheck || RECHECK_STATUS=$?
+if (( RECHECK_STATUS != 0 && RECHECK_STATUS != 4 )); then
   log "SKIP: daemon not verified idle under install lock; will retry next run"
   record skip "busy-at-promotion" "$INSTALLED" "$TARGET"
   exit 0
@@ -443,6 +457,10 @@ MAIN="$(git -C "$REPO" rev-parse --verify refs/remotes/origin/main 2>/dev/null)"
   skip_target target-unverified
 [[ "$MAIN" == "$TARGET" ]] || skip_target target-superseded
 
+if [[ "$SERVICE_MANAGER" == launchd && "$JOB_STATUS" == 113 && "$RECHECK_STATUS" != 4 ]]; then
+  record error "job-not-loaded" "$INSTALLED" "$TARGET"
+  exit 70
+fi
 FAILURE=""
 if ! restart_selected "$DEST_BIN"; then
   FAILURE="restart-failed"
@@ -457,12 +475,20 @@ if [[ -n "$FAILURE" ]]; then
     log "FATAL: rollback could not prove recovery of ${PREVIOUS:0:12}"
     FAILURE="$FAILURE rollback-recovery-unproven"
   fi
-  mkdir -p "$STATE_DIR/rejected"; touch "$STATE_DIR/rejected/$TARGET"
+  if [[ "$TARGET" != "$PREVIOUS" ]]; then
+    mkdir -p "$STATE_DIR/rejected"; touch "$STATE_DIR/rejected/$TARGET"
+  fi
   record error "$FAILURE" "$(installed_sha || true)" "$TARGET"
   exit 70
 fi
 
-record installed "installed" "$TARGET" "$TARGET"
+if (( RECHECK_STATUS == 4 )); then
+  record recovered "unreachable-daemon-recovered" "$TARGET" "$TARGET"
+elif [[ "$TARGET" == "$PREVIOUS" ]]; then
+  record recovered "unhealthy-daemon-recovered" "$TARGET" "$TARGET"
+else
+  record installed "installed" "$TARGET" "$TARGET"
+fi
 # Retire old artifacts only after a verified success; keep current + previous.
 ls -t "$LIBEXEC"/ocean-daemon-* 2>/dev/null | tail -n +$((KEEP + 1)) | while IFS= read -r old; do
   [[ "$old" == "$DEST_BIN" || "$old" == "$PREVIOUS_BIN" ]] || rm -f "$old" || true

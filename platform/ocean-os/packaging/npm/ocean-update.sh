@@ -45,9 +45,15 @@ if "$AUTO"; then
 fi
 
 source_updater_present() {
-  [[ "$KERNEL" == Darwin ]] &&
-    { [[ -e "$LAUNCH_DIR/$SOURCE_LABEL.plist" ]] ||
-      launchctl print "$DOMAIN/$SOURCE_LABEL" >/dev/null 2>&1; }
+  case "$KERNEL" in
+    Darwin)
+      [[ -e "$LAUNCH_DIR/$SOURCE_LABEL.plist" ]] ||
+        launchctl print "$DOMAIN/$SOURCE_LABEL" >/dev/null 2>&1 ;;
+    Linux)
+      [[ -e "$UNIT_DIR/ocean-daemon-update.timer" || -e "$UNIT_DIR/ocean-daemon-update.service" ]] ||
+        systemctl --user is-active --quiet ocean-daemon-update.timer >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
 }
 
 unload_launch_agent() {

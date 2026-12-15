@@ -193,7 +193,8 @@ pub fn ollama_runner_context(entry: &Value) -> Option<u32> {
     token_count(&entry["context_length"]).or_else(|| token_count(&entry["num_ctx"]))
 }
 
-fn canonical_ollama_name(wire_id: &str) -> String {
+/// Normalize Ollama's default registry, namespace and tag for identity comparisons.
+pub fn canonical_ollama_name(wire_id: &str) -> String {
     let wire_id = wire_id.to_ascii_lowercase();
     let short = wire_id
         .strip_prefix("registry.ollama.ai/")

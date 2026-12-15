@@ -10,7 +10,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{rejection::QueryRejection, Extension, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -6291,12 +6291,159 @@ async fn permissions(State(state): State<AppState>) -> Json<PermissionsResponse>
     })
 }
 
-async fn requests(State(state): State<AppState>) -> Json<RequestsResponse> {
-    Json(RequestsResponse {
-        ok: true,
-        requests: requests_snapshot(&state.requests).await,
-        error: None,
-    })
+/// Query parameters for `GET /v1/requests`.
+///
+/// All parameters are optional so callers that send no query string observe the
+/// exact legacy snapshot behavior.
+///
+/// Ordering: records are returned newest-first by `started_at` (matching
+/// [`requests_snapshot`]); when `limit` is specified, the newest `limit`
+/// matching records are returned.
+#[derive(Debug, Default, serde::Deserialize)]
+struct RequestsQuery {
+    /// Lifecycle filter: `active` (non-terminal: `queued`, `running`,
+    /// `waiting_for_permission`, `cancelling`), `terminal` (`cancelled`,
+    /// `completed`, `errored`), or a specific `RequestState` wire name.
+    #[serde(default)]
+    state: Option<String>,
+    /// Exact request UUID filter (returns 0 or 1 matching record).
+    #[serde(default)]
+    id: Option<String>,
+    /// Positive integer cap on returned records (newest-first). `0` or
+    /// non-integer values return `400 Bad Request`.
+    #[serde(default)]
+    limit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestStateFilter {
+    Active,
+    Terminal,
+    Exact(RequestState),
+}
+
+impl RequestStateFilter {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "terminal" => Ok(Self::Terminal),
+            "queued" => Ok(Self::Exact(RequestState::Queued)),
+            "running" => Ok(Self::Exact(RequestState::Running)),
+            "waiting_for_permission" => Ok(Self::Exact(RequestState::WaitingForPermission)),
+            "cancelling" => Ok(Self::Exact(RequestState::Cancelling)),
+            "cancelled" => Ok(Self::Exact(RequestState::Cancelled)),
+            "completed" => Ok(Self::Exact(RequestState::Completed)),
+            "errored" => Ok(Self::Exact(RequestState::Errored)),
+            _ => Err(format!(
+                "invalid state filter '{raw}': expected active, terminal, queued, running, waiting_for_permission, cancelling, cancelled, completed, or errored"
+            )),
+        }
+    }
+
+    fn matches(self, state: RequestState) -> bool {
+        match self {
+            Self::Active => !state.is_terminal(),
+            Self::Terminal => state.is_terminal(),
+            Self::Exact(expected) => state == expected,
+        }
+    }
+}
+
+struct ParsedRequestsQuery {
+    state: Option<RequestStateFilter>,
+    id: Option<RequestId>,
+    limit: Option<usize>,
+}
+
+fn parse_requests_query(
+    query: Result<Query<RequestsQuery>, QueryRejection>,
+) -> Result<ParsedRequestsQuery, String> {
+    let Query(q) = query.map_err(|err| format!("invalid query parameters: {err}"))?;
+    let state = q
+        .state
+        .as_deref()
+        .map(RequestStateFilter::parse)
+        .transpose()?;
+    let id =
+        q.id.as_deref()
+            .map(|raw| {
+                RequestId::parse_str(raw)
+                    .map_err(|_| format!("invalid id filter '{raw}': expected a valid UUID"))
+            })
+            .transpose()?;
+    let limit = match q.limit.as_deref() {
+        None => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(0) => return Err("invalid limit '0': must be a positive integer".into()),
+            Ok(n) => Some(n),
+            Err(_) => {
+                return Err(format!("invalid limit '{raw}': must be a positive integer"));
+            }
+        },
+    };
+    Ok(ParsedRequestsQuery { state, id, limit })
+}
+
+async fn requests(
+    State(state): State<AppState>,
+    query: Result<Query<RequestsQuery>, QueryRejection>,
+) -> (StatusCode, Json<RequestsResponse>) {
+    let ParsedRequestsQuery {
+        state: state_filter,
+        id: id_filter,
+        limit,
+    } = match parse_requests_query(query) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(RequestsResponse {
+                    ok: false,
+                    requests: Vec::new(),
+                    error: Some(error),
+                }),
+            );
+        }
+    };
+
+    let records = if state_filter.is_none() && id_filter.is_none() && limit.is_none() {
+        requests_snapshot(&state.requests).await
+    } else {
+        let guard = state.requests.read().await;
+        if let Some(request_id) = id_filter {
+            guard
+                .get(&request_id)
+                .filter(|control| state_filter.is_none_or(|f| f.matches(control.status.state)))
+                .map(|control| control.status.clone())
+                .into_iter()
+                .collect()
+        } else {
+            let mut keys: Vec<(Option<DateTime<Utc>>, RequestId)> = guard
+                .iter()
+                .filter(|(_, control)| state_filter.is_none_or(|f| f.matches(control.status.state)))
+                .map(|(request_id, control)| (control.status.started_at, *request_id))
+                .collect();
+            keys.sort_by_key(|(started_at, _)| *started_at);
+            keys.reverse();
+            if let Some(limit) = limit {
+                keys.truncate(limit);
+            }
+            keys.into_iter()
+                .filter_map(|(_, request_id)| {
+                    guard.get(&request_id).map(|control| control.status.clone())
+                })
+                .collect()
+        }
+    };
+
+    (
+        StatusCode::OK,
+        Json(RequestsResponse {
+            ok: true,
+            requests: records,
+            error: None,
+        }),
+    )
 }
 
 fn emit_user_message(events: &EventBus, req: &PromptRequest, request_id: RequestId) {
@@ -7405,10 +7552,9 @@ pub(crate) async fn agent_turn_admission(
         session_id = %session_id
     );
 
-    // W0 — resolve the only per-surface harness behaviors currently applied to
-    // the turn. LSP and memory are registered globally; stream rules, rich
-    // context, and minimization are not wired and therefore are not claimed by
-    // this effective bundle.
+    // W0 / M2c — resolve the effective per-surface harness behaviors applied to
+    // the turn. Memory is registered globally; stream rules and rich context
+    // remain unwired and therefore are not claimed by this effective bundle.
     let harness_profile = harness_profile::HarnessProfile::from_client_type(client_type.as_deref());
     let harness_caps = harness_profile.effective_capabilities();
     tracing::debug!(
@@ -7416,6 +7562,8 @@ pub(crate) async fn agent_turn_admission(
         ?harness_profile,
         hashline_edits = harness_caps.hashline_edits,
         artifact_spill = harness_caps.artifact_spill,
+        code_intelligence = harness_caps.code_intelligence,
+        command_output_minimization = harness_caps.command_output_minimization,
         "agent_turn: resolved effective harness profile"
     );
 
@@ -8256,7 +8404,7 @@ pub(crate) async fn agent_turn_admission(
     // instructions, the Longhouse advisory, and browser context — so the switcher
     // never collapses to any injected prefix, whichever layer fired.
     .with_display_title(Some(prompt.clone()))
-    // W1 harness profile: only surfaces whose profile grants it (tui/acp/cli)
+    // W1 harness profile: only surfaces whose profile grants it (factory/tui/acp/cli)
     // get hashline-tagged reads + the hashline_edit tool; web/voice stay plain.
     .with_hashline_edits(harness_caps.hashline_edits)
     // W3 harness profile: surfaces whose effective profile grants it spill
@@ -8265,6 +8413,9 @@ pub(crate) async fn agent_turn_admission(
     // TASK-26: voice turns don't get the `lsp` tool — spoken replies can't
     // carry definitions/references/diagnostics.
     .with_code_intelligence(harness_caps.code_intelligence)
+    // Minimizer M2c: profile-gated provider-only command-output minimization
+    // (factory/cli/tui unless killed via OCEAN_COMMAND_MINIMIZATION=0).
+    .with_command_output_minimization(harness_caps.command_output_minimization)
     .with_structural_edits(structural_edits)
     .with_event_sink(event_tx)
     // Per-turn reasoning override (OCEAN-28/41): threads the optional
@@ -37186,6 +37337,245 @@ argv = ["status", "--requester", "{requester}"]
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn seeded_requests_router(
+        tmp: &tempfile::TempDir,
+    ) -> (Router, AppState, Vec<(RequestId, RequestState)>) {
+        let state = route_contract_state(tmp).await;
+        let base = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+        let states = [
+            RequestState::Queued,
+            RequestState::Running,
+            RequestState::WaitingForPermission,
+            RequestState::Cancelling,
+            RequestState::Completed,
+            RequestState::Cancelled,
+            RequestState::Errored,
+        ];
+        let mut seeded = Vec::with_capacity(states.len());
+        {
+            let mut registry = state.requests.write().await;
+            for (idx, req_state) in states.into_iter().enumerate() {
+                let id = RequestId::new_v4();
+                let mut ctl = status(id, req_state);
+                let started_at = base + chrono::Duration::seconds(idx as i64);
+                ctl.status.started_at = Some(started_at);
+                ctl.status.updated_at = Some(started_at);
+                if req_state.is_terminal() {
+                    ctl.status.finished_at = Some(started_at);
+                }
+                registry.insert(id, ctl);
+                seeded.push((id, req_state));
+            }
+        }
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+        (app, state, seeded)
+    }
+
+    async fn send_get_requests(app: Router, uri: &str) -> (StatusCode, Value) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let response = app
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_requests_without_query_params_returns_full_newest_first_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, state, seeded) = seeded_requests_router(&tmp).await;
+
+        let (status, body) = send_get_requests(app, "/v1/requests").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert!(
+            body.get("error").is_none(),
+            "unfiltered 200 response must omit error field for backward compatibility"
+        );
+
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded.requests, requests_snapshot(&state.requests).await);
+        let got_ids: Vec<RequestId> = decoded.requests.iter().map(|r| r.request_id).collect();
+        let expected_ids: Vec<RequestId> = seeded.iter().rev().map(|(id, _)| *id).collect();
+        assert_eq!(got_ids, expected_ids);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_requests_filters_by_state_active_terminal_and_exact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _state, seeded) = seeded_requests_router(&tmp).await;
+
+        let (status, active_body) =
+            send_get_requests(app.clone(), "/v1/requests?state=active").await;
+        assert_eq!(status, StatusCode::OK);
+        let active: RequestsResponse = serde_json::from_value(active_body).unwrap();
+        assert!(active.ok);
+        assert_eq!(
+            active.requests.iter().map(|r| r.state).collect::<Vec<_>>(),
+            vec![
+                RequestState::Cancelling,
+                RequestState::WaitingForPermission,
+                RequestState::Running,
+                RequestState::Queued,
+            ]
+        );
+
+        let (status, terminal_body) =
+            send_get_requests(app.clone(), "/v1/requests?state=terminal").await;
+        assert_eq!(status, StatusCode::OK);
+        let terminal: RequestsResponse = serde_json::from_value(terminal_body).unwrap();
+        assert!(terminal.ok);
+        assert_eq!(
+            terminal
+                .requests
+                .iter()
+                .map(|r| r.state)
+                .collect::<Vec<_>>(),
+            vec![
+                RequestState::Errored,
+                RequestState::Cancelled,
+                RequestState::Completed,
+            ]
+        );
+
+        for (query_value, expected_state) in [
+            ("queued", RequestState::Queued),
+            ("running", RequestState::Running),
+            ("waiting_for_permission", RequestState::WaitingForPermission),
+            ("cancelling", RequestState::Cancelling),
+            ("completed", RequestState::Completed),
+            ("cancelled", RequestState::Cancelled),
+            ("errored", RequestState::Errored),
+        ] {
+            let (status, body) =
+                send_get_requests(app.clone(), &format!("/v1/requests?state={query_value}")).await;
+            assert_eq!(status, StatusCode::OK, "state={query_value}");
+            let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+            assert!(decoded.ok);
+            let expected_id = seeded
+                .iter()
+                .find(|(_, st)| *st == expected_state)
+                .map(|(id, _)| *id)
+                .unwrap();
+            assert_eq!(decoded.requests.len(), 1, "state={query_value}");
+            assert_eq!(decoded.requests[0].request_id, expected_id);
+            assert_eq!(decoded.requests[0].state, expected_state);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_requests_filters_by_id_exact_and_combined_with_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _state, seeded) = seeded_requests_router(&tmp).await;
+        let running_id = seeded
+            .iter()
+            .find(|(_, st)| *st == RequestState::Running)
+            .map(|(id, _)| *id)
+            .unwrap();
+
+        let (status, body) =
+            send_get_requests(app.clone(), &format!("/v1/requests?id={running_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert!(decoded.ok);
+        assert_eq!(decoded.requests.len(), 1);
+        assert_eq!(decoded.requests[0].request_id, running_id);
+
+        let missing_id = RequestId::new_v4();
+        let (status, body) =
+            send_get_requests(app.clone(), &format!("/v1/requests?id={missing_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert!(decoded.ok);
+        assert!(decoded.requests.is_empty());
+
+        let (status, body) = send_get_requests(
+            app.clone(),
+            &format!("/v1/requests?id={running_id}&state=active"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded.requests.len(), 1);
+        assert_eq!(decoded.requests[0].request_id, running_id);
+
+        let (status, body) =
+            send_get_requests(app, &format!("/v1/requests?id={running_id}&state=terminal")).await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert!(decoded.ok);
+        assert!(decoded.requests.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_requests_applies_limit_newest_first_and_combines_with_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _state, seeded) = seeded_requests_router(&tmp).await;
+
+        let (status, body) = send_get_requests(app.clone(), "/v1/requests?limit=2").await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert!(decoded.ok);
+        let got_ids: Vec<RequestId> = decoded.requests.iter().map(|r| r.request_id).collect();
+        let expected_ids: Vec<RequestId> = seeded.iter().rev().take(2).map(|(id, _)| *id).collect();
+        assert_eq!(got_ids, expected_ids);
+
+        let (status, body) =
+            send_get_requests(app.clone(), "/v1/requests?state=active&limit=2").await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert!(decoded.ok);
+        assert_eq!(
+            decoded.requests.iter().map(|r| r.state).collect::<Vec<_>>(),
+            vec![RequestState::Cancelling, RequestState::WaitingForPermission]
+        );
+
+        let (status, body) = send_get_requests(app, "/v1/requests?limit=100").await;
+        assert_eq!(status, StatusCode::OK);
+        let decoded: RequestsResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(decoded.requests.len(), seeded.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_requests_rejects_invalid_query_params_with_400() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _state, seeded) = seeded_requests_router(&tmp).await;
+        let valid_id = seeded[0].0;
+        let valid_id_zero_limit = format!("/v1/requests?id={valid_id}&limit=0");
+
+        for uri in [
+            "/v1/requests?state=bogus",
+            "/v1/requests?state=",
+            "/v1/requests?state=RUNNING",
+            "/v1/requests?limit=0",
+            "/v1/requests?limit=-1",
+            "/v1/requests?limit=abc",
+            "/v1/requests?limit=",
+            "/v1/requests?id=not-a-uuid",
+            "/v1/requests?id=",
+            valid_id_zero_limit.as_str(),
+        ] {
+            let (status, body) = send_get_requests(app.clone(), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "uri={uri} body={body}");
+            assert_eq!(body["ok"], false, "uri={uri}");
+            assert_eq!(body["requests"], json!([]), "uri={uri}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty()),
+                "uri={uri} missing error message: {body}"
+            );
+        }
     }
 }
 
