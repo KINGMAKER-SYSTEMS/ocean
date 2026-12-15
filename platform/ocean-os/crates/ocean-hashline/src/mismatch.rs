@@ -118,3 +118,128 @@ pub fn format_anchored_context(anchor_lines: &[usize], file_lines: &[String]) ->
     }
     rows
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mismatch(hash_recognized: bool, path: Option<&str>) -> MismatchError {
+        MismatchError {
+            path: path.map(str::to_owned),
+            expected_file_hash: "abc".into(),
+            actual_file_hash: "def".into(),
+            file_lines: (1..=10).map(|n| format!("line {n}")).collect(),
+            anchor_lines: vec![4],
+            hash_recognized,
+        }
+    }
+
+    #[test]
+    fn rejection_header_for_unknown_hash() {
+        let guidance = "The current file hashes to #def. Re-read the file to copy a current \
+                        [path#tag] header — never invent the tag and never reuse one from a prior session.";
+        assert_eq!(
+            mismatch(false, None).rejection_header(),
+            [
+                "Edit rejected: hash #abc is not from this session.",
+                guidance
+            ]
+        );
+        assert_eq!(
+            mismatch(false, Some("src/lib.rs")).rejection_header(),
+            [
+                "Edit rejected for src/lib.rs: hash #abc is not from this session.",
+                guidance
+            ]
+        );
+    }
+
+    #[test]
+    fn rejection_header_for_changed_file() {
+        let guidance = "Section is bound to #abc, but the current file hashes to #def. \
+                        If a prior edit in this session modified this file, copy the [path#newhash] \
+                        header from that edit's response; otherwise re-read the file to refresh \
+                        the tag before retrying.";
+        assert_eq!(
+            mismatch(true, None).rejection_header(),
+            [
+                "Edit rejected: file changed between read and edit.",
+                guidance
+            ]
+        );
+        assert_eq!(
+            mismatch(true, Some("src/lib.rs")).rejection_header(),
+            [
+                "Edit rejected for src/lib.rs: file changed between read and edit.",
+                guidance
+            ]
+        );
+    }
+
+    #[test]
+    fn anchored_context_marks_the_anchor_with_two_lines_on_each_side() {
+        assert_eq!(
+            mismatch(true, None).anchored_context(),
+            [
+                " 2:line 2",
+                " 3:line 3",
+                "*4:line 4",
+                " 5:line 5",
+                " 6:line 6"
+            ]
+        );
+    }
+
+    #[test]
+    fn context_clamps_at_both_ends_and_separates_disjoint_runs() {
+        let lines = mismatch(true, None).file_lines;
+        assert_eq!(
+            format_anchored_context(&[10, 1], &lines),
+            [
+                "*1:line 1",
+                " 2:line 2",
+                " 3:line 3",
+                "...",
+                " 8:line 8",
+                " 9:line 9",
+                "*10:line 10"
+            ]
+        );
+    }
+
+    #[test]
+    fn context_merges_overlapping_windows_and_marks_each_anchor_once() {
+        let lines = mismatch(true, None).file_lines;
+        assert_eq!(
+            format_anchored_context(&[5, 3, 5], &lines),
+            [
+                " 1:line 1",
+                " 2:line 2",
+                "*3:line 3",
+                " 4:line 4",
+                "*5:line 5",
+                " 6:line 6",
+                " 7:line 7"
+            ]
+        );
+    }
+
+    #[test]
+    fn context_ignores_out_of_range_anchors() {
+        let lines = mismatch(true, None).file_lines;
+        assert!(format_anchored_context(&[0, 11], &lines).is_empty());
+    }
+
+    #[test]
+    fn display_adds_a_blank_line_only_when_context_is_present() {
+        let mut error = mismatch(true, Some("src/lib.rs"));
+        let header = error.rejection_header().join("\n");
+        assert_eq!(
+            error.to_string(),
+            format!("{header}\n\n 2:line 2\n 3:line 3\n*4:line 4\n 5:line 5\n 6:line 6")
+        );
+
+        error.anchor_lines.clear();
+        assert_eq!(error.to_string(), header);
+    }
+}
