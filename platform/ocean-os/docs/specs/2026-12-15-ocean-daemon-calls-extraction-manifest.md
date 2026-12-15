@@ -13,9 +13,10 @@ Move these definitions from `crates/ocean-daemon/src/main.rs` to private sibling
 
 Use `pub(super)` for the five definitions and the request field. Import the
 mapper and request in the parent only for tests. Leave all routes, middleware,
-`AppState`, `BusSink`, persistence retries, `spawn_call_session` and audio
-pipelines in the parent. Use the session leases and begin/finish helpers already
-in `calls.rs` and preserve its LiveKit room-token policy. No provider calls or new seams.
+`AppState`, `BusSink`, and persistence retries in the parent. The separate
+[#1128 extraction](2026-12-15-ocean-daemon-call-session-extraction-manifest.md)
+places `spawn_call_session` and audio pipelines in `calls.rs`. Use the session
+leases and begin/finish helpers already in `calls.rs` and preserve its LiveKit room-token policy. No provider calls or new seams.
 
 Run separate locked daemon filters `call_demo_`, `call_place_`, `webhook_action`,
 `call_session_` and `router_contract_` (158 current method/path pairs, up from the original 72).
