@@ -25,6 +25,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Local Contracts
 
+- `ModelRoute::tier()` classifies the provider and exact wire `model_id`.
+  Current primary routes are `featured`, OpenAI review and reserve routes are
+  `internal`, and older GPT, GLM and Kimi families (including K2 coding-plan
+  aliases) are `legacy`. Unmatched pairs, including local namesakes, are
+  `standard`. Tier never changes ids, readiness, routing or fallback.
+  Verify with `cargo test -p ocean-providers`.
+
 - A login hub is configured with `OCEAN_LOGIN_HUB_URL` and
   `OCEAN_LOGIN_HUB_KEY`. A blank or absent key uses the daemon config
   directory's owner-only `operator.key`. Local logins take precedence.
