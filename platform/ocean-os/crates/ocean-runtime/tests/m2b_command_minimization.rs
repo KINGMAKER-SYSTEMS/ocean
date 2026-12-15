@@ -354,6 +354,7 @@ fn gated_command_output_minimization_end_to_end() {
             schema_and_gate_matrix(&harness).await;
             argv_validation_and_direct_execution(&harness).await;
             positive_programs(&harness).await;
+            positive_simple_commands(&harness).await;
             passthrough_via_real_execution(&harness).await;
             loop_projection_history_and_resume(&harness).await;
             run_cleanup_on_error_and_cancel(&harness).await;
@@ -654,15 +655,121 @@ async fn positive_programs(h: &Harness) {
     }
 }
 
+async fn positive_simple_commands(h: &Harness) {
+    let cases: Vec<(&str, &str, Program, Vec<&str>, String, i32)> = vec![
+        (
+            "cargo",
+            "cargo test -p foo",
+            Program::Cargo,
+            vec!["test", "-p", "foo"],
+            fixture("cargo/test-pass.raw"),
+            0,
+        ),
+        (
+            "git",
+            "git status",
+            Program::Git,
+            vec!["status"],
+            fixture("git/status-long.raw"),
+            0,
+        ),
+        (
+            "pytest",
+            r#"pytest tests/test_a.py -k "bar baz""#,
+            Program::Pytest,
+            vec!["tests/test_a.py", "-k", "bar baz"],
+            fixture("pytest/failure.raw"),
+            1,
+        ),
+    ];
+    for (program, command, m1, args, output, code) in cases {
+        let (tools, store, _) =
+            session_tools(&h.ctx(&format!("pos-cmd-{program}-{code}"), true, true)).await;
+        h.script(program, &output, code);
+        let execution = bash_of(&tools)
+            .execute_for_run("c", json!({ "command": command }))
+            .await
+            .unwrap();
+
+        let raw = format!("{output}\n[exit {code}]");
+        assert_eq!(
+            text(&execution.result().content),
+            raw,
+            "{command}: ordinary result stays exact raw envelope"
+        );
+        let id = execution
+            .recovery_artifact_id()
+            .unwrap_or_else(|| panic!("{command} must project"))
+            .to_string();
+        let m1_out = Invocation::new(m1, args).minimize(&output, code);
+        let a = m1_out.accounting;
+        let expected = format!(
+            "{}\n[exit {code}]\n[output minimized: {}→{} lines, {}→{} bytes · full output: read artifact://{id}]",
+            m1_out.text, a.input_lines, a.output_lines, a.input_bytes, a.output_bytes
+        );
+        let provider = text(execution.provider_content().unwrap());
+        assert_eq!(provider, expected, "{command}");
+        assert!(provider.len() < raw.len(), "net savings for {command}");
+
+        // Recovery via `read artifact://<id>` returns the exact raw output.
+        let read = tools.iter().find(|t| t.name() == "read").unwrap().clone();
+        let recovered = read
+            .execute("r", json!({"path": format!("artifact://{id}")}))
+            .await
+            .unwrap();
+        assert_eq!(
+            text(&recovered.content),
+            raw,
+            "{command}: read artifact://<id> recovers exact raw output"
+        );
+        assert_eq!(store_len(&store), 1);
+        assert_eq!(pinned(&store), 1);
+        drop(execution);
+        assert_eq!(pinned(&store), 0, "lease drop releases the pin");
+    }
+}
+
 async fn passthrough_via_real_execution(h: &Harness) {
     let status = fixture("git/status-long.raw");
+    let cargo_pass = fixture("cargo/test-pass.raw");
+    let pytest_fail = fixture("pytest/failure.raw");
     let cases: Vec<(Value, &str, String, i32)> = vec![
-        (json!({"command": "git status"}), "git", status.clone(), 0),
         (
             json!({"command": "git status | cat"}),
             "git",
             status.clone(),
             0,
+        ),
+        (
+            json!({"command": "cargo test | head"}),
+            "cargo",
+            cargo_pass.clone(),
+            0,
+        ),
+        (
+            json!({"command": "FOO=1 cargo test"}),
+            "cargo",
+            cargo_pass.clone(),
+            0,
+        ),
+        (
+            json!({"command": "ls && git log"}),
+            "git",
+            fixture("git/log.raw"),
+            0,
+        ),
+        (json!({"command": "echo $HOME"}), "git", status.clone(), 0),
+        (
+            json!({"command": "cargo test > out.txt"}),
+            "cargo",
+            cargo_pass.clone(),
+            0,
+        ),
+        (
+            json!({"command": "pytest tests/*.py"}),
+            "pytest",
+            pytest_fail,
+            1,
         ),
         (
             json!({"argv": ["git", "status", "--porcelain"]}),
@@ -703,9 +810,8 @@ async fn passthrough_via_real_execution(h: &Harness) {
             .await
             .unwrap();
         assert!(!execution.has_provider_projection(), "{args}");
-        // Command strings run through `bash -lc`, whose login startup files may
-        // rewrite PATH (so the shadowing stand-in need not even run) — exactly
-        // why shell source is never eligible. Compare against the legacy tool.
+        // Compound/metacharacter command strings pass through raw untouched,
+        // matching legacy `BashTool` byte-for-byte.
         let expected = if args.get("command").is_some() {
             let legacy = BashTool::for_cwd(h.cwd.clone())
                 .execute("c", args.clone())
@@ -835,6 +941,11 @@ async fn loop_projection_history_and_resume(h: &Harness) {
             "call_1",
             json!({"argv": ["git", "status", "--porcelain"]}),
         )],
+        // A simple `command` string also projects provider-only while keeping
+        // live events and saved transcript history raw.
+        vec![bash_call("call_2", json!({"command": "git status"}))],
+        // A compound/env-prefixed `command` passes through raw everywhere.
+        vec![bash_call("call_3", json!({"command": "FOO=1 git status"}))],
         vec![done(vec![Content::text("done")], StopReason::Stop)],
     ]));
     let config = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "sys")
@@ -859,17 +970,20 @@ async fn loop_projection_history_and_resume(h: &Harness) {
             _ => {}
         }
     }
+    let four_raw = vec![raw.clone(), raw.clone(), raw.clone(), raw.clone()];
     assert_eq!(
         live,
-        vec![(raw.clone(), Value::Null), (raw.clone(), Value::Null)],
+        vec![
+            (raw.clone(), Value::Null),
+            (raw.clone(), Value::Null),
+            (raw.clone(), Value::Null),
+            (raw.clone(), Value::Null),
+        ],
         "live ToolExecutionEnd content/details stay raw"
     );
-    assert_eq!(tool_results(&checkpointed), vec![raw.clone(), raw.clone()]);
-    assert_eq!(tool_results(&run.messages), vec![raw.clone(), raw.clone()]);
-    assert_eq!(
-        tool_results(&ended.unwrap()),
-        vec![raw.clone(), raw.clone()]
-    );
+    assert_eq!(tool_results(&checkpointed), four_raw);
+    assert_eq!(tool_results(&run.messages), four_raw);
+    assert_eq!(tool_results(&ended.unwrap()), four_raw);
     let saved = serde_json::to_string(&run.messages).unwrap();
     assert!(
         !saved.contains("artifact://"),
@@ -881,19 +995,39 @@ async fn loop_projection_history_and_resume(h: &Harness) {
     assert_eq!(round2.len(), 1);
     assert!(
         round2[0].contains("[output minimized:"),
-        "active request projects"
+        "active request projects argv"
     );
-    let id = store.lock().unwrap().list()[0].id.clone();
-    assert!(round2[0].contains(&format!("read artifact://{id}]")));
+    let (id_argv, id_cmd) = {
+        let locked = store.lock().unwrap();
+        let artifacts = locked.list();
+        assert_eq!(
+            artifacts.len(),
+            2,
+            "only the two eligible calls pin artifacts"
+        );
+        (artifacts[0].id.clone(), artifacts[1].id.clone())
+    };
+    assert!(round2[0].contains(&format!("read artifact://{id_argv}]")));
     let round3 = tool_results(&contexts[2].messages);
     assert_eq!(round3.len(), 2);
     assert_eq!(round3[0], round2[0], "projection bound to its own ordinal");
     assert_eq!(round3[1], raw, "repeated call_1 id is not retargeted");
+    let round5 = tool_results(&contexts[4].messages);
+    assert_eq!(round5.len(), 4);
+    assert_eq!(round5[0], round2[0]);
+    assert_eq!(round5[1], raw);
+    assert!(
+        round5[2].contains("[output minimized:")
+            && round5[2].contains(&format!("read artifact://{id_cmd}]")),
+        "simple command projects provider-only with artifact recovery"
+    );
+    assert_eq!(round5[3], raw, "env-prefixed command passes through raw");
 
     assert_eq!(pinned(&store), 0, "run end releases every lease");
     assert!(
-        store.lock().unwrap().get(&id).is_some(),
-        "artifact returns to ordinary eviction, not deleted"
+        store.lock().unwrap().get(&id_argv).is_some()
+            && store.lock().unwrap().get(&id_cmd).is_some(),
+        "artifacts return to ordinary eviction, not deleted"
     );
 
     // Daemon restart + resume: fresh provider/store, raw history only.
@@ -912,7 +1046,7 @@ async fn loop_projection_history_and_resume(h: &Harness) {
         .await
         .expect("resume");
     let request = resumed.contexts.lock().unwrap()[0].clone();
-    assert_eq!(tool_results(&request.messages), vec![raw.clone(), raw]);
+    assert_eq!(tool_results(&request.messages), four_raw);
     assert!(!serde_json::to_string(&request.messages)
         .unwrap()
         .contains("artifact://"));

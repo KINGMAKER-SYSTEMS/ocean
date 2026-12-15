@@ -53,9 +53,12 @@ require(
     "ruleset.bypass_actors != null && ruleset.bypass_actors.length !== 0" in source,
     "returned bypass metadata fails closed",
 )
-require("if: github.event_name == 'push'" in source, "only stable-tag pushes enter the publish job")
 validate_job = source[source.index("  validate:") : source.index("  publish:")]
 publish_job = source[source.index("  publish:") :]
+require("if: github.ref_type == 'tag'" in publish_job, "only tag refs can publish")
+require("if: github.ref_type == 'tag'" in validate_job, "tag dispatch validates tag ancestry")
+require('if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then' in validate_job,
+        "tag dispatch uses the release version")
 require("contents: read" in validate_job, "validation job remains read-only")
 require("packages: write" not in validate_job, "validation has no package-write authority")
 require("packages: write" in publish_job, "package write scope is confined to publishing")
@@ -196,6 +199,10 @@ require("shasum -a 256 ocean-linux-x86_64.tar.gz > ocean-linux-x86_64.tar.gz.sha
 require("OCEAN_LICENSE_TARGET: x86_64-unknown-linux-gnu" in linux_job, "Linux license inventory names its dependency target")
 require("x86_64-unknown-linux-musl.tar.gz" in linux_job, "Linux leg uses the x86_64 cargo-about build")
 publish_job = source[source.index("  publish:") :]
+require("if: github.ref_type == 'tag'" in publish_job, "only tag refs can publish")
+require("if: github.ref_type == 'tag'" in validate_job, "tag dispatch validates tag ancestry")
+require('if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then' in validate_job,
+        "tag dispatch uses the release version")
 require("needs: [validate, validate-linux]" in publish_job, "publish waits on both validated artifacts")
 require("platform/ocean-os/release-staging/ocean-linux-x86_64.tar.gz" in publish_job, "linux tarball is attached to the GitHub Release")
 require("platform/ocean-os/release-staging/ocean-linux-x86_64.tar.gz.sha256" in publish_job, "linux sha256 is attached to the GitHub Release")
