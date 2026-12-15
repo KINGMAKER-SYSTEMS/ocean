@@ -17651,6 +17651,15 @@ mod tests {
             "daemon picker ordering, ids, labels, readiness, and credential provenance must match the canonical owner"
         );
         let routes = top["routes"].as_array().expect("auth routes array");
+        for (id, tier) in [
+            ("openai-codex/gpt-6.3-astra", "featured"),
+            ("glm/glm-5.1", "standard"),
+            ("kimi-coding/kimi-for-coding", "legacy"),
+            ("openai-codex/codex-auto-review", "internal"),
+        ] {
+            let route = routes.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(route["tier"], tier, "{id}");
+        }
         assert!(routes
             .iter()
             .any(|r| r["id"] == "openai/gpt-6.1-sol" && r["model_id"] == "gpt-6.1-sol"));
@@ -17981,21 +17990,12 @@ esac
                 std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
             }
             let ready = sign_in == Some(true);
-            let mut expected = vec![("antigravity/auto", "Antigravity (CLI default)")];
+            let mut expected = vec![("antigravity/auto", "Antigravity")];
             // One entry per model; the listed efforts become its effort levels.
             let discovered = [
-                (
-                    "antigravity/gemini-4-hydrogen-high",
-                    "Gemini 4 Hydrogen (Antigravity)",
-                ),
-                (
-                    "antigravity/gemini-4-neon-high",
-                    "Gemini 4 Neon (Antigravity)",
-                ),
-                (
-                    "antigravity/claude-sonnet-5-5-high",
-                    "Claude Sonnet 5.5 (Antigravity)",
-                ),
+                ("antigravity/gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
+                ("antigravity/gemini-4-neon-high", "Gemini 4 Neon"),
+                ("antigravity/claude-sonnet-5-5-high", "Claude Sonnet 5.5"),
             ];
             if ready {
                 expected.extend(discovered);
@@ -18445,6 +18445,7 @@ esac
                 "openai-compatible/mimo-v2.6:9b-nvfp4"
             ]
         );
+        assert!(local_routes.iter().all(|route| route["tier"] == "standard"));
         assert!(local_routes.iter().all(|route| route["ready"] == true));
         // The picker offers the served models under Local and nothing that
         // is not ready (the placeholder-key `openai` routes).
@@ -18453,6 +18454,11 @@ esac
             .iter()
             .find(|group| group["group"] == "Local")
             .expect("a Local group");
+        assert!(local["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["tier"] == "standard"));
         let mut picked: Vec<_> = local["models"]
             .as_array()
             .unwrap()
@@ -18595,7 +18601,12 @@ esac
         .unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(body["models"], expected_static.0);
-        assert_eq!(body["routes"], expected_static.1);
+        // A client ignoring tier must still receive the entire static catalog.
+        let mut routes = body["routes"].clone();
+        for route in routes.as_array_mut().unwrap() {
+            assert!(route.as_object_mut().unwrap().remove("tier").is_some());
+        }
+        assert_eq!(routes, expected_static.1);
 
         // With no listing to check against, selection behaves as it did
         // before discovery existed: the endpoint is the catch-all.
