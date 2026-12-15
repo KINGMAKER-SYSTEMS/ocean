@@ -3,7 +3,8 @@
 //! Governed by
 //! `docs/specs/2026-07-16-ocean-minimizer-command-capture-runtime-integration-design.md`.
 //! This module derives M1 invocation identity from explicitly tokenized
-//! built-in Bash `argv`, recognizes the exact generated `\n[exit N]` envelope,
+//! built-in Bash `argv` or strictly tokenized simple single-command `command`
+//! strings, recognizes the exact generated `\n[exit N]` envelope,
 //! runs the fixed `ocean-minimizer` filters, applies the net-savings rule, and
 //! pins the exact raw Ocean tool text for the active run. It never changes the
 //! ordinary tool result: live events, checkpoints, and saved history stay raw,
@@ -52,9 +53,10 @@ pub(crate) fn invocation_for_argv(argv: &[String]) -> Option<Invocation> {
 }
 
 /// Eligible M1 invocation for one built-in Bash call's authorized arguments.
-/// `command` calls are never eligible.
+/// Accepts direct `argv` or strictly tokenized simple single-command `command`
+/// strings; compound/metacharacter commands fail closed to `None`.
 pub(crate) fn invocation_for_args(args: &Value) -> Option<Invocation> {
-    invocation_for_argv(&crate::tools::bash::direct_argv(args)?)
+    invocation_for_argv(&crate::tools::bash::minimizer_argv(args)?)
 }
 
 /// Split an exact generated envelope into `(capture, exit_code, suffix)`.
@@ -186,20 +188,60 @@ mod tests {
     }
 
     #[test]
-    fn command_strings_are_never_eligible() {
+    fn simple_command_strings_are_eligible_and_unsafe_commands_are_not() {
+        for (command, expected) in [
+            ("git status", Invocation::new(Program::Git, ["status"])),
+            (
+                "cargo test -p foo",
+                Invocation::new(Program::Cargo, ["test", "-p", "foo"]),
+            ),
+            (
+                "cargo test --workspace",
+                Invocation::new(Program::Cargo, ["test", "--workspace"]),
+            ),
+            (
+                r#"pytest tests/test_a.py -k "bar baz""#,
+                Invocation::new(Program::Pytest, ["tests/test_a.py", "-k", "bar baz"]),
+            ),
+        ] {
+            assert_eq!(
+                invocation_for_args(&json!({ "command": command })),
+                Some(expected.clone()),
+                "simple command {command:?} must be eligible"
+            );
+            assert_eq!(
+                invocation_for_args(&json!({ "command": command, "argv": [] })),
+                Some(expected),
+                "empty argv placeholder beside simple command {command:?} must be eligible"
+            );
+            assert!(
+                invocation_for_args(&json!({ "command": command, "argv": ["git", "status"] }))
+                    .is_none(),
+                "both modes is a validation error, never eligible"
+            );
+        }
+
         for command in [
-            "git status",
-            "cargo test --workspace",
             "git status | cat",
+            "cargo test | head",
             "cargo test > out.txt",
             "git $(echo status)",
             "FOO=1 git status",
+            "FOO=1 cargo test",
+            "ls && git log",
+            "echo $HOME",
+            "pytest tests/*.py",
             "command git status",
+            "/usr/bin/git status",
             "\\git status",
             "git status &&",
             "'unterminated",
+            "ls -la",
         ] {
-            assert!(invocation_for_args(&json!({ "command": command })).is_none());
+            assert!(
+                invocation_for_args(&json!({ "command": command })).is_none(),
+                "{command:?} must be ineligible"
+            );
             assert!(
                 invocation_for_args(&json!({ "command": command, "argv": ["git", "status"] }))
                     .is_none(),
@@ -347,13 +389,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eligible_simple_command_gets_exact_projection_and_pinned_raw_artifact() {
+        let raw = format!("{}\n[exit 0]", fixture("git/status-long.raw"));
+        let (tool, store, runs) = wrapper(raw.clone(), PinBudget::default());
+        let execution = run(&tool, json!({"command": "git status"})).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "inner runs exactly once");
+        assert_eq!(execution.result().content, vec![Content::text(raw.clone())]);
+        let id = execution
+            .recovery_artifact_id()
+            .expect("simple command projection")
+            .to_string();
+        let expected_min = fixture("git/status-long.min");
+        let expected = format!(
+            "{expected_min}\n[exit 0]\n[output minimized: 15→6 lines, {}→{} bytes · full output: read artifact://{id}]",
+            raw.len() - "\n[exit 0]".len(),
+            expected_min.len(),
+        );
+        assert_eq!(
+            execution.provider_content().unwrap(),
+            &[Content::text(expected)][..]
+        );
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s.get(&id).unwrap().text().unwrap(), raw);
+            assert!(s.is_pinned(&id));
+        }
+        drop(execution);
+        assert_eq!(store.lock().unwrap().pinned_len(), 0, "lease released");
+    }
+
+    #[tokio::test]
     async fn every_uncertainty_fails_open_with_no_artifact() {
         let status = format!("{}\n[exit 0]", fixture("git/status-long.raw"));
         let cases: Vec<(String, Value, PinBudget)> = vec![
-            // command mode, even for an identical capture
+            // compound / metacharacter / env-prefixed command strings
             (
                 status.clone(),
-                json!({"command": "git status"}),
+                json!({"command": "git status | cat"}),
+                PinBudget::default(),
+            ),
+            (
+                status.clone(),
+                json!({"command": "FOO=1 git status"}),
+                PinBudget::default(),
+            ),
+            (
+                status.clone(),
+                json!({"command": "ls && git status"}),
+                PinBudget::default(),
+            ),
+            (
+                status.clone(),
+                json!({"command": "git status > out.txt"}),
                 PinBudget::default(),
             ),
             // both modes

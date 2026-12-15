@@ -103,13 +103,99 @@ fn parse_argv_mode_args(args: &Value) -> Result<Invocation<'_>, String> {
     }
 }
 
-/// The already-validated direct argv of an argv-mode call, when the call used
-/// `argv` (never `command`). Used by the output-economy wrapper to derive M1
-/// invocation identity; returns `None` for every other shape.
-pub(crate) fn direct_argv(args: &Value) -> Option<Vec<String>> {
+/// Strictly and conservatively tokenize a simple single-command `command`
+/// string solely for `ocean-minimizer` classification.
+///
+/// Fails closed (returns `None`) if `command` contains any shell
+/// metacharacter, operator, expansion, compound syntax, control character,
+/// unclosed quote, empty command, or leading `VAR=val` environment assignment.
+/// Never alters how `BashTool` executes the command.
+pub(crate) fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
+    if command.chars().any(is_disallowed_shell_char) {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in command.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    let first = tokens.first()?;
+    if first.is_empty() || first.contains('=') {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn is_disallowed_shell_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '|' | '&'
+            | ';'
+            | '>'
+            | '<'
+            | '$'
+            | '`'
+            | '('
+            | ')'
+            | '\n'
+            | '\r'
+            | '*'
+            | '?'
+            | '['
+            | ']'
+            | '~'
+            | '{'
+            | '}'
+            | '\\'
+            | '#'
+    ) || (ch.is_ascii_control() && ch != '\t')
+}
+
+/// The already-validated direct `argv` of an argv-mode call, or the
+/// conservatively tokenized single command when the call used a simple
+/// `command` string. Used solely by the output-economy wrapper to derive M1
+/// invocation identity; returns `None` for every other shape and never alters
+/// how `BashTool` executes the command.
+pub(crate) fn minimizer_argv(args: &Value) -> Option<Vec<String>> {
     match parse_argv_mode_args(args).ok()? {
         Invocation::Argv(tokens) => Some(tokens.into_iter().map(str::to_owned).collect()),
-        Invocation::Command(_) => None,
+        Invocation::Command(cmd) => tokenize_simple_command(cmd),
     }
 }
 
@@ -689,5 +775,127 @@ mod tests {
         assert_eq!(failed.total, 3);
         assert!(!failed.eof);
         assert!(!failed.complete());
+    }
+
+    #[test]
+    fn tokenize_simple_command_splits_safe_single_commands() {
+        let cases: &[(&str, &[&str])] = &[
+            ("cargo test -p foo", &["cargo", "test", "-p", "foo"]),
+            ("git status", &["git", "status"]),
+            (
+                r#"pytest tests/test_a.py -k "bar baz""#,
+                &["pytest", "tests/test_a.py", "-k", "bar baz"],
+            ),
+            (
+                "pytest tests/test_a.py -k 'bar baz'",
+                &["pytest", "tests/test_a.py", "-k", "bar baz"],
+            ),
+            (
+                "  cargo\ttest   -p ocean-runtime -- --nocapture  ",
+                &["cargo", "test", "-p", "ocean-runtime", "--", "--nocapture"],
+            ),
+            (
+                r#"cargo test --package="ocean-runtime""#,
+                &["cargo", "test", "--package=ocean-runtime"],
+            ),
+            (r#"pytest -k "bar's baz""#, &["pytest", "-k", "bar's baz"]),
+            (
+                r#"pytest -k 'bar"s baz'"#,
+                &["pytest", "-k", r#"bar"s baz"#],
+            ),
+            (r#"pytest -k """#, &["pytest", "-k", ""]),
+            (
+                "git log --format=%s -n 10",
+                &["git", "log", "--format=%s", "-n", "10"],
+            ),
+        ];
+        for (input, expected) in cases {
+            let expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                tokenize_simple_command(input),
+                Some(expected),
+                "command: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tokenize_simple_command_rejects_shell_syntax_and_env_assignments() {
+        let rejected = [
+            "",
+            "   \t  ",
+            r#""""#,
+            "'' cargo test",
+            "cargo test | head",
+            "git status || true",
+            "ls && git log",
+            "cargo test &",
+            "git status; cargo test",
+            "cargo test > out.txt",
+            "cargo test < in.txt",
+            "echo $HOME",
+            "git $(echo status)",
+            "pytest -k \"$FOO\"",
+            "git `echo status`",
+            "(git status)",
+            "pytest -k \"(foo)\"",
+            "git status\ncargo test",
+            "git status\rcargo test",
+            "pytest tests/*.py",
+            "pytest tests/test_?.py",
+            "pytest tests/test_[ab].py",
+            "git -C ~/repo status",
+            "git diff HEAD~1",
+            "cargo test {a,b}",
+            "\\git status",
+            "pytest -k \"bar\\nbaz\"",
+            "git status # comment",
+            "git status\0",
+            "git\x0bstatus",
+            "'unterminated",
+            r#"pytest -k "bar baz"#,
+            "git status '",
+            "FOO=1 cargo test",
+            "FOO=1 BAR=2 cargo test",
+            "FOO= cargo test",
+            r#"FOO="1 2" cargo test"#,
+            "RUST_BACKTRACE=1 cargo test -p foo",
+        ];
+        for cmd in rejected {
+            assert_eq!(
+                tokenize_simple_command(cmd),
+                None,
+                "must fail closed for {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimizer_argv_supports_argv_and_simple_command_and_rejects_both() {
+        assert_eq!(
+            minimizer_argv(&json!({"argv": ["git", "status"]})),
+            Some(vec!["git".into(), "status".into()])
+        );
+        assert_eq!(
+            minimizer_argv(&json!({"command": "cargo test -p foo"})),
+            Some(vec![
+                "cargo".into(),
+                "test".into(),
+                "-p".into(),
+                "foo".into()
+            ])
+        );
+        assert_eq!(
+            minimizer_argv(&json!({"command": "git status", "argv": []})),
+            Some(vec!["git".into(), "status".into()])
+        );
+        assert_eq!(
+            minimizer_argv(&json!({"command": "cargo test | head"})),
+            None
+        );
+        assert_eq!(
+            minimizer_argv(&json!({"command": "git status", "argv": ["git", "status"]})),
+            None
+        );
     }
 }
