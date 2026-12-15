@@ -2401,6 +2401,11 @@ pub struct Daemon {
     pub preview_file_intent: RwSignal<Option<(String, u64)>>,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct LocalModelState {
+    pub loaded: Option<bool>,
+}
+
 /// A selectable model, mirroring the daemon's KnownModel.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ModelInfo {
@@ -2414,6 +2419,8 @@ pub struct ModelInfo {
     /// Credential readiness from the daemon; absent on older daemons.
     #[serde(default)]
     pub ready: Option<bool>,
+    pub tier: Option<String>,
+    pub local: Option<LocalModelState>,
     #[serde(default)]
     pub effort_levels: Option<Vec<String>>,
     /// Picker heading from the daemon's `picker` (`Claude`, `Local`, ...);
@@ -4942,6 +4949,8 @@ impl Daemon {
             }
         }
         let catalog = response.routes.unwrap_or(response.models);
+        // Older picker projections may omit metadata carried by the route.
+        let routes: HashMap<_, _> = catalog.iter().map(|m| (m.id.as_str(), m)).collect();
         // A present picker is authoritative even when empty (everything hidden);
         // only an older daemon that omits it falls back to the full catalog.
         let choices = match response.picker {
@@ -4949,7 +4958,13 @@ impl Daemon {
                 .into_iter()
                 .flat_map(|group| {
                     let name = group.group;
+                    let routes = &routes;
                     group.models.into_iter().map(move |mut model| {
+                        if let Some(route) = routes.get(model.id.as_str()) {
+                            model.tier = model.tier.or_else(|| route.tier.clone());
+                            model.local = model.local.or_else(|| route.local.clone());
+                            model.ready = model.ready.or(route.ready);
+                        }
                         model.group = name.clone();
                         model
                     })
@@ -9355,6 +9370,56 @@ mod tests {
             daemon.queued_prompts.get_untracked()[0].prompt,
             "unsent draft"
         );
+    }
+
+    #[test]
+    fn model_response_retains_tier_and_local_state_in_both_views() {
+        let daemon = Daemon::dummy();
+        daemon.endpoint_ready.set(true);
+        let response = serde_json::from_value(json!({
+            "routes": [
+                {"id":"hot", "tier":"legacy", "local":{"loaded":true}},
+                {"id":"cold", "tier":"standard", "local":{"loaded":false}},
+                {"id":"offline", "ready":false}
+            ],
+            "picker":[{"group":"Local", "models":[
+                {"id":"hot", "tier":"legacy", "local":{"loaded":true}},
+                {"id":"cold"}, {"id":"offline"}
+            ]}]
+        }))
+        .unwrap();
+        let (url, read) = daemon.begin_model_fetch().unwrap();
+        assert!(daemon.apply_models_response(&url, read, response));
+        for models in [
+            daemon.models.get_untracked(),
+            daemon.model_catalog.get_untracked(),
+        ] {
+            assert_eq!(models[0].tier.as_deref(), Some("legacy"));
+            assert_eq!(models[0].local.as_ref().unwrap().loaded, Some(true));
+            assert_eq!(models[1].tier.as_deref(), Some("standard"));
+            assert_eq!(models[1].local.as_ref().unwrap().loaded, Some(false));
+            assert_eq!(models[2].ready, Some(false));
+            assert_eq!(models[2].tier, None);
+            assert_eq!(models[2].local, None);
+        }
+    }
+
+    #[test]
+    fn model_response_without_picker_or_routes_uses_legacy_models() {
+        let daemon = Daemon::dummy();
+        daemon.endpoint_ready.set(true);
+        let response = serde_json::from_value(json!({
+            "models": [{"id":"old"}, {"id":"new", "tier":"future"}],
+            "current": {"model":"old"}
+        }))
+        .unwrap();
+        let (url, read) = daemon.begin_model_fetch().unwrap();
+        assert!(daemon.apply_models_response(&url, read, response));
+        let models = daemon.models.get_untracked();
+        assert_eq!(models, daemon.model_catalog.get_untracked());
+        assert_eq!(models[0].tier, None);
+        assert_eq!(models[1].tier.as_deref(), Some("future"));
+        assert_eq!(daemon.default_model.get_untracked().as_deref(), Some("old"));
     }
 
     #[test]
