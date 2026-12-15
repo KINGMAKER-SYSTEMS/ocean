@@ -495,6 +495,51 @@ mod tests {
     }
 
     #[test]
+    fn normalize_role_collapses_whitespace_and_defaults_blank_roles() {
+        assert_eq!(normalize_role("  Code\t \n Review  "), "Code Review");
+        assert_eq!(normalize_role(" \t\n "), "assistant");
+    }
+
+    #[test]
+    fn infer_policy_selects_standard_for_each_heavy_keyword_regardless_of_case() {
+        for role in [
+            "Review",
+            "Audit",
+            "Security",
+            "Architect",
+            "Architecture",
+            "Design",
+            "Plan",
+            "Planning",
+            "Debug",
+            "Analyze",
+            "Analysis",
+            "Reason",
+            "Security Reviewer",
+        ] {
+            assert_eq!(infer_policy(role), ModelPolicy::Standard, "{role}");
+        }
+    }
+
+    #[test]
+    fn infer_policy_selects_cheap_for_writer() {
+        assert_eq!(infer_policy("writer"), ModelPolicy::Cheap);
+    }
+
+    #[test]
+    fn memory_namespace_for_normalizes_case_and_punctuation() {
+        assert_eq!(
+            memory_namespace_for("--CODE..._/Review!!"),
+            "subagent/code-review"
+        );
+        assert_eq!(memory_namespace_for("!?!"), "subagent/assistant");
+        assert_eq!(
+            memory_namespace_for("Code Review"),
+            memory_namespace_for("code-review")
+        );
+    }
+
+    #[test]
     fn assembles_well_formed_spec_with_relevant_skill_ids() {
         let index = sample_index();
         let req = SubagentRequest::from_role("security reviewer auditing code for vulnerabilities");
