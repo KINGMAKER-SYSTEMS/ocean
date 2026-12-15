@@ -25,6 +25,13 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Local Contracts
 
+- `ModelRoute::tier()` classifies the provider and exact wire `model_id`.
+  Current primary routes are `featured`, OpenAI review and reserve routes are
+  `internal`, and older GPT, GLM and Kimi families (including K2 coding-plan
+  aliases) are `legacy`. Unmatched pairs, including local namesakes, are
+  `standard`. Tier never changes ids, readiness, routing or fallback.
+  Verify with `cargo test -p ocean-providers`.
+
 - A login hub is configured with `OCEAN_LOGIN_HUB_URL` and
   `OCEAN_LOGIN_HUB_KEY`. A blank or absent key uses the daemon config
   directory's owner-only `operator.key`. Local logins take precedence.
@@ -110,7 +117,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   K3 and K3-256K remain routable for pinned sessions ahead of their 2026-12-18
   retirement. The models use the subscription endpoint and its own catalog.
 - Preserve forward model/catalog routes and feature credential isolation.
-- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug not in the static list is added as `<display_name> (Codex)`, hidden entries included; the context window and effort list come from `context_window` / `supported_reasoning_levels` (efforts `ThinkingLevel` cannot express, such as `ultra`, are dropped). Hard-coded ids keep their own limits. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
+- The `openai-codex` menu merges the Codex CLI's own catalog, `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`), read-only on every `known_models()` call. Each valid slug not in the static list is added with its cleaned display name, hidden entries included; the context window and effort list come from `context_window` / `supported_reasoning_levels` (efforts `ThinkingLevel` cannot express, such as `ultra`, are dropped). Hard-coded ids keep their own limits. A missing, unreadable, malformed or empty file changes nothing and logs nothing. Slugs that are empty, over 64 chars, contain `/` or whitespace, are not already normalized lowercase, or do not resolve back to themselves are ignored; at most 50 are read. Tests inject the home via the `TEST_CODEX_HOME` thread-local, not process env.
 - Explicit `openai-codex` and `codex` routes for GPT-6.2 Sol, GPT-6.1 Sol
   and GPT-6.1 Terra use 500K context / 128K output. Other explicit Codex ids
   use the 400K / 128K fallback with a provider pin. GPT-6.3 Astra, GPT-6.2
@@ -149,6 +156,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   back to Codex CLI credentials, the `openai` API key, or Codex request headers.
   The daemon's ChatGPT model readiness additionally requires that the signed-in
   account lists the model through `/v1/models`.
+- Hosted model labels name the model and variant. Keep transport and plan
+  names in provider metadata. Use `model_display_label` for discovered names
+  only, leaving qualified IDs, wire IDs and aliases unchanged.
 - `model_routes` owns provider-qualified picker ids (`provider/model`), wire
   `model_id`, legacy aliases and separate API/subscription choices. Qualified
   selections override ambient `OCEAN_PROVIDER`; bare ids retain prior routing.

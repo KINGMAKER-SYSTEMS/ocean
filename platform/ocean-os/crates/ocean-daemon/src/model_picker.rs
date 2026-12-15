@@ -29,18 +29,18 @@ const LOCAL_GROUP: &str = "Local";
 /// after the known ones under their own id.
 const GROUPS: &[(&str, &str)] = &[
     ("claude-code", "Claude"),
-    ("anthropic", "Anthropic API"),
-    ("openai-chatgpt", "ChatGPT plan"),
+    ("anthropic", "Anthropic"),
+    ("openai-chatgpt", "ChatGPT"),
     ("openai-codex", "Codex"),
-    ("openai", "OpenAI API"),
+    ("openai", "OpenAI"),
     ("google", "Gemini"),
     ("antigravity", "Antigravity"),
     ("grok", "Grok"),
-    ("xai", "xAI API"),
+    ("xai", "xAI"),
     ("cursor", "Cursor"),
     ("glm", "GLM"),
-    ("kimi-coding", "Kimi coding plan"),
-    ("kimi", "Kimi"),
+    ("kimi-coding", "Kimi"),
+    ("kimi", "Moonshot"),
     ("deepseek", "DeepSeek"),
     ("minimax", "MiniMax"),
     ("openrouter", "OpenRouter"),
@@ -107,6 +107,13 @@ fn hidden(route: &ModelRoute, hide: &[String]) -> bool {
     })
 }
 
+/// Shared wire shape for the full catalog and the grouped picker.
+pub(super) fn route_entry(route: &ModelRoute) -> Value {
+    let mut entry = json!(route);
+    entry["tier"] = json!(route.tier());
+    entry
+}
+
 /// The grouped picker. `current` is the daemon's default route, kept even when
 /// it would otherwise be hidden as older.
 pub(super) fn build(
@@ -160,6 +167,7 @@ pub(super) fn build(
             if name == LOCAL_GROUP {
                 models.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
             }
+            let models: Vec<_> = models.into_iter().map(route_entry).collect();
             json!({ "group": name, "models": models })
         })
         .collect();
@@ -200,6 +208,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn identical_model_labels_survive_in_distinct_provider_groups() {
+        let cases = [
+            (
+                "claude-code",
+                "Claude",
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+            ),
+            (
+                "anthropic",
+                "Anthropic",
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+            ),
+            ("openai-chatgpt", "ChatGPT", "gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("openai-codex", "Codex", "gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("openai", "OpenAI", "gpt-6.1-sol", "GPT-6.1 Sol"),
+            ("grok", "Grok", "grok-4.7", "Grok 4.7"),
+            ("xai", "xAI", "grok-4.7", "Grok 4.7"),
+            ("glm", "GLM", "glm-5.4", "GLM 5.4"),
+            ("kimi-coding", "Kimi", "k3.1-pro", "Kimi K3.1 Pro"),
+            ("kimi", "Moonshot", "kimi-k3.1-pro", "Kimi K3.1 Pro"),
+        ];
+        let routes = cases.map(|(provider, _, model, label)| route(provider, model, label, true));
+        assert_eq!(
+            ids(&build(&routes, "", &[], &[])),
+            cases.map(|(provider, heading, model, _)| (
+                heading.into(),
+                vec![format!("{provider}/{model}")]
+            ))
+        );
     }
 
     #[test]
@@ -277,6 +319,9 @@ mod tests {
         let show = vec!["glm/glm-5.2".to_owned()];
         let hide = vec!["kimi/*".to_owned(), "deepseek/deepseek-v4-pro".to_owned()];
         let picker = build(&routes, "glm/glm-5.3", &show, &hide);
+        assert_eq!(picker[0]["models"][0]["tier"], "featured");
+        assert_eq!(picker[0]["models"][1]["tier"], "standard");
+        assert_eq!(picker[0]["models"][2]["tier"], "legacy");
         assert_eq!(
             ids(&picker),
             vec![(
