@@ -930,7 +930,10 @@ mod tests {
         assert_eq!(catalog["routes"][0]["id"], "ollama/orca");
         assert_eq!(catalog["routes"][0]["model_id"], "orca");
         assert_eq!(catalog["routes"][0]["aliases"], json!([old]));
-        assert_eq!(catalog["picker"][0]["models"], catalog["routes"]);
+        let mut picker_route = catalog["picker"][0]["models"][0].clone();
+        assert_eq!(picker_route["tier"], "standard");
+        picker_route.as_object_mut().unwrap().remove("tier");
+        assert_eq!(picker_route, catalog["routes"][0]);
         assert_eq!(
             ocean_providers::check_local_selection(&env, old, &sources),
             LocalSelectionCheck::Served
